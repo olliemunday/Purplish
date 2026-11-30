@@ -1,0 +1,64 @@
+/devices/
+/external-sources/
+build/
+build-*/
+__pycache__/
+.DS_Store
+*.log
+
+# iOS 6.1 SDK + app build output (not in git)
+/sdk/
+/ipas/
+/ipsw/
+
+# Firmware images and third-party tool installs (not in git)
+*.ipsw
+/tools/ghidra_*/
+
+# Claude instruction files
+CLAUDE.md
+CLAUDE.local.md
+**/CLAUDE.md
+
+# Apple software / images (never distribute)
+*.dmg
+*.ipa
+*.ipsw
+*.img3
+*.img4
+*.dSYM/
+
+# Working files, local tooling, scratch
+/.claude/
+*.psd
+*.swp
+
+# Paused wasm port and internal debugging tools (kept locally, not distributed)
+/web/
+/native/tools/trace/
+/native/tools/cachesym.py
+/native/tools/gapreport.py
+/tools/ios-jit-probe/
+
+# Tests, dev run scripts, plans and working notes (kept locally, not distributed)
+/native/tests/
+/native/tools/*.sh
+/native/tools/*.script
+/apprt/ios/add-apps.py
+/apprt/ios/perf-flow.script
+/apprt/ios/STIKDEBUG.md
+/apprt/PLAN.md
+/native/PERFORMANCE.md
+/native/KERNEL-GAPS.md
+/.ignore
+
+# Markdown docs (licences stay tracked) and the internal dev script
+*.md
+!LICENSE.md
+!/README.md
+/dev.sh
+/native/gles/tests/
+/apprt/ios/run.sh
+
+# Legacy iOS 3 / iOS 4 profiles: untested, NOT WORKING, do not use (native/legacy/README.md)
+/native/legacy/

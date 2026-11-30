@@ -1,0 +1,72 @@
+// Per-connection IOUserClient handlers. The iokit MIG server (registry.cpp) unpacks
+// io_connect_method / io_connect_map_memory messages and calls these; handlers never see MIG.
+// Display clients (AppleCLCD, IOCoreSurfaceRoot) are plugged in by registering a factory
+// for the service class (the gfx/ module provides the real ones; stubs live in registry.cpp).
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#ifdef IOS_USER_SOFT_MMU
+namespace mem { class MemObject; }
+#endif
+
+namespace kern::iokit {
+
+constexpr int kIOReturnSuccess = 0;
+constexpr int kIOReturnUnsupported = (int)0xe00002c7;
+
+// What a handler may do to the guest that opened it.
+struct UserClientHost {
+    std::function<bool(uint32_t addr, void* dst, size_t n)> read;         // guest memory
+    std::function<bool(uint32_t addr, const void* src, size_t n)> write;
+    std::function<uint32_t(uint32_t size)> map_anywhere;                  // new zeroed guest pages, returns address
+    // Map existing host memory (16K aligned, e.g. an IOSurface store) into the task, shared, not
+    // copied. Returns the guest address (0 on failure). The same host memory may be mapped into
+    // several tasks. unmap_shared drops one task's view.
+    std::function<uint32_t(void* host_ptr, uint32_t size)> map_shared;
+    std::function<void(uint32_t addr, uint32_t size)> unmap_shared;
+#ifdef IOS_USER_SOFT_MMU
+    // ios-web: map_shared for a MemObject (contiguous frames), shared, not copied. Returns the guest address or 0.
+    std::function<uint32_t(const std::shared_ptr<mem::MemObject>& obj, uint32_t size)> map_object;
+#endif
+    // Simple Mach message (24-byte header + body, msgh_id) to the port that
+    // io_connect_set_notification_port gave for `port_type`. Never blocks and takes no lock the
+    // caller could hold: the message is queued to the iokit sender thread, which drops it when the
+    // port's queue is at its limit (MACH_SEND_TIMEOUT 0). Callable from any thread, also after the
+    // connection is gone (then it does nothing). A port that was never set: dropped.
+    std::function<void(uint32_t port_type, int32_t msgh_id, const void* body, size_t n)> send_async;
+    // Set one registry property of the opened service (value as IOCFSerialize XML). Takes
+    // Ipc::mu, so never call it from inside a handler call (externalMethod etc. hold it).
+    std::function<void(const std::string& key, const std::string& value_xml)> set_property;
+    // The same, for use inside a handler call (Ipc::mu already held by the caller).
+    std::function<void(const std::string& key, const std::string& value_xml)> set_property_held;
+};
+
+struct UserClient {
+    virtual ~UserClient() = default;
+    virtual int externalMethod(uint32_t selector, const uint64_t* scalarIn, uint32_t nScalarIn, const void* structIn,
+                               size_t structInSize, uint64_t* scalarOut, uint32_t* nScalarOut, void* structOut,
+                               size_t* structOutSize) = 0;
+    // Map memory type `type` into the guest: set *addr (guest address) and *size.
+    virtual int mapMemory(uint32_t type, uint32_t* addr, uint32_t* size) { return kIOReturnUnsupported; }
+    virtual void setNotificationPort(uint32_t type) {}
+    // With the client's reference word (IOConnectSetNotificationPort's last argument, e.g. the
+    // IOAudio2 HAL's device object, which its notifications must carry back). Default: drop it.
+    virtual void setNotificationPort(uint32_t type, uint32_t reference) { setNotificationPort(type); }
+    UserClientHost* host = nullptr;
+};
+
+// Extra registry services published by modules (registered before Registry::load_device_tree).
+// Each becomes a child of the platform entry with the given class chain (most derived first;
+// IOService/IORegistryEntry/OSObject are appended) and properties as IOCFSerialize XML <dict>.
+void register_service(const std::string& name, const std::vector<std::string>& classes, const std::string& props_xml);
+
+// service class name -> factory(connect type). Later registrations win.
+using UserClientFactory = std::function<std::unique_ptr<UserClient>(const std::string& service_class, uint32_t type)>;
+void register_user_client(const std::string& service_class, UserClientFactory f);
+
+}  // namespace kern::iokit

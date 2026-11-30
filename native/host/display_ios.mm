@@ -1,0 +1,286 @@
+// UIKit + CoreAnimation implementation of host::Display for the iOS app build.
+// The app (ios/) creates the screen view with purplish_make_screen_view() on the main thread and puts it in
+// its window; Display::create() then binds to that view. Headless mode never touches UIKit.
+#import <CoreMotion/CoreMotion.h>
+#import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
+#import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+#include "display.h"
+#include "perf.h"
+
+namespace host { class DisplayImpl; }
+
+@interface IUScreenView : UIView
+@property(nonatomic, assign) host::DisplayImpl* owner;
+@end
+
+// One 60 Hz display link on the main thread (non-headless): drives the guest vsync (gfx/clcd.cpp; on unless
+// PURPLISH_HOSTVSYNC=0) and counts ticks for perf. Frames are still shown as soon as they are presented (a
+// show-on-tick variant was measured: it dropped ~25 frames per run and added ~6 ms latency for no gain).
+@interface IUTicker : NSObject
+- (void)tick:(CADisplayLink*)l;
+@end
+extern "C" void purplish_host_vsync(uint64_t ts_ns);   // gfx/clcd.cpp
+static bool g_hostVsync = false;
+
+static IUScreenView* g_view = nil;
+extern "C" __attribute__((weak)) void purplish_on_first_frame(void);   // app hook (apprt/ios), optional
+
+extern "C" UIView* purplish_make_screen_view(void) {
+    if (!g_view) {
+        g_view = [[IUScreenView alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+        g_view.backgroundColor = UIColor.blackColor;
+        g_view.layer.contentsGravity = kCAGravityResizeAspect;
+        g_view.multipleTouchEnabled = YES;   // every finger goes to the guest (hid::kMaxFingers)
+    }
+    return g_view;
+}
+
+namespace host {
+
+class DisplayImpl final : public Display {
+public:
+    int w, h;
+    DisplayCallbacks cb;
+    bool headless;
+    std::mutex mu;
+    std::vector<uint32_t> frame;
+    std::atomic<uint64_t> frames{0}, shown{0};
+    std::atomic<bool> lit{false};   // a frame with any visible pixel has been presented (boot logo comes off)
+    std::atomic<bool> updatePending{false};
+
+    DisplayImpl(int ww, int hh, DisplayCallbacks c, bool hl)
+        : w(ww), h(hh), cb(std::move(c)), headless(hl), frame((size_t)ww * hh, 0xff000000u) {}
+
+    CGImageRef makeImage() {
+        std::lock_guard<std::mutex> lk(mu);
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CFDataRef data = CFDataCreate(nullptr, (const UInt8*)frame.data(), (CFIndex)frame.size() * 4);
+        CGDataProviderRef dp = CGDataProviderCreateWithCFData(data);
+        CGImageRef img = CGImageCreate(w, h, 8, 32, (size_t)w * 4, cs,
+                                       kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst, dp, nullptr, false,
+                                       kCGRenderingIntentDefault);
+        CGDataProviderRelease(dp);
+        CFRelease(data);
+        CGColorSpaceRelease(cs);
+        return img;
+    }
+
+    std::atomic<uint64_t> enqueuedAt{0};   // perf: when the pending main-queue update was enqueued
+    uint32_t frameSerial = 0;              // [pace]: game frame serial of `frame` (under mu)
+    void present(const uint32_t* px, int stride) override {
+        uint64_t t0 = perf::on ? perf::now_ns() : 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (int y = 0; y < h; y++) memcpy(&frame[(size_t)y * w], px + (size_t)y * stride, (size_t)w * 4);
+            // Until the first non-black frame: scan it (ignores alpha and near-black noise). Stops after.
+            if (!lit.load(std::memory_order_relaxed))
+                for (uint32_t p : frame)
+                    if (p & 0x00f0f0f0u) { lit.store(true, std::memory_order_relaxed); break; }
+            if (perf::on) frameSerial = perf::pace_current();   // [pace]: game frame in this copy
+        }
+        if (perf::on) perf::present_copied_slow(perf::now_ns() - t0);
+        if (frames++ == 0 && purplish_on_first_frame) purplish_on_first_frame();
+        if (headless || updatePending.exchange(true)) return;
+        if (perf::on) enqueuedAt.store(perf::now_ns(), std::memory_order_relaxed);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            uint64_t tq = enqueuedAt.load(std::memory_order_relaxed);   // before a new present can re-enqueue
+            updatePending = false;
+            if (!g_view) return;
+            uint32_t ser = 0;
+            if (perf::on) { std::lock_guard<std::mutex> lk(mu); ser = frameSerial; }
+            CGImageRef img = makeImage();
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            g_view.layer.contents = (__bridge id)img;
+            [CATransaction commit];
+            CGImageRelease(img);
+            shown++;
+            perf::shown(tq);
+            if (perf::on) perf::pace_shown_slow(ser);
+        });
+    }
+
+    // The caller (main.cpp's glue thread) also injects script/touch input: only the frame copy happens here;
+    // PNG encoding (tens of ms) runs on a serial utility queue. Returns true once queued.
+    bool savePNG(const std::string& path) override {
+        CGImageRef img = makeImage();
+        static dispatch_queue_t q = dispatch_queue_create("dev.purplish.png",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        std::string p = path;
+        dispatch_async(q, ^{ encodePNG(img, p); });   // encodePNG releases img
+        return true;
+    }
+    static bool encodePNG(CGImageRef img, const std::string& path) {
+        CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, (const UInt8*)path.c_str(), (CFIndex)path.size(), false);
+        CGImageDestinationRef d = CGImageDestinationCreateWithURL(url, (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr);
+        bool ok = false;
+        if (d) {
+            CGImageDestinationAddImage(d, img, nullptr);
+            ok = CGImageDestinationFinalize(d);
+            CFRelease(d);
+        }
+        CFRelease(url);
+        CGImageRelease(img);
+        return ok;
+    }
+
+    // View points -> screen pixels through the aspect-fit letterbox. Each UITouch object lives for the whole
+    // touch, so its pointer is the finger's stable id.
+    void touches(NSSet<UITouch*>* set, TouchPhase ph) {
+        CGRect b = g_view.bounds;
+        double s = std::min(b.size.width / w, b.size.height / h);
+        double ox = (b.size.width - w * s) / 2, oy = (b.size.height - h * s) / 2;
+        std::vector<TouchPoint> pts;
+        for (UITouch* t in set) {
+            CGPoint p = [t locationInView:g_view];
+            double fx = (p.x - ox) / s, fy = (p.y - oy) / s;
+            pts.push_back({(uint64_t)(uintptr_t)(__bridge void*)t, ph, (int)std::clamp(fx, 0.0, (double)w - 1),
+                           (int)std::clamp(fy, 0.0, (double)h - 1)});
+        }
+        if (pts.empty()) return;
+        if (cb.touches) cb.touches(pts);
+        else if (cb.touch) cb.touch(ph, pts[0].x, pts[0].y);
+    }
+
+    // UIApplication drives the main thread; ios_user_main runs on a background thread, where run()
+    // stands in for the desktop event loop: it blocks until quit() (main.cpp ends the run when it returns).
+    std::mutex runMu;
+    std::condition_variable runCv;
+    bool quitting = false;
+    void run() override {
+        std::unique_lock<std::mutex> lk(runMu);
+        runCv.wait(lk, [&] { return quitting; });
+    }
+    void quit() override {
+        { std::lock_guard<std::mutex> lk(runMu); quitting = true; }
+        runCv.notify_all();
+    }
+    uint64_t framesPresented() const override { return frames; }
+    uint64_t framesShown() const override { return shown; }
+};
+
+static DisplayImpl* g_display = nullptr;
+
+std::unique_ptr<Display> Display::create(int width, int height, const std::string&, DisplayCallbacks cb, bool headless) {
+    auto d = std::make_unique<DisplayImpl>(width, height, std::move(cb), headless);
+    if (!headless) g_display = d.get();
+    const char* hv = getenv("PURPLISH_HOSTVSYNC");
+    g_hostVsync = !hv || atoi(hv) != 0;
+    // 60 Hz locked: iOS 6 backboardd/CoreAnimation assume a 60 Hz panel (period in the vsync message).
+    if (!headless && (perf::on || g_hostVsync))
+        dispatch_async(dispatch_get_main_queue(), ^{
+            static IUTicker* ticker = [IUTicker new];
+            CADisplayLink* l = [CADisplayLink displayLinkWithTarget:ticker selector:@selector(tick:)];
+            l.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
+            [l addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        });
+    // Device motion -> guest accelerometer + gyro HID services (iOS 6 profile). Raw CoreMotion samples at
+    // 100 Hz in the device frame (the app is portrait-only, so no axis remap); the guest's locationd does
+    // its own fusion and calibration as it would with the real sensors. PURPLISH_MOTION=0 turns it off.
+    const char* mv = getenv("PURPLISH_MOTION");
+    if (!headless && d->cb.motion && (!mv || atoi(mv) != 0)) {
+        auto motion = d->cb.motion;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            static CMMotionManager* mm = [CMMotionManager new];
+            static NSOperationQueue* q = [NSOperationQueue new];
+            q.maxConcurrentOperationCount = 1;
+            mm.accelerometerUpdateInterval = 0.01;
+            mm.gyroUpdateInterval = 0.01;
+            if (mm.accelerometerAvailable)
+                [mm startAccelerometerUpdatesToQueue:q withHandler:^(CMAccelerometerData* a, NSError*) {
+                    if (!a) return;
+                    MotionSample m;
+                    m.hasAccel = true;
+                    m.ax = (float)a.acceleration.x, m.ay = (float)a.acceleration.y, m.az = (float)a.acceleration.z;
+                    motion(m);
+                }];
+            if (mm.gyroAvailable)
+                [mm startGyroUpdatesToQueue:q withHandler:^(CMGyroData* g, NSError*) {
+                    if (!g) return;
+                    MotionSample m;
+                    m.hasGyro = true;
+                    m.gx = (float)g.rotationRate.x, m.gy = (float)g.rotationRate.y, m.gz = (float)g.rotationRate.z;
+                    motion(m);
+                }];
+            fprintf(stderr, "[host] motion: accelerometer %s, gyro %s (100 Hz)\n", mm.accelerometerAvailable ? "on" : "absent",
+                    mm.gyroAvailable ? "on" : "absent");
+        });
+    }
+    // Device battery -> guest IOPMPowerSource (status bar level and charging bolt). The Simulator
+    // reports level -1 / unknown: then nothing is sent and the guest keeps its full, plugged-in battery.
+    if (!headless && d->cb.battery) {
+        auto battery = d->cb.battery;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIDevice* dev = UIDevice.currentDevice;
+            dev.batteryMonitoringEnabled = YES;
+            static dispatch_queue_t bq = dispatch_queue_create("purplish.battery", DISPATCH_QUEUE_SERIAL);
+            void (^update)(NSNotification*) = ^(NSNotification*) {
+                float level = dev.batteryLevel;
+                UIDeviceBatteryState st = dev.batteryState;
+                if (level < 0 || st == UIDeviceBatteryStateUnknown) return;
+                int pct = (int)lroundf(level * 100);
+                bool external = st == UIDeviceBatteryStateCharging || st == UIDeviceBatteryStateFull;
+                bool charging = st == UIDeviceBatteryStateCharging && pct < 100;
+                dispatch_async(bq, ^{ battery(pct, charging, external); });   // takes the kernel IPC lock
+            };
+            NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
+            [nc addObserverForName:UIDeviceBatteryLevelDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:update];
+            [nc addObserverForName:UIDeviceBatteryStateDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:update];
+            update(nil);
+            fprintf(stderr, "[host] battery: level %.2f state %d\n", dev.batteryLevel, (int)dev.batteryState);
+        });
+    }
+    return d;
+}
+
+}  // namespace host
+
+@implementation IUTicker
+- (void)tick:(CADisplayLink*)l {
+    if (g_hostVsync) {   // vsync time on the steady clock: now minus how late this callback runs
+        uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        double late = CACurrentMediaTime() - l.timestamp;
+        purplish_host_vsync(late > 0 && late < 0.1 ? now - (uint64_t)(late * 1e9) : now);
+    }
+    perf::host_tick();
+}
+@end
+
+@implementation IUScreenView
+- (void)touchesBegan:(NSSet<UITouch*>*)t withEvent:(UIEvent*)e {
+    if (host::g_display) host::g_display->touches(t, host::TouchPhase::Began);
+}
+- (void)touchesMoved:(NSSet<UITouch*>*)t withEvent:(UIEvent*)e {
+    if (host::g_display) host::g_display->touches(t, host::TouchPhase::Moved);
+}
+- (void)touchesEnded:(NSSet<UITouch*>*)t withEvent:(UIEvent*)e {
+    if (host::g_display) host::g_display->touches(t, host::TouchPhase::Ended);
+}
+- (void)touchesCancelled:(NSSet<UITouch*>*)t withEvent:(UIEvent*)e {
+    if (host::g_display) host::g_display->touches(t, host::TouchPhase::Ended);
+}
+@end
+
+// Hardware buttons from the app's on-screen phone: 0 Home, 1 Power, 2 Volume up, 3 Volume down,
+// 4 ring/silent switch (down = true: ring, false: silent).
+extern "C" void purplish_button(int b, bool down) {
+    if (host::g_display && host::g_display->cb.button) host::g_display->cb.button((host::Button)b, down);
+}
+extern "C" uint64_t purplish_frames_presented(void) { return host::g_display ? host::g_display->framesPresented() : 0; }
+extern "C" void purplish_frame_unlit(void) {   // warm reboot: the boot logo covers the screen again until a lit frame
+    if (host::g_display) host::g_display->lit.store(false, std::memory_order_relaxed);
+}
+extern "C" bool purplish_frame_lit(void) {   // a non-black frame has been presented (Bridge.swift: boot logo off)
+    return host::g_display && host::g_display->lit.load(std::memory_order_relaxed);
+}

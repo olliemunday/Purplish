@@ -1,0 +1,166 @@
+// Profile tables and selection (profile/profile.h, profile/README.md).
+#include "profile/profile.h"
+
+#include <sys/mount.h>
+
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
+
+#include "kern/kernel.h"
+
+namespace profile {
+
+// ---- devices ----------------------------------------------------------------------------------
+static const Device kDevices[] = {
+    // iPhone 4 (GSM), 16 GB black. 640x960 retina, 512 MB, A4.
+    {"n90ap", "N90AP", "iPhone3,1", "N90AP", "N90DEV", "MC603", "B", "s5l8930x", "RELEASE_ARM_S5L8930X",
+     640, 960, 512, 524288, "AppleD1815PMUPowerSource", 1420, nullptr},
+#if __has_include("legacy/devices.inc")   // local only, not working (legacy/README.md)
+#include "legacy/devices.inc"
+#endif
+};
+
+// iOS 6.1.3 status bar % per CurrentCapacity (UIKit _UIDeviceBatteryDisplayLevel). Unplugged it is
+// curved (about capacity / 0.95, 95+ shows 100); charging it is ceil(float(c / 100.f) * 100.f), so
+// 15, 27, 30, 54, 60 show one more. Measured on the ios6.1.3 guest with the script `battery` command.
+static const uint8_t kIos6BatteryUnplugged[101] = {
+    1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 16, 17, 18, 19,
+    20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 39, 40, 41,
+    42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
+    63, 64, 65, 66, 67, 68, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+    84, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 100, 100, 100, 100,
+    100,
+};
+static const uint8_t kIos6BatteryCharging[101] = {
+    1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 16, 17, 18, 19,
+    20, 21, 22, 23, 24, 25, 26, 28, 28, 29, 31, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+    40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 55, 56, 57, 58, 59,
+    61, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+    100,
+};
+
+// ---- OS builds (first = default) ---------------------------------------------------------------
+static const Os kOses[] = {
+    // iOS 6.1.3 (xnu-2107): libsystem split (libsystem_kernel), psynch pthreads, kernelrpc Mach traps
+    // (they fall back to MIG), launchd with XPC. The only supported profile, and the default.
+    {"ios6.1.3", "10B329", "6.1.3", "13.0.0", 199506, "xnu-2107.2.34~4", &kern::ios6_table,
+     0, 0, 0, true, true, 0, false, false, 0xffff1000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging},
+#if __has_include("legacy/oses.inc")   // local only, not working (legacy/README.md)
+#include "legacy/oses.inc"
+#endif
+};
+
+static Profile g_cur;
+
+std::string Profile::name() const {
+    return std::string(os ? os->id : "?") + ":" + (dev ? dev->id : "?");
+}
+
+const Profile& current() {
+    if (!g_cur.os) {   // nothing selected (unit tests): iOS 6.1.3 on the iPhone 4
+        g_cur.os = &kOses[0];
+        g_cur.dev = &kDevices[0];
+        g_cur.root_disk_bytes = g_cur.os->root_disk_bytes;
+    }
+    return g_cur;
+}
+
+static std::string read_file(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+}
+
+// <key>K</key> <string>V</string> in an XML plist.
+static std::string plist_string(const std::string& xml, const std::string& key) {
+    size_t k = xml.find("<key>" + key + "</key>");
+    if (k == std::string::npos) return "";
+    size_t s = xml.find("<string>", k);
+    size_t e = xml.find("</string>", s);
+    if (s == std::string::npos || e == std::string::npos) return "";
+    return xml.substr(s + 8, e - s - 8);
+}
+
+// Root node property of a flat DeviceTree: {nprops, nchildren, {name[32], len, data}...}.
+static std::string dt_root_prop(const std::string& buf, const char* want) {
+    size_t pos = 0;
+    auto u32 = [&]() -> uint32_t { uint32_t v = 0; if (pos + 4 <= buf.size()) memcpy(&v, buf.data() + pos, 4); pos += 4; return v; };
+    uint32_t np = u32();
+    u32();
+    for (uint32_t i = 0; i < np && pos + 36 <= buf.size(); i++) {
+        std::string name(buf.data() + pos, strnlen(buf.data() + pos, 32));
+        pos += 32;
+        uint32_t len = u32() & 0x7fffffff;
+        if (pos + len > buf.size()) break;
+        if (name == want) return std::string(buf.data() + pos, strnlen(buf.data() + pos, len));
+        pos += (len + 3) & ~3u;
+    }
+    return "";
+}
+
+static const Os* find_os(const std::string& s) {
+    for (auto& o : kOses)
+        if (s == o.id || s == o.build || s == o.version) return &o;
+    return nullptr;
+}
+static const Device* find_dev(const std::string& s) {
+    for (auto& d : kDevices)
+        if (strcasecmp(s.c_str(), d.id) == 0 || strcasecmp(s.c_str(), d.compatible) == 0 || s == d.hw_machine) return &d;
+    return nullptr;
+}
+
+bool select(const std::string& spec, const std::string& root, const std::string& devicetree) {
+    std::string os_s = spec, dev_s;
+    if (size_t c = spec.find(':'); c != std::string::npos) { os_s = spec.substr(0, c); dev_s = spec.substr(c + 1); }
+    const Os* o = nullptr;
+    const Device* d = nullptr;
+    if (!os_s.empty() && !(o = find_os(os_s))) { fprintf(stderr, "ios-user: unknown OS profile \"%s\"\n", os_s.c_str()); list(stderr); return false; }
+    if (!dev_s.empty() && !(d = find_dev(dev_s))) { fprintf(stderr, "ios-user: unknown device profile \"%s\"\n", dev_s.c_str()); list(stderr); return false; }
+    std::string build, compat;
+    if (!o) {
+        std::string xml = read_file(root + "/System/Library/CoreServices/SystemVersion.plist");
+        build = plist_string(xml, "ProductBuildVersion");
+        o = find_os(build);
+        if (!o) {
+            o = &kOses[0];
+            fprintf(stderr, "ios-user: rootfs build \"%s\" (%s) has no OS profile; using %s\n", build.c_str(),
+                    plist_string(xml, "ProductVersion").c_str(), o->id);
+        }
+    }
+    if (!d) {
+        if (!devicetree.empty()) compat = dt_root_prop(read_file(devicetree), "compatible");
+        d = find_dev(compat);
+        if (!d) {
+            // No DeviceTree (or an unknown board): the device the OS row was first brought up on.
+            const Device* d3gs = find_dev("n88ap");   // only with local legacy/ (iOS 3)
+            d = !strcmp(o->build, "7E18") && d3gs ? d3gs : &kDevices[0];
+            if (!compat.empty()) fprintf(stderr, "ios-user: DeviceTree \"%s\" has no device profile; using %s\n", compat.c_str(), d->id);
+        }
+    }
+    if (o->version[0] == '3' || o->version[0] == '4')
+        fprintf(stderr, "ios-user: WARNING: profile %s is legacy, untested and NOT WORKING. Do not use; iOS 6.1.3 is the "
+                        "only supported target (native/legacy/README.md).\n", o->id);
+    g_cur.os = o;
+    g_cur.dev = d;
+    g_cur.root_disk_bytes = o->root_disk_bytes;
+    if (!g_cur.root_disk_bytes) {
+        struct statfs sf;
+        if (statfs(root.c_str(), &sf) == 0) g_cur.root_disk_bytes = (uint64_t)sf.f_blocks * sf.f_bsize;
+        if (!g_cur.root_disk_bytes) g_cur.root_disk_bytes = 512ull << 20;
+    }
+    fprintf(stderr, "ios-user: profile %s (iOS %s %s, %s %s, %ux%u)\n", g_cur.name().c_str(), o->version, o->build, d->hw_machine,
+            d->compatible, d->screen_w, d->screen_h);
+    return true;
+}
+
+void list(FILE* f) {
+    fprintf(f, "OS profiles:");
+    for (auto& o : kOses) fprintf(f, " %s (%s)", o.id, o.build);
+    fprintf(f, "\ndevice profiles:");
+    for (auto& d : kDevices) fprintf(f, " %s (%s)", d.id, d.hw_machine);
+    fprintf(f, "\n");
+}
+
+}  // namespace profile

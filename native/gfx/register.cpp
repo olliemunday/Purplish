@@ -1,0 +1,241 @@
+// Glue into the iokit server. Built only into the main ios-user target (needs kern/iokit/registry.cpp).
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "gfx.h"
+#include "host/perf.h"
+
+namespace gfx {
+
+namespace {
+// PURPLISH_SCALER_FAST (Mac IOSUSER_SCALER_FAST): 1 (default) tiled rotate / fixed-size element copies,
+// 0 = the original per-pixel memcpy loops, 2 = run both from a snapshot of the source and compare.
+int scalerFast() {
+    static const int v = [] {
+        const char* e = getenv("PURPLISH_SCALER_FAST");
+        if (!e) e = getenv("IOSUSER_SCALER_FAST");
+        return e ? atoi(e) : 1;
+    }();
+    return v;
+}
+
+// Packed copy, original code: one memcpy per pixel (rotate) or per pixel / row (scale).
+void packedSlow(const uint8_t* sp, uint32_t sw, uint32_t sh, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr,
+                uint32_t sb, uint32_t db, bool rot) {
+    if (rot) {
+        for (uint32_t y = 0; y < dh; y++) {
+            uint8_t* drow = dp + (size_t)y * dbpr;
+            for (uint32_t x = 0; x < dw; x++) {
+                uint32_t sr = sh - 1 - x, sc = y;
+                memcpy(drow + (size_t)x * db, sp + (size_t)sr * sbpr + (size_t)sc * sb, db);
+            }
+        }
+        return;
+    }
+    for (uint32_t y = 0; y < dh; y++) {
+        uint32_t sy = (uint32_t)((uint64_t)y * sh / dh);
+        const uint8_t* srow = sp + (size_t)sy * sbpr;
+        uint8_t* drow = dp + (size_t)y * dbpr;
+        if (sw == dw) memcpy(drow, srow, (size_t)dw * db);
+        else
+            for (uint32_t x = 0; x < dw; x++) memcpy(drow + (size_t)x * db, srow + (size_t)((uint64_t)x * sw / dw) * sb, db);
+    }
+}
+
+// 90 degrees clockwise, dst[y][x] = src[sh-1-x][y], in 32x32 tiles with a fixed element size (the
+// memcpy compiles to one load/store; rows need not be aligned).
+template <size_t E>
+void rotateTiled(const uint8_t* sp, uint32_t sh, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr) {
+    constexpr uint32_t T = 32;
+    for (uint32_t y0 = 0; y0 < dh; y0 += T) {
+        uint32_t y1 = y0 + T < dh ? y0 + T : dh;
+        for (uint32_t x0 = 0; x0 < dw; x0 += T) {
+            uint32_t x1 = x0 + T < dw ? x0 + T : dw;
+            for (uint32_t y = y0; y < y1; y++) {
+                uint8_t* drow = dp + (size_t)y * dbpr;
+                const uint8_t* scol = sp + (size_t)y * E;
+                for (uint32_t x = x0; x < x1; x++) memcpy(drow + (size_t)x * E, scol + (size_t)(sh - 1 - x) * sbpr, E);
+            }
+        }
+    }
+}
+
+template <size_t E>
+void scaleFixed(const uint8_t* sp, uint32_t sw, uint32_t sh, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr) {
+    for (uint32_t y = 0; y < dh; y++) {
+        uint32_t sy = (uint32_t)((uint64_t)y * sh / dh);
+        const uint8_t* srow = sp + (size_t)sy * sbpr;
+        uint8_t* drow = dp + (size_t)y * dbpr;
+        if (sw == dw) memcpy(drow, srow, (size_t)dw * E);
+        else
+            for (uint32_t x = 0; x < dw; x++) memcpy(drow + (size_t)x * E, srow + (size_t)((uint64_t)x * sw / dw) * E, E);
+    }
+}
+
+// Same output as packedSlow; sb == db here (transfer() rejects a mismatch).
+void packedFast(const uint8_t* sp, uint32_t sw, uint32_t sh, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr,
+                uint32_t sb, uint32_t db, bool rot) {
+    if (sb == db) {
+        switch (db) {
+        case 1: return rot ? rotateTiled<1>(sp, sh, sbpr, dp, dw, dh, dbpr) : scaleFixed<1>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
+        case 2: return rot ? rotateTiled<2>(sp, sh, sbpr, dp, dw, dh, dbpr) : scaleFixed<2>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
+        case 4: return rot ? rotateTiled<4>(sp, sh, sbpr, dp, dw, dh, dbpr) : scaleFixed<4>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
+        case 8: return rot ? rotateTiled<8>(sp, sh, sbpr, dp, dw, dh, dbpr) : scaleFixed<8>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
+        default: break;
+        }
+    }
+    packedSlow(sp, sw, sh, sbpr, dp, dw, dh, dbpr, sb, db, rot);
+}
+
+// Mode 2: snapshot the source (the app may draw into it meanwhile), run both paths into scratch
+// buffers, compare the d.width*db bytes of each row, copy the fast result out.
+void packedVerify(const uint8_t* sp, uint32_t sw, uint32_t sh, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr,
+                  uint32_t sb, uint32_t db, bool rot) {
+    static std::atomic<uint64_t> transfers{0}, bytes{0}, bad{0};
+    std::vector<uint8_t> snap(sp, sp + (size_t)sbpr * sh);
+    std::vector<uint8_t> a(dp, dp + (size_t)dbpr * dh), b(a);
+    packedSlow(snap.data(), sw, sh, sbpr, a.data(), dw, dh, dbpr, sb, db, rot);
+    packedFast(snap.data(), sw, sh, sbpr, b.data(), dw, dh, dbpr, sb, db, rot);
+    uint64_t nbad = 0;
+    size_t rowBytes = (size_t)dw * db;
+    for (uint32_t y = 0; y < dh; y++) {
+        const uint8_t* ra = a.data() + (size_t)y * dbpr;
+        const uint8_t* rb = b.data() + (size_t)y * dbpr;
+        if (!memcmp(ra, rb, rowBytes)) continue;
+        for (size_t i = 0; i < rowBytes; i++)
+            if (ra[i] != rb[i]) {
+                if (!nbad && bad.load() == 0)
+                    fprintf(stderr, "[accel] verify: first mismatch row %u byte %zu (%ux%u rot %d bpe %u): old %02x new %02x\n", y, i, dw, dh, rot,
+                            db, ra[i], rb[i]);
+                nbad++;
+            }
+    }
+    for (uint32_t y = 0; y < dh; y++) memcpy(dp + (size_t)y * dbpr, b.data() + (size_t)y * dbpr, rowBytes);
+    uint64_t n = ++transfers;
+    bytes += (uint64_t)rowBytes * dh;
+    bad += nbad;
+    static std::atomic<int> badLogs{0};
+    if (n <= 4 || (n & 255) == 0 || (nbad && badLogs++ < 16))
+        fprintf(stderr, "[accel] verify: %llu transfers, %llu bytes compared, %llu bytes differ\n", (unsigned long long)n,
+                    (unsigned long long)bytes.load(), (unsigned long long)bad.load());
+}
+
+void packedCopy(const uint8_t* sp, uint32_t sw, uint32_t sh, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr,
+                uint32_t sb, uint32_t db, bool rot) {
+    switch (scalerFast()) {
+    case 0: return packedSlow(sp, sw, sh, sbpr, dp, dw, dh, dbpr, sb, db, rot);
+    case 2: return packedVerify(sp, sw, sh, sbpr, dp, dw, dh, dbpr, sb, db, rot);
+    default: return packedFast(sp, sw, sh, sbpr, dp, dw, dh, dbpr, sb, db, rot);
+    }
+}
+
+// IOSurfaceAccelerator (AppleM2ScalerCSCDriver): backboardd opens it per frame once an app surface
+// that CA cannot sample directly shows up. Probe stage: log every call.
+struct AccelClient : UserClient {
+    std::shared_ptr<Gfx> g;
+    int notifSet = -1;
+    void setNotificationPort(uint32_t type, uint32_t ref) override {
+        notifSet = (int)type;
+    }
+    explicit AccelClient(std::shared_ptr<Gfx> gg) : g(std::move(gg)) {}
+    // Selector 6: no input, one scalar out = accelerator id. Selector 0: TransferSurface, 56-byte
+    // struct: w0 accelerator id, w6 source surface id, w7 destination surface id, w9 sequence.
+    // Whole-surface copy (no rects seen), scaled nearest-neighbour when the sizes differ.
+    // Bi-planar 4:2:0 ('420v'/'420f': luma bytes, then interleaved CbCr pairs): each plane on its own,
+    // rotated 90 degrees clockwise like the packed path or scaled nearest-neighbour.
+    bool transferPlanar(const Surface& s, const Surface& d, uint32_t dstId) {
+        for (int p = 0; p < 2; p++) {
+            const auto& S = s.planes[p];
+            const auto& D = d.planes[p];
+            uint32_t e = p ? 2 : 1;
+            if (!S.width || !S.height || !D.width || !D.height || S.width * e > S.bytesPerRow || D.width * e > D.bytesPerRow) return false;
+            if ((uint64_t)S.offset + (uint64_t)S.bytesPerRow * S.height > s.stateOff ||
+                (uint64_t)D.offset + (uint64_t)D.bytesPerRow * D.height > d.stateOff)
+                return false;
+            const uint8_t* sp = s.hostBase() + S.offset;
+            uint8_t* dp = d.hostBase() + D.offset;
+            bool rot = D.width == S.height && D.height == S.width && S.width != S.height;
+            for (uint32_t y = 0; y < D.height; y++) {
+                uint8_t* drow = dp + (size_t)y * D.bytesPerRow;
+                for (uint32_t x = 0; x < D.width; x++) {
+                    uint32_t sr, sc;
+                    if (rot) { sr = S.height - 1 - x; sc = y; }
+                    else { sr = (uint32_t)((uint64_t)y * S.height / D.height); sc = (uint32_t)((uint64_t)x * S.width / D.width); }
+                    const uint8_t* src = sp + (size_t)sr * S.bytesPerRow + (size_t)sc * e;
+                    drow[x * e] = src[0];
+                    if (e == 2) drow[x * e + 1] = src[1];
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lk(g->mu);
+        if (auto pd = g->find(dstId)) { pd->seed++; g->writeState(*pd); }
+        return true;
+    }
+    bool transfer(uint32_t srcId, uint32_t dstId) {
+        Surface s, d;
+        {
+            std::lock_guard<std::mutex> lk(g->mu);
+            auto ps = g->find(srcId);
+            auto pd = g->find(dstId);
+            if (!ps || !pd) return false;
+            s = *ps;
+            d = *pd;
+        }
+        if (!s.hasHost() || !d.hasHost()) return false;
+        uint32_t sb = s.bytesPerElement ? s.bytesPerElement : 4, db = d.bytesPerElement ? d.bytesPerElement : 4;
+        static int logged = 0;
+        if (logged++ < 8)
+            fprintf(stderr, "[accel] transfer %u (%ux%u fmt %08x bpe %u bpr %u) -> %u (%ux%u fmt %08x bpe %u bpr %u)\n", srcId, s.width,
+                    s.height, s.pixelFormat, sb, s.bytesPerRow, dstId, d.width, d.height, d.pixelFormat, db, d.bytesPerRow);
+        if (s.pixelFormat != d.pixelFormat) return false;
+        if (s.planes.size() >= 2 && d.planes.size() >= 2) return transferPlanar(s, d, dstId);
+        if (sb != db) return false;
+        if ((uint64_t)s.offset + (uint64_t)s.bytesPerRow * s.height > s.stateOff || s.width * sb > s.bytesPerRow ||
+            (uint64_t)d.offset + (uint64_t)d.bytesPerRow * d.height > d.stateOff || d.width * db > d.bytesPerRow)
+            return false;  // geometry does not fit the backing store
+        const uint8_t* sp = s.hostBase() + s.offset;
+        uint8_t* dp = d.hostBase() + d.offset;
+        // Rotate: 90 degrees clockwise (checked against a landscape-right app: text and menu orientation).
+        // Otherwise scaled nearest-neighbour. Surfaces are contiguous host memory (hostBase()).
+        bool rot = d.width == s.height && d.height == s.width && s.width != s.height;
+        uint64_t paceT0 = perf::on ? perf::now_ns() : 0;
+        g->transferBegin(dstId);   // P1: a deferred scanout of dstId waits for this copy
+        packedCopy(sp, s.width, s.height, s.bytesPerRow, dp, d.width, d.height, d.bytesPerRow, sb, db, rot);
+        if (perf::on) {   // [pace]: the destination now holds whatever game frame the source held
+            uint32_t ser = paceSerial(s);
+            perf::pace_tag(dstId, ser);
+            perf::pace_note(1, srcId << 12 | (dstId & 0xfff));
+            if (ser) perf::pace_latch_slow(ser, paceT0);
+        }
+        g->transferEnd(dstId);
+        std::lock_guard<std::mutex> lk(g->mu);
+        if (auto pd = g->find(dstId)) { pd->seed++; g->writeState(*pd); }
+        return true;
+    }
+    int externalMethod(uint32_t sel, const uint64_t* in, uint32_t nin, const void* sin, size_t sinSize, uint64_t* out, uint32_t* nout,
+                       void* sout, size_t* soutSize) override {
+        int rc = kIOReturnSuccess;
+        if (sel == 6 && *nout >= 1) { out[0] = 1; *nout = 1; }
+        else *nout = 0;
+        if (sel == 0 && sin && sinSize >= 32) {
+            const uint32_t* w = (const uint32_t*)sin;
+            if (!transfer(w[6], w[7])) rc = kIOReturnError;
+        }
+        if (soutSize) *soutSize = 0;
+        return rc;
+    }
+};
+}  // namespace
+
+void registerUserClients(std::shared_ptr<Gfx> g) {
+    using kern::iokit::register_user_client;
+    register_user_client("AppleCLCD", [g](const std::string&, uint32_t) { return makeClcdClient(g); });
+    register_user_client("IOCoreSurfaceRoot", [g](const std::string&, uint32_t type) { return makeCoreSurfaceClient(g, type); });
+    kern::iokit::register_service("AppleM2ScalerCSCDriver", {"AppleM2ScalerCSCDriver"}, "<dict></dict>");
+    register_user_client("AppleM2ScalerCSCDriver", [g](const std::string&, uint32_t) { return std::make_unique<AccelClient>(g); });
+}
+
+}  // namespace gfx

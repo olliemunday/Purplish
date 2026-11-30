@@ -1,0 +1,142 @@
+// Serialized IOHIDEvent writer (format: CONTRACTS.md section 5).
+#include <cmath>
+#include <cstring>
+
+#include "hid.h"
+
+namespace hid {
+namespace {
+
+constexpr uint32_t kTypeKeyboard = 3, kTypeDigitizer = 11, kTypeAccel = 13, kTypeGyro = 20;
+constexpr uint32_t kOptAbsolute = 0x1, kOptRange = 0x10000, kOptTouch = 0x20000;
+constexpr uint32_t kTransducerFinger = 0x22, kTransducerHand = 0x23;
+constexpr uint32_t kOrientationQuality = 2;
+
+// iOS 4 (and 3): header 0x18 {u64 ts, u64 senderID, u32 flags, u32 count}; event base 0x14
+// {size, type, u64 ts, options}; children follow the parent in order.
+// iOS 6 (10B329 _IOHIDEventCreateWithData 0x31d2329c, _IOHIDEventCreateDigitizerEvent 0x31d21a78,
+// _IOHIDEventCreateKeyboardEvent 0x31d21650): header 0x10 {u64 ts, u32 options, u32 count}; event base
+// 0x20 {size, type, u64 ts, options, u8 depth, 3 reserved, 8 bytes}; an event whose depth is greater than
+// the previous one's becomes its child. Digitizer 0x68, keyboard 0x28; all fields move by +0xc.
+struct Layout {
+    uint32_t header, base, keyboard, digitizer, motion;
+    bool v6;
+};
+constexpr Layout kV4{0x18, 0x14, 0x1c, 0x5c, 0x28, false};
+constexpr Layout kV6{0x10, 0x20, 0x28, 0x68, 0x34, true};
+
+void put32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
+void put16(uint8_t* p, uint16_t v) { memcpy(p, &v, 2); }
+void put64(uint8_t* p, uint64_t v) { memcpy(p, &v, 8); }
+int32_t fixed(float v) { return (int32_t)lroundf(v * 65536.0f); }
+
+void header(const Layout& L, std::vector<uint8_t>& out, uint64_t ts, uint32_t count) {
+    out.assign(L.header, 0);
+    put64(&out[0x00], ts);
+    if (L.v6) {
+        put32(&out[0x08], 0);  // options
+        put32(&out[0x0c], count);
+    } else {
+        put64(&out[0x08], 0);  // senderID (IOHIDEventCreateWithData ignores it)
+        put32(&out[0x10], 0);  // event flags
+        put32(&out[0x14], count);
+    }
+}
+
+// Returns a pointer such that p[L.base + k] is data field k (k counted from the iOS 4 offset 0x14).
+uint8_t* base(const Layout& L, std::vector<uint8_t>& out, uint32_t size, uint32_t type, uint64_t ts,
+              uint32_t options, uint8_t depth) {
+    size_t off = out.size();
+    out.resize(off + size, 0);
+    uint8_t* p = &out[off];
+    put32(p + 0x00, size);
+    put32(p + 0x04, type);
+    put64(p + 0x08, ts);
+    put32(p + 0x10, options);
+    if (L.v6) p[0x14] = depth;
+    return p;
+}
+
+void digitizer(const Layout& L, std::vector<uint8_t>& out, uint64_t ts, uint8_t depth, uint32_t transducer,
+               uint32_t index, uint32_t identity, uint32_t mask, uint32_t childMask, bool touching, float x,
+               float y) {
+    uint32_t opts = kOptAbsolute | (touching ? kOptRange | kOptTouch : 0);
+    uint8_t* p = base(L, out, L.digitizer, kTypeDigitizer, ts, opts, depth);
+    uint8_t* d = p + L.base;  // field offsets below are relative to the end of the base
+    put32(d + 0x00, (uint32_t)fixed(x));
+    put32(d + 0x04, (uint32_t)fixed(y));
+    put32(d + 0x08, 0);  // z
+    put32(d + 0x0c, index);
+    put32(d + 0x10, transducer);
+    put32(d + 0x14, identity);
+    put32(d + 0x18, mask);
+    put32(d + 0x1c, childMask);
+    put32(d + 0x20, 0);                                     // buttonMask
+    put32(d + 0x24, (uint32_t)fixed(touching ? 1.0f : 0));  // pressure
+    put32(d + 0x28, 0);                                     // auxPressure
+    put32(d + 0x2c, 0);                                     // twist
+    put32(d + 0x30, kOrientationQuality);
+    put32(d + 0x34, (uint32_t)fixed(1.0f));                  // quality
+    put32(d + 0x38, (uint32_t)fixed(1.0f));                  // density
+    put32(d + 0x3c, 0);                                      // irregularity
+    put32(d + 0x40, (uint32_t)fixed(touching ? 5.0f : 0));   // majorRadius
+    put32(d + 0x44, (uint32_t)fixed(touching ? 5.0f : 0));   // minorRadius
+}
+
+}  // namespace
+
+std::vector<uint8_t> encodeDigitizer(uint64_t ts, uint32_t parentMask, bool parentTouch,
+                                     const std::vector<Finger>& fingers, bool v6) {
+    const Layout& L = v6 ? kV6 : kV4;
+    std::vector<uint8_t> out;
+    header(L, out, ts, 1 + (uint32_t)fingers.size());
+    uint32_t childMask = 0;
+    for (auto& f : fingers) childMask |= f.eventMask;
+    float px = fingers.empty() ? 0 : fingers[0].x, py = fingers.empty() ? 0 : fingers[0].y;
+    digitizer(L, out, ts, 0, kTransducerHand, 0, 0, parentMask, childMask, parentTouch, px, py);
+    for (auto& f : fingers)
+        digitizer(L, out, ts, 1, kTransducerFinger, f.index, f.identity, f.eventMask, 0, f.touching, f.x, f.y);
+    return out;
+}
+
+std::vector<uint8_t> encodeKeyboard(uint64_t ts, uint16_t usagePage, uint16_t usage, bool down, bool v6) {
+    const Layout& L = v6 ? kV6 : kV4;
+    std::vector<uint8_t> out;
+    header(L, out, ts, 1);
+    // iOS 6: no options, like the kernel button drivers. Option bit 0 on a keyboard event makes
+    // backboardd (10B329 0xbea8: IOHIDEventGetIntegerValueWithOptions(e, usage, 1)) post the power
+    // button as GSEvent 0x3fe/0x3ff instead of 0x3f2/0x3f3, and SpringBoard then locks from source 1,
+    // which skips the lock sound.
+    uint8_t* p = base(L, out, L.keyboard, kTypeKeyboard, ts, v6 ? 0 : kOptAbsolute, 0);
+    put16(p + L.base + 0x0, usagePage);
+    put16(p + L.base + 0x2, usage);
+    put32(p + L.base + 0x4, down ? 1 : 0);
+    return out;
+}
+
+std::vector<uint8_t> encodeMotion(uint64_t ts, Sensor s, float x, float y, float z, bool v6) {
+    const Layout& L = v6 ? kV6 : kV4;
+    std::vector<uint8_t> out;
+    header(L, out, ts, 1);
+    uint8_t* p = base(L, out, L.motion, s == Sensor::Gyro ? kTypeGyro : kTypeAccel, ts, 0, 0);
+    uint8_t* d = p + L.base;
+    put32(d + 0x0, (uint32_t)fixed(x));
+    put32(d + 0x4, (uint32_t)fixed(y));
+    put32(d + 0x8, (uint32_t)fixed(z));
+    put32(d + 0xc, 0);   // motion type
+    put32(d + 0x10, 0);  // subtype
+    return out;
+}
+
+void buttonUsage(Button b, uint16_t* page, uint16_t* usage) {
+    *page = 0x0C;  // consumer
+    switch (b) {
+        case Button::Home: *usage = 0x40; break;        // Menu
+        case Button::Power: *usage = 0x30; break;       // Power (lock)
+        case Button::VolumeUp: *usage = 0xE9; break;
+        case Button::VolumeDown: *usage = 0xEA; break;
+        case Button::Ringer: *page = 0x0B; *usage = 0x2E; break;   // telephony page; backboardd (iOS 6) 0xe1bc
+    }
+}
+
+}  // namespace hid

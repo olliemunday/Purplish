@@ -1,0 +1,341 @@
+// iOS 6 codec for mediaserverd's VirtualAudio HAL plug-in (see audio.h). The 10B329 device is
+// AppleCS42L61Audio (DeviceTree arm-io/i2c0/audio0 "audio-control,cs42l61", data on
+// i2s0/audio0). It is published as an IOAudio2Device whose registry properties describe the
+// streams and controls (keys from CoreAudio's IOAudio2 strings, shapes from a live IOAudio2Device
+// on a Mac). User-client protocol, as CoreAudio's IOAudio2 code uses it (10B329):
+//   sel 0 / 1          start / stop I/O (no arguments)
+//   sel 2 (id, value)  set a control's value -> value
+//   sel 3 (32-byte entry) commit a configuration change announced with 'conf' (below)
+//   sel 5 (stream, fmt) request a stream format: u64 rate (32.32 fixed), u32 format ID, u32 flags,
+//                      u32 bytes/packet, frames/packet, bytes/frame, channels, bits
+//   sel 6 (stream, on) enable a stream
+//   notifications      on the port IOConnectSetNotificationPort(type 0) gave: 24-byte header,
+//                      u32 reference (echo of the HAL's), u32 count, count x 32-byte entries
+//                      {u32 object (0 = device), fourcc type, 3 x u32 args} (CoreAudio callback
+//                      0x30e5aca8). Device types: 'conf' (HAL stops I/O, calls sel 3 with the
+//                      entry, re-reads the registry, posts the format properties, restarts),
+//                      'goin', 'halt', 'prop' (selector, scope, element).
+//   mapMemory 0        status block: u64 sample time, u64 host time, u64 seed (the zero
+//                      timestamp GetZeroTimeStamp reads, CoreAudio 0x30e63e50); at >= 40 bytes
+//                      the HAL stores u64 input / output positions at +24 / +32
+//   mapMemory 0x10000000 | stream ID   that stream's ring: kRingFrames frames, 16-bit stereo
+// While I/O runs a clock thread publishes one zero timestamp per ring wrap at kRate; the HAL
+// then writes output that host_out.cpp plays from the ring. Registry "is running" follows
+// start/stop. (An IOGeneralInterest kIOMessageServicePropertyChange made the HAL tear the device
+// down, so none is sent; the HAL only needs the timestamps to move.)
+#include "audio/audio.h"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <pthread.h>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "audio/host_out.h"
+#include "kern/host_time.h"
+#include "kern/iokit/user_client.h"
+
+namespace audio {
+namespace {
+
+using kern::iokit::UserClient;
+using kern::iokit::UserClientHost;
+
+constexpr uint32_t kRate = 44100;
+constexpr uint32_t kRingFrames = 16384;   // "io buffer frame size"
+constexpr uint32_t kOutStream = 200, kInStream = 100;
+constexpr uint32_t kStatusBytes = 16384;  // one page; the HAL wants >= 24
+constexpr uint32_t kRingBytes = kRingFrames * 4;
+constexpr uint32_t kFlagsMixable = 0xc, kFlagsNonMixable = 0x4c;   // lpcm format flags (see format())
+bool g_trace = getenv("IOSUSER_AUDIO_TRACE") != nullptr;
+
+constexpr uint32_t fourcc(const char* s) { return (uint32_t)s[0] << 24 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 8 | (uint32_t)s[3]; }
+
+// Controls published in the registry (device_props fills it): ID -> what it is, plus its value.
+struct Control { uint32_t cls, scope, element, value; };
+std::mutex g_ctl_mu;
+std::map<uint32_t, Control> g_controls;
+
+// Output gain from the codec controls: the master (element 0) volume times the loudest unmuted
+// output element (1 headphones, 2 line out, 3 receiver, 4 speaker; VirtualAudio routes by
+// muting the others). Volumes are 0..100 steps over -64..0 dB, 0 = silent.
+float output_gain() {
+    std::lock_guard<std::mutex> g(g_ctl_mu);
+    uint32_t vol[5] = {}, mute[5] = {1, 1, 1, 1, 1};
+    bool dmut = false;
+    for (auto& [id, c] : g_controls) {
+        if (c.scope != fourcc("outp")) continue;
+        if (c.cls == fourcc("dmut")) dmut = c.value != 0;
+        if (c.element > 4) continue;
+        if (c.cls == fourcc("vlme")) vol[c.element] = c.value;
+        if (c.cls == fourcc("mute")) mute[c.element] = c.value;
+    }
+    uint32_t best = 0;
+    bool any = false;
+    for (int e = 1; e <= 4; e++)
+        if (!mute[e]) any = true, best = std::max(best, vol[e]);
+    if (dmut || mute[0] || !any) return 0;
+    auto lin = [](uint32_t v) { return v == 0 ? 0.0f : std::pow(10.0f, (-64.0f + 0.64f * std::min(v, 100u)) / 20.0f); };
+    return lin(vol[0]) * lin(best);
+}
+
+std::string streams_xml(uint32_t id, uint32_t flags);
+
+struct CodecClient : UserClient {
+    std::string cls;
+    CodecClient(std::string c, uint32_t t) : cls(std::move(c)) {
+        if (g_trace) fprintf(stderr, "[audio] %s open type %u\n", cls.c_str(), t);
+        if (host_enabled()) audio::host::open(kRate);
+    }
+    static bool host_enabled() {
+        const char* h = getenv("IOSUSER_AUDIO_HOST");
+        return !h || strcmp(h, "0") != 0;
+    }
+    ~CodecClient() override { stop_io(); }   // blocks stay allocated: guest mappings may outlive us
+
+    // Notifications to the HAL (see the header comment).
+    std::atomic<uint32_t> notify_ref{0};
+    std::atomic<bool> notify_set{false};
+    void setNotificationPort(uint32_t type, uint32_t reference) override {
+        if (type != 0) return;
+        notify_ref = reference;
+        notify_set = true;
+        if (g_trace) fprintf(stderr, "[audio] notification port set, reference 0x%x\n", reference);
+    }
+    struct Note { uint32_t object, type, a0, a1, a2; };
+    void notify(std::initializer_list<Note> notes) {
+        if (!notify_set || !host || !host->send_async) return;
+        std::vector<uint32_t> b{notify_ref.load(), (uint32_t)notes.size()};
+        for (const Note& n : notes) b.insert(b.end(), {n.object, n.type, n.a0, n.a1, n.a2, 0, 0, 0});
+        host->send_async(0, 0, b.data(), b.size() * 4);
+    }
+    // Stream format change requested with sel 5, applied when the HAL commits it with sel 3.
+    std::mutex fmt_mu;
+    std::map<uint32_t, uint32_t> pending_flags;   // stream ID -> lpcm flags
+
+    int externalMethod(uint32_t sel, const uint64_t* in, uint32_t nin, const void* sin, size_t sinN, uint64_t* out, uint32_t* nout, void*,
+                       size_t* soutN) override {
+        *soutN = 0;
+        uint32_t want = *nout;
+        *nout = 0;
+        if (sel == 2 && nin >= 2) {   // set control value (control ID, value) -> value
+            {
+                std::lock_guard<std::mutex> g(g_ctl_mu);
+                auto it = g_controls.find((uint32_t)in[0]);
+                if (it != g_controls.end()) it->second.value = (uint32_t)in[1];
+            }
+            float gain = output_gain();
+            audio::host::set_gain(gain);
+            if (g_trace) fprintf(stderr, "[audio] control %llu = %llu -> gain %.3f\n", (unsigned long long)in[0], (unsigned long long)in[1], gain);
+            if (want >= 1) out[0] = in[1], *nout = 1;
+        } else if ((sel == 0 || sel == 1) && nin == 0) {
+            if (sel == 0) start_io(); else stop_io();
+            // set_property takes the registry lock this handler call already holds.
+            UserClientHost* h = host;
+            bool run = sel == 0;
+            std::thread([h, run] { h->set_property("is running", run ? "<true/>" : "<false/>"); }).detach();
+        } else if (sel == 5 && nin == 1) {
+            // Request a stream format (VirtualAudio's 'sfmt'). Like the real driver, nothing changes
+            // yet: the device announces a configuration change ('conf'), and the HAL stops I/O and
+            // commits it with sel 3, then re-reads the registry and tells its clients.
+            uint32_t flags = kFlagsMixable;
+            if (sin && sinN >= 40) {
+                uint64_t rate_fx;
+                uint32_t w[8];
+                memcpy(&rate_fx, sin, 8);
+                memcpy(w, (const uint8_t*)sin + 8, 32);
+                flags = w[1];
+                if (g_trace)
+                    fprintf(stderr, "[audio] stream %llu format: %.0f Hz '%c%c%c%c' flags 0x%x, %u B/packet, %u frames/packet, %u B/frame, %u ch, %u bit\n",
+                            (unsigned long long)in[0], rate_fx / 4294967296.0, w[0] >> 24, w[0] >> 16 & 0xff, w[0] >> 8 & 0xff, w[0] & 0xff, w[1], w[2], w[3],
+                            w[4], w[5], w[6]);
+            } else {
+                fprintf(stderr, "[audio] sel 5 (%llu): %zu struct bytes\n", (unsigned long long)in[0], sinN);
+            }
+            if (flags != kFlagsMixable && flags != kFlagsNonMixable) flags = kFlagsMixable;
+            uint32_t id = (uint32_t)in[0];
+            if (id == kOutStream || id == kInStream) {
+                if (notify_set) {
+                    {
+                        std::lock_guard<std::mutex> g(fmt_mu);
+                        pending_flags[id] = flags;
+                    }
+                    notify({{0, fourcc("conf"), id, flags, 0}});
+                } else {   // no notification port: nobody would commit it, so apply it now
+                    host->set_property_held(id == kOutStream ? "output streams" : "input streams", streams_xml(id, flags));
+                }
+            }
+        } else if (sel == 3) {
+            // Commit the configuration change a 'conf' announced (struct = that 32-byte entry).
+            // Update the registry now: the HAL re-reads it as soon as this call returns.
+            std::map<uint32_t, uint32_t> todo;
+            {
+                std::lock_guard<std::mutex> g(fmt_mu);
+                todo.swap(pending_flags);
+            }
+            for (auto& [id, flags] : todo)
+                host->set_property_held(id == kOutStream ? "output streams" : "input streams", streams_xml(id, flags));
+            if (g_trace) fprintf(stderr, "[audio] sel 3: committed %zu stream format(s)\n", todo.size());
+        } else if (sel == 6 && nin == 2) {
+            // stream on/off: nothing to do, both rings always exist
+        } else {
+            fprintf(stderr, "[audio] %s: unsupported selector %u, scalars [", cls.c_str(), sel);
+            for (uint32_t i = 0; i < nin; i++) fprintf(stderr, "%s0x%llx", i ? " " : "", (unsigned long long)in[i]);
+            fprintf(stderr, "], struct %zu bytes, %u scalars / %zu bytes out wanted\n", sinN, want, *soutN);
+            if (sin && sinN) fprintf(stderr, "[audio]   %.*s\n", (int)std::min<size_t>(sinN, 2000), (const char*)sin);
+            return kern::iokit::kIOReturnUnsupported;
+        }
+        if (g_trace && sel != 2) fprintf(stderr, "[audio] sel %u%s\n", sel, nin == 2 ? (" (" + std::to_string(in[0]) + ", " + std::to_string(in[1]) + ")").c_str() : "");
+        return kern::iokit::kIOReturnSuccess;
+    }
+
+    // Shared blocks by memory type (zeroed, 16K-aligned host memory mapped into the guest).
+    std::mutex blocks_mu;
+    std::map<uint32_t, void*> blocks;
+    static uint32_t block_size(uint32_t t) { return t == 0 ? kStatusBytes : kRingBytes; }
+    void* block(uint32_t t) {
+        std::lock_guard<std::mutex> g(blocks_mu);
+        void*& b = blocks[t];
+        if (!b) b = aligned_alloc(16384, block_size(t)), memset(b, 0, block_size(t));
+        return b;
+    }
+    int mapMemory(uint32_t t, uint32_t* addr, uint32_t* size) override {
+        if (t != 0 && t != (0x10000000 | kOutStream) && t != (0x10000000 | kInStream)) {
+            fprintf(stderr, "[audio] %s: unsupported memory type 0x%x\n", cls.c_str(), t);
+            return kern::iokit::kIOReturnUnsupported;
+        }
+        uint32_t a = host ? host->map_shared(block(t), block_size(t)) : 0;
+        if (g_trace) fprintf(stderr, "[audio] map type 0x%x -> 0x%x\n", t, a);
+        if (!a) return kern::iokit::kIOReturnUnsupported;
+        *addr = a;
+        *size = block_size(t);
+        return kern::iokit::kIOReturnSuccess;
+    }
+
+    // I/O: the clock thread publishes zero timestamps, host_out plays the output ring.
+    std::atomic<bool> running{false};
+    std::thread clock;
+    void start_io() {
+        stop_io();
+        uint64_t* st = (uint64_t*)block(0);
+        int16_t* ring = (int16_t*)block(0x10000000 | kOutStream);
+        kern::HostTimebase tb{};
+        mach_timebase_info(&tb);
+        double ticks_per_frame = 1e9 / kRate * tb.denom / tb.numer;
+        uint64_t t0 = mach_absolute_time();
+        running = true;
+        clock = std::thread([this, st, ring, t0, ticks_per_frame] {
+#ifdef __APPLE__
+            pthread_setname_np("audio clock");   // host thread name (perf top threads)
+#endif
+            for (uint64_t wrap = 0; running; wrap++) {
+                uint64_t when = t0 + (uint64_t)(wrap * kRingFrames * ticks_per_frame);
+                while (running && mach_absolute_time() < when) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                if (!running) break;
+                st[0] = wrap * kRingFrames;
+                st[1] = when;
+                st[2] = 1;   // seed: changes only on a discontinuity
+                if (g_trace) {
+                    uint32_t loud = 0, peak = 0;
+                    for (uint32_t i = 0; i < kRingFrames * 2; i++) loud += ring[i] != 0, peak = std::max<uint32_t>(peak, std::abs((int)ring[i]));
+                    if (loud) fprintf(stderr, "[audio]   peak %u, samples %d %d %d %d %d %d %d %d\n", peak, ring[4000], ring[4001], ring[4002], ring[4003], ring[8000], ring[8001], ring[8002], ring[8003]);
+                    fprintf(stderr, "[audio] wrap %llu: %u non-zero output samples, HAL output position %llu\n", (unsigned long long)wrap, loud,
+                            (unsigned long long)st[4]);
+                }
+            }
+        });
+        // Play ~46 ms behind the clock: the HAL writes each cycle's frames a little ahead of it.
+        if (host_enabled()) {
+            audio::host::set_gain(output_gain());
+            audio::host::start(ring, kRingFrames, kRate, t0, ticks_per_frame, 2048);
+        }
+    }
+    void stop_io() {
+        running = false;
+        if (clock.joinable()) clock.join();
+        audio::host::stop();
+    }
+};
+
+std::string num(uint64_t v, int bits = 32) {
+    char b[64];
+    snprintf(b, sizeof b, "<integer size=\"%d\">0x%llx</integer>", bits, (unsigned long long)v);
+    return b;
+}
+std::string kv(const char* k, const std::string& v) { return std::string("<key>") + k + "</key>" + v; }
+// Shapes follow a live IOAudio2Device on the host (AppleEmbeddedAudio "Codec Output"); sample
+// rates are 32.32 fixed point. One output and one input stream: 44.1 kHz, 16-bit signed packed
+// stereo, offered mixable (flags 0xc) and non-mixable (0x4c: VirtualAudio switches to it for the
+// ringtone category, and starts no I/O until the stream's current format says so).
+std::string format(bool current, uint32_t flags) {
+    std::string f = "<dict>" + kv("format ID", num(fourcc("lpcm"))) + kv("format flags", num(flags)) + kv("bytes per packet", num(4)) +
+                    kv("frames per packet", num(1)) + kv("bytes per frame", num(4)) + kv("channels per frame", num(2)) +
+                    kv("bits per channel", num(16));
+    if (current) f += kv("sample rate", num((uint64_t)kRate << 32, 64));
+    else f += kv("min sample rate", num((uint64_t)kRate << 32, 64)) + kv("max sample rate", num((uint64_t)kRate << 32, 64));
+    return f + "</dict>";
+}
+
+// One "input streams" / "output streams" array (a single stream) with the given current format.
+std::string streams_xml(uint32_t id, uint32_t flags) {
+    return "<array><dict>" + kv("stream ID", num(id)) + kv("starting channel", num(1)) + kv("terminal type", num(0)) +
+           kv("current format", format(true, flags)) +
+           kv("available formats", "<array>" + format(false, kFlagsMixable) + format(false, kFlagsNonMixable) + "</array>") + "</dict></array>";
+}
+
+std::string device_props() {
+    // Controls. VirtualAudio (GetElementForPortType, VirtualAudio+0x21334) maps its output ports
+    // to device elements: 1 headphones 'phpw' (and TTY), 2 line out 'plou', 3 receiver 'prec',
+    // 4 speaker 'pspk'. Per element: volume ('levl'/'vlme', 0..100 steps over -64..0 dB) + mute;
+    // the headphone jack ('togl'/'jack', element 1) reads unplugged.
+    uint32_t next_id = 300;
+    auto ctl = [&](uint32_t base, uint32_t cls, uint32_t scope, uint32_t elem, uint32_t value, const std::string& extra) {
+        {
+            std::lock_guard<std::mutex> g(g_ctl_mu);
+            g_controls[next_id] = Control{cls, scope, elem, value};
+        }
+        return "<dict>" + kv("control ID", num(next_id++)) + kv("base class", num(base)) + kv("class", num(cls)) + kv("scope", num(scope)) +
+               kv("element", num(elem)) + kv("read only", num(0)) + kv("variant", num(0)) + kv("value", num(value)) + extra + "</dict>";
+    };
+    std::string range = kv("range map", "<array><dict>" + kv("start int value", num(0)) + kv("start db value", num((uint64_t)(-64ll << 32), 64)) +
+                                            kv("integer steps", num(100)) + kv("db per step", num((uint64_t)(64ll << 32) / 100, 64)) +
+                                            "</dict></array>") +
+                        kv("transfer function", num(0));
+    std::string controls = ctl(fourcc("togl"), fourcc("jack"), fourcc("outp"), 1, 0, "");
+    for (uint32_t e = 0; e <= 4; e++)   // 0 = master
+        controls += ctl(fourcc("levl"), fourcc("vlme"), fourcc("outp"), e, 75, range) + ctl(fourcc("togl"), fourcc("mute"), fourcc("outp"), e, 0, "");
+    controls += ctl(fourcc("levl"), fourcc("vlme"), fourcc("inpt"), 1, 75, range);
+    // Play-through toggles VirtualAudio's codec code sets while routing (baseband <-> codec paths).
+    for (const char* c : {"bb2w", "w2bb"}) controls += ctl(fourcc("togl"), fourcc(c), fourcc("ptru"), 0, 0, "");
+    // Toggles that answer one HAL property each ('property selectors', as on the host's codec).
+    auto prop_toggle = [&](const char* cls, const char* scope, uint32_t elem) {
+        return ctl(fourcc("togl"), fourcc(cls), fourcc(scope), elem, 0, kv("property selectors", "<array>" + num(fourcc(cls)) + "</array>"));
+    };
+    controls += prop_toggle("dmut", "outp", 0);
+    return "<dict>" + kv("device name", "<string>Codec</string>") + kv("device UID", "<string>Codec</string>") +
+           kv("device manufacturer", "<string>Apple Inc.</string>") + kv("transport type", num(fourcc("bltn"))) +
+           kv("clock domain", num(0)) + kv("is private", "<false/>") + kv("is running", "<false/>") +
+           kv("exclusive access owner", num(0xffffffff)) + kv("sample rate", num((uint64_t)kRate << 32, 64)) +
+           kv("io buffer frame size", num(16384)) + kv("input safety offset", num(0)) + kv("output safety offset", num(32)) +
+           kv("input latency", num(0)) + kv("output latency", num(0)) + kv("input streams", streams_xml(kInStream, kFlagsMixable)) +
+           kv("output streams", streams_xml(kOutStream, kFlagsMixable)) + kv("controls", "<array>" + controls + "</array>") +
+           kv("data exchange blocks", "<array></array>") + kv("wants output trap", "<false/>") + kv("wants input trap", "<false/>") + "</dict>";
+}
+
+}  // namespace
+
+void register_ios6() {
+    kern::iokit::register_service("AppleCS42L61Audio", {"AppleCS42L61Audio", "IOAudio2Device"}, device_props());
+    kern::iokit::register_user_client("IOAudio2Device", [](const std::string& c, uint32_t t) { return std::make_unique<CodecClient>(c, t); });
+}
+
+}  // namespace audio

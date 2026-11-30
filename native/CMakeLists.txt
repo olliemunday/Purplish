@@ -1,0 +1,116 @@
+cmake_minimum_required(VERSION 3.20)
+project(ios-user CXX C OBJCXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if (NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# dynarmic from external-sources (A32 frontend only for now; A64 later for arm64 iOS).
+set(DYNARMIC_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../external-sources/dynarmic" CACHE PATH "dynarmic tree")
+set(DYNARMIC_FRONTENDS "A32" CACHE STRING "" FORCE)
+set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_USE_PRECOMPILED_HEADERS OFF CACHE BOOL "" FORCE)
+# Dual-mapped JIT memory (RX + RW alias) instead of MAP_JIT. Required on iOS 26+ (TXM); on macOS it is a test mode.
+option(IOS_USER_SOFTMEM "guest memory is a per-page host-pointer table with frames + COW, no 4 GB window (mem/guest_mem_soft.cpp)" OFF)
+if (IOS_USER_SOFTMEM)
+    add_compile_definitions(IOSUSER_SOFTMEM=1)
+endif()
+option(IOS_USER_DUAL_MAP "dynarmic code cache is dual-mapped (cpu/dual_map.cpp)" OFF)
+add_subdirectory("${DYNARMIC_SRC}" dynarmic EXCLUDE_FROM_ALL)
+if (IOS_USER_DUAL_MAP)
+    target_compile_definitions(dynarmic PUBLIC OAKNUT_DUAL_MAP)
+endif()
+
+# iOS: the emulator is a static library linked into the app in ios/ (entry point ios_user_main).
+if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    function(ios_user_target name)
+        add_library(${name} STATIC ${ARGN})
+    endfunction()
+else()
+    function(ios_user_target name)
+        add_executable(${name} ${ARGN})
+    endfunction()
+endif()
+
+ios_user_target(ios-user
+    main.cpp
+    profile/profile.cpp
+    cpu/dynarmic_a32.cpp
+    $<$<BOOL:${IOS_USER_DUAL_MAP}>:cpu/dual_map.cpp>
+    $<$<NOT:$<BOOL:${IOS_USER_SOFTMEM}>>:mem/guest_mem.cpp>
+    $<$<BOOL:${IOS_USER_SOFTMEM}>:mem/guest_mem_soft.cpp>
+    loader/macho.cpp
+    kern/kernel.cpp
+    kern/syscalls_ios4.cpp
+    kern/syscalls_ios6.cpp
+    kern/bsd_ios6.cpp
+    kern/psynch.cpp
+    kern/bsd_file.cpp
+    kern/bsd_misc.cpp
+    kern/sysctl.cpp
+    kern/mach.cpp
+    kern/host_vm.cpp
+    kern/vfs.cpp
+    kern/seed.cpp
+    kern/bsd_extra.cpp
+    kern/bsd_thread.cpp
+    kern/bsd_kqueue.cpp
+    kern/bsd_net.cpp
+    kern/fd.cpp
+    kern/proc.cpp
+    kern/workq.cpp
+    kern/qos.cpp
+    kern/sync.cpp
+    kern/bootstrap.cpp
+    kern/ipc/ipc.cpp
+    kern/iokit/registry.cpp
+    # networking (net/): en0 over host sockets, routing/kernel-event sockets, Wi-Fi
+    net/net.cpp
+    net/wifi.cpp
+    net/prefs.cpp
+    # display (gfx/, host/) and input (hid/)
+    gfx/surface.cpp
+    gfx/clcd.cpp
+    gfx/coresurface.cpp
+    gfx/register.cpp
+    $<IF:$<STREQUAL:${CMAKE_SYSTEM_NAME},iOS>,host/display_ios.mm,host/display.mm>
+    host/perf.cpp
+    hid/event.cpp
+    hid/queue.cpp
+    hid/hid.cpp
+    hid/register.cpp
+    # media (media/): video decoder
+    media/vxd.cpp
+    # audio (audio/): iOS 6 IOAudio2Device
+    audio/audio.cpp
+    audio/host_out.cpp
+)
+target_include_directories(ios-user PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(ios-user PRIVATE dynarmic)
+target_compile_options(ios-user PRIVATE -Wall -Wno-unused-parameter -Wno-unused-function)
+set_source_files_properties(host/display.mm host/display_ios.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set_source_files_properties(main.cpp PROPERTIES COMPILE_DEFINITIONS "main=ios_user_main")
+endif()
+if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(_ui_fw "-framework UIKit")
+else()
+    set(_ui_fw "-framework AppKit")
+endif()
+target_link_libraries(ios-user PRIVATE ${_ui_fw} "-framework QuartzCore" "-framework ImageIO"
+                      "-framework CoreGraphics" "-framework UniformTypeIdentifiers"
+                      "-framework AudioToolbox" "-framework CoreAudio"
+                      "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
+
+# OpenGL ES host (gles/). GPL-2.0-or-later (QEMU-derived): linking it makes ios-user a GPL-2
+# combined work. -DIOS_USER_GLES=OFF builds without it (software CoreAnimation only).
+option(IOS_USER_GLES "Build the GL guest-service host (gles/, GPL-2)" ON)
+if (IOS_USER_GLES)
+    set(IOS_USER_GLES_TESTS OFF CACHE BOOL "" FORCE)
+    add_subdirectory(gles)
+    target_link_libraries(ios-user PRIVATE ios_user_gles)
+    target_compile_definitions(ios-user PRIVATE IOS_USER_GLES=1)
+endif()

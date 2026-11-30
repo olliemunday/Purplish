@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Free-team compatible: get-task-allow only (Xcode adds it for development signing anyway).
+     No increased-memory-limit, no extended-virtual-addressing, no dynamic-codesigning / MAP_JIT. -->
+<plist version="1.0"><dict>
+<key>get-task-allow</key><true/>
+</dict></plist>

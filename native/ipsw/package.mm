@@ -1,0 +1,209 @@
+// IPSW -> ready-to-boot package for the Purplish app (and ipsw2root --package).
+// Does in code what ~/Developer/ios-device-rootfs/tools/mkpackage.sh + native/tools/mkoverlay.sh do with
+// ditto/plutil/python, minus the priming boot and the prune (see README "Package").
+#include "ipsw.h"
+#import <Foundation/Foundation.h>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace ipsw {
+
+namespace fs = std::filesystem;
+
+// One entry per supported build. Keys are the public per-build keys (theapplewiki
+// "Keys:BrightonMaps_10B329_(iPhone3,1)"); URL is Apple's CDN (honours Range).
+static const Firmware kFirmware[] = {
+    {"ios6.1.3", "iPhone3,1", "6.1.3", "10B329", "n90ap",
+     "https://secure-appldnld.apple.com/iOS6.1/091-2610.20130319.Bedr4/iPhone3,1_6.1.3_10B329_Restore.ipsw",
+     "iPhone3,1_6.1.3_10B329_Restore.ipsw", 938891219ull,
+     "c676166434b79cbde341e094000dfc47b3161034371b25a9054880a757d73aead553a317",
+     "19dc906dbea48840bb32c20add34ac2ac3c2e599370b9b0964a13212dd8aa7e4",
+     "4a44e07427942e3f0769cd2fb748f60e"},
+};
+
+const Firmware* known_firmware(const std::string& profile) {
+    for (auto& f : kFirmware) if (profile == f.profile) return &f;
+    return nullptr;
+}
+
+static const char* kStamp = ".purplish-package";
+// Bump when the package layout or content rules change: older packages are rebuilt (2 = pruned like prune.py).
+static const char* kVersionLine = "version\t3\n";   // 3: overlay-base has the GL override switch
+
+bool package_ready(const std::string& pkgdir) {
+    struct stat st;
+    FILE* f = fopen((pkgdir + "/" + kStamp).c_str(), "r");
+    if (!f) return false;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    return strstr(buf, kVersionLine) && stat((pkgdir + "/rootfs/sbin/launchd").c_str(), &st) == 0 &&
+           stat((pkgdir + "/overlay-base").c_str(), &st) == 0 && stat((pkgdir + "/DeviceTree.bin").c_str(), &st) == 0;
+}
+
+static void remove_tree(const std::string& p) {
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(p, ec))) return;
+    // hfs_extract leaves every dir owner-writable (mode | 0700), but be safe with trees from elsewhere.
+    for (auto it = fs::recursive_directory_iterator(p, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+        if (it->is_directory(ec) && !it->is_symlink(ec)) ::chmod(it->path().c_str(), 0755);
+    ::chmod(p.c_str(), 0755);
+    fs::remove_all(p, ec);
+}
+
+static bool mkdirs(const std::string& p, std::string* err) {
+    std::error_code ec;
+    fs::create_directories(p, ec);
+    if (ec) { *err = "mkdir " + p + ": " + ec.message(); return false; }
+    return true;
+}
+
+static bool write_file(const std::string& p, const void* data, size_t n, std::string* err) {
+    FILE* f = fopen(p.c_str(), "wb");
+    if (!f || fwrite(data, 1, n, f) != n) { if (f) fclose(f); *err = "cannot write " + p; return false; }
+    fclose(f);
+    return true;
+}
+
+// Same trim as ~/Developer/ios-device-rootfs/tools/prune.py (the pushed package): data a boot never reads, which
+// otherwise costs first-boot and lookup work (mobileassetd unpacks PreinstalledAssets; CFBundle and lsd walk every
+// .lproj). English (en/English/Base) only: other Setup.app languages fall back to English.
+static uint64_t prune_rootfs(const std::string& T) {
+    std::error_code ec;
+    uint64_t removed = 0;
+    auto rm = [&](const std::string& rel) {
+        fs::path p = fs::path(T) / rel;
+        if (!fs::exists(fs::symlink_status(p, ec))) return;
+        for (auto it = fs::recursive_directory_iterator(p, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            if (it->is_symlink(ec)) continue;
+            if (it->is_regular_file(ec)) removed += it->file_size(ec);
+            else if (it->is_directory(ec)) ::chmod(it->path().c_str(), 0755);
+        }
+        ec.clear();
+        if (fs::is_regular_file(fs::symlink_status(p, ec))) removed += fs::file_size(p, ec);
+        ::chmod(p.c_str(), 0755);
+        fs::remove_all(p, ec);
+    };
+    auto keep_only = [&](const std::string& rel, const std::function<bool(const std::string&)>& keep) {
+        fs::path base = fs::path(T) / rel;
+        if (!fs::is_directory(base, ec)) return;
+        std::vector<std::string> names;
+        for (auto& e : fs::directory_iterator(base, ec)) names.push_back(e.path().filename().string());
+        for (auto& n : names) if (!keep(n)) rm(rel + "/" + n);
+    };
+    for (auto x : {".Trashes", ".file", ".fseventsd"}) rm(x);
+    rm("usr/standalone/update");
+    rm("usr/share/mecabra");
+    rm("usr/share/tokenizer");
+    keep_only("private/var/mobile/Library/PreinstalledAssets", [](const std::string&) { return false; });
+    keep_only("System/Library/TextInput", [](const std::string& n) { return n == "TextInput_en.bundle" || n == "TextInput_emoji.bundle"; });
+    keep_only("System/Library/LinguisticData", [&](const std::string& n) {
+        return n == "en" || !fs::is_directory(fs::path(T) / "System/Library/LinguisticData" / n, ec); });
+    std::string vs = "System/Library/PrivateFrameworks/VoiceServices.framework";
+    keep_only(vs + "/TTSResources", [](const std::string& n) { return n.rfind("en-", 0) == 0 || n == "common" || n.find('.') != std::string::npos; });
+    keep_only(vs + "/RecognitionResources/Express", [](const std::string& n) {
+        return n.rfind("en-", 0) == 0 || n.size() < 4 || n.compare(n.size() - 4, 4, ".bin") != 0; });
+    rm("System/Library/PrivateFrameworks/CoreHandwriting.framework/CDModel-bin");
+    rm("System/Library/PrivateFrameworks/CoreHandwriting.framework/hant-unicode");
+    rm("System/Library/PrivateFrameworks/SportsWorkout.framework/voices");
+    // Non-English .lproj in every bundle that has en/English/Base (bundles without one keep all).
+    auto is_en = [](const std::string& n) { return n == "en.lproj" || n == "English.lproj" || n == "Base.lproj"; };
+    std::vector<std::string> drop;
+    for (auto it = fs::recursive_directory_iterator(T, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (!it->is_directory(ec) || it->is_symlink(ec)) continue;
+        std::vector<std::string> lp;
+        bool has_en = false;
+        std::error_code e2;
+        for (auto& c : fs::directory_iterator(it->path(), e2)) {
+            std::string n = c.path().filename().string();
+            if (n.size() > 6 && n.compare(n.size() - 6, 6, ".lproj") == 0 && c.is_directory(e2) && !c.is_symlink(e2)) {
+                if (is_en(n)) has_en = true; else lp.push_back(fs::relative(c.path(), T, e2).string());
+            }
+        }
+        if (has_en) drop.insert(drop.end(), lp.begin(), lp.end());
+        std::string n = it->path().filename().string();
+        if (n.size() > 6 && n.compare(n.size() - 6, 6, ".lproj") == 0) it.disable_recursion_pending();
+    }
+    for (auto& d : drop) rm(d);
+    return removed;
+}
+
+// overlay-base: what a fresh restore + ios-user need, nothing more, so the first boot runs Setup.app like a new iPhone:
+// the GL override, the iOS 6 GSCapabilities shm file, Caches/Snapshots (restore creates it). No primed state and no
+// Setup skip: the app keeps the overlay across launches (main.mm), so first-boot work happens once.
+// enable-dylibs-to-override-cache is left to ios-user --gl on|off; fake disks etc. to kern/seed.cpp.
+static bool make_overlay(const PackageOptions& o, const std::string& ov, std::string* err) {
+    if (!mkdirs(ov + "/private/etc", err)) return false;
+    if (!o.gles_override.empty()) {
+        std::string d = ov + "/System/Library/Frameworks/OpenGLES.framework";
+        std::error_code ec;
+        if (!mkdirs(d, err)) return false;
+        fs::copy_file(o.gles_override, d + "/OpenGLES", fs::copy_options::overwrite_existing, ec);
+        if (ec) { *err = "OpenGLES override: " + ec.message(); return false; }
+        ::chmod((d + "/OpenGLES").c_str(), 0755);
+        // dyld loads the override instead of the cached OpenGLES only while this switch exists (ios-user --gl off removes it).
+        std::string sw = ov + "/System/Library/Caches/com.apple.dyld";
+        if (!mkdirs(sw, err) || !write_file(sw + "/enable-dylibs-to-override-cache", "", 0, err)) return false;
+    }
+    if (!o.gscap_plist.empty()) {
+        // GraphicsServices shm file: u32 LE length + binary plist (nothing creates it under ios-user).
+        @autoreleasepool {
+            NSData* x = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:o.gscap_plist.c_str()]];
+            id pl = x ? [NSPropertyListSerialization propertyListWithData:x options:0 format:nil error:nil] : nil;
+            NSData* b = pl ? [NSPropertyListSerialization dataWithPropertyList:pl format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil] : nil;
+            if (!b) { *err = "cannot read GSCapabilities plist " + o.gscap_plist; return false; }
+            std::vector<uint8_t> buf(4 + b.length);
+            uint32_t n = (uint32_t)b.length;
+            buf[0] = n & 0xff; buf[1] = (n >> 8) & 0xff; buf[2] = (n >> 16) & 0xff; buf[3] = n >> 24;
+            memcpy(buf.data() + 4, b.bytes, b.length);
+            if (!mkdirs(ov + "/private/var/shm", err) || !write_file(ov + "/private/var/shm/GSCapabilities", buf.data(), buf.size(), err)) return false;
+        }
+    }
+    if (!mkdirs(ov + "/private/var/mobile/Library/Caches/Snapshots", err)) return false;
+    return true;
+}
+
+PackageResult build_package(const PackageOptions& o) {
+    PackageResult R;
+    auto fail = [&](const std::string& m) { R.ok = false; R.error = m; return R; };
+    if (o.pkgdir.empty()) return fail("no package dir");
+    std::string tmp = o.pkgdir + ".building";
+    remove_tree(tmp);   // a build that was cut off
+    std::string err;
+    if (!mkdirs(tmp, &err)) return fail(err);
+
+    BuildOptions b;
+    b.ipsw = o.ipsw;
+    b.outdir = tmp;
+    b.board = o.board;
+    b.keys = o.keys;
+    b.progress = o.progress;
+    BuildResult r = build_root(b);
+    R.stats = r.stats;
+    if (!r.ok) { remove_tree(tmp); return fail(r.error); }
+    if (r.stats.errors || r.stats.compressed_skipped) {
+        remove_tree(tmp);
+        char m[160];
+        snprintf(m, sizeof m, "rootfs incomplete: %llu errors, %llu compressed files not extracted",
+                 (unsigned long long)r.stats.errors, (unsigned long long)r.stats.compressed_skipped);
+        return fail(m);
+    }
+    if (o.progress && !o.progress("overlay", 0, 1)) { remove_tree(tmp); return fail("cancelled"); }
+    R.pruned = prune_rootfs(tmp + "/rootfs");
+    if (!make_overlay(o, tmp + "/overlay-base", &err)) { remove_tree(tmp); return fail(err); }
+
+    std::string stamp = std::string(kVersionLine) + "ipsw\t" + o.ipsw + "\nboard\t" + o.board + "\n";
+    if (!write_file(tmp + "/" + kStamp, stamp.data(), stamp.size(), &err)) { remove_tree(tmp); return fail(err); }
+    remove_tree(o.pkgdir);
+    if (::rename(tmp.c_str(), o.pkgdir.c_str()) != 0) { remove_tree(tmp); return fail("cannot rename " + tmp + " to " + o.pkgdir); }
+    if (o.progress) o.progress("overlay", 1, 1);
+    R.ok = true;
+    return R;
+}
+
+} // namespace ipsw
