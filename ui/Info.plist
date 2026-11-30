@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>PurplishUI</string>
-<key>CFBundleIdentifier</key><string>dev.purplish.ui</string>
+<key>CFBundleIdentifier</key><string>com.olliemunday.purplish.ui</string>
 <key>CFBundleName</key><string>Purplish</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1</string>

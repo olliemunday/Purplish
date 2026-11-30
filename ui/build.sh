@@ -17,6 +17,6 @@ codesign --force --sign - "$APP"
 echo "built $APP"
 if [ "${1:-}" = run ]; then
   xcrun simctl install booted "$APP"
-  xcrun simctl terminate booted dev.purplish.ui 2>/dev/null || true
-  xcrun simctl launch booted dev.purplish.ui
+  xcrun simctl terminate booted com.olliemunday.purplish.ui 2>/dev/null || true
+  xcrun simctl launch booted com.olliemunday.purplish.ui
 fi

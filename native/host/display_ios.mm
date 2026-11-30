@@ -115,7 +115,7 @@ public:
     // PNG encoding (tens of ms) runs on a serial utility queue. Returns true once queued.
     bool savePNG(const std::string& path) override {
         CGImageRef img = makeImage();
-        static dispatch_queue_t q = dispatch_queue_create("dev.purplish.png",
+        static dispatch_queue_t q = dispatch_queue_create("com.olliemunday.purplish.png",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         std::string p = path;
         dispatch_async(q, ^{ encodePNG(img, p); });   // encodePNG releases img

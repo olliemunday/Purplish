@@ -8,7 +8,7 @@
 //   [jank] ...   one line per swap interval > 25 ms while animating (>= 10 swaps in the 250 ms before it)
 //   [perf-hist]  every 30 s and at exit (flush_exit): cumulative swap-interval histogram
 // Apple hosts also get os_signpost intervals (compose, present) and events (vsync, jank) in subsystem
-// dev.purplish.emu, category PointsOfInterest.
+// com.olliemunday.purplish, category PointsOfInterest.
 //
 // All times are steady_clock nanoseconds (kern::timerq::steady_ns() base).
 //

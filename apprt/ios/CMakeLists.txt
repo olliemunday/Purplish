@@ -10,7 +10,7 @@ set(CMAKE_Swift_LANGUAGE_VERSION 5)
 
 set(EMU_BUILD "$ENV{HOME}/Developer/ios-purplish-build-iphone" CACHE PATH "emulator cross-build dir (libios-user.a)")
 set(TEAM "" CACHE STRING "development team id (free or paid; only get-task-allow is used)")
-set(BUNDLE_ID "dev.purplish.emu" CACHE STRING "bundle identifier")
+set(BUNDLE_ID "com.olliemunday.purplish" CACHE STRING "bundle identifier")
 
 set(ROOTFS_TOOL "$ENV{HOME}/Developer/ios-device-rootfs/tools/rootfs_tool.c" CACHE FILEPATH "package fixup/check (purplish_pkg_fixup)")
 # SwiftUI layer: the shared ui/Sources views (ui/build.sh previews them in the Simulator) + Bridge.swift.

@@ -1377,7 +1377,7 @@ void init() {
             if (const char* p = getenv("IOSUSER_PERF_LOG")) g_path = p;
         if (!g_t0) g_t0 = now_ns();
 #ifdef __APPLE__
-        g_log = os_log_create("dev.purplish.emu", "PointsOfInterest");
+        g_log = os_log_create("com.olliemunday.purplish", "PointsOfInterest");
 #endif
         gles_perf_hook = gl_hook;
         gles_pace_hook = pace_present_slow;

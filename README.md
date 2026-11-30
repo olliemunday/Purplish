@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="art/readme-icon.png" width="72" alt="Purplish icon">
+  <img src="art/readme-icon.png" width="144" alt="Purplish icon">
 </p>
 
 <h1 align="center">Purplish</h1>
@@ -23,6 +23,32 @@ Purplish uses JIT to run at full speed on most devices, with full graphics
 performance for games.
 
 Not every app works yet, but most do. Each update makes it more stable.
+
+## Demos
+
+- [Demo 1](demos/demo1.mp4)
+- [OpenGL ES demo](demos/demo-gl.mp4)
+
+## Requirements
+
+- iPhone or iPad on **iOS 17.4 or later**
+- [StikDebug](https://github.com/StikDebug/StikDebug/), which turns on JIT so Purplish can run
+
+So far Purplish has only been tested on an iPhone 16 Pro. It should run best
+on an iPhone 15 Pro or newer. Older devices may hit problems. If yours does,
+please [open an issue](https://github.com/olliemunday/Purplish/issues) so it
+can be fixed.
+
+## App not working?
+
+[Open an issue](https://github.com/olliemunday/Purplish/issues) and tell us
+which app is broken. Please include:
+
+- the app's name and version (the exact `.ipa` you used)
+- your Purplish version
+- your device model and iOS version
+
+With the exact versions we can test the same app and fix it.
 
 <br>
 
