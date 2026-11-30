@@ -1,0 +1,765 @@
+// Guest networking glue (see net.h). Guest layouts are xnu-1504 armv7 (ILP32), little endian.
+#include "net/net.h"
+
+#include <fcntl.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <atomic>
+#include <mutex>
+
+#include "kern/iokit/user_client.h"
+#include "kern/kernel.h"
+#include "net/wifi.h"
+
+namespace net {
+
+Config& config() { static Config c; return c; }
+
+namespace {
+
+// --- interfaces -------------------------------------------------------------------------------
+struct Ifc {
+    const char* name;
+    uint16_t index;
+    uint8_t type;        // IFT_*
+    uint32_t flags;      // IFF_*
+    uint32_t mtu;
+    uint8_t mac[6];
+    bool has_mac;
+    uint32_t addr, mask, brd;   // host order; brd 0 = none
+};
+
+const uint8_t kMac[6] = {0x00, 0x26, 0x08, 0x5a, 0x10, 0x01};   // Apple OUI
+
+std::vector<Ifc> interfaces() {
+    std::vector<Ifc> v;
+    v.push_back({"lo0", 1, 0x18 /* IFT_LOOP */, 0x8049 /* UP|LOOPBACK|RUNNING|MULTICAST */, 16384, {}, false, 0x7f000001, 0xff000000, 0});
+    if (enabled()) {
+        const Config& c = config();
+        Ifc e{"en0", 2, 0x06 /* IFT_ETHER */, 0x8863 /* UP|BROADCAST|RUNNING|SIMPLEX|MULTICAST */, 1500, {}, true,
+              c.addr, c.mask, (c.addr & c.mask) | ~c.mask};
+        memcpy(e.mac, kMac, 6);
+        v.push_back(e);
+    }
+    return v;
+}
+
+bool find_ifc(const char* name, Ifc& out) {
+    for (auto& i : interfaces())
+        if (strncmp(i.name, name, 16) == 0) { out = i; return true; }
+    return false;
+}
+
+// --- byte builders ----------------------------------------------------------------------------
+struct Buf {
+    std::vector<uint8_t> v;
+    void u8(uint8_t x) { v.push_back(x); }
+    void u16(uint16_t x) { u8(x & 0xff); u8(x >> 8); }
+    void u32(uint32_t x) { u16(x & 0xffff); u16(x >> 16); }
+    void zero(size_t n) { v.insert(v.end(), n, 0); }
+    void pad4() { while (v.size() & 3) u8(0); }
+    void set16(size_t at, uint16_t x) { memcpy(v.data() + at, &x, 2); }
+    // sockaddr_in, 16 bytes
+    void sin(uint32_t a_host) { u8(16); u8(AF_INET); u16(0); uint32_t be = htonl(a_host); u8(be & 0xff); u8((be >> 8) & 0xff); u8((be >> 16) & 0xff); u8(be >> 24); zero(8); }
+    // a zero-length sockaddr in a routing message takes sizeof(long) = 4 bytes
+    void sa_empty() { zero(4); }
+    // sockaddr_dl {len, AF_LINK, index, type, nlen, alen, slen, data[12]}, 20 bytes
+    void sdl(const Ifc& i, bool with_mac = true) {
+        size_t s = v.size();
+        u8(20); u8(18); u16(i.index); u8(i.type);
+        u8((uint8_t)strlen(i.name)); u8(with_mac && i.has_mac ? 6 : 0); u8(0);
+        uint8_t data[12] = {};
+        memcpy(data, i.name, strlen(i.name));
+        if (with_mac && i.has_mac) memcpy(data + strlen(i.name), i.mac, 6);
+        for (uint8_t b : data) u8(b);
+        (void)s;
+    }
+};
+
+// if_data (32-bit): 8 bytes of u_char, mtu .. xmittiming (16 x u32), timeval (8), 4 x u32 = 96
+void if_data(Buf& b, const Ifc& i) {
+    b.u8(i.type); b.u8(0); b.u8(0); b.u8(i.has_mac ? 6 : 0); b.u8(i.has_mac ? 14 : 0); b.u8(0); b.u8(0); b.u8(0);
+    b.u32(i.mtu);
+    b.u32(0);                                              // metric
+    b.u32(i.type == 0x06 ? 54000000 : 0);                 // baudrate
+    for (int n = 0; n < 13; n++) b.u32(0);                 // packets/bytes/... counters
+    b.zero(8);                                             // lastchange
+    b.zero(16);
+}
+
+// --- routes -----------------------------------------------------------------------------------
+constexpr int RTM_VERSION = 5;
+constexpr int RTF_UP = 0x1, RTF_GATEWAY = 0x2, RTF_HOST = 0x4, RTF_DONE = 0x40, RTF_CLONING = 0x100, RTF_STATIC = 0x800;
+constexpr int RTA_DST = 0x1, RTA_GATEWAY = 0x2, RTA_NETMASK = 0x4, RTA_IFP = 0x10, RTA_IFA = 0x20;
+constexpr size_t kRtHdr = 92;   // rt_msghdr: 36 + rt_metrics 56
+
+// rt_msghdr header; returns the start offset (msglen patched by end_msg)
+size_t rt_hdr(Buf& b, int type, int index, int flags, int addrs, int pid, int seq, int err) {
+    size_t s = b.v.size();
+    b.u16(0); b.u8(RTM_VERSION); b.u8((uint8_t)type); b.u16((uint16_t)index); b.u16(0);
+    b.u32(flags); b.u32(addrs); b.u32(pid); b.u32(seq); b.u32(err); b.u32(0); b.u32(0);
+    b.zero(56);
+    return s;
+}
+void end_msg(Buf& b, size_t s) { b.set16(s, (uint16_t)(b.v.size() - s)); }
+
+struct Route { uint32_t dst, mask, gw; bool gw_link; const Ifc* ifc; int flags; bool host; };
+
+std::vector<Route> routes(const std::vector<Ifc>& ifs) {
+    std::vector<Route> r;
+    const Ifc* lo = &ifs[0];
+    const Ifc* en = ifs.size() > 1 ? &ifs[1] : nullptr;
+    if (en) r.push_back({0, 0, config().router, false, en, RTF_UP | RTF_GATEWAY | RTF_STATIC, false});
+    r.push_back({0x7f000000, 0xff000000, 0x7f000001, false, lo, RTF_UP | RTF_STATIC, false});
+    r.push_back({0x7f000001, 0xffffffff, 0x7f000001, false, lo, RTF_UP | RTF_HOST, true});
+    if (en) r.push_back({en->addr & en->mask, en->mask, 0, true, en, RTF_UP | RTF_CLONING | RTF_STATIC, false});
+    return r;
+}
+
+const Route* lookup(const std::vector<Route>& rs, uint32_t d) {
+    const Route* best = nullptr;
+    for (auto& r : rs)
+        if ((d & r.mask) == r.dst && (!best || r.mask > best->mask || (r.mask == best->mask && r.host))) best = &r;
+    return best;
+}
+
+void put_route(Buf& b, const Route& r, int type, int pid, int seq, bool with_ifp, uint32_t dst_override = 0, bool use_override = false) {
+    int addrs = RTA_DST | RTA_GATEWAY | (r.host ? 0 : RTA_NETMASK) | (with_ifp ? RTA_IFP | RTA_IFA : 0);
+    size_t s = rt_hdr(b, type, r.ifc->index, r.flags | (type == 4 || type == 0x11 ? RTF_DONE : 0), addrs, pid, seq, 0);
+    b.sin(use_override ? dst_override : r.dst);
+    if (r.gw_link) b.sdl(*r.ifc, false); else b.sin(r.gw);
+    if (!r.host) { if (r.mask == 0) b.sa_empty(); else b.sin(r.mask); }
+    if (with_ifp) { b.sdl(*r.ifc); b.sin(r.ifc->addr); }
+    end_msg(b, s);
+}
+
+// --- emulated sockets -------------------------------------------------------------------------
+// The guest holds one end of a host AF_UNIX datagram socketpair; we hold the other (peer). Guest
+// writes are intercepted (write_hook) and answered by queueing on the peer, so the guest end is an
+// ordinary readable host fd for read/select/poll/kqueue.
+enum Kind { kRoute = 1, kSystem = 2, kBpf = 3, kStatus = 4 };
+struct Emu {
+    int kind;
+    int peer;
+    uint32_t kev[3] = {0, 0, 0};   // PF_SYSTEM: SIOCSKEVFILT {vendor, class, subclass}, 0 = any
+    ~Emu();
+};
+std::mutex g_kev_mu;
+std::vector<std::weak_ptr<Emu>> g_kev_socks;   // live PF_SYSTEM sockets (post_kev) and status devices (post_wifi_status)
+
+std::atomic<int> g_emulated{0};
+const uint8_t kRouterMac[6] = {0x00, 0x26, 0x08, 0x5a, 0x10, 0xfe};
+
+// /dev/bpf on en0: IPConfiguration's ARP client (MANUAL: conflict probe, router resolution). An ARP
+// request for any address on the subnet other than ours is answered as the router; probes for our
+// own address get no answer (no conflict). Replies are bpf records: bpf_hdr (32-bit: timeval32,
+// caplen, datalen, hdrlen = 18) + the frame, word aligned.
+void bpf_write(Emu* e, const uint8_t* p, size_t n) {
+    if (n < 42 || p[12] != 0x08 || p[13] != 0x06) return;          // ARP only
+    if (p[20] != 0 || p[21] != 1) return;                          // request
+    uint32_t spa, tpa;
+    memcpy(&spa, p + 28, 4); memcpy(&tpa, p + 38, 4);
+    uint32_t t = ntohl(tpa);
+    const Config& c = config();
+    bool answer = (t & c.mask) == (c.addr & c.mask) && t != c.addr;
+    if (c.trace) fprintf(stderr, "[net] bpf ARP who-has %u.%u.%u.%u -> %s\n", t >> 24, (t >> 16) & 255, (t >> 8) & 255, t & 255, answer ? "reply" : "no reply");
+    if (!answer) return;
+    uint8_t f[42];
+    memcpy(f, p + 6, 6); memcpy(f + 6, kRouterMac, 6); f[12] = 0x08; f[13] = 0x06;
+    f[14] = 0; f[15] = 1; f[16] = 0x08; f[17] = 0; f[18] = 6; f[19] = 4; f[20] = 0; f[21] = 2;
+    memcpy(f + 22, kRouterMac, 6); memcpy(f + 28, &tpa, 4);
+    memcpy(f + 32, p + 22, 6); memcpy(f + 38, &spa, 4);
+    uint8_t rec[64] = {};
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    uint32_t h[4] = {(uint32_t)tv.tv_sec, (uint32_t)tv.tv_usec, 42, 42};
+    memcpy(rec, h, 16);
+    uint16_t hl = 18;
+    memcpy(rec + 16, &hl, 2);
+    memcpy(rec + 18, f, 42);
+    (void)!send(e->peer, rec, 60, MSG_DONTWAIT);
+}   // live emulated sockets (write_hook fast path)
+
+Emu::~Emu() {
+    close(peer);
+    g_emulated--;
+}
+
+// A routing-socket request from the guest -> the reply the kernel would queue on that socket.
+std::vector<uint8_t> route_reply(const uint8_t* m, size_t n) {
+    Buf b;
+    if (n < kRtHdr) return b.v;
+    uint8_t type = m[3];
+    int32_t addrs, pid, seq;
+    memcpy(&addrs, m + 12, 4); memcpy(&pid, m + 16, 4); memcpy(&seq, m + 20, 4);
+    if (type == 4 /* RTM_GET */ || type == 0x11 /* RTM_GET_SILENT (no cloning) */) {
+        auto ifs = interfaces();
+        auto rs = routes(ifs);
+        uint8_t fam = n > kRtHdr + 1 && (addrs & RTA_DST) ? m[kRtHdr + 1] : 0;
+        const Route* r = nullptr;
+        uint32_t d = 0;
+        if (fam == AF_INET && n >= kRtHdr + 8) {
+            uint32_t be;
+            memcpy(&be, m + kRtHdr + 4, 4);
+            d = ntohl(be);
+            r = lookup(rs, d);
+        }
+        if (config().trace) fprintf(stderr, "[net] route RTM_GET pid %d seq %d family %u dst 0x%08x -> %s\n", pid, seq, fam, d, r ? r->ifc->name : "ESRCH");
+        if (!r) {
+            std::vector<uint8_t> out(m, m + n);
+            int32_t e = ESRCH;
+            memcpy(out.data() + 24, &e, 4);
+            out[3] = 4;
+            return out;
+        }
+        put_route(b, *r, 4, pid, seq, true);   // a GET_SILENT reply is an RTM_GET (xnu route_output)
+        return b.v;
+    }
+    // RTM_ADD / DELETE / CHANGE / anything else: echo, done, no error.
+    std::vector<uint8_t> out(m, m + n);
+    int32_t fl;
+    memcpy(&fl, out.data() + 8, 4);
+    fl |= RTF_DONE;
+    memcpy(out.data() + 8, &fl, 4);
+    if (config().trace) {
+        fprintf(stderr, "[net] route type %u pid %d seq %d echoed:", type, pid, seq);
+        for (size_t i = 0; i < n && i < 160; i += 4) fprintf(stderr, " %08x", *(const uint32_t*)(m + i));
+        fprintf(stderr, "\n");
+    }
+    return out;
+}
+
+uint32_t rd32(kern::Kernel& k, uint32_t a) { return k.mem().r32(a); }
+
+void put_sin(uint8_t* p, uint32_t a_host) {
+    memset(p, 0, 16);
+    p[0] = 16; p[1] = AF_INET;
+    uint32_t be = htonl(a_host);
+    memcpy(p + 4, &be, 4);
+}
+
+std::string ip(uint32_t a) { char b[32]; snprintf(b, sizeof b, "%u.%u.%u.%u", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255); return b; }
+
+std::vector<std::string> host_dns() {
+    std::vector<std::string> v;
+    if (FILE* f = fopen("/etc/resolv.conf", "r")) {
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            char ns[256];
+            if (sscanf(line, " nameserver %255s", ns) == 1) {
+                in_addr a;
+                if (inet_pton(AF_INET, ns, &a) == 1) v.push_back(ns);   // IPv4 only (the guest has no IPv6 address)
+            }
+        }
+        fclose(f);
+    }
+    if (v.empty()) v = {"8.8.8.8", "1.1.1.1"};
+    return v;
+}
+
+// --- IOKit: Wi-Fi controller + en0 ------------------------------------------------------------
+std::string b64(const uint8_t* p, size_t n) {
+    static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string o;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = p[i] << 16 | (i + 1 < n ? p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        o += t[v >> 18]; o += t[(v >> 12) & 63];
+        o += i + 1 < n ? t[(v >> 6) & 63] : '=';
+        o += i + 2 < n ? t[v & 63] : '=';
+    }
+    return o;
+}
+
+void register_iokit() {
+    using kern::iokit::register_service;
+    auto num = [](long long v, int bits = 32) { return "<integer size=\"" + std::to_string(bits) + "\">" + std::to_string(v) + "</integer>"; };
+    std::string mac = "<data>" + b64(kMac, 6) + "</data>";
+    std::string ctl = "<dict>";
+    ctl += "<key>IOMACAddress</key>" + mac;
+    ctl += "<key>IOLinkStatus</key>" + num(3);
+    ctl += "<key>IOLinkSpeed</key>" + num(54000000, 64);
+    ctl += "<key>IOActiveMedium</key><string>00000080</string><key>IOSelectedMedium</key><string>00000080</string>";
+    ctl += "<key>IOVendor</key><string>Broadcom</string><key>IOModel</key><string>BCM4329</string>";
+    ctl += "<key>IOMaxPacketSize</key>" + num(1518) + "<key>IOMinPacketSize</key>" + num(64);
+    ctl += "<key>IOFeatures</key>" + num(0);
+    ctl += "<key>IO80211Locale</key><string>FCC</string><key>IO80211CountryCode</key><string>US</string>";
+    ctl += "<key>IOBuiltin</key><true/>";
+    ctl += "</dict>";
+    register_service("AppleBCMWLANCore", {"AppleBCMWLANCore", "AppleBCMWLAN", "IO80211Controller", "IOEthernetController", "IONetworkController"}, ctl);
+    std::string ifx = "<dict>";
+    ifx += "<key>BSD Name</key><string>en0</string>";
+    ifx += "<key>IOInterfaceName</key><string>en</string><key>IOInterfaceNamePrefix</key><string>en</string>";
+    ifx += "<key>IOInterfaceUnit</key>" + num(0);
+    ifx += "<key>IOInterfaceType</key>" + num(6);
+    ifx += "<key>IOInterfaceFlags</key>" + num(0x8863);
+    ifx += "<key>IOInterfaceExtraFlags</key>" + num(0);
+    ifx += "<key>IOMaxTransferUnit</key>" + num(1500);
+    ifx += "<key>IOMediaAddressLength</key>" + num(6) + "<key>IOMediaHeaderLength</key>" + num(14);
+    ifx += "<key>IOBuiltin</key><true/><key>IOPrimaryInterface</key><true/><key>IOInterfaceState</key>" + num(3);
+    ifx += "<key>IOLocation</key><string></string>";
+    ifx += "<key>IOMACAddress</key>" + mac;
+    ifx += "</dict>";
+    register_service("AppleBCMWLANCore/en0", {"AppleBCMWLANSkywalkInterface", "IO80211Interface", "IOEthernetInterface", "IONetworkInterface"}, ifx);
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------------------------------------
+// IONetworkStack: configd's InterfaceNamer waits for it (IOServiceOpen, then naming requests for
+// unnamed interfaces) before it publishes Plugin:InterfaceNamer *QUIET*. SCNetworkInterfaceCopyAll
+// (Settings > General > About, Network) blocks until that key exists, so this is needed with
+// networking on or off. Our interfaces already carry their units, so every request just succeeds.
+struct StackClient : kern::iokit::UserClient {
+    int externalMethod(uint32_t, const uint64_t*, uint32_t, const void*, size_t, uint64_t*, uint32_t* nso, void*, size_t* sso) override {
+        if (nso) *nso = 0;
+        if (sso) *sso = 0;
+        return 0;
+    }
+};
+
+void setup(const std::string& overlay, const std::string& root, bool trace) {
+    Config& c = config();
+    kern::iokit::register_service("IONetworkStack", {"IONetworkStack"}, "<dict></dict>");
+    kern::iokit::register_user_client("IONetworkStack", [](const std::string&, uint32_t) { return std::make_unique<StackClient>(); });
+    c.trace = trace || getenv("IOSUSER_NET_TRACE");
+    if (!c.enabled) { fprintf(stderr, "ios-user: networking off\n"); return; }
+    if (const char* e = getenv("IOSUSER_NET_DNS")) {   // comma-separated
+        c.dns.clear();
+        std::string s = e;
+        for (size_t p = 0; p <= s.size();) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); if (q > p) c.dns.push_back(s.substr(p, q - p)); p = q + 1; }
+    }
+    if (c.dns.empty()) c.dns = host_dns();
+    if (!overlay.empty()) seed_preferences(overlay);
+    if (!overlay.empty() && c.known_network) seed_known_network(overlay);
+    register_iokit();
+    wifi::register_iokit();
+    std::string d;
+    for (auto& x : c.dns) d += (d.empty() ? "" : ",") + x;
+    fprintf(stderr, "ios-user: networking on: en0 %s/%s via host sockets, router %s, dns %s, Wi-Fi \"%s\"\n",
+            ip(c.addr).c_str(), ip(c.mask).c_str(), ip(c.router).c_str(), d.c_str(), c.ssid.c_str());
+}
+
+std::vector<uint8_t> route_sysctl(int af, int op, int arg) {
+    Buf b;
+    auto ifs = interfaces();
+    if (op == 3) {   // NET_RT_IFLIST: RTM_IFINFO + link address, then RTM_NEWADDR per address
+        for (auto& i : ifs) {
+            if (arg != 0 && arg != i.index) continue;
+            size_t s = b.v.size();
+            b.u16(0); b.u8(RTM_VERSION); b.u8(0xe /* RTM_IFINFO */);
+            b.u32(RTA_IFP); b.u32(i.flags); b.u16(i.index); b.u16(0);
+            if_data(b, i);
+            b.sdl(i);
+            end_msg(b, s);
+            if (af == 0 || af == AF_INET) {
+                s = b.v.size();
+                // xnu reports ifa_dstaddr as RTA_BRD; for loopback in_ifinit() makes it the address itself, so getifaddrs()
+                // gives lo0 a non-NULL ifa_dstaddr. configd's interface log derefs it unconditionally.
+                uint32_t brd = i.brd ? i.brd : (i.type == 0x18 /* IFT_LOOP */ ? i.addr : 0);
+                int addrs = RTA_NETMASK | RTA_IFA | (brd ? 0x80 /* RTA_BRD */ : 0);
+                b.u16(0); b.u8(RTM_VERSION); b.u8(0xc /* RTM_NEWADDR */);
+                b.u32(addrs); b.u32(i.flags); b.u16(i.index); b.u16(0); b.u32(0 /* metric */);
+                b.sin(i.mask);
+                b.sin(i.addr);
+                if (brd) b.sin(brd);
+                end_msg(b, s);
+            }
+        }
+        return b.v;
+    }
+    if (op == 1 || op == 2) {   // NET_RT_DUMP / NET_RT_FLAGS (arg = flags mask)
+        if (af != 0 && af != AF_INET) return b.v;
+        for (auto& r : routes(ifs)) {
+            if (op == 2 && arg && !(r.flags & arg)) continue;
+            put_route(b, r, 4 /* RTM_GET */, 0, 0, false);
+        }
+        return b.v;
+    }
+    return b.v;
+}
+
+bool socket_hook(kern::Kernel& k, int domain, int type, int proto, kern::Ret& r) {
+    if (!enabled()) return false;
+    if (domain != 17 /* PF_ROUTE */ && domain != 32 /* PF_SYSTEM */) return false;
+    if (domain == 32 && proto != 1 /* SYSPROTO_EVENT */) { r = kern::Ret::fail(EPROTONOSUPPORT); return true; }
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0) { r = kern::Ret::fail(errno); return true; }
+    int big = 256 * 1024;
+    setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
+    setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+    fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+    auto e = std::make_shared<Emu>();
+    e->kind = domain == 17 ? kRoute : kSystem;
+    e->peer = sv[1];
+    g_emulated++;
+    if (e->kind == kSystem) {
+        std::lock_guard<std::mutex> g(g_kev_mu);
+        g_kev_socks.erase(std::remove_if(g_kev_socks.begin(), g_kev_socks.end(), [](auto& w) { return w.expired(); }), g_kev_socks.end());
+        g_kev_socks.push_back(e);
+    }
+    int gfd = k.new_fd(sv[0]);
+    if (auto f = k.task().fds.get(gfd)) f->net = e;
+    if (config().trace) fprintf(stderr, "[net] %d socket(%s) emulated = %d\n", k.task().pid, domain == 17 ? "PF_ROUTE" : "PF_SYSTEM", gfd);
+    r = kern::Ret::ok(gfd);
+    return true;
+}
+
+bool open_hook(kern::Kernel& k, const std::string& path, int flags, kern::Ret& r) {
+    bool status = config().known_network && path == std::string("/dev/") + kWifiStatusDev;
+    if (!enabled() || (path.compare(0, 8, "/dev/bpf") != 0 && !status)) return false;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0) { r = kern::Ret::fail(errno); return true; }
+    fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+    auto e = std::make_shared<Emu>();
+    e->kind = status ? kStatus : kBpf;
+    e->peer = sv[1];
+    g_emulated++;
+    if (status) {
+        std::lock_guard<std::mutex> g(g_kev_mu);
+        g_kev_socks.push_back(e);
+    }
+    int gfd = k.new_fd(sv[0], (flags & 0x1000000) != 0 /* O_CLOEXEC */);
+    if (auto f = k.task().fds.get(gfd)) f->net = e;
+    if (config().trace) fprintf(stderr, "[net] %d open %s emulated = %d\n", k.task().pid, path.c_str(), gfd);
+    r = kern::Ret::ok(gfd);
+    return true;
+}
+
+bool ioctl_hook(kern::Kernel& k, kern::HostFile& f, uint32_t req, uint32_t arg, kern::Ret& r) {
+    uint8_t group = (req >> 8) & 0xff;
+    uint32_t len = (req >> 16) & 0x1fff;
+    bool out = req & 0x40000000;   // IOC_OUT (kernel writes back)
+    if (group == 'B' && f.net && ((Emu*)f.net.get())->kind == kBpf) {   // bpf: BIOCSETIF, BIOCSETF, BIOCIMMEDIATE ... accepted
+        if (out && arg && len) {
+            std::vector<uint8_t> z(len, 0);
+            uint32_t nr = req & 0xff, v = 0;
+            if (nr == 102) v = 4096;                  // BIOCGBLEN / BIOCSBLEN: buffer size
+            else if (nr == 106) v = 1;                // BIOCGDLT: DLT_EN10MB
+            else if (nr == 113) v = 1 | (1 << 16);    // BIOCVERSION 1.1
+            else if (nr == 107) memcpy(z.data(), "en0", 3);   // BIOCGETIF
+            if (nr != 107 && len >= 4) memcpy(z.data(), &v, 4);
+            k.mem().write(arg, z.data(), len);
+        }
+        if (config().trace) fprintf(stderr, "[net] %d bpf ioctl 0x%08x\n", k.task().pid, req);
+        r = kern::Ret::ok(0);
+        return true;
+    }
+    if (group == 'e') {            // kernel event socket: SIOCGKEVID / SIOCSKEVFILT / SIOCGKEVFILT / SIOCGKEVVENDOR
+        if (!enabled() && !f.net) return false;
+        Emu* e = f.net ? (Emu*)f.net.get() : nullptr;
+        uint32_t nr = req & 0xff;
+        if (nr == 2 && e && arg) {   // SIOCSKEVFILT kev_request {vendor, class, subclass}
+            k.mem().read(arg, e->kev, 12);
+            if (config().trace) fprintf(stderr, "[net] %d SIOCSKEVFILT vendor %u class %u subclass %u\n", k.task().pid, e->kev[0], e->kev[1], e->kev[2]);
+        } else if (nr == 3 && e && arg) {   // SIOCGKEVFILT
+            k.mem().write(arg, e->kev, 12);
+        } else if (nr == 4 && arg) {        // SIOCGKEVVENDOR {u32 code; char string[200]}: "com.apple" = KEV_VENDOR_APPLE
+            char vs[201] = {};
+            k.mem().read(arg + 4, vs, 200);
+            k.mem().w32(arg, strcmp(vs, "com.apple") == 0 ? 1 : 1000);
+        } else if (out && len >= 4 && arg) {   // SIOCGKEVID
+            std::vector<uint8_t> z(len, 0);
+            k.mem().write(arg, z.data(), len);
+        }
+        r = kern::Ret::ok(0);
+        return true;
+    }
+    if (group != 'i' || !arg) return false;
+    char name[17] = {};
+    k.mem().read(arg, name, 16);
+    uint32_t nr = req & 0xff;
+    if (nr == 200 || nr == 201) {   // SIOCSA80211 / SIOCGA80211
+        if (!enabled()) { r = kern::Ret::fail(ENXIO); return true; }
+        r = wifi::ioctl80211(k, name, nr == 201, arg);
+        return true;
+    }
+    if (req == 0xc0086924) {   // SIOCGIFCONF {int len; char* buf}: one 32-byte ifreq per IPv4 address
+        uint32_t cap = rd32(k, arg), buf = rd32(k, arg + 4), used = 0;
+        for (auto& i : interfaces()) {
+            if (used + 32 > cap) break;
+            uint8_t ent[32] = {};
+            memcpy(ent, i.name, strlen(i.name));
+            put_sin(ent + 16, i.addr);
+            k.mem().write(buf + used, ent, 32);
+            used += 32;
+        }
+        k.mem().w32(arg, used);
+        r = kern::Ret::ok(0);
+        return true;
+    }
+    Ifc ifc;
+    const Ifc* i = find_ifc(name, ifc) ? &ifc : nullptr;
+    if (!i) {
+        if (config().trace) fprintf(stderr, "[net] %d ioctl 0x%08x on unknown interface \"%s\" -> ENXIO\n", k.task().pid, req, name);
+        r = kern::Ret::fail(ENXIO);
+        return true;
+    }
+    uint8_t u[16] = {};   // ifreq union (offset 16)
+    auto reply = [&](const void* p, size_t n) { k.mem().write(arg + 16, p, n); r = kern::Ret::ok(0); };
+    switch (req) {
+    case 0xc0206911: { int16_t fl = (int16_t)i->flags; reply(&fl, 2); break; }            // SIOCGIFFLAGS
+    case 0xc0206921: put_sin(u, i->addr); reply(u, 16); break;                             // SIOCGIFADDR
+    case 0xc0206925: put_sin(u, i->mask); reply(u, 16); break;                             // SIOCGIFNETMASK
+    case 0xc0206923:                                                                       // SIOCGIFBRDADDR
+        if (!i->brd) { r = kern::Ret::fail(EINVAL); break; }
+        put_sin(u, i->brd); reply(u, 16); break;
+    case 0xc0206922: put_sin(u, i->addr); reply(u, 16); break;                             // SIOCGIFDSTADDR
+    case 0xc0206917: { int32_t m = 0; reply(&m, 4); break; }                               // SIOCGIFMETRIC
+    case 0xc0206933: { int32_t m = (int32_t)i->mtu; reply(&m, 4); break; }                  // SIOCGIFMTU
+    case 0xc0206935: { int32_t m = 0; reply(&m, 4); break; }                               // SIOCGIFPHYS
+    case 0xc0206944: { int32_t m[3] = {(int32_t)i->mtu, 72, (int32_t)i->mtu}; reply(m, 12); break; }  // SIOCGIFDEVMTU
+    case 0xc0286938: {                                                                     // SIOCGIFMEDIA (ifmediareq)
+        if (!i->has_mac) { r = kern::Ret::fail(EINVAL); break; }
+        int32_t cur = 0x80 /* IFM_IEEE80211 | IFM_AUTO */;
+        uint32_t ulist = rd32(k, arg + 36), cnt = rd32(k, arg + 32);
+        int32_t m[5] = {cur, 0, 3 /* IFM_AVALID | IFM_ACTIVE */, cur, 1};
+        k.mem().write(arg + 16, m, 20);
+        if (ulist && (int32_t)cnt > 0) k.mem().w32(ulist, (uint32_t)cur);
+        r = kern::Ret::ok(0);
+        break;
+    }
+    default:
+        // Set requests (SIOCSIFFLAGS, SIOCAIFADDR, SIOCDIFADDR, SIOCSIFMTU) and the in/out commands
+        // that are really actions (SIOCPROTOATTACH(_IN6), SIOCPROTODETACH_IN6, SIOCLL_START/STOP,
+        // SIOCAUTOCONF_*) or zero-valued gets (SIOCGIFWAKEFLAGS): accepted, the buffer left as is.
+        if (config().trace) fprintf(stderr, "[net] %d ioctl 0x%08x (%s) accepted\n", k.task().pid, req, name);
+        if (req == 0xc0206988) { int32_t z = 0; k.mem().write(arg + 16, &z, 4); }   // SIOCGIFWAKEFLAGS: none
+        r = kern::Ret::ok(0);
+    }
+    return true;
+}
+
+void post_kev(uint32_t vendor, uint32_t cls, uint32_t subcls, uint32_t code, const void* data, size_t n) {
+    // kern_event_msg {total_size, vendor_code, kev_class, kev_subclass, id, event_code, data...}
+    static std::atomic<uint32_t> id{1};
+    std::vector<uint8_t> m(24 + ((n + 3) & ~size_t(3)), 0);
+    uint32_t h[6] = {(uint32_t)m.size(), vendor, cls, subcls, id++, code};
+    memcpy(m.data(), h, 24);
+    if (n) memcpy(m.data() + 24, data, n);
+    std::lock_guard<std::mutex> g(g_kev_mu);
+    int sent = 0;
+    for (auto& w : g_kev_socks) {
+        auto e = w.lock();
+        if (!e) continue;
+        if (e->kind != kSystem) continue;
+        if ((e->kev[0] && e->kev[0] != vendor) || (e->kev[1] && e->kev[1] != cls) || (e->kev[2] && e->kev[2] != subcls)) continue;
+        if (send(e->peer, m.data(), m.size(), MSG_DONTWAIT) > 0) sent++;
+    }
+    if (config().trace) fprintf(stderr, "[net] kernel event vendor %u class %u subclass %u code %u -> %d sockets\n", vendor, cls, subcls, code, sent);
+}
+
+void post_wifi_status(uint32_t type, const void* data, size_t n) {
+    std::vector<uint8_t> m(8 + n, 0);
+    uint32_t h[2] = {type, (uint32_t)n};
+    memcpy(m.data(), h, 8);
+    if (n) memcpy(m.data() + 8, data, n);
+    std::lock_guard<std::mutex> g(g_kev_mu);
+    int sent = 0;
+    for (auto& w : g_kev_socks) {
+        auto e = w.lock();
+        if (e && e->kind == kStatus && send(e->peer, m.data(), m.size(), MSG_DONTWAIT) > 0) sent++;
+    }
+    if (config().trace) fprintf(stderr, "[net] wifi status event %u -> %d devices\n", type, sent);
+}
+
+bool write_hook(kern::Kernel& k, uint32_t gfd, uint32_t buf, uint32_t len, kern::Ret& r) {
+    if (g_emulated.load(std::memory_order_relaxed) == 0) return false;
+    auto f = k.task().fds.get((int)gfd);
+    if (!f || !f->net) return false;
+    auto* e = (Emu*)f->net.get();
+    if (e->kind == kRoute) {
+        // The kernel answers inside write(): the reply is queued on this socket before write returns
+        // (SCNetworkReachability reads it non-blocking right after).
+        std::vector<uint8_t> req(len);
+        if (len) k.mem().read(buf, req.data(), len);
+        auto out = route_reply(req.data(), req.size());
+        // XNU route_output stamps rtm_pid with the writer's pid; IPConfiguration (iOS 3) reads until it
+        // sees a reply with its own pid and seq.
+        if (out.size() >= kRtHdr) { int32_t pid = k.task().pid; memcpy(out.data() + 16, &pid, 4); }
+        if (!out.empty()) (void)!send(e->peer, out.data(), out.size(), MSG_DONTWAIT);
+    } else if (e->kind == kBpf && len) {
+        std::vector<uint8_t> pkt(len);
+        k.mem().read(buf, pkt.data(), len);
+        bpf_write(e, pkt.data(), len);
+    }
+    r = kern::Ret::ok(len);
+    return true;
+}
+
+void rewrite_bind(void* sa, unsigned len) {
+    if (!enabled() || len < 8) return;
+    uint8_t* p = (uint8_t*)sa;
+    if (p[1] != AF_INET) return;
+    uint32_t be;
+    memcpy(&be, p + 4, 4);
+    if (ntohl(be) == config().addr) { be = 0; memcpy(p + 4, &be, 4); }
+}
+
+void rewrite_connect(void* sa, unsigned len) {
+    if (!enabled() || len < 8) return;
+    uint8_t* p = (uint8_t*)sa;
+    if (p[1] != AF_INET) return;
+    uint32_t be;
+    memcpy(&be, p + 4, 4);
+    if (ntohl(be) == config().addr) { be = htonl(0x7f000001); memcpy(p + 4, &be, 4); }
+}
+
+void rewrite_local(void* sa, unsigned len) {
+    if (!enabled() || len < 8) return;
+    uint8_t* p = (uint8_t*)sa;
+    if (p[1] != AF_INET) return;
+    uint32_t be;
+    memcpy(&be, p + 4, 4);
+    uint32_t a = ntohl(be);
+    if (a == 0 || (a >> 24) == 127) return;
+    be = htonl(config().addr);
+    memcpy(p + 4, &be, 4);
+}
+
+// --- DNS policy and connection log ------------------------------------------------------------
+//
+// The guest resolves through mDNSResponder, which sends UDP queries to the DNS servers in the
+// seeded Wi-Fi service and reads the answers with recvmsg. Answers pass through here on their way
+// into guest memory. For names in the update list the answer is rewritten to NXDOMAIN (header kept,
+// RCODE 3, no records), as a device whose resolver cannot find the host: the source address is the
+// real server, so mDNSResponder takes it. Why: with Wi-Fi up, iOS 6 checks mesu.apple.com for an
+// OTA, downloads the iOS 7.1.2 update (1.19 GB zip from appldnld.apple.com) with itunesstored and
+// unzips it (2.1 GB) with mobileassetd, starting ~150 s after boot, which costs 1-2 host cores
+// while a game runs. PURPLISH_NET_BLOCK_UPDATES=0 (Mac: IOSUSER_NET_BLOCK_UPDATES=0) lets them
+// through. PURPLISH_NET_LOG=1 (Mac: IOSUSER_NET_LOG=1, or IOSUSER_NET_TRACE) logs every answer and
+// every outbound connect with the name the address came from.
+namespace {
+bool env_flag(const char* a, const char* b, bool dflt) {
+    const char* e = getenv(a);
+    if (!e) e = getenv(b);
+    return e ? atoi(e) != 0 : dflt;
+}
+bool log_on() {
+    static const bool on = env_flag("PURPLISH_NET_LOG", "IOSUSER_NET_LOG", false);
+    return on || config().trace;
+}
+bool block_updates() {
+    static const bool on = env_flag("PURPLISH_NET_BLOCK_UPDATES", "IOSUSER_NET_BLOCK_UPDATES", true);
+    return on;
+}
+// Apple OTA / asset catalog and download hosts (a name matches itself and its subdomains).
+const char* const kUpdateHosts[] = {
+    "mesu.apple.com",        // MobileAsset catalogs (com_apple_MobileAsset_SoftwareUpdate*.xml)
+    "appldnld.apple.com",    // OTA and asset payloads
+    "appldnld.apple.com.edgesuite.net",
+    "updates-http.cdn-apple.com",
+    "updates.cdn-apple.com",
+};
+bool is_update_host(const std::string& n) {
+    for (const char* h : kUpdateHosts) {
+        size_t l = strlen(h);
+        if (n.size() == l ? n == h : (n.size() > l && n.compare(n.size() - l, l, h) == 0 && n[n.size() - l - 1] == '.')) return true;
+    }
+    return false;
+}
+std::mutex g_dns_mu;
+std::vector<std::pair<uint32_t, std::string>> g_dns_names;   // A answers: address (host order) -> name, newest last
+std::atomic<uint64_t> g_dns_blocked{0};
+
+uint16_t be16(const uint8_t* p) { return (uint16_t)(p[0] << 8 | p[1]); }
+// Name at off (labels, compression pointers followed), lowercase dotted. Returns the offset just past
+// the name in place (not past a pointer target), or 0 on a malformed name.
+size_t dns_name(const uint8_t* p, size_t n, size_t off, std::string* out) {
+    size_t end = 0;
+    for (int hops = 0; off < n && hops < 32;) {
+        uint8_t c = p[off];
+        if (c == 0) return end ? end : off + 1;
+        if ((c & 0xc0) == 0xc0) {
+            if (off + 1 >= n) return 0;
+            if (!end) end = off + 2;
+            off = ((c & 0x3f) << 8) | p[off + 1];
+            hops++;
+            continue;
+        }
+        if (off + 1 + c > n) return 0;
+        if (out) {
+            if (!out->empty()) out->push_back('.');
+            for (size_t i = 0; i < c; i++) out->push_back((char)tolower(p[off + 1 + i]));
+        }
+        off += 1 + c;
+    }
+    return 0;
+}
+}  // namespace
+
+size_t dns_reply(int pid, uint8_t* p, size_t n, const void* from, unsigned fromlen) {
+    if (!enabled() || !from || fromlen < 8 || n < 12) return n;
+    const uint8_t* sa = (const uint8_t*)from;
+    if ((sa[1] != AF_INET && sa[1] != AF_INET6) || be16(sa + 2) != 53) return n;
+    const bool lg = log_on(), blk = block_updates();
+    if (!lg && !blk) return n;
+    if (!(p[2] & 0x80) || be16(p + 4) != 1) return n;   // an answer with one question
+    std::string name;
+    size_t q = dns_name(p, n, 12, &name);
+    if (!q || q + 4 > n) return n;
+    const uint16_t qtype = be16(p + q);
+    const size_t qend = q + 4;
+    if (blk && is_update_host(name)) {
+        p[2] = (uint8_t)(0x80 | (p[2] & 0x79));   // QR, opcode and RD kept; AA, TC off
+        p[3] = (uint8_t)((p[3] & 0x80) | 3);      // RA kept, RCODE 3 = NXDOMAIN
+        memset(p + 6, 0, 6);                      // no answer, authority or additional records
+        uint64_t c = ++g_dns_blocked;
+        if (lg || c <= 3) fprintf(stderr, "[net] dns %d %s type %u -> NXDOMAIN (update host blocked, %llu so far)\n", pid, name.c_str(), qtype, (unsigned long long)c);
+        return qend;
+    }
+    if (!lg) return n;
+    std::string ips;
+    size_t off = qend;
+    for (unsigned i = 0, an = be16(p + 6); i < an && off < n; i++) {
+        off = dns_name(p, n, off, nullptr);
+        if (!off || off + 10 > n) break;
+        uint16_t type = be16(p + off), rdlen = be16(p + off + 8);
+        off += 10;
+        if (off + rdlen > n) break;
+        if (type == 1 && rdlen == 4) {
+            uint32_t a = (uint32_t)p[off] << 24 | p[off + 1] << 16 | p[off + 2] << 8 | p[off + 3];
+            ips += (ips.empty() ? "" : ",") + ip(a);
+            std::lock_guard<std::mutex> g(g_dns_mu);
+            g_dns_names.emplace_back(a, name);
+            if (g_dns_names.size() > 4096) g_dns_names.erase(g_dns_names.begin(), g_dns_names.begin() + 1024);
+        }
+        off += rdlen;
+    }
+    fprintf(stderr, "[net] dns %d %s type %u -> rcode %u, %u answers%s%s\n", pid, name.c_str(), qtype, p[3] & 0xf, be16(p + 6), ips.empty() ? "" : " ", ips.c_str());
+    return n;
+}
+
+void log_connect(int pid, const void* sa, unsigned len, int r, int err) {
+    if (!log_on() || len < 8) return;
+    const uint8_t* p = (const uint8_t*)sa;
+    if (p[1] != AF_INET && p[1] != AF_INET6) return;
+    char addr[64] = "?";
+    std::string name;
+    if (p[1] == AF_INET) {
+        uint32_t be;
+        memcpy(&be, p + 4, 4);
+        uint32_t a = ntohl(be);
+        snprintf(addr, sizeof addr, "%s", ip(a).c_str());
+        std::lock_guard<std::mutex> g(g_dns_mu);
+        for (auto it = g_dns_names.rbegin(); it != g_dns_names.rend(); ++it)
+            if (it->first == a) { name = it->second; break; }
+    } else if (len >= 24) {
+        inet_ntop(AF_INET6, p + 8, addr, sizeof addr);
+    }
+    fprintf(stderr, "[net] connect %d %s:%u%s%s -> %s\n", pid, addr, be16(p + 2), name.empty() ? "" : " ", name.c_str(),
+            r < 0 && err != EINPROGRESS ? strerror(err) : "ok");
+}
+
+}  // namespace net

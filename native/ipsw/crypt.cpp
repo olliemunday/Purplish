@@ -1,0 +1,110 @@
+// encrcdsa (v2) block decryptor, IMG3 payload, hex helper.
+#include "ipsw.h"
+#include <CommonCrypto/CommonCryptor.h>
+#include <CommonCrypto/CommonHMAC.h>
+#include <cstring>
+
+namespace ipsw {
+
+namespace {
+uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
+uint64_t be64(const uint8_t* p) { return ((uint64_t)be32(p) << 32) | be32(p + 4); }
+void setErr(std::string* e, const std::string& m) { if (e) *e = m; }
+
+struct EncDev : BlockDev {
+    DevPtr src;
+    uint8_t aes[16], hmac[20];
+    uint32_t bsize = 512;
+    uint64_t dsize = 0, doff = 0;
+    uint64_t size() const override { return dsize; }
+    bool block(uint64_t n, uint8_t* out) {   // decrypt one block into out (bsize bytes)
+        std::vector<uint8_t> ct(bsize);
+        uint64_t o = n * bsize;
+        size_t len = (size_t)std::min<uint64_t>(bsize, dsize - o);
+        if (len != bsize) { memset(ct.data(), 0, bsize); }
+        if (!src->read(doff + o, ct.data(), len)) return false;
+        uint8_t be[4] = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n};
+        uint8_t mac[20];
+        CCHmac(kCCHmacAlgSHA1, hmac, 20, be, 4, mac);
+        size_t moved = 0;
+        return CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, aes, 16, mac, ct.data(), bsize, out, bsize, &moved) == kCCSuccess;
+    }
+    bool read(uint64_t off, void* buf, size_t len) override {
+        if (off + len > dsize) return false;
+        uint8_t* p = (uint8_t*)buf;
+        std::vector<uint8_t> tmp(bsize);
+        while (len) {
+            uint64_t n = off / bsize;
+            size_t in = (size_t)(off % bsize), take = std::min<size_t>(len, bsize - in);
+            if (in == 0 && take == bsize) { if (!block(n, p)) return false; }
+            else { if (!block(n, tmp.data())) return false; memcpy(p, tmp.data() + in, take); }
+            p += take; off += take; len -= take;
+        }
+        return true;
+    }
+};
+}
+
+bool is_encrcdsa(BlockDev& src) {
+    uint8_t h[8];
+    return src.read(0, h, 8) && memcmp(h, "encrcdsa", 8) == 0;
+}
+
+DevPtr open_encrcdsa(DevPtr src, const uint8_t key36[36], std::string* err) {
+    uint8_t h[0x48];
+    if (!src->read(0, h, sizeof h) || memcmp(h, "encrcdsa", 8) != 0) { setErr(err, "not encrcdsa"); return nullptr; }
+    uint32_t ver = be32(h + 8);
+    if (ver != 2) { setErr(err, "unsupported encrcdsa version"); return nullptr; }
+    auto d = std::make_shared<EncDev>();
+    d->src = src;
+    d->bsize = be32(h + 0x34);
+    d->dsize = be64(h + 0x38);
+    d->doff = be64(h + 0x40);
+    if (d->bsize == 0 || d->bsize > (1u << 20) || d->doff + d->dsize > src->size()) { setErr(err, "bad encrcdsa header"); return nullptr; }
+    memcpy(d->aes, key36, 16);
+    memcpy(d->hmac, key36 + 16, 20);
+    return d;
+}
+
+bool img3_payload(const std::vector<uint8_t>& img, const std::vector<uint8_t>& key, const std::vector<uint8_t>& iv,
+                  std::vector<uint8_t>* out, std::string* err) {
+    // Little-endian tags: "Img3" is stored as bytes "3gmI", tags likewise reversed.
+    if (img.size() < 20 || memcmp(img.data(), "3gmI", 4) != 0) { setErr(err, "not IMG3"); return false; }
+    auto le32 = [&](size_t o) { return (uint32_t)img[o] | (img[o + 1] << 8) | (img[o + 2] << 16) | ((uint32_t)img[o + 3] << 24); };
+    size_t full = std::min<size_t>(le32(4), img.size());
+    for (size_t p = 20; p + 12 <= full;) {
+        uint32_t total = le32(p + 4), dlen = le32(p + 8);
+        if (total < 12 || p + total > img.size()) break;
+        if (memcmp(&img[p], "ATAD", 4) == 0) {
+            if (p + 12 + dlen > img.size()) break;
+            const uint8_t* d = &img[p + 12];
+            if (key.empty()) { out->assign(d, d + dlen); return true; }
+            if (iv.size() != 16 || (key.size() != 16 && key.size() != 24 && key.size() != 32)) { setErr(err, "bad IMG3 key/iv size"); return false; }
+            size_t n = dlen & ~(size_t)15;   // only whole blocks are encrypted; a partial tail is stored plain
+            out->assign(n, 0);
+            size_t moved = 0;
+            if (CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, key.data(), key.size(), iv.data(), d, n, out->data(), n, &moved) != kCCSuccess) {
+                setErr(err, "IMG3 decrypt failed"); return false;
+            }
+            out->insert(out->end(), d + n, d + dlen);
+            return true;
+        }
+        p += total;
+    }
+    setErr(err, "no DATA tag in IMG3");
+    return false;
+}
+
+bool parse_hex(const std::string& s, std::vector<uint8_t>* out) {
+    out->clear();
+    auto h = [](char c) -> int { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    if (s.size() % 2) return false;
+    for (size_t i = 0; i < s.size(); i += 2) {
+        int a = h(s[i]), b = h(s[i + 1]);
+        if (a < 0 || b < 0) return false;
+        out->push_back((uint8_t)(a * 16 + b));
+    }
+    return true;
+}
+
+} // namespace ipsw

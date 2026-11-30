@@ -1,0 +1,226 @@
+/*
+ * The trap's front door for ios-user: what qemu-ios's hw/arm/guest-gles.c does (argument gather,
+ * GLES_OP_BATCH replay, per-slot counters), without QEMU's BQL, TLB probes or the fault-in-and-retry
+ * machinery. ios-user's guest memory is plain host memory, so a guest pointer either resolves or the
+ * call is refused; nothing is retried.
+ *
+ * Derived from qemu-ios hw/arm/guest-gles.c (db230fe8e8). GPL-2.0-or-later, like the rest of the
+ * vendored renderer (vendor/COPYING).
+ */
+#include "gles_compat.h"
+#include "hw/arm/guest-services/general.h"
+#include "gles_entry.h"
+
+#include <pthread.h>
+#include <stdlib.h>
+#include <time.h>
+
+int gles_compat_trace;
+
+/* ---- serialisation: gles-host.c is one global renderer (gh, context tables) ---- */
+#ifdef __EMSCRIPTEN__   /* ios-web: one cooperative thread, the lock is never contended (pthread stubs) */
+#define PTHREAD_RECURSIVE_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#endif
+static pthread_mutex_t gles_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+
+/* PURPLISH_GL_PROF: the time spent waiting for gles_mu (gles_compat.h). A free lock is taken by the
+ * trylock and costs no clock reads; only a contended one is timed. */
+int gles_mu_prof = -1;
+uint64_t gles_mu_wait_ns, gles_mu_wait_n;
+
+static void gles_mu_lock(void)
+{
+    if (gles_mu_prof < 0) {
+        const char *e = getenv("PURPLISH_GL_PROF");
+        gles_mu_prof = e && atoi(e) > 0;
+    }
+    if (!gles_mu_prof) {
+        pthread_mutex_lock(&gles_mu);
+        return;
+    }
+    if (pthread_mutex_trylock(&gles_mu) == 0) return;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    pthread_mutex_lock(&gles_mu);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    gles_mu_wait_ns += (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ull + (uint64_t)b.tv_nsec - (uint64_t)a.tv_nsec;
+    gles_mu_wait_n++;
+}
+
+bool gles_native_begin(void) { return false; } /* no BQL to drop */
+void gles_native_end(bool unlocked) { (void)unlocked; }
+bool gles_guest_fault_pending(void) { return false; }
+
+int gles_guest_rw(CPUState *cpu, vaddr va, void *buf, size_t len, bool write)
+{
+    return gles_compat_rw(cpu, va, buf, len, write);
+}
+
+bool guest_rw_ram(CPUState *cpu, vaddr va, uint8_t *buf, size_t len, bool write)
+{
+    return gles_compat_rw(cpu, va, buf, len, write) == 0;
+}
+
+/* ---- dirty pages (gles_compat.h): which host pages changed since the renderer last looked ----
+ * With assume_dirty (the default) every surface page counts as written at every look, so a bound
+ * IOSurface texture is re-read from guest memory at each draw that samples it: always correct, and
+ * slow for big layers. Once the integrator reports guest writes (gles_ios_mark_written, e.g. from
+ * IOSurfaceUnlock or a write-protect fault), turn assume_dirty off. */
+static bool gles_assume_dirty = true;
+static GHashTable *gles_dirty_pages;
+
+bool gles_compat_page_dirty(ram_addr_t page)
+{
+    if (gles_assume_dirty) return true;
+    return gles_dirty_pages && g_hash_table_contains(gles_dirty_pages, GSIZE_TO_POINTER(page >> TARGET_PAGE_BITS));
+}
+
+void gles_compat_page_clean(ram_addr_t start, size_t len)
+{
+    if (gles_assume_dirty || !gles_dirty_pages || !len) return;
+    for (ram_addr_t p = start >> TARGET_PAGE_BITS; p <= (start + len - 1) >> TARGET_PAGE_BITS; p++) {
+        g_hash_table_remove(gles_dirty_pages, GSIZE_TO_POINTER(p));
+    }
+}
+
+void gles_ios_set_assume_dirty(bool on)
+{
+    gles_mu_lock();
+    gles_assume_dirty = on;
+    pthread_mutex_unlock(&gles_mu);
+}
+
+void gles_ios_mark_written(const void *host, size_t len)
+{
+    if (!len) return;
+    gles_mu_lock();
+    if (!gles_dirty_pages) gles_dirty_pages = g_hash_table_new(g_direct_hash, g_direct_equal);
+    uintptr_t a = (uintptr_t)host;
+    for (uintptr_t p = a >> TARGET_PAGE_BITS; p <= (a + len - 1) >> TARGET_PAGE_BITS; p++) {
+        g_hash_table_add(gles_dirty_pages, GSIZE_TO_POINTER(p));
+    }
+    pthread_mutex_unlock(&gles_mu);
+}
+
+/* ---- the call, as guest-gles.c runs it ---- */
+#define GLES_MAX_SLOTS (GLES_OP_BASE + 16)
+#define GLES_MAX_ARGS 12
+static uint64_t gles_slot_calls[GLES_MAX_SLOTS];
+static uint64_t gles_total_calls, gles_bad_slots;
+
+static int64_t gles_run_batch(CPUState *cpu, qc_gles_args_t *a)
+{
+    static uint32_t buf[GLES_BATCH_MAX_WORDS];
+    uint32_t n = a->args[1], i = 0;
+
+    if (a->argc != 2 || n > GLES_BATCH_MAX_WORDS ||
+        gles_guest_rw(cpu, a->args[0], (uint8_t *)buf, n * 4, 0) != 0) {
+        gles_bad_slots++;
+        gles_host_refuse("bad-call:batch");
+        return -1;
+    }
+    while (i < n) {
+        uint32_t slot = buf[i] & 0xffff, argc = buf[i] >> 16;
+        uint32_t args[GLES_MAX_ARGS] = { 0 };
+        if (argc > GLES_MAX_ARGS || argc > n - i - 1 || slot >= GLES_OP_BASE) {
+            gles_bad_slots++;
+            gles_host_refuse("bad-call:batch-record");
+            return -1;
+        }
+        memcpy(args, &buf[i + 1], argc * sizeof(uint32_t));
+        gles_slot_calls[slot]++;
+        gles_total_calls++;
+        gles_host_call(cpu, slot, a->ctx, argc, args);
+        i += 1 + argc;
+    }
+    return 0;
+}
+
+static int64_t gles_handle_call(CPUState *cpu, qc_gles_args_t *a)
+{
+    if (a->slot == GLES_OP_BATCH) return gles_run_batch(cpu, a);
+    if (a->slot >= GLES_MAX_SLOTS) {
+        gles_bad_slots++;
+        gles_host_refuse("bad-call:slot");
+        return -1;
+    }
+    gles_slot_calls[a->slot]++;
+    gles_total_calls++;
+    if (gles_slot_calls[a->slot] == 1 && getenv("IT_GLES_VERBOSE")) {
+        fprintf(stderr, "[gles] slot %u (%s) first call: ctx=0x%08x argc=%u spill=0x%08x args %08x %08x %08x %08x\n",
+                a->slot, gles_id_name(a->slot), a->ctx, a->argc, a->spill,
+                a->args[0], a->args[1], a->args[2], a->args[3]);
+    }
+    uint32_t args[GLES_MAX_ARGS] = { 0 };
+    uint32_t argc = a->argc;
+    if (argc > GLES_MAX_ARGS) {
+        gles_bad_slots++;
+        gles_host_refuse("bad-call:argc:%u", a->slot);
+        return -1;
+    }
+    if (argc <= QC_GLES_INLINE_ARGS) {
+        memcpy(args, a->args, argc * sizeof(uint32_t));
+    } else {
+        if (!a->spill) {
+            gles_host_refuse("bad-call:no-spill:%u", a->slot);
+            return -1;
+        }
+        if (gles_guest_rw(cpu, a->spill, args, argc * sizeof(uint32_t), false) != 0) {
+            gles_host_refuse("guest-read:spill:%u", a->slot);
+            return -1;
+        }
+    }
+    return gles_host_call(cpu, a->slot, a->ctx, argc, args);
+}
+
+int64_t qc_handle_gles(CPUState *cpu, qc_gles_args_t *a)
+{
+    gles_mu_lock();
+    int64_t r = gles_handle_call(cpu, a);
+    pthread_mutex_unlock(&gles_mu);
+    return r;
+}
+
+int64_t gles_ios_call(struct CPUState *cpu, const void *gles_args32)
+{
+    qc_gles_args_t a;
+    QEMU_BUILD_BUG_ON(sizeof(a) != 32);
+    memcpy(&a, gles_args32, sizeof(a));
+    return qc_handle_gles(cpu, &a);
+}
+
+/* guest-package.c's QC_GLES_HELLO: protocol 1 (GUEST_GLES_PROTO); flags 0x100 verbose, 0x200 debug
+ * are qemu-ios's GLES_HELLO_VERBOSE / _DEBUG (guest-package.h), offered only when asked for. */
+int64_t gles_ios_hello(uint32_t proto, uint64_t name_table)
+{
+    static bool said;
+    if (!said || proto != 1 || name_table != GLES_NAMES_VERSION) {
+        said = true;
+        fprintf(stderr, "[gles] shim hello: protocol %u, name table %08" PRIx64 " (host: 1, %08x)%s\n",
+                proto, name_table, GLES_NAMES_VERSION,
+                proto != 1 ? " -- PROTOCOL MISMATCH" :
+                name_table != GLES_NAMES_VERSION ? " -- the shim was built from another table" : "");
+    }
+    return 1;
+}
+
+void gles_ios_reset(void)
+{
+    gles_mu_lock();
+    gles_host_reset();
+    pthread_mutex_unlock(&gles_mu);
+}
+
+void gles_ios_dump_stats(void)
+{
+    gles_mu_lock();
+    fprintf(stderr, "[gles] %" PRIu64 " calls total, %" PRIu64 " bad slots\n", gles_total_calls, gles_bad_slots);
+    for (unsigned i = 0; i < GLES_MAX_SLOTS; i++) {
+        if (gles_slot_calls[i]) {
+            fprintf(stderr, "[gles]   slot %4u %-32s %" PRIu64 "\n", i, gles_id_name(i), gles_slot_calls[i]);
+        }
+    }
+    pthread_mutex_unlock(&gles_mu);
+}
+
+void gles_ios_set_trace(bool on) { gles_compat_trace = on; }

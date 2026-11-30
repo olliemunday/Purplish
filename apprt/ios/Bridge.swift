@@ -1,0 +1,44 @@
+import SwiftUI
+import UIKit
+
+// Device backend for the SwiftUI layer (ui/Sources). main.mm's scene delegate calls purplish_make_root_vc().
+
+final class DeviceBackend: EmulatorBackend {
+    private lazy var screen: UIView = purplish_make_screen_view()
+    func screenView() -> UIView { screen }
+    func button(_ b: HWButton, down: Bool) { purplish_button(Int32(b.rawValue), down) }
+    func openJITHelper() { purplish_open_jit_helper() }
+    func start() { purplish_start() }
+    func buildRootfs() { purplish_rootfs_build() }
+    func eraseIOS() -> Bool { purplish_erase_ios() != 0 }
+    func rootfsProgress() -> Double { purplish_rootfs_progress() }
+    func installIPA(path: String) -> Bool { purplish_install_ipa(path) }
+    func installPoll() -> (waiting: Int, status: String) {
+        var buf = [CChar](repeating: 0, count: 768)
+        let n = purplish_install_poll(&buf, buf.count)
+        return (Int(n), String(cString: buf))
+    }
+    func jailbreak() { purplish_jailbreak() }
+    func jailbreakPoll() -> (state: Int, progress: Double, message: String) {
+        var buf = [CChar](repeating: 0, count: 512)
+        var p = 0.0
+        let s = purplish_jailbreak_poll(&p, &buf, buf.count)
+        return (Int(s), p, String(cString: buf))
+    }
+    func poll() -> (phase: Int, status: String, frames: UInt64) {
+        var buf = [CChar](repeating: 0, count: 512)
+        let ph = purplish_ui_poll(&buf, buf.count)
+        // frames: 0 until the first non-black frame, so the boot logo stays over black guest frames.
+        return (Int(ph), String(cString: buf), purplish_frame_lit() ? purplish_frames_presented() : 0)
+    }
+}
+
+@_cdecl("purplish_make_root_vc")
+func purplish_make_root_vc() -> UnsafeMutableRawPointer {
+    MainActor.assumeIsolated {
+        let m = EmuModel(backend: DeviceBackend())
+        let vc = UIHostingController(rootView: RootView().environmentObject(m).preferredColorScheme(.light))
+        vc.view.backgroundColor = .black
+        return Unmanaged.passRetained(vc as UIViewController).toOpaque()
+    }
+}

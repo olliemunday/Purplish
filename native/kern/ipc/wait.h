@@ -1,0 +1,215 @@
+// WaitHub: the kernel's wait/wake point under Ipc::mu, with targeted wakeups.
+//
+// It has the std::condition_variable interface the kernel already uses (wait, wait_until,
+// wait_for, notify_all: broadcast to every waiter), plus keyed waits: a thread blocked in
+// mach_msg receive, a semaphore wait or a workqueue park waits on a key (Port*, PortSet*,
+// Semaphore*, Task*) and is woken by notify_key(key) or by any notify_all (exit, kick, port
+// death...). Without keys, every queued message woke every blocked guest thread of every
+// task: ~130 threads at ~5000 messages/s burned 6-8 host cores in futex wakeups alone.
+//
+// Each waiter has its own condition variable on its stack, linked into the hub while it waits.
+// Waiters always hold Ipc::mu when they register; notifiers may or may not hold it, so the
+// list has its own small lock (order: Ipc::mu, then list_mu_). Keyed waits also wake every
+// kKeyedRecheck to re-check their condition, as a backstop for a state change somewhere that
+// only used to be noticed through an unrelated broadcast.
+//
+// Scheduler seam: WaitHub is the one place a guest thread blocks in the kernel ("until condition
+// or timeout, woken by notify or kick"). Every blocking call site passes a WaitPoint saying which
+// blocking point it is. Native: condvars as described above, the tag is ignored. A cooperative
+// build (ios-web, one worker) replaces the condvar wait with "park the thread on the key and
+// return would-block", and each WaitPoint's syscall restarts from its svc when woken (mach_msg
+// with a send already done redoes only the receive). Blocking that does not go through WaitHub
+// (host poll / kevent slices, host-blocking read/accept/connect) is behind kern/hostio.h.
+#pragma once
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <mutex>
+
+#include "host/perf.h"
+
+namespace kern::ipc {
+
+enum class WaitPoint : uint8_t {
+    Other,
+    MachMsgRecv,    // kern/ipc/ipc.cpp receive (timed / untimed)
+    MachSemaphore,  // semaphore_wait / timedwait traps (kern/sync.cpp)
+    SemwaitSignal,  // __semwait_signal plain sleep (kern/sync.cpp)
+    PosixSem,       // sem_wait, BSD 271 (kern/bsd_extra.cpp)
+    WorkqPark,      // idle workqueue thread (kern/workq.cpp)
+    Wait4,          // kern/proc.cpp
+    Sigsuspend,     // kern/proc.cpp
+    ThreadDrain,    // exit / exec waiting for the task's other threads to stop
+    HostMain,       // host main thread waiting for pid 1 (main.cpp)
+};
+
+// Debug: kernel sets this to describe the calling guest thread ("pid N tid T pc lr"). Used by WaitHub::dump.
+inline void (*g_wait_describe)(char* buf, size_t n) = nullptr;
+
+#ifndef IOS_USER_COOPERATIVE
+class WaitHub {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kKeyedRecheck = std::chrono::milliseconds(500);
+
+    // Cooperative builds: the last wait parked the thread instead of blocking; the call site
+    // returns its restart sentinel (SCHED-SEAMS.md). Never true here: native waits block.
+    bool parked() const { return false; }
+
+    // --- condition_variable-compatible broadcast interface ---
+    void notify_all() {
+        std::lock_guard<std::mutex> g(list_mu_);
+        for (Node* n = head_.next; n != &head_; n = n->next) n->cv.notify_one();
+    }
+    void wait(std::unique_lock<std::mutex>& lk, WaitPoint wp = WaitPoint::Other) { wait_key(lk, nullptr, wp); }
+    template <class Pred> void wait(std::unique_lock<std::mutex>& lk, Pred pred, WaitPoint wp = WaitPoint::Other) {
+        while (!pred()) wait(lk, wp);
+    }
+    template <class C, class D> std::cv_status wait_until(std::unique_lock<std::mutex>& lk, const std::chrono::time_point<C, D>& tp, WaitPoint wp = WaitPoint::Other) {
+        return wait_key_until(lk, nullptr, tp, wp);
+    }
+    template <class C, class D, class Pred> bool wait_until(std::unique_lock<std::mutex>& lk, const std::chrono::time_point<C, D>& tp, Pred pred, WaitPoint wp = WaitPoint::Other) {
+        while (!pred())
+            if (wait_until(lk, tp, wp) == std::cv_status::timeout) return pred();
+        return true;
+    }
+    template <class R, class P> std::cv_status wait_for(std::unique_lock<std::mutex>& lk, const std::chrono::duration<R, P>& d, WaitPoint wp = WaitPoint::Other) {
+        return wait_until(lk, Clock::now() + d, wp);
+    }
+    template <class R, class P, class Pred> bool wait_for(std::unique_lock<std::mutex>& lk, const std::chrono::duration<R, P>& d, Pred pred, WaitPoint wp = WaitPoint::Other) {
+        return wait_until(lk, Clock::now() + d, std::move(pred), wp);
+    }
+
+    // --- keyed waits ---
+    // Wakes waiters on `key` only (and no unkeyed waiter). key == nullptr does nothing.
+    void notify_key(const void* key) {
+        if (!key) return;
+        // Default on. IOSUSER_BROADCAST_WAKE=1 goes back to waking every waiter (debug aid). The
+        // syslogd malloc aborts once seen only in keyed mode were the uniprocessor spin-unlock in
+        // libSystem (no barrier), fixed in Kernel::patch_swp; broadcast just serialised enough to hide it.
+        static const bool keyed = getenv("IOSUSER_BROADCAST_WAKE") == nullptr;
+        if (!keyed) { notify_all(); return; }
+        std::lock_guard<std::mutex> g(list_mu_);
+        for (Node* n = head_.next; n != &head_; n = n->next)
+            if (n->key == key) n->cv.notify_one();
+    }
+    // Callers loop on their own condition: wakeups may be spurious.
+    // perf (host/perf.h): each wait is blocked time for the calling thread, charged to its syscall.
+    void wait_key(std::unique_lock<std::mutex>& lk, const void* key, WaitPoint wp = WaitPoint::Other) {
+        Node n(key, wp);
+        link(n);
+        uint64_t pt = perf::wait_begin((uint32_t)wp);
+        if (key) n.cv.wait_for(lk, kKeyedRecheck);
+        else n.cv.wait(lk);
+        perf::wait_end(pt);
+        unlink(n);
+    }
+    template <class C, class D> std::cv_status wait_key_until(std::unique_lock<std::mutex>& lk, const void* key, const std::chrono::time_point<C, D>& tp, WaitPoint wp = WaitPoint::Other) {
+        Node n(key, wp);
+        link(n);
+        uint64_t pt = perf::wait_begin((uint32_t)wp);
+        std::cv_status st;
+        if (key && tp - C::now() > kKeyedRecheck) {
+            n.cv.wait_for(lk, kKeyedRecheck);
+            st = std::cv_status::no_timeout;   // backstop wakeup: the caller re-checks
+        } else {
+            st = n.cv.wait_until(lk, tp);
+        }
+        perf::wait_end(pt);
+        unlink(n);
+        return st;
+    }
+
+public:
+    // Debug: one line per blocked waiter.
+    void dump(FILE* f) {
+        std::lock_guard<std::mutex> g(list_mu_);
+        for (Node* n = head_.next; n != &head_; n = n->next)
+            fprintf(f, "[waitdump] wp=%d key=%p %s\n", (int)n->wp, n->key, n->tag);
+    }
+private:
+    struct Node {
+        explicit Node(const void* k = nullptr, WaitPoint w = WaitPoint::Other) : key(k), wp(w) {
+            if (g_wait_describe) g_wait_describe(tag, sizeof tag);
+        }
+        std::condition_variable cv;
+        const void* key;
+        WaitPoint wp;
+        char tag[320] = {};
+        Node *prev = this, *next = this;
+    };
+    void link(Node& n) {
+        std::lock_guard<std::mutex> g(list_mu_);
+        n.next = &head_;
+        n.prev = head_.prev;
+        head_.prev->next = &n;
+        head_.prev = &n;
+    }
+    void unlink(Node& n) {
+        std::lock_guard<std::mutex> g(list_mu_);
+        n.prev->next = n.next;
+        n.next->prev = n.prev;
+    }
+    std::mutex list_mu_;
+    Node head_;
+};
+#else
+// ios-web (one worker, web/sched): the same interface on the cooperative scheduler.
+// Nothing blocks: a wait that cannot be satisfied parks the current guest thread (keyed like
+// native) and sets parked(); the call site then returns its restart sentinel and the syscall
+// dispatcher rewinds the thread to its svc (Kernel::coop_after_svc). The deadline is recomputed
+// by the call site on each restart (spurious wakes can extend a timeout; restart.deadline_once
+// is the follow-up).
+}  // namespace kern::ipc
+#include "kern/coop.h"
+namespace kern::ipc {
+class WaitHub {
+public:
+    using Clock = std::chrono::steady_clock;
+    void notify_all() { coop::notify_all(); }
+    void notify_key(const void* key) { if (key) coop::notify_key(key); }
+    bool parked() const { return parked_; }
+    bool take_parked() { bool p = parked_; parked_ = false; return p; }
+
+    template <class L> void wait(L& lk, WaitPoint wp = WaitPoint::Other) { wait_key(lk, nullptr, wp); }
+    template <class L, class Pred> void wait(L& lk, Pred pred, WaitPoint wp = WaitPoint::Other) { if (!pred()) wait(lk, wp); }
+    template <class L, class C, class D> std::cv_status wait_until(L& lk, const std::chrono::time_point<C, D>& tp, WaitPoint wp = WaitPoint::Other) {
+        return wait_key_until(lk, nullptr, tp, wp);
+    }
+    template <class L, class C, class D, class Pred> bool wait_until(L& lk, const std::chrono::time_point<C, D>& tp, Pred pred, WaitPoint wp = WaitPoint::Other) {
+        if (pred()) return true;
+        if (wait_until(lk, tp, wp) == std::cv_status::timeout) return pred();
+        return false;
+    }
+    template <class L, class R, class P> std::cv_status wait_for(L& lk, const std::chrono::duration<R, P>& d, WaitPoint wp = WaitPoint::Other) {
+        return wait_until(lk, Clock::now() + d, wp);
+    }
+    template <class L, class R, class P, class Pred> bool wait_for(L& lk, const std::chrono::duration<R, P>& d, Pred pred, WaitPoint wp = WaitPoint::Other) {
+        return wait_until(lk, Clock::now() + d, std::move(pred), wp);
+    }
+    template <class L> void wait_key(L&, const void* key, WaitPoint wp = WaitPoint::Other) {
+        coop::park(key, ~0ull, (uint8_t)wp);
+        parked_ = true;
+    }
+    template <class L, class C, class D> std::cv_status wait_key_until(L&, const void* key, const std::chrono::time_point<C, D>& tp, WaitPoint wp = WaitPoint::Other) {
+        auto rel = std::chrono::duration_cast<std::chrono::nanoseconds>(tp - C::now()).count();
+        if (rel <= 0) return std::cv_status::timeout;
+        coop::park(key, coop::now_ns() + (uint64_t)rel, (uint8_t)wp);
+        parked_ = true;
+        return std::cv_status::no_timeout;
+    }
+
+    // hostio said "would block" (kParkErrno): park on its key, keep its description alive.
+    void park_hostio(const void* key, uint64_t deadline_ns, std::shared_ptr<void> hold) {
+        coop::park(key, deadline_ns, 0);
+        coop::hold_park(std::move(hold));
+        parked_ = true;
+    }
+
+private:
+    bool parked_ = false;
+};
+#endif
+
+}  // namespace kern::ipc

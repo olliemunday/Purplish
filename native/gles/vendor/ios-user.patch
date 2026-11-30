@@ -1,0 +1,660 @@
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -66,8 +66,25 @@
+  * glOrtho/glFrustum/glClearDepth take doubles on the desktop and floats in ES.
+  * Nothing here is a reimplementation; each shim below is a rename.
+  */
++/* The browser build (GLES_HOST_WEBGL, gles-host-webgl.c.inc) is this file's ANGLE flavour as the only renderer:
++ * the same ES-host code, with WebGL2 under the CGL-named context calls. */
++#ifdef GLES_HOST_WEBGL
++#define GLES_HOST_ANGLE 1
++#define TARGET_OS_IPHONE 0
++#else
++#ifdef GLES_HOST_EAGL2
++/* ios-user on an iOS host (gles-host-eagl2.c.inc): the ANGLE flavour over EAGL, one host context per guest context. */
++#define GLES_HOST_ANGLE 1
++#endif
+ #include <TargetConditionals.h>
++#endif
+ 
++#ifdef GLES_HOST_WEBGL
++#define WSTAT(i) (webgl_ws[i]++)     /* browser build only: surface refresh counters shown in [glstat] */
++#else
++#define WSTAT(i) ((void)0)
++#endif
++
+ #if TARGET_OS_IPHONE || defined(GLES_HOST_ANGLE)
+ #define GLES_HOST_EAGL 1
+ #endif
+@@ -75,6 +92,12 @@
+ #ifdef GLES_HOST_EAGL
+ 
+ #ifdef GLES_HOST_ANGLE
++#ifdef GLES_HOST_EAGL2
++#define GLES_SILENCE_DEPRECATION 1
++#include <OpenGLES/ES1/gl.h>
++#include <OpenGLES/ES1/glext.h>
++#include <OpenGLES/ES3/gl.h>
++#else
+ #define GL_GLES_PROTOTYPES 1
+ #define GL_GLEXT_PROTOTYPES 1
+ #include <GLES/gl.h>
+@@ -82,11 +105,26 @@
+ /* The ES 2.0 slots run in a guest ES 2.0 context's own ANGLE context, and shared
+  * wire validation also names ES3 and desktop pixel enums. */
+ #include <GLES3/gl3.h>
++#endif
++#ifndef GL_UNSIGNED_SHORT_4_4_4_4_REV
+ #define GL_UNSIGNED_SHORT_4_4_4_4_REV 0x8365
++#endif
++#ifndef GL_UNSIGNED_SHORT_1_5_5_5_REV
+ #define GL_UNSIGNED_SHORT_1_5_5_5_REV 0x8366
++#endif
++#ifndef GL_UNSIGNED_INT_8_8_8_8
+ #define GL_UNSIGNED_INT_8_8_8_8 0x8035
++#endif
++#ifndef GL_UNSIGNED_INT_8_8_8_8_REV
+ #define GL_UNSIGNED_INT_8_8_8_8_REV 0x8367
++#endif
++#ifdef GLES_HOST_EAGL2
++#include "gles-host-eagl2.c.inc"
++#elif defined(GLES_HOST_WEBGL)
++#include "gles-host-webgl.c.inc"
++#else
+ #include "gles-host-angle.c.inc"
++#endif
+ #else
+ #include <OpenGLES/ES1/gl.h>
+ #include <OpenGLES/ES1/glext.h>
+@@ -226,7 +264,13 @@
+  * of it; past this an allocation fails with GL_OUT_OF_MEMORY, as their drivers'
+  * did. Decoded PVRTC is 8-16x its size on the device, so the cap is the largest
+  * RAM rather than a device's texture budget. */
++#ifdef IOS_USER
++/* ios-user: Epic Citadel (UE3, PVRTC decoded to RGBA on the host) passes 512 MiB, and every later texture then fails
++ * with GL_OUT_OF_MEMORY (black geometry, and 0x0 textures that leave CoreAnimation's own FBOs incomplete). */
++#define GLES_MAX_GPU_BYTES    ((uint64_t)4096 << 20)
++#else
+ #define GLES_MAX_GPU_BYTES    ((uint64_t)512 << 20)
++#endif
+ 
+ /* [off, off + len) lies inside a `size`-byte buffer. Every buffer-object, index
+  * and client-array range check goes through here, so none of them can wrap. */
+@@ -787,7 +831,7 @@
+ /* The A6's renderer features (s5l8950.c, gles_host_set_a6): framebuffer fetch reported to the shim, CoreAnimation
+  * layers in native shared renderbuffers. Off, every other board renders as it was qualified. One flag for both
+  * builds of this file: the ANGLE one (gles-host-angle.c) reads the CGL one's. */
+-#ifndef GLES_HOST_ANGLE
++#if !defined(GLES_HOST_ANGLE) || defined(GLES_HOST_WEBGL) || defined(GLES_HOST_EAGL2)
+ bool gles_host_a6;
+ 
+ void gles_host_set_a6(bool on)
+@@ -809,7 +853,11 @@
+  * The chain glGenerateMipmap or GL_GENERATE_MIPMAP adds is not charged (a third
+  * of level 0 at most). */
+ enum { GLES_CHARGE_TEXTURE = 1, GLES_CHARGE_RENDERBUFFER, GLES_CHARGE_DRAWABLE, GLES_CHARGE_FEEDBACK, GLES_CHARGE_CAPTURE };
++#ifndef __wasm32__
+ QEMU_BUILD_BUG_ON(sizeof(gpointer) < sizeof(uint64_t));
++#endif
++/* ios-web (wasm32): a key keeps only the low 16 bits of a name (the cap is GLES_MAX_NAMES = 65536 names), so a
++ * name above 65535 can share a charge with another: the budget is then slightly off, nothing else. */
+ 
+ /* An image's key: its object's kind and name, a cube face (1-6, else 0) and a level. */
+ static gpointer gles_charge_key(unsigned kind, uint32_t name, unsigned face, uint32_t level)
+@@ -958,7 +1006,28 @@
+  */
+ static int gles_prof = -1;
+ static int gles_strict = -1;
++#ifdef GLES_HOST_WEBGL
++#include "hw/arm/s5l8930.h"
++static int gles_direct;     /* IT_GLES_DIRECT: present display surfaces as ImageBitmaps, no readback */
++/* The surface texture the guest was rendering into when it bound the default framebuffer: CoreAnimation's frame end
++ * (4.2.1), so the frame it hands to the display. Only this one is presented directly; every other dirty surface
++ * (an app-switch snapshot, say) is still written back to guest memory. */
++static GLuint gles_webgl_bound_surface, gles_webgl_present_tex;
++#endif
++
+ /*
++ * glGetError for a check on the normal (not strict) path: texture uploads, renderbuffer storage, copies. In a browser
++ * each one is a synchronous round trip that also drains the queued work (~1 ms once draws are queued, G2 round 3), so
++ * the webgl build skips them unless strict mode is on. Host errors are then picked up once per present by
++ * gles_webgl_drain_errors (after the writeback readPixels has synced the pipeline anyway) and given to the guest's
++ * next glGetError. Elsewhere this is plain glGetError.
++ */
++#ifdef GLES_HOST_WEBGL
++#define gles_check_error() (gles_strict ? glGetError() : (GLenum)GL_NO_ERROR)
++#else
++#define gles_check_error() glGetError()
++#endif
++/*
+  * IT_GLES_SWIZZLE=1 restores the old readback -- RGBA plus a per-pixel byte
+  * swap -- and =2 alternates between old and new every 300 frames. Alternating
+  * is the only honest way to measure this here: the machine runs several
+@@ -984,12 +1053,25 @@
+     if (gles_prof >= 0) {
+         return;
+     }
++#ifdef GLES_HOST_WEBGL
++    gles_webgl_conf_env();
++#endif
+     v = getenv("IT_GLES_NO_IOSURFACE");
+     gles_no_iosurface = v ? atoi(v) : 0;
+     v = getenv("IT_GLES_PROF");
+     gles_prof = v ? atoi(v) : 0;
+     v = getenv("IT_GLES_STRICT");
++#ifdef GLES_HOST_WEBGL
++    /* In a browser every glGetError is a synchronous round trip to the GPU process (~50 us, and a pipeline sync once
++     * work is queued): strict mode's drain-and-check around each call cost 1-2 s per UI action (G2 round 2).
++     * WTB_IT_GLES_STRICT=1 in the URL turns it back on for attribution. */
++    gles_strict = v ? atoi(v) : 0;
++    v = getenv("IT_GLES_DIRECT");
++    gles_direct = v ? atoi(v) : 0;
++    if (gles_direct) fprintf(stderr, "[gles-webgl] direct present on: display surfaces go to the page as ImageBitmaps\n");
++#else
+     gles_strict = v ? atoi(v) : 1;
++#endif
+     v = getenv("IT_GLES_SWIZZLE");
+     gles_swizzle_mode = v ? atoi(v) : 0;
+     gles_swizzle = (gles_swizzle_mode == 1);
+@@ -2197,6 +2279,19 @@
+     return -1;
+ }
+ 
++#ifdef GLES_HOST_WEBGL
++/* Host errors since the last present, kept as the guest's error (the first wins, as gles_reject). Called after the
++ * writeback's readPixels, so the queue is already drained and each glGetError here is a cheap round trip. */
++static void gles_webgl_drain_errors(void)
++{
++    GLenum e;
++    for (int i = 0; i < 8 && (e = glGetError()) != GL_NO_ERROR; i++) {
++        gles_webgl_stat_drained++;
++        gles_reject(e);
++    }
++}
++#endif
++
+ /* ---------------------------------------------------------------- refusals
+  *
+  * The A008 popover shadow rendered as a black box for days because the bridge's
+@@ -2929,6 +3024,7 @@
+  * nothing at all, silently, which is indistinguishable from a dozen other
+  * causes of a blank screen. Warned once per framebuffer name.
+  */
++static void gles_attachment(GLenum point, GLint *out);
+ static void gles_check_fb_complete(void)
+ {
+     GLenum st;
+@@ -2955,6 +3051,25 @@
+         fprintf(stderr, "[gles] DRAWING INTO INCOMPLETE framebuffer %u (host %u, "
+                 "status 0x%x) -- this draw produces nothing\n",
+                 gh.bound_framebuffer, gles_host_fbo(gh.bound_framebuffer), st);
++#ifdef IOS_USER
++        {
++            GLint a[3] = { 0, 0, 0 };
++            gles_attachment(GL_COLOR_ATTACHMENT0_EXT, a);
++            fprintf(stderr, "[gles]   color0 attachment type 0x%x name %d level %d isTexture=%d isRenderbuffer=%d\n",
++                    a[0], a[1], a[2], (int)glIsTexture(a[1]), (int)glIsRenderbufferEXT(a[1]));
++#ifndef GLES_HOST_ANGLE /* ES before 3.1 has no glGetTexLevelParameteriv */
++            if (a[0] == GL_TEXTURE) {
++                GLint w = 0, h = 0, prev = 0;
++                glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
++                glBindTexture(GL_TEXTURE_2D, a[1]);
++                glGetTexLevelParameteriv(GL_TEXTURE_2D, a[2], GL_TEXTURE_WIDTH, &w);
++                glGetTexLevelParameteriv(GL_TEXTURE_2D, a[2], GL_TEXTURE_HEIGHT, &h);
++                glBindTexture(GL_TEXTURE_2D, prev);
++                fprintf(stderr, "[gles]   texture %d level %d is %dx%d\n", a[1], a[2], w, h);
++            }
++#endif
++        }
++#endif
+     }
+ }
+ 
+@@ -4614,6 +4729,9 @@
+ static void gles_texture_begin(void)
+ {
+     GLenum error;
++#ifdef GLES_HOST_WEBGL
++    if (!gles_strict) return;
++#endif
+     while ((error = glGetError()) != GL_NO_ERROR) gles_reject(error);
+ }
+ 
+@@ -4622,7 +4740,7 @@
+ static int64_t gles_texture_end(uint32_t target, uint32_t level,
+                                 GLESPVRTCLevel image)
+ {
+-    GLenum error = glGetError();
++    GLenum error = gles_check_error();
+     gles_surface_forget(target);        /* a detached surface's pixels are no longer the texture's */
+     if (error && gles_tex_charge.table) {
+         gles_charge(gles_tex_charge.table, gles_tex_charge.key, gles_tex_charge.old, NULL);
+@@ -4652,7 +4770,7 @@
+     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL,
+                     storage && storage->immutable_levels ? storage->immutable_levels - 1 : 1000);
+     glGenerateMipmapEXT(target);
+-    GLenum error = glGetError();
++    GLenum error = gles_check_error();
+     if (error) {
+         gles_refuse("mipmap:error:0x%x", error);
+         return gles_reject(error);
+@@ -4992,7 +5110,7 @@
+         if (w != width || h != height || format != (GLint)wanted) {
+             glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, wanted, width, height);
+         }
+-        GLenum error = glGetError();
++        GLenum error = gles_check_error();
+         glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, previous);
+         if (error) {
+             gles_charge(table, key, old, NULL);
+@@ -5250,10 +5368,32 @@
+  */
+ static uint64_t *gles_page_gen, gles_gen;
+ static size_t gles_page_gen_len;
++#ifdef IOS_USER
++/* ios-user: ram_addr_t is a host address, far too sparse to index an array; keep the
++ * generations in a hash keyed by host page. */
++static GHashTable *gles_page_gen_tab;
++static uint64_t gles_page_gen_get(ram_addr_t ram)
++{
++    gpointer v = gles_page_gen_tab ?
++        g_hash_table_lookup(gles_page_gen_tab, GSIZE_TO_POINTER(ram >> TARGET_PAGE_BITS)) : NULL;
++    return v ? *(uint64_t *)v : 0;
++}
++static void gles_page_gen_set(ram_addr_t ram, uint64_t gen)
++{
++    if (!gles_page_gen_tab) gles_page_gen_tab = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
++    uint64_t *v = g_hash_table_lookup(gles_page_gen_tab, GSIZE_TO_POINTER(ram >> TARGET_PAGE_BITS));
++    if (!v) {
++        v = g_new(uint64_t, 1);
++        g_hash_table_insert(gles_page_gen_tab, GSIZE_TO_POINTER(ram >> TARGET_PAGE_BITS), v);
++    }
++    *v = gen;
++}
++#endif
+ 
+ /* The RAM offset of the page at `va` as the calling process maps it now, and
+  * may read it: the page walk alone would hand an unprivileged caller kernel
+  * pages. (Not write: the SGX writes surfaces a process maps read-only.) */
++#ifndef IOS_USER
+ /* DMA marks VGA-dirty only on a logged region: log each RAM region a surface lives in, once. */
+ static void gles_log_region(MemoryRegion *mr)
+ {
+@@ -5267,9 +5407,23 @@
+         }
+     }
+ }
++#endif
+ 
++#ifdef IOS_USER
++/* ios-user: the page's host address in the calling task's address space (gles_compat.h). */
++static void gles_log_region(void *mr) { (void)mr; }
+ static bool gles_page_ram(CPUState *cpu, vaddr va, ram_addr_t *ram)
+ {
++    void *host = cpu && cpu->translate && va <= UINT32_MAX ?
++        cpu->translate(cpu->opaque, (uint32_t)(va & TARGET_PAGE_MASK), false) : NULL;
++    if (!host) return false;
++    gles_log_region(NULL);
++    *ram = (ram_addr_t)host;
++    return true;
++}
++#else
++static bool gles_page_ram(CPUState *cpu, vaddr va, ram_addr_t *ram)
++{
+     MemTxAttrs attrs = {};
+     hwaddr pa, xlat, len = TARGET_PAGE_SIZE;
+     MemoryRegion *mr;
+@@ -5290,6 +5444,7 @@
+     *ram = memory_region_get_ram_addr(mr) + xlat;
+     return true;
+ }
++#endif
+ 
+ /* RAM offsets of pages[from..n) of the surface at `base` (page index from base's
+  * page). Returns how many of the n are known: the first unmapped (or not RAM)
+@@ -5343,10 +5498,19 @@
+     ram_addr_t now;
+ 
+     for (unsigned i = 0; i < e->resolved; i++) {
++#ifdef IOSUSER_SOFTMEM
++        /* ios-user soft memory: no lazily faulted kernel mappings, so an unmapped page is gone,
++         * and the kept host pointer may be a freed frame or an unmapped host alias. */
++        if (!gles_page_ram(cpu, (base & TARGET_PAGE_MASK) + (vaddr)i * TARGET_PAGE_SIZE, &now) ||
++            now != e->pages[i]) {
++            return true;
++        }
++#else
+         if (gles_page_ram(cpu, (base & TARGET_PAGE_MASK) + (vaddr)i * TARGET_PAGE_SIZE, &now) &&
+             now != e->pages[i]) {
+             return true;
+         }
++#endif
+     }
+     return false;
+ }
+@@ -5414,6 +5578,11 @@
+                 continue;
+             }
+             any = true;
++#ifdef IOS_USER
++            (void)page;
++            gles_page_gen_set(s->pages[k], ++gles_gen);
++            continue;
++#endif
+             if (page >= gles_page_gen_len) {
+                 size_t len = MAX(page + 1, gles_page_gen_len * 2);
+ 
+@@ -5433,7 +5602,12 @@
+     for (unsigned i = 0; i < s->npages && !changed; i++) {
+         size_t page = s->pages[i] >> TARGET_PAGE_BITS;
+ 
++#ifdef IOS_USER
++        (void)page;
++        changed = gles_page_gen_get(s->pages[i]) > s->gen;
++#else
+         changed = page < gles_page_gen_len && gles_page_gen[page] > s->gen;
++#endif
+     }
+     return changed;
+ }
+@@ -5600,7 +5774,7 @@
+  * checked; the others are left alone, as at the bind (4.x keeps only the page touched last
+  * mapped).
+  */
+-static bool gles_surface_mapped(CPUState *cpu, const GLESSurface *s)
++static bool gles_surface_mapped(CPUState *cpu, GLESSurface *s)
+ {
+     unsigned last = s->npages - 1;
+     ram_addr_t now;
+@@ -5608,11 +5782,31 @@
+     for (unsigned i = 0; i < s->npages; i++) {
+         size_t page = s->pages[i] >> TARGET_PAGE_BITS;
+ 
++#ifdef IOS_USER
++        (void)page;
++        if (i != last && !(gles_page_gen_get(s->pages[i]) > s->gen)) continue;
++#else
+         if (i != last && !(page < gles_page_gen_len && gles_page_gen[page] > s->gen)) continue;
++#endif
++#ifdef GLES_HOST_WEBGL
++        /* Browser build: the guest's page tables are software, and a page of CoreAnimation's CPU-drawn backing
++         * store changes frame when the guest first writes it (a copy-on-write of the page bound at upload). The
++         * address is still the surface's, so follow the page instead of declaring the surface unmapped, which
++         * froze its texture for good (the slide-to-unlock shimmer stuck on two states). */
++        if (!gles_page_ram(cpu, (s->base & TARGET_PAGE_MASK) + (vaddr)i * TARGET_PAGE_SIZE, &now)) {
++            WSTAT(11);
++            return false;
++        }
++        if (now != s->pages[i]) {
++            WSTAT(10);
++            s->pages[i] = now;
++        }
++#else
+         if (!gles_page_ram(cpu, (s->base & TARGET_PAGE_MASK) + (vaddr)i * TARGET_PAGE_SIZE, &now) ||
+             now != s->pages[i]) {
+             return false;
+         }
++#endif
+     }
+     return true;
+ }
+@@ -5730,7 +5924,7 @@
+     glFramebufferTexture2DEXT(GL_READ_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, src->target, 0, 0);
+     glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT, read_fb);
+     glBindFramebufferEXT(GL_DRAW_FRAMEBUFFER_EXT, draw_fb);
+-    return glGetError() == GL_NO_ERROR;
++    return gles_check_error() == GL_NO_ERROR;
+ #endif
+ }
+ 
+@@ -5743,7 +5937,7 @@
+     GLint texture = 0;
+     char fourcc[12];
+     static unsigned traced;
+-    if (getenv("IT_GLES_VERBOSE") && (nv12 || traced++ < 32)) {
++    if (getenv("IT_GLES_VERBOSE") && (nv12 || fmt != 0x42475241 || traced++ < 32)) {
+         fprintf(stderr, "[gles] surface target=%x base=%08x stride=%u %ux%u fmt=%08x uv=%08x/%u\n",
+                 target, a[1], a[2], w, h, fmt, a[6], a[7]);
+     }
+@@ -5762,11 +5956,13 @@
+ #endif
+     }
+     glGetIntegerv(binding, &texture);
++    WSTAT(0);
+     if (!texture) {
+         gles_refuse("surface:no-texture");
+         return -1;
+     }
+     if (!a[1]) {
++        WSTAT(4);
+         GLESSurface *s = gh.surfaces ? g_hash_table_lookup(gh.surfaces, GUINT_TO_POINTER(texture)) : NULL;
+         if (s && s->npages && !s->dirty) {
+             s->detached = true;         /* the texture still holds the surface's pixels */
+@@ -5814,6 +6010,7 @@
+     if (!gh.surfaces) gh.surfaces = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+     GLESSurface *old = g_hash_table_lookup(gh.surfaces, GUINT_TO_POINTER(texture));
+     if (old && old->target == target && gles_surface_same(old, surface) && !gles_surface_changed(old)) {
++        WSTAT(1);
+         gles_trace_surface(cpu, old, texture, id, "cache-hit", NULL);
+         old->detached = false;  /* the same memory, unwritten since it was uploaded: the texture is current */
+         return 0;
+@@ -5828,6 +6025,7 @@
+             if (src->detached && GPOINTER_TO_UINT(key) != (unsigned)texture &&
+                 gles_surface_same(src, surface) && !gles_surface_changed(src)) {
+                 if (!gles_surface_copy(GPOINTER_TO_UINT(key), src, texture, target)) break;
++                WSTAT(2);
+                 gles_trace_surface(cpu, surface, texture, id, "texture-copy", NULL);
+                 surface->gen = src->gen;
+                 g_hash_table_replace(gh.surfaces, GUINT_TO_POINTER(texture), g_steal_pointer(&surface));
+@@ -5835,6 +6033,7 @@
+             }
+         }
+     }
++    WSTAT(3);
+     gles_surface_changed(surface);              /* what is read next is the current generation */
+ 
+     pixels = g_malloc((size_t)w * h * gles_surface_pixel_bytes(fmt));
+@@ -5941,12 +6140,81 @@
+         return -1;
+     }
+     s->dirty = true;
++#ifdef GLES_HOST_WEBGL
++    gles_webgl_bound_surface = texture;
++#endif
+     return 0;
++}
++
++#ifdef GLES_HOST_WEBGL
++/*
++ * IT_GLES_DIRECT=1: the surface bound at bindFB(0) (gles_webgl_present_tex) is not read back into guest memory. Its texture is blitted to the
++ * context's canvas and posted to the page as an ImageBitmap (gles_webgl_js_present), which draws it in place of the
++ * guest framebuffer. Guest memory for these surfaces then goes stale: anything that reads the framebuffer back sees
++ * the last plain-framebuffer contents. Rows as the readback writes them: a window surface is GL bottom-up, so it blits
++ * straight; any other is stored top-down and blits flipped.
++ */
++static bool gles_webgl_direct_present(CPUState *cpu, GLuint texture, GLESSurface *s)
++{
++    if (!gles_direct || !texture || texture != gles_webgl_present_tex || s->target != GL_TEXTURE_2D) return false;
++    /* Only a frame the panel actually scans out (a display buffer CoreAnimation swaps to): an app-switch snapshot or
++     * other full-screen pixmap is also bound at bindFB(0) sometimes, and goes down the write-back path. */
++    hwaddr pa = cpu_get_phys_page_debug(cpu, s->base & TARGET_PAGE_MASK);
++    if (pa == (hwaddr)-1 || !s5l8930_display_recent_scanout((uint32_t)(pa | (s->base & ~TARGET_PAGE_MASK)))) {
++        gles_webgl_stat_dp_miss++;
++        /* Written back instead: a latch of this PA must show guest memory, not an older bitmap (seq 0). */
++        if (pa != (hwaddr)-1) s5l8930_display_note_present((uint32_t)(pa | (s->base & ~TARGET_PAGE_MASK)), 0);
++        return false;
++    }
++    double t = emscripten_get_now();
++    GLint read = 0, draw = 0;
++    GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
++    gles_webgl_stat_dp_first += emscripten_get_now() - t;   /* the first call: backpressure lands here */
++    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
++    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
++    /* No color mask save/set/restore: a blit bypasses the fragment pipeline except the scissor test (ES 3.0
++     * 4.3.3), and glGetBooleanv(GL_COLOR_WRITEMASK) cost ~3 ms a present here (a synchronous query). */
++    double tq = emscripten_get_now();
++    gles_webgl_stat_dp_q += tq - t;
++    if (!gh.sync_fbo) gh.sync_fbo = gles_private_name(glIsFramebufferEXT);
++    gles_webgl_js_canvas_size(webgl_handle, s->width, s->height);
++    gles_webgl_BindFramebuffer(GL_READ_FRAMEBUFFER, gh.sync_fbo);
++    gles_webgl_FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++    gles_webgl_BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++    glDisable(GL_SCISSOR_TEST);
++    if (s->window) {
++        glBlitFramebuffer(0, 0, s->width, s->height, 0, 0, s->width, s->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++    } else {
++        glBlitFramebuffer(0, 0, s->width, s->height, 0, s->height, s->width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++    }
++    gles_webgl_stat_dp_blit += emscripten_get_now() - tq;
++    gles_webgl_FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
++    if (scissor) glEnable(GL_SCISSOR_TEST);
++    gles_webgl_BindFramebuffer(GL_READ_FRAMEBUFFER, read);
++    gles_webgl_BindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
++    double tx = emscripten_get_now();
++    {
++        /* r6: tag the bitmap with its surface PA and a seq, and tell the display, which publishes what it latches:
++         * the page shows this frame only when the panel latches this PA (never a buffer CA did not swap to). */
++        static uint32_t present_seq;
++        uint32_t spa = (uint32_t)(pa | (s->base & ~TARGET_PAGE_MASK));
++        s5l8930_display_note_present(spa, ++present_seq);
++        gles_webgl_js_present(webgl_handle, spa, present_seq);
++    }
++    gles_webgl_stat_dp_xfer += emscripten_get_now() - tx;
++    gles_webgl_stat_dp++;
++    gles_webgl_stat_dp_ms += emscripten_get_now() - t;
++    s->dirty = false;
++    return true;
+ }
++#endif
+ 
+ /* Texture `texture`'s pixels into its surface's guest memory. */
+ static int gles_surface_writeback(CPUState *cpu, GLuint texture, GLESSurface *s)
+ {
++#ifdef GLES_HOST_WEBGL
++    if (gles_webgl_direct_present(cpu, texture, s)) return 0;
++#endif
+     if (s->npages) {
+         /* Refresh page generations before checking ownership, as on upload.
+          * Cached GPU addresses must not write into a surface's next owner. */
+@@ -5992,6 +6260,11 @@
+                                  readfmt, readtype, readbpp, 1, pixels, room);
+     glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, s->target, 0, 0);
+     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, framebuffer);
++#ifdef GLES_HOST_WEBGL
++    if (!gles_strict && read) {
++        gles_webgl_drain_errors();
++    } else
++#endif
+     if (!read || glGetError() != GL_NO_ERROR) {
+         gles_refuse("surface:writeback");
+         s->dirty = false;
+@@ -6158,14 +6431,18 @@
+             glGetIntegerv(bindings[t], &name);
+             if (!name || name == attachment) continue;
+             GLESSurface *surface = g_hash_table_lookup(gh.surfaces, GUINT_TO_POINTER(name));
+-            if (!surface || surface->dirty || surface->detached) continue;
++            if (!surface) continue;
++            if (surface->dirty) { WSTAT(6); continue; }
++            if (surface->detached) { WSTAT(7); continue; }
+             if (surface->npages) {      /* re-read only memory written since its upload */
+-                if (!gles_surface_changed(surface)) continue;
++                if (!gles_surface_changed(surface)) { WSTAT(9); continue; }
+                 if (!gles_surface_mapped(cpu, surface)) {
++                    WSTAT(8);
+                     /* The memory is no longer the surface's: the texture keeps its pixels. */
+                     g_hash_table_remove(gh.surfaces, GUINT_TO_POINTER(name));
+                     continue;
+                 }
++                WSTAT(5);
+                 if (gles_surface_reload(surface)) { ok = false; break; }
+                 continue;
+             }
+@@ -7407,6 +7684,15 @@
+     GLenum error = gh.error;
+ 
+     gh.error = GL_NO_ERROR;
++#ifdef GLES_HOST_WEBGL
++    if (!gles_strict) {
++        /* The tracked error, and the host's only every 16th ask: host errors also arrive once per present
++         * (gles_webgl_drain_errors). Each host ask is a pipeline sync, and CoreAnimation asks about once a frame. */
++        static unsigned asks;
++        if (!error && !(++asks & 15)) error = glGetError();
++        return gles_es_error(error);
++    }
++#endif
+     return gles_es_error(error ? error : glGetError());
+ }
+ 
+@@ -9473,7 +9759,13 @@
+             gles_refuse("name:private:%u", slot);
+             return gles_reject(GL_INVALID_OPERATION);
+         }
++#ifdef GLES_HOST_WEBGL
++        gles_webgl_bound_surface = 0;
++#endif
+         if (gles_sync_surface(cpu)) return -1;
++#ifdef GLES_HOST_WEBGL
++        gles_webgl_present_tex = a[1] ? 0 : gles_webgl_bound_surface;
++#endif
+         /* Back to the default framebuffer: the offscreen passes are done. 3.1.3's
+          * CoreAnimation never flushes (it double-buffers its display surfaces and
+          * signals IOMobileFramebuffer itself), so this is its frame end; 4.2.1's
+@@ -9481,6 +9773,9 @@
+          * write keeps the surface marked for the next flush; a batched bind has
+          * no fault to raise. */
+         if (!a[1]) gles_surface_flush(cpu, 0);
++#ifdef GLES_HOST_WEBGL
++        gles_webgl_present_tex = 0;
++#endif
+         /*
+          * Leaving an offscreen target that was drawn into: say what it
+          * actually CONTAINS. A render-to-texture pass that runs, reports no
+@@ -9576,7 +9871,7 @@
+         gles_texture_begin();
+         glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT,
+                                  gles_rb_format(a[1]), a[2], a[3]);
+-        error = glGetError();
++        error = gles_check_error();
+         if (error) {
+             gles_charge(table, key, old, NULL);
+             return gles_reject(error);
+@@ -9969,8 +10264,8 @@
+ }
+ 
+ static void gles_drop_all(void);
+-#ifdef GLES_HOST_ANGLE
+-static void gles_snapshot_register(void) {} /* migration blocker is held for live EGL state */
++#if defined(GLES_HOST_ANGLE) || defined(IOS_USER)
++static void gles_snapshot_register(void) {} /* migration blocker is held for live EGL state; ios-user has no snapshots */
+ #else
+ #include "gles-host-snapshot.c.inc"
+ #endif
+@@ -10007,6 +10302,19 @@
+ #endif
+ }
+ 
++#ifdef GLES_HOST_WEBGL
++/* The browser build times every request (gles-host-webgl.c.inc, gles_webgl_stat_call). */
++int64_t gles_host_call_body(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t argc, const uint32_t *a);
++int64_t gles_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t argc, const uint32_t *a)
++{
++    double t = emscripten_get_now();
++    webgl_cur_slot = slot;
++    int64_t r = gles_host_call_body(cpu, slot, ctx, argc, a);
++    gles_webgl_stat_call(slot, emscripten_get_now() - t);
++    return r;
++}
++#define gles_host_call gles_host_call_body
++#endif
+ int64_t gles_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx,
+                        uint32_t argc, const uint32_t *a)
+ {
+@@ -10185,7 +10493,7 @@
+     *presents = gh.presents;
+ }
+ 
+-#ifndef GLES_HOST_ANGLE
++#if !defined(GLES_HOST_ANGLE) || defined(GLES_HOST_WEBGL) || defined(GLES_HOST_EAGL2)
+ static char *gles_get_renderer(Object *obj, Error **errp)
+ {
+ #ifdef GLES_HOST_WITH_ANGLE

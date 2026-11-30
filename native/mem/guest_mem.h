@@ -1,0 +1,232 @@
+// Guest address space: one 4 GB host reservation, guest 4K pages tracked in software.
+// Host pages are 16K on Apple Silicon, so host protection is only "mapped (RW) or not";
+// the real guest protection lives in prot_[] (used for find_free / logging, not enforced).
+#pragma once
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <algorithm>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace mem {
+
+constexpr uint32_t kPageSize = 0x1000;       // guest page
+constexpr uint32_t kPageMask = kPageSize - 1;
+
+enum Prot : uint8_t { R = 1, W = 2, X = 4, Mapped = 0x80 };
+
+#ifdef IOSUSER_SOFTMEM
+// Per-guest-page protection bytes (1 MB per task), mmap'd like the page table so host pages
+// stay untouched zero-fill until a guest page in them is mapped. Copy only touches non-zero pages.
+class ProtTable {
+public:
+    explicit ProtTable(size_t n);
+    ~ProtTable();
+    ProtTable(const ProtTable&) = delete;
+    ProtTable& operator=(const ProtTable& o);
+    uint8_t& operator[](size_t i) { return p_[i]; }
+    const uint8_t& operator[](size_t i) const { return p_[i]; }
+    size_t size() const { return n_; }
+    uint8_t* begin() { return p_; }
+    uint8_t* end() { return p_ + n_; }
+    const uint8_t* begin() const { return p_; }
+    const uint8_t* end() const { return p_ + n_; }
+private:
+    uint8_t* p_ = nullptr;
+    size_t n_ = 0;
+};
+#else
+using ProtTable = std::vector<uint8_t>;
+#endif
+
+class GuestMem {
+public:
+    GuestMem();
+    ~GuestMem();
+
+    // Shared API vs native-only (ios-web provides its own GuestMem with the shared API):
+    // - shared: map/unmap/protect, cow_copy_from/fork_from/clear, find_free*, is_mapped,
+    //   range_free, read/write/r32/w32/read_cstr/read_str, xchg32/store32_sc, GuestSpan, mu,
+    //   tag_hook/print_unmaps, prot_table, map_shared_anon, map_shared_from.
+    // - native-only (host memory addresses): base()/ptr() (dynarmic fastmem and mem/, cpu/
+    //   only), host_pages() (host VM sharing: host_vm mem entries, GL zero-copy, stats census),
+    //   map_shared(host_ptr)/unmap_shared, map_shared_file(hostfd), host_page().
+#ifndef IOSUSER_SOFTMEM
+    uint8_t* base() const { return base_; }
+    // Native-only: page table for dynarmic page-table mode (1<<20 entries; base() for mapped pages, null otherwise).
+    uint8_t* const* page_table() const { return pt_; }
+    uint8_t* ptr(uint32_t a) const { return base_ + a; }
+    // Native-only: host address of guest address a, for code that shares host pages
+    // (mach_make_memory_entry / host_vm, GL translate, IOSUSER_STATS memscan).
+    uint8_t* host_pages(uint32_t a) const { return base_ + a; }
+    // [addr, addr+len) is now aliased by another host mapping (mach_make_memory_entry, vm_remap
+    // share). Unmapping or remapping part of a 16K host page zeroes the freed 4K guest pages in
+    // place. For a page inside an exported range that zeroing would show through the alias, and
+    // xnu keeps the pages of an entry or a shared mapping after the source drops its mapping
+    // (vm_map_delete only drops the map entry's object reference). So such a host page is first
+    // given a private copy in this space, and the alias keeps the old pages.
+    void note_exported(uint32_t addr, uint32_t len);
+#else
+    // Soft-table memory (IOSUSER_SOFTMEM): no flat host mapping of the guest space, no ptr()/base().
+    // Page table for dynarmic (1<<20 entries): host pointer of the 4K guest page | flags, null = unmapped.
+    //   bit 0 = NOWRITE (shared with another task / zero page / file-backed private: stores take the slow
+    //           path, which breaks the sharing: write_fault), bit 1 = POOL (refcounted frame of the pool).
+    uint8_t* const* page_table() const { return reinterpret_cast<uint8_t* const*>(pt_); }
+    // Host address of guest address a (valid to the end of its 4K page only), or null if unmapped.
+    // write=true breaks copy-on-write first, so the page may be stored to.
+    uint8_t* page_ptr(uint32_t a, bool write);
+    // Host-contiguous shared memory backing [addr, addr+len) (both host-page aligned): pages that are
+    // not already backed that way are moved into a fresh shared region (contents kept). Null on failure.
+    // The region stays alive as long as this task maps it.
+    uint8_t* share_range(uint32_t addr, uint32_t len);
+    // Store to a page that is NOWRITE: gives it a private frame. False if unmapped.
+    bool write_fault(uint32_t a);
+    // Pages of the pool currently allocated (stats / tests).
+    static size_t frames_in_use();
+#endif
+
+    bool map(uint32_t addr, uint32_t len, uint8_t prot);  // zero-filled
+    void unmap(uint32_t addr, uint32_t len);
+    void protect(uint32_t addr, uint32_t len, uint8_t prot);
+
+    // Copy-on-write copy of [addr, addr+len) from another address space (host mach_vm_remap with
+    // copy semantics for whole host pages, memcpy for partial ones). Page table entries are copied.
+    void cow_copy_from(const GuestMem& src, uint32_t addr, uint32_t len);
+    // fork: COW copy of the whole space; MAP_SHARED regions stay shared with the parent.
+    void fork_from(const GuestMem& parent);
+    // Unmap everything (exec).
+    void clear();
+
+    // MAP_SHARED: host-shared pages at a host-page-aligned guest address. Returns false if
+    // addr/len/off are not host-page aligned (the caller falls back to a private copy).
+    bool map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int hostfd, int64_t off);
+    // Private (copy-on-write) file mapping: clean pages stay file-backed and droppable, only written
+    // pages become dirty. addr and off must be host-page (16K) aligned, or congruent mod 16K for off.
+    bool map_private_file(uint32_t addr, uint32_t len, uint8_t prot, int hostfd, int64_t off);
+    bool map_shared_anon(uint32_t addr, uint32_t len, uint8_t prot);
+    // Expose existing host memory (e.g. an IOSurface backing store) to this guest, shared, not
+    // copied: writes on either side are seen by the other, and fork children share it too.
+    // host_ptr and the mapping are host-page (16K) aligned; size is rounded up. Returns the
+    // guest address, or 0 on failure. Map the same host_ptr into several tasks to share it
+    // across tasks. unmap_shared drops the guest view (the host memory stays with its owner).
+    uint32_t map_shared(void* host_ptr, uint32_t size, uint8_t prot, uint32_t from = 0x10000000);
+    void unmap_shared(uint32_t addr, uint32_t size);
+    uint32_t host_page() const { return (uint32_t)host_page_; }
+    // Free range aligned to the host page (for MAP_SHARED placement).
+    uint32_t find_free_aligned(uint32_t len, uint32_t from) const;
+    bool is_mapped(uint32_t addr) const { return prot_[addr >> 12] & Mapped; }
+    bool range_free(uint32_t addr, uint32_t len) const;
+    // First fit at or above `from`, page aligned. Returns 0 on failure.
+    uint32_t find_free(uint32_t len, uint32_t from = 0x00100000) const;
+
+    // Checked helpers (return false / 0 on unmapped).
+    bool read(uint32_t a, void* dst, size_t n) const;
+    bool write(uint32_t a, const void* src, size_t n);
+    uint32_t r32(uint32_t a) const { uint32_t v = 0; read(a, &v, 4); return v; }
+    void w32(uint32_t a, uint32_t v) { write(a, &v, 4); }
+    std::string read_cstr(uint32_t a, size_t max = 4096) const;
+    // n bytes as a string (unmapped bytes read as zero).
+    std::string read_str(uint32_t a, size_t n) const { std::string s(n, '\0'); read(a, s.data(), n); return s; }
+    // Atomic word ops for the SWP / spin-unlock svc patches. Caller checks alignment + mapping.
+#ifndef IOSUSER_SOFTMEM
+    uint32_t xchg32(uint32_t a, uint32_t v) { return __atomic_exchange_n((uint32_t*)(base_ + a), v, __ATOMIC_SEQ_CST); }
+    void store32_sc(uint32_t a, uint32_t v) { __atomic_store_n((uint32_t*)(base_ + a), v, __ATOMIC_SEQ_CST); }
+#else
+    uint32_t xchg32(uint32_t a, uint32_t v) { return __atomic_exchange_n((uint32_t*)page_ptr(a, true), v, __ATOMIC_SEQ_CST); }
+    void store32_sc(uint32_t a, uint32_t v) { __atomic_store_n((uint32_t*)page_ptr(a, true), v, __ATOMIC_SEQ_CST); }
+#endif
+    // Share [src_addr, src_addr+len) of src into this space at/above `from` (mach_vm_remap
+    // without copy). Returns the guest address or 0. Same alignment rules as map_shared.
+#ifndef IOSUSER_SOFTMEM
+    uint32_t map_shared_from(const GuestMem& src, uint32_t src_addr, uint32_t len, uint8_t prot, uint32_t from) {
+        return map_shared(src.base_ + src_addr, len, prot, from);
+    }
+#else
+    uint32_t map_shared_from(GuestMem& src, uint32_t src_addr, uint32_t len, uint8_t prot, uint32_t from);
+#endif
+
+    // Guards the page table (map/unmap/protect/find_free). Recursive so callers can hold it
+    // across find_free + map. Reads/writes of guest data are not locked (guest threads race
+    // like real threads would).
+    mutable std::recursive_mutex mu;
+
+    // Debug: the last 128 unmaps (address, length, tag), so a guest fault on unmapped memory can
+    // name who unmapped it. tag_hook (set by the kernel) returns the caller's tag
+    // (guest tid << 32 | syscall/trap in progress). print_unmaps lists the records that cover
+    // any of `addrs` (all records when none match and `all` is set).
+    static std::function<uint64_t()> tag_hook;
+    void print_unmaps(FILE* f, const uint32_t* addrs, int n) const;
+
+    // Stats (IOSUSER_STATS, read without the lock): the per-page Mapped|prot table.
+    const ProtTable& prot_table() const { return prot_; }
+
+private:
+    struct UnmapRec { uint32_t addr, len; uint64_t tag; };
+    UnmapRec unmaps_[128] = {};
+    uint32_t unmap_n_ = 0;   // under mu
+    void host_sync(uint32_t addr, uint32_t len);
+    void setp(uint32_t addr, uint8_t v);   // prot_ + page table entry for the page of addr
+#ifndef IOSUSER_SOFTMEM
+    void rebuild_pt();
+    void unshare(uint32_t addr, uint32_t len);
+    struct Shared { uint32_t addr, len; };
+    std::vector<Shared> shared_;
+    std::vector<Shared> exported_;            // note_exported ranges, under mu
+    void zero_page(uint64_t a);               // memset a 4K guest page, detaching an exported host page first
+    void drop_exported(uint64_t s, uint64_t e);
+    uint8_t* base_ = nullptr;
+    uint8_t** pt_ = nullptr;
+#else
+    struct Region;                      // host memory a Mapping keeps alive (file map, shared region, alias)
+    struct Mapping { uint32_t addr, len; std::shared_ptr<Region> reg; };
+    std::vector<Mapping> maps_;         // host-backed ranges (not pool frames), under mu
+    uintptr_t* pt_ = nullptr;
+    void release_pages(uint32_t addr, uint32_t len);    // drop frames / mappings of the pages, PTEs -> 0 (prot_ untouched)
+    void trim_maps(uint32_t addr, uint32_t len);
+    void add_map(uint32_t addr, uint32_t len, std::shared_ptr<Region> r);
+    void copy_maps_from(const GuestMem& src, uint32_t addr, uint32_t len);
+    void install(uint32_t addr, std::shared_ptr<Region> r, uint8_t* base, uint32_t len, uint8_t prot, uintptr_t flags);
+#endif
+    ProtTable prot_;  // per guest page
+    size_t host_page_ = 0x4000;
+};
+
+// Host-contiguous buffer for guest [a, a+n), to hand to a host call (read, pread, sendto, ...).
+// Native: points straight into the reservation, no copy and no check (the host call reports
+// EFAULT on unmapped pages, as before). A soft-MMU GuestMem may use a bounce buffer instead:
+// filled from guest memory when `in`, copied back by done(n) when `out` (n < 0: nothing).
+#ifndef IOSUSER_SOFTMEM
+class GuestSpan {
+public:
+    GuestSpan(GuestMem& m, uint32_t a, size_t n, bool in, bool out) : p_(m.ptr(a)) {}
+    uint8_t* data() const { return p_; }
+    void done(long n) {}
+private:
+    uint8_t* p_;
+};
+#else
+// Soft-table memory: always a bounce buffer, filled from guest memory when `in` (unmapped parts read as
+// zero: the host call then reports what it can), copied back by done(n) when `out` (n < 0: nothing).
+// The destructor does not copy back: callers that write must call done().
+class GuestSpan {
+public:
+    GuestSpan(GuestMem& m, uint32_t a, size_t n, bool in, bool out) : m_(&m), a_(a), out_(out), buf_(n ? n : 1) {
+        if (in && n) m.read(a, buf_.data(), n);
+    }
+    uint8_t* data() { return buf_.data(); }
+    void done(long n) {
+        if (out_ && n > 0) m_->write(a_, buf_.data(), std::min<size_t>((size_t)n, buf_.size()));
+    }
+private:
+    GuestMem* m_;
+    uint32_t a_;
+    bool out_;
+    std::vector<uint8_t> buf_;
+};
+#endif
+
+}  // namespace mem

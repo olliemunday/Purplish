@@ -1,0 +1,197 @@
+// R5b: raise-only host QoS for render-critical guest tasks. See kern/qos.h.
+#include "kern/qos.h"
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include "host/perf.h"
+#include "kern/kernel.h"
+#include "kern/task.h"
+#include "kern/timerq.h"
+
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
+
+// GL present hook (native/gles/src/host.cpp defines and calls it on GLES_OP_PRESENT / _SURFACE from the
+// presenting guest thread); weak here so builds without the GL host link.
+extern "C" {
+__attribute__((weak)) void (*gles_present_hook)(void) = nullptr;
+}
+
+namespace kern::qos {
+
+std::atomic<uint32_t> g_epoch{0};
+
+namespace {
+
+std::atomic<bool> g_open{false};          // boot gate
+std::atomic<uint64_t> g_sb_ns{0};         // SpringBoard's exec (steady ns), 0 = not yet
+std::atomic<uint32_t> g_lines{0};         // [qos-raise] / [qos-pick] lines printed (capped)
+
+int env_int(const char* a, const char* b, int def) {
+    const char* e = getenv(a);
+    if (!e && b) e = getenv(b);
+    return e ? atoi(e) : def;
+}
+
+uint64_t now_ns() { return kern::timerq::steady_ns(); }
+
+const char* base(const std::string& exe) {
+    size_t sl = exe.rfind('/');
+    return exe.c_str() + (sl == std::string::npos ? 0 : sl + 1);
+}
+
+uint64_t gate_ns() {
+    static const uint64_t g = (uint64_t)env_int("PURPLISH_QOS_GATE_S", "IOSUSER_QOS_GATE_S", 10) * 1000000000ull;
+    return g;
+}
+
+void open_gate(const char* why) {
+    if (g_open.exchange(true, std::memory_order_acq_rel)) return;
+    fprintf(stderr, "[qos-gate] t=%.3f open (%s)\n", perf::t_s(), why);
+    g_epoch.fetch_add(1, std::memory_order_release);
+}
+
+// Pick a task for user-interactive (once). Its threads apply it at their next svc after the gate opens.
+bool pick(Task& t, const char* why) {
+    if (t.qos_ui.load(std::memory_order_relaxed) || t.qos_ui.exchange(1, std::memory_order_acq_rel)) return false;
+    fprintf(stderr, "[qos-pick] t=%.3f pid=%d exe=%s why=%s\n", perf::t_s(), t.pid, base(t.exe), why);
+    g_epoch.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+void maybe_open() {
+    if (g_open.load(std::memory_order_relaxed)) return;
+    uint64_t sb = g_sb_ns.load(std::memory_order_relaxed);
+    if (sb && now_ns() - sb >= gate_ns()) open_gate("SpringBoard exec + gate");
+}
+
+void on_gl_present() {
+    Thread* th = Kernel::current();
+    if (!th || !th->task) return;
+    Task& t = *th->task;
+    if (pick(t, "gl-present")) {
+        const char* b = base(t.exe);
+        // The first GL present by an app (not the compositor) opens the gate even before the SpringBoard clock.
+        if (g_sb_ns.load(std::memory_order_relaxed) && strcmp(b, "SpringBoard") && strcmp(b, "backboardd")) open_gate("first app GL present");
+    }
+    maybe_open();
+}
+
+}  // namespace
+
+bool raise_on() {
+    static const bool on = [] {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        const int def = 1;
+#else
+        const int def = 0;
+#endif
+#if defined(__APPLE__) && !defined(IOS_USER_COOPERATIVE)
+        return env_int("PURPLISH_QOS_RAISE", "IOSUSER_QOS_RAISE", def) != 0;
+#else
+        (void)def;
+        return false;
+#endif
+    }();
+    return on;
+}
+
+bool switch_on() {
+    static const bool on = [] {
+#if defined(__APPLE__) && !defined(IOS_USER_COOPERATIVE)
+        return env_int("PURPLISH_QOS_SWITCH", "IOSUSER_QOS_SWITCH", raise_on() ? 1 : 0) != 0;
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
+void init(Kernel&) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    fprintf(stderr, "[qos] raise=%d switch=%d gate_s=%llu\n", raise_on() ? 1 : 0, switch_on() ? 1 : 0, (unsigned long long)(gate_ns() / 1000000000ull));
+    if (raise_on()) gles_present_hook = on_gl_present;
+}
+
+void note_exe(Task& t) {
+    if (!raise_on()) return;
+    const char* b = base(t.exe);
+    if (!strcmp(b, "SpringBoard")) {
+        uint64_t z = 0;
+        g_sb_ns.compare_exchange_strong(z, now_ns(), std::memory_order_relaxed);
+    } else if (!strcmp(b, "backboardd") || !strcmp(b, "mediaserverd")) {
+        pick(t, "name");
+    }
+}
+
+void note_swap() {
+    if (!raise_on()) return;
+    Thread* th = Kernel::current();
+    if (th && th->task) pick(*th->task, "swap");
+    maybe_open();
+}
+
+void check(Thread& th) {
+    th.qos_epoch = g_epoch.load(std::memory_order_acquire);
+    if (!g_open.load(std::memory_order_acquire) || th.qos_raised || !th.task || !th.task->qos_ui.load(std::memory_order_relaxed)) return;
+    th.qos_raised = true;
+#ifdef __APPLE__
+    int rc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    if (g_lines.fetch_add(1, std::memory_order_relaxed) < 400 || rc)
+        fprintf(stderr, "[qos-raise] t=%.3f pid=%d exe=%s tid=%llu rc=%d\n", perf::t_s(), th.task->pid, base(th.task->exe),
+                (unsigned long long)th.tid, rc);
+#endif
+}
+
+void birth(Thread& th) {
+#ifdef __APPLE__
+    if (!raise_on()) return;
+    th.qos_epoch = 0;   // check() at the first svc
+    if (qos_class_self() != QOS_CLASS_USER_INTERACTIVE) return;
+    // Created by a raised thread. Keep it only if its own task is raised (one class per task): a raised
+    // thread spawning another task's thread must not hand it user-interactive.
+    if (g_open.load(std::memory_order_acquire) && th.task && th.task->qos_ui.load(std::memory_order_relaxed)) { th.qos_raised = true; return; }
+    int rc = pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+    static std::atomic<uint32_t> n{0};
+    if (n.fetch_add(1, std::memory_order_relaxed) < 50 || rc)
+        fprintf(stderr, "[qos-birth] t=%.3f pid=%d exe=%s tid=%llu inherited user-interactive -> default rc=%d\n", perf::t_s(),
+                th.task ? th.task->pid : -1, th.task ? base(th.task->exe) : "?", (unsigned long long)th.tid, rc);
+#else
+    (void)th;
+#endif
+}
+
+void host_thread_ui(const char* who) {
+#ifdef __APPLE__
+    if (!raise_on()) return;
+    int rc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    fprintf(stderr, "[qos-raise] t=%.3f host thread %s rc=%d\n", perf::t_s(), who, rc);
+#else
+    (void)who;
+#endif
+}
+
+void log_req(const char* fmt, ...) {
+    static const bool on = raise_on() || env_int("PURPLISH_QOS_LOG", "IOSUSER_QOS_LOG", 0) != 0 || getenv("IOSUSER_PERF");
+    if (!on) return;
+    static std::atomic<uint32_t> n{0};
+    uint32_t i = n.fetch_add(1, std::memory_order_relaxed);
+    if (i >= 200 && i % 500) return;   // first 200, then every 500th
+    char b[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "[qos-req] t=%.3f n=%u %s\n", perf::t_s(), i, b);
+}
+
+}  // namespace kern::qos
