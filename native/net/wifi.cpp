@@ -165,6 +165,11 @@ kern::Ret csops_entitlements(kern::Kernel& k, const uint32_t* a) {
 
 void register_iokit() {
     kern::iokit::register_user_client("AppleBCMWLANCore", [](const std::string&, uint32_t) { return std::make_unique<WlanClient>(); });
+}
+
+// Not networking: SecTask entitlement checks need it with --net off too (without it backboardd
+// refuses SpringBoard's check-in and kills it).
+void register_amfi() {
     kern::iokit::register_service("AppleMobileFileIntegrity", {"AppleMobileFileIntegrity"}, "<dict></dict>");
     kern::iokit::register_user_client("AppleMobileFileIntegrity", [](const std::string&, uint32_t) { return std::make_unique<AmfiClient>(); });
 }

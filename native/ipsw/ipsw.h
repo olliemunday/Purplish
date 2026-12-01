@@ -96,7 +96,7 @@ struct Firmware {
     uint64_t size;
     const char *rootfs_key, *dt_key, *dt_iv;   // hex
 };
-const Firmware* known_firmware(const std::string& profile);   // e.g. "ios6.1.3"; nullptr if unknown
+const Firmware* known_firmware(const std::string& profile);   // "ios6.1.3" (iPhone 4) or "ios6.1.3:n41ap"; nullptr if unknown
 struct PackageOptions {
     std::string ipsw, pkgdir, board;   // ipsw: local path or URL
     Keys keys;

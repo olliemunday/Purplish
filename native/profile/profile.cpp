@@ -3,6 +3,7 @@
 
 #include <sys/mount.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -17,6 +18,13 @@ static const Device kDevices[] = {
     // iPhone 4 (GSM), 16 GB black. 640x960 retina, 512 MB, A4.
     {"n90ap", "N90AP", "iPhone3,1", "N90AP", "N90DEV", "MC603", "B", "s5l8930x", "RELEASE_ARM_S5L8930X",
      640, 960, 512, 524288, "AppleD1815PMUPowerSource", 1420, nullptr},
+    // iPhone 5 (GSM), 16 GB black. 640x1136 retina, 1 GB, A6 (Swift, armv7s, 2 cores). Class names from the
+    // 10B329 n41 kernelcache. No VXD390 protocol yet.
+    {"n41ap", "N41AP", "iPhone5,1", "N41AP", "N41DEV", "MD297", "B", "s5l8950x", "RELEASE_ARM_S5L8950X",
+     640, 1136, 1024, 1048576, "AppleD1972PMUPowerSource", 1440, nullptr,
+     "armv7s", 11, 0x1e2d6381, 1300000000, "AppleCS42L65Audio", nullptr,
+     "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
+     "AppleCS42L65Audio:Reference:glob=ap2x", 2},
 #if __has_include("legacy/devices.inc")   // local only, not working (legacy/README.md)
 #include "legacy/devices.inc"
 #endif
@@ -153,6 +161,15 @@ bool select(const std::string& spec, const std::string& root, const std::string&
     fprintf(stderr, "ios-user: profile %s (iOS %s %s, %s %s, %ux%u)\n", g_cur.name().c_str(), o->version, o->build, d->hw_machine,
             d->compatible, d->screen_w, d->screen_h);
     return true;
+}
+
+uint32_t ncpu() {
+    static const uint32_t over = [] {
+        const char* v = getenv("PURPLISH_NCPU");
+        int n = v ? atoi(v) : 0;
+        return n >= 1 && n <= 8 ? (uint32_t)n : 0u;
+    }();
+    return over ? over : dev().ncpu;
 }
 
 void list(FILE* f) {

@@ -18,6 +18,7 @@
 // Ours first: the Apple headers below #define kIOReturn* as macros (same values).
 #include "gfx/gfx.h"
 #include "kern/iokit/user_client.h"
+#include "profile/profile.h"
 
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -319,8 +320,10 @@ struct VxdClient : UserClient {
 }  // namespace
 
 void registerUserClients(std::shared_ptr<gfx::Gfx> g) {
-    kern::iokit::register_service("AppleVXD375", {"AppleVXD375"}, "<dict></dict>");
-    kern::iokit::register_user_client("AppleVXD375", [g](const std::string&, uint32_t type) {
+    const char* cls = profile::dev().vxd_class;   // nullptr: the device's decoder speaks another protocol
+    if (!cls) return;
+    kern::iokit::register_service(cls, {cls}, "<dict></dict>");
+    kern::iokit::register_user_client(cls, [g](const std::string&, uint32_t type) {
         fprintf(stderr, "[vxd] open type %u\n", type);
         return std::make_unique<VxdClient>(g);
     });

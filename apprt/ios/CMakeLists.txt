@@ -26,7 +26,8 @@ set(IPSW_SOURCES "${IPSW_DIR}/zip.cpp" "${IPSW_DIR}/crypt.cpp" "${IPSW_DIR}/udif
     "${IPSW_DIR}/build.cpp" "${IPSW_DIR}/http_dev.mm" "${IPSW_DIR}/package.mm" "${IPSW_DIR}/jailbreak.cpp")
 set(GLES_OVERRIDE "$ENV{HOME}/Developer/ios-web-assets/OpenGLES" CACHE FILEPATH "guest OpenGLES override (fat armv6+armv7)")
 set(GSCAP_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities.plist")
-set(PKG_RESOURCES "${GSCAP_PLIST}")
+set(GSCAP_N41_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-n41ap.plist")
+set(PKG_RESOURCES "${GSCAP_PLIST}" "${GSCAP_N41_PLIST}")
 if(EXISTS "${GLES_OVERRIDE}")
     # Renamed to OpenGLES.guest (a Resources file named like a framework binary confuses tools); main.mm looks it up.
     set(GLES_GUEST "${CMAKE_CURRENT_BINARY_DIR}/OpenGLES.guest")

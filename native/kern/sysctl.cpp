@@ -155,6 +155,7 @@ uint64_t fnv(const std::string& s, uint64_t h = 1469598103934665603ull) {
 
 // --- profile-derived values ---
 int64_t cpu_hz() {
+    if (profile::dev().cpu_hz) return profile::dev().cpu_hz;
     std::string m = profile::dev().hw_machine;
     if (m == "iPhone2,1" || m == "iPhone2,2") return 600000000;   // 3GS (S5L8920)
     if (m.compare(0, 8, "iPhone1,") == 0) return 412000000;
@@ -392,7 +393,7 @@ Node& build_tree() {
     Node& hw = nd(root, 6, "hw");
     lstr(hw, 1, "machine", [] { return std::string(profile::dev().hw_machine); });
     lstr(hw, 2, "model", [] { return std::string(profile::dev().hw_model); });
-    lint(hw, 3, "ncpu", [] { return (int64_t)1; });
+    lint(hw, 3, "ncpu", [] { return (int64_t)profile::ncpu(); });
     lint(hw, 4, "byteorder", [] { return (int64_t)1234; });
     lint(hw, 5, "physmem", phys_bytes, F_RD | F_LOCKED | F_MASKED, "IU");
     lint(hw, 6, "usermem", user_bytes, F_RD | F_LOCKED | F_MASKED);
@@ -409,16 +410,16 @@ Node& build_tree() {
     lint(hw, 22, "l3cachesize_compat", [] { return (int64_t)0; }, F_RD | F_LOCKED | F_MASKED);
     lint(hw, 23, "tbfrequency_compat", [] { return (int64_t)24000000; }, F_RD | F_LOCKED | F_MASKED);
     lquad(hw, 24, "memsize", phys_bytes);
-    lint(hw, 25, "availcpu", [] { return (int64_t)1; });
+    lint(hw, 25, "availcpu", [] { return (int64_t)profile::ncpu(); });
     lint(hw, 100, "cputype", [] { return (int64_t)12; });
-    lint(hw, 101, "cpusubtype", [] { return (int64_t)9; });
-    lint(hw, 102, "cpufamily", [] { return (int64_t)0x0f8fbc06; }, F_RD | F_LOCKED, "IU");   // CPUFAMILY_ARM_13 (Cortex-A8)
+    lint(hw, 101, "cpusubtype", [] { return (int64_t)profile::dev().cpu_subtype; });
+    lint(hw, 102, "cpufamily", [] { return (int64_t)profile::dev().cpu_family; }, F_RD | F_LOCKED, "IU");   // A4: CPUFAMILY_ARM_13 (Cortex-A8)
     lquad(hw, 103, "cachelinesize", [] { return (int64_t)64; }, true);
-    lint(hw, 104, "logicalcpu", [] { return (int64_t)1; });
-    lint(hw, 105, "physicalcpu", [] { return (int64_t)1; });
-    lint(hw, 106, "logicalcpu_max", [] { return (int64_t)1; });
-    lint(hw, 107, "physicalcpu_max", [] { return (int64_t)1; });
-    lint(hw, 108, "activecpu", [] { return (int64_t)1; });
+    lint(hw, 104, "logicalcpu", [] { return (int64_t)profile::ncpu(); });
+    lint(hw, 105, "physicalcpu", [] { return (int64_t)profile::ncpu(); });
+    lint(hw, 106, "logicalcpu_max", [] { return (int64_t)profile::ncpu(); });
+    lint(hw, 107, "physicalcpu_max", [] { return (int64_t)profile::ncpu(); });
+    lint(hw, 108, "activecpu", [] { return (int64_t)profile::ncpu(); });
     lquad(hw, 109, "pagesize", [] { return (int64_t)4096; }, true);
     lquad(hw, 110, "busfrequency", [] { return (int64_t)100000000; });
     lquad(hw, 111, "busfrequency_min", [] { return (int64_t)100000000; });
@@ -594,6 +595,7 @@ Ret sysctl_dispatch(Kernel& k, const uint32_t* a) {
         log_unknown(mib_str(mib, namelen) + std::to_string(namelen), "[sysctl] UNKNOWN mib %s len %u -> ENOENT\n", mib_str(mib, namelen), namelen);
         return Ret::fail(ENOENT);
     }
+    if (k.trace) fprintf(stderr, "[sysctl] %d %s: %s%s\n", k.task().pid, k.task().exe.c_str(), cur->name.c_str(), newp ? " (set)" : "");
     if (newp && (!(cur->kind & F_WR) || !cur->set)) return Ret::fail(EPERM);
 
     // Activation shim: lockdownd's dealwith_activation short-circuits to "Activated" on dev

@@ -334,6 +334,7 @@ void setup(const std::string& overlay, const std::string& root, bool trace) {
     kern::iokit::register_service("IONetworkStack", {"IONetworkStack"}, "<dict></dict>");
     kern::iokit::register_user_client("IONetworkStack", [](const std::string&, uint32_t) { return std::make_unique<StackClient>(); });
     c.trace = trace || getenv("IOSUSER_NET_TRACE");
+    wifi::register_amfi();
     if (!c.enabled) { fprintf(stderr, "ios-user: networking off\n"); return; }
     if (const char* e = getenv("IOSUSER_NET_DNS")) {   // comma-separated
         c.dns.clear();
@@ -391,7 +392,9 @@ std::vector<uint8_t> route_sysctl(int af, int op, int arg) {
 }
 
 bool socket_hook(kern::Kernel& k, int domain, int type, int proto, kern::Ret& r) {
-    if (!enabled()) return false;
+    // Not gated on --net: XNU always has PF_ROUTE and PF_SYSTEM. With networking off they serve lo0
+    // only. configd's KernelEventMonitor CFReleases its store (without clearing it) when the event
+    // socket fails, then prime() uses the freed store.
     if (domain != 17 /* PF_ROUTE */ && domain != 32 /* PF_SYSTEM */) return false;
     if (domain == 32 && proto != 1 /* SYSPROTO_EVENT */) { r = kern::Ret::fail(EPROTONOSUPPORT); return true; }
     int sv[2];

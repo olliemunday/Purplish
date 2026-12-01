@@ -164,7 +164,12 @@ extern "C" uint64_t purplish_frames_presented(void);                   // native
 
 // ---- iOS package source (PURPLISH_ROOTFS) ----
 static bool rootfs_pushed(void) { return env_or("PURPLISH_ROOTFS", "ipsw") == "pushed"; }
-static std::string ipsw_pkg_dir(void) { return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios6-ipsw"; }
+// iPhone 4 (first row of the OS) keeps "ios6-ipsw"; other boards get "ios6-ipsw-<board>" (PURPLISH_PROFILE ios6.1.3:n41ap).
+static std::string pkg_suffix(void) {
+    const ipsw::Firmware* fw = ipsw::known_firmware(env_or("PURPLISH_PROFILE", "ios6.1.3"));
+    return fw && fw != ipsw::known_firmware("ios6.1.3") ? std::string("-") + fw->board : "";
+}
+static std::string ipsw_pkg_dir(void) { return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios6-ipsw" + pkg_suffix(); }
 
 static std::atomic<bool> g_build_requested{false};
 static std::atomic<double> g_build_progress{0};
@@ -212,7 +217,9 @@ static bool build_ipsw_package(void) {
     NSBundle* b = NSBundle.mainBundle;
     if (NSString* g = [b pathForResource:@"OpenGLES" ofType:@"guest"]) po.gles_override = g.UTF8String;
     else LOG("warning: no guest OpenGLES override in the app (GL off in the guest)");
-    if (NSString* g = [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
+    // GSCapabilities-<board>.plist (iPhone 5: n41ap) when bundled, else the iPhone 4 one.
+    NSString* gsdev = [NSString stringWithFormat:@"GSCapabilities-%s", fw->board];
+    if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
     // Stage weights for one progress bar: unzip (download / read) 75%, extract 23%, rest 2%.
     double t0 = now_s(), last_log = 0;
     po.progress = [&](const char* st, uint64_t d, uint64_t t) {

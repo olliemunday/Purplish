@@ -1424,8 +1424,9 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         int32_t kr = 0;
         if (flavor == 1) {  // HOST_BASIC_INFO: 5-word old form below 12 words (xnu: < 5 is KERN_FAILURE)
             uint64_t mm = (uint64_t)profile::dev().physmem_mb << 20;
-            info[0] = 1; info[1] = 1; info[2] = (uint32_t)std::min<uint64_t>(mm, 0x7fffffffu); info[3] = 12; info[4] = 9; info[5] = 0;   // memory_size capped at 2 GB
-            info[6] = 1; info[7] = 1; info[8] = 1; info[9] = 1; memcpy(&info[10], &mm, 8);
+            const uint32_t nc = profile::ncpu();   // max_cpus, avail_cpus, physical/logical (+_max)
+            info[0] = nc; info[1] = nc; info[2] = (uint32_t)std::min<uint64_t>(mm, 0x7fffffffu); info[3] = 12; info[4] = profile::dev().cpu_subtype; info[5] = 0;   // memory_size capped at 2 GB
+            info[6] = nc; info[7] = nc; info[8] = nc; info[9] = nc; memcpy(&info[10], &mm, 8);
             if (cnt < 5) kr = KERN_FAILURE; else n = cnt >= 12 ? 12 : 5;
         } else if (flavor == 3) {  // HOST_SCHED_INFO
             info[0] = 10; info[1] = 10; n = 2;
@@ -1455,15 +1456,22 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         break;
     }
     case 202: { Reply r(m); r.ndr(); r.u32(0); r.u32(mem::kPageSize); rep = r.build(); break; }   // host_page_size
-    case 204: {  // host_processor_info(flavor) -> processor_count, info[] (OOL), infoCnt: one CPU
+    case 204: {  // host_processor_info(flavor) -> processor_count, info[] (OOL), infoCnt: one record per CPU
         uint32_t flavor = q.arg(0);
+        const uint32_t nc = profile::ncpu();
         std::vector<uint32_t> v;
-        if (flavor == 1) v = {12, 9, 1, 0, 1};       // PROCESSOR_BASIC_INFO: cpu_type ARM, subtype V7, running, slot 0, master
-        else if (flavor == 2) { v.resize(4); cpu_ticks(v.data()); }   // PROCESSOR_CPU_LOAD_INFO
-        else { simple(KERN_INVALID_ARGUMENT); break; }
+        bool bad = false;
+        for (uint32_t i = 0; i < nc && !bad; i++) {
+            if (flavor == 1) {   // PROCESSOR_BASIC_INFO: cpu_type ARM, subtype (V7 / V7S), running, slot i, master = cpu 0
+                for (uint32_t w : {12u, profile::dev().cpu_subtype, 1u, i, i == 0 ? 1u : 0u}) v.push_back(w);
+            } else if (flavor == 2) {   // PROCESSOR_CPU_LOAD_INFO: the wall-clock ticks, same for each CPU
+                uint32_t t[4]; cpu_ticks(t); v.insert(v.end(), t, t + 4);
+            } else bad = true;
+        }
+        if (bad) { simple(KERN_INVALID_ARGUMENT); break; }
         uint32_t cnt = (uint32_t)v.size();
         std::vector<uint8_t> bytes((uint8_t*)v.data(), (uint8_t*)v.data() + 4 * v.size());
-        Reply r(m); r.ool(std::move(bytes)); r.ndr(); r.u32(1); r.u32(cnt);
+        Reply r(m); r.ool(std::move(bytes)); r.ndr(); r.u32(nc); r.u32(cnt);
         rep = r.build();
         break;
     }

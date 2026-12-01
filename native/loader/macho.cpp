@@ -14,6 +14,7 @@
 #include "kern/hostio.h"
 #include "kern/vfsops.h"
 #endif
+#include "profile/profile.h"
 
 namespace loader {
 namespace {
@@ -64,11 +65,16 @@ bool load_macho(mem::GuestMem& m, const std::string& path, Image& out, std::stri
     size_t off = 0, size = f.size();
     if (be32(f.data()) == FAT_MAGIC_BE) {
         uint32_t n = be32(&f[4]);
+        // Slice: the device's subtype (armv7 / armv7s), else armv7, else the first ARM one.
+        const uint32_t want = profile::dev().cpu_subtype;
+        auto rank = [want](uint32_t sub) { return sub == want ? 2 : sub == CPU_SUBTYPE_ARM_V7 ? 1 : 0; };
         bool found = false;
+        int best = 0;
         for (uint32_t i = 0; i < n; i++) {
             const uint8_t* a = &f[8 + i * 20];
-            if (be32(a) == CPU_TYPE_ARM && (!found || be32(a + 4) == CPU_SUBTYPE_ARM_V7)) {
-                off = be32(a + 8); size = be32(a + 12); found = true;
+            int r = rank(be32(a + 4));
+            if (be32(a) == CPU_TYPE_ARM && (!found || (r > 0 && r >= best))) {
+                off = be32(a + 8); size = be32(a + 12); found = true; best = r;
             }
         }
         if (!found) { err = "no ARM slice in fat file"; return false; }

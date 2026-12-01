@@ -34,6 +34,18 @@ struct Device {
     uint32_t battery_design_mah; // DesignCapacity
     const char* clcd_class;      // most-derived display controller class above AppleCLCD (3GS: AppleM2CLCD;
                                  // iOS 3 QuartzCore looks displays up by it), or nullptr
+    // Fields below have defaults (the iPhone 4 / A4 values), so rows that stop above stay valid.
+    const char* cache_arch = "armv7";          // dyld_shared_cache_<arch> (A6: armv7s)
+    uint32_t cpu_subtype = 9;                  // CPU_SUBTYPE_ARM_V7 (A6: 11, CPU_SUBTYPE_ARM_V7S); also the fat slice to prefer
+    uint32_t cpu_family = 0x0f8fbc06;          // hw.cpufamily: CPUFAMILY_ARM_13 (Cortex-A8; A6: CPUFAMILY_ARM_SWIFT)
+    int64_t cpu_hz = 0;                        // hw.cpufrequency (0 = from hw_machine, kern/sysctl.cpp cpu_hz)
+    const char* audio_class = "AppleCS42L61Audio";   // IOAudio2Device codec service (audio/)
+    const char* vxd_class = "AppleVXD375";     // video decoder service (media/vxd.cpp speaks the VXD375 protocol), or nullptr
+    const char* audio_extra = nullptr;         // more IOAudio2Devices, "Class:UID[:scope=id/id...]... ...": UID plus
+                                               // DataSource selector lists per scope (N41 VirtualAudio looks up "Speaker"
+                                               // (amp), "Voice", "Reference" by UID; see audio/audio.cpp), or nullptr
+    uint32_t ncpu = 1;                         // CPU cores the guest sees (hw.ncpu, commpage, host_info; A6: 2). Guest
+                                               // threads run in parallel on host threads either way.
 };
 
 struct Os {
@@ -78,6 +90,7 @@ bool select(const std::string& spec, const std::string& root, const std::string&
 const Profile& current();
 inline const Os& os() { return *current().os; }
 inline const Device& dev() { return *current().dev; }
+uint32_t ncpu();                 // dev().ncpu, or PURPLISH_NCPU (1..8) to override for tests
 void list(FILE* f);
 
 }  // namespace profile

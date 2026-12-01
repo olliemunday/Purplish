@@ -84,19 +84,20 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
         return ((uint64_t)th->tid << 32) | (uint32_t)what;
     };
     kCommBase = profile::os().comm_base;
-    // Known xnu (arm) commpage fields; values for one Cortex-A8 core.
+    // Known xnu (arm) commpage fields. CPU count from the profile (A4: 1, A6: 2); kUP (0x8000) never set.
+    const uint8_t ncpu = (uint8_t)profile::ncpu();
     auto w16 = [](uint32_t off, uint16_t val) { memcpy(g_commpage + off, &val, 2); };
     auto w32 = [](uint32_t off, uint32_t val) { memcpy(g_commpage + off, &val, 4); };
     memcpy(g_commpage, "commpage 32-bit", 16);  // _COMM_PAGE_SIGNATURE
     w16(0x1e, 2);           // _COMM_PAGE_VERSION
-    w32(0x20, 0x0000 | (1 << 9) | (1 << 8));  // _COMM_PAGE_CPU_CAPABILITIES: kHasNeon|kHasVfp-ish, 1 cpu
-    *(g_commpage + 0x22) = 1;  // _COMM_PAGE_NCPUS
+    w32(0x20, 0x0000 | (1 << 9) | (1 << 8));  // _COMM_PAGE_CPU_CAPABILITIES: kHasNeon|kHasVfp-ish
+    *(g_commpage + 0x22) = ncpu;  // _COMM_PAGE_NCPUS (also kNumCPUs, bits 16-23 of the capabilities word)
     w16(0x26, 64);          // _COMM_PAGE_CACHE_LINESIZE
     if (profile::os().comm_base != 0x40000000) {
         // iOS 5+ libdispatch sizes its allocator from these (zero made vm_map(size 0) and a crash).
-        *(g_commpage + 0x34) = 1;   // _COMM_PAGE_ACTIVE_CPUS
-        *(g_commpage + 0x35) = 1;   // _COMM_PAGE_PHYSICAL_CPUS
-        *(g_commpage + 0x36) = 1;   // _COMM_PAGE_LOGICAL_CPUS
+        *(g_commpage + 0x34) = ncpu;   // _COMM_PAGE_ACTIVE_CPUS
+        *(g_commpage + 0x35) = ncpu;   // _COMM_PAGE_PHYSICAL_CPUS
+        *(g_commpage + 0x36) = ncpu;   // _COMM_PAGE_LOGICAL_CPUS
         w32(0x38, profile::dev().physmem_mb << 20);   // _COMM_PAGE_MEMORY_SIZE
     }
 
@@ -214,7 +215,7 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
         if (!cache_template) {
             cache_template = std::make_unique<mem::GuestMem>();
             std::string e2;
-            uint32_t b = loader::map_shared_cache(*cache_template, vfs.resolve("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_armv7"), e2, &cache_hi);
+            uint32_t b = loader::map_shared_cache(*cache_template, vfs.resolve(std::string("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_") + profile::dev().cache_arch), e2, &cache_hi);
             if (!b) fprintf(stderr, "ios-user: shared cache not mapped (%s); dyld will load dylibs itself\n", e2.c_str());
             cache_lo = b;
             shared_cache_base = b;
@@ -537,13 +538,12 @@ constexpr uint32_t kSvcUnlock = 0x5b;
 constexpr uint32_t kSvcFence = 0x5c;   // OSMemoryBarrier: host fence, then return to lr
 // No code signing here: libmis' _MISValidateSignatureAndCopyInfo (installd's signature check for
 // IPA installs) becomes `movs r0,#0; str r0,[r2]; bx lr` (success, no info dict; installd copes with
-// NULL info). Address is per OS build, checked against the original prologue. IOSUSER_REAL_MIS=1 skips.
+// NULL info). Address is per OS build and cache arch, checked against the original prologue. IOSUSER_REAL_MIS=1 skips.
 void Kernel::patch_mis(mem::GuestMem& m) {
-    struct Site { const char* os; uint32_t addr; };
-    static const Site sites[] = { {"4.2.1", 0x314533c4}, {"6.1.3", 0x38d8b704} };
-    const auto& po = profile::os();
-    (void)po;
+    struct Site { const char* os; const char* arch; uint32_t addr; };
+    static const Site sites[] = { {"4.2.1", "armv7", 0x314533c4}, {"6.1.3", "armv7", 0x38d8b704}, {"6.1.3", "armv7s", 0x38e28788} };
     for (const Site& s : sites) {
+        if (strcmp(s.arch, profile::dev().cache_arch) != 0) continue;   // another cache's address
         uint32_t w[2] = {0, 0};
         if (!m.read(s.addr, w, 8)) continue;
         // thumb: push {r4-r7,lr}; add r7,sp,#12; push.w {r8,r10,r11}

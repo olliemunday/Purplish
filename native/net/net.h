@@ -10,7 +10,8 @@
 // - SIOCGIF* / SIOCSIF* / kernel-event / Apple80211 ioctls;
 // - IOKit entries for the Wi-Fi controller and interface (AppleBCMWLANCore -> en0);
 // - a Manual IPv4 + DNS Wi-Fi service in the overlay's SystemConfiguration preferences.
-// `--net off` keeps the old view (lo0 only, nothing emulated).
+// `--net off` keeps the old view (lo0 only, no en0/Wi-Fi/bpf); PF_ROUTE and PF_SYSTEM sockets stay
+// emulated, as XNU always has them.
 #pragma once
 #include <cstdint>
 #include <memory>

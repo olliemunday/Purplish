@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
 #include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -22,10 +23,21 @@ static const Firmware kFirmware[] = {
      "c676166434b79cbde341e094000dfc47b3161034371b25a9054880a757d73aead553a317",
      "19dc906dbea48840bb32c20add34ac2ac3c2e599370b9b0964a13212dd8aa7e4",
      "4a44e07427942e3f0769cd2fb748f60e"},
+    // iPhone 5 (GSM), "Keys:BrightonMaps_10B329_(iPhone5,1)"; size and SHA-1 checked against Apple's file.
+    {"ios6.1.3", "iPhone5,1", "6.1.3", "10B329", "n41ap",
+     "https://secure-appldnld.apple.com/iOS6.1/091-2341.20130319.C24tg/iPhone5,1_6.1.3_10B329_Restore.ipsw",
+     "iPhone5,1_6.1.3_10B329_Restore.ipsw", 1037540044ull,
+     "de2a02689a24f1e2a52b7a796a657bfc9569d308d84fc27c1b4c621ae8fad32eeaa092cb",
+     "2654f2831d53b29305f058aa6b10c56d89746f40c9aeb49e5b98d8babd405011",
+     "808ad8f82e5c0fa986dc52fd1c0e1b01"},
 };
 
+// "<os>" = the OS's first row (iPhone 4); "<os>:<board>" = that board's row.
 const Firmware* known_firmware(const std::string& profile) {
-    for (auto& f : kFirmware) if (profile == f.profile) return &f;
+    size_t c = profile.find(':');
+    std::string os = profile.substr(0, c), board = c == std::string::npos ? "" : profile.substr(c + 1);
+    for (auto& f : kFirmware)
+        if (os == f.profile && (board.empty() || strcasecmp(board.c_str(), f.board) == 0)) return &f;
     return nullptr;
 }
 

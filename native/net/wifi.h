@@ -11,6 +11,7 @@ struct Ret;
 namespace net::wifi {
 
 void register_iokit();
+void register_amfi();   // AppleMobileFileIntegrity (entitlements); registered whether networking is on or off
 // main.cpp, once the kernel exists (AppleMobileFileIntegrity looks tasks up by audit-token pid).
 void attach(kern::Kernel& k);
 kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t req_addr);

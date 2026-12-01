@@ -24,7 +24,9 @@
 // start/stop. (An IOGeneralInterest kIOMessageServicePropertyChange made the HAL tear the device
 // down, so none is sent; the HAL only needs the timestamps to move.)
 #include "audio/audio.h"
+#include "profile/profile.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -61,19 +63,34 @@ bool g_trace = getenv("IOSUSER_AUDIO_TRACE") != nullptr;
 constexpr uint32_t fourcc(const char* s) { return (uint32_t)s[0] << 24 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 8 | (uint32_t)s[3]; }
 
 // Controls published in the registry (device_props fills it): ID -> what it is, plus its value.
-struct Control { uint32_t cls, scope, element, value; };
+// dev = the device's first control ID: kCodecDev for "Codec", 500, 600, ... for Device::audio_extra.
+constexpr uint32_t kCodecDev = 300, kExtraDev = 500, kDevIds = 100;
+struct Control { uint32_t cls, scope, element, value, dev; };
 std::mutex g_ctl_mu;
 std::map<uint32_t, Control> g_controls;
+std::atomic<uint32_t> g_play_dev{kCodecDev};   // device whose I/O host_out plays (one at a time)
+uint32_t dev_of(uint32_t control_id) { return control_id < kExtraDev ? kCodecDev : control_id / kDevIds * kDevIds; }
 
-// Output gain from the codec controls: the master (element 0) volume times the loudest unmuted
+// Output gain of a device. The codec: the master (element 0) volume times the loudest unmuted
 // output element (1 headphones, 2 line out, 3 receiver, 4 speaker; VirtualAudio routes by
-// muting the others). Volumes are 0..100 steps over -64..0 dB, 0 = silent.
-float output_gain() {
+// muting the others). Another device (N41 Speaker amp): its master volume and mute. Volumes are
+// 0..100 steps over -64..0 dB, 0 = silent.
+float output_gain(uint32_t dev = g_play_dev) {
     std::lock_guard<std::mutex> g(g_ctl_mu);
     uint32_t vol[5] = {}, mute[5] = {1, 1, 1, 1, 1};
     bool dmut = false;
+    auto lin = [](uint32_t v) { return v == 0 ? 0.0f : std::pow(10.0f, (-64.0f + 0.64f * std::min(v, 100u)) / 20.0f); };
+    if (dev != kCodecDev) {
+        for (auto& [id, c] : g_controls) {
+            if (c.scope != fourcc("outp") || c.dev != dev) continue;
+            if (c.cls == fourcc("dmut")) dmut = c.value != 0;
+            if (c.element == 0 && c.cls == fourcc("vlme")) vol[0] = c.value;
+            if (c.element == 0 && c.cls == fourcc("mute")) mute[0] = c.value;
+        }
+        return dmut || mute[0] ? 0 : lin(vol[0]);
+    }
     for (auto& [id, c] : g_controls) {
-        if (c.scope != fourcc("outp")) continue;
+        if (c.scope != fourcc("outp") || c.dev != kCodecDev) continue;
         if (c.cls == fourcc("dmut")) dmut = c.value != 0;
         if (c.element > 4) continue;
         if (c.cls == fourcc("vlme")) vol[c.element] = c.value;
@@ -84,7 +101,6 @@ float output_gain() {
     for (int e = 1; e <= 4; e++)
         if (!mute[e]) any = true, best = std::max(best, vol[e]);
     if (dmut || mute[0] || !any) return 0;
-    auto lin = [](uint32_t v) { return v == 0 ? 0.0f : std::pow(10.0f, (-64.0f + 0.64f * std::min(v, 100u)) / 20.0f); };
     return lin(vol[0]) * lin(best);
 }
 
@@ -93,7 +109,7 @@ std::string streams_xml(uint32_t id, uint32_t flags);
 struct CodecClient : UserClient {
     std::string cls;
     CodecClient(std::string c, uint32_t t) : cls(std::move(c)) {
-        if (g_trace) fprintf(stderr, "[audio] %s open type %u\n", cls.c_str(), t);
+        if (g_trace) fprintf(stderr, "[audio] %s %p open type %u\n", cls.c_str(), (void*)this, t);
         if (host_enabled()) audio::host::open(kRate);
     }
     static bool host_enabled() {
@@ -133,6 +149,7 @@ struct CodecClient : UserClient {
                 auto it = g_controls.find((uint32_t)in[0]);
                 if (it != g_controls.end()) it->second.value = (uint32_t)in[1];
             }
+            dev = dev_of((uint32_t)in[0]);   // which device this connection drives
             float gain = output_gain();
             audio::host::set_gain(gain);
             if (g_trace) fprintf(stderr, "[audio] control %llu = %llu -> gain %.3f\n", (unsigned long long)in[0], (unsigned long long)in[1], gain);
@@ -194,7 +211,7 @@ struct CodecClient : UserClient {
             if (sin && sinN) fprintf(stderr, "[audio]   %.*s\n", (int)std::min<size_t>(sinN, 2000), (const char*)sin);
             return kern::iokit::kIOReturnUnsupported;
         }
-        if (g_trace && sel != 2) fprintf(stderr, "[audio] sel %u%s\n", sel, nin == 2 ? (" (" + std::to_string(in[0]) + ", " + std::to_string(in[1]) + ")").c_str() : "");
+        if (g_trace && sel != 2) fprintf(stderr, "[audio] %p sel %u%s\n", (void*)this, sel, nin == 2 ? (" (" + std::to_string(in[0]) + ", " + std::to_string(in[1]) + ")").c_str() : "");
         return kern::iokit::kIOReturnSuccess;
     }
 
@@ -221,7 +238,9 @@ struct CodecClient : UserClient {
         return kern::iokit::kIOReturnSuccess;
     }
 
-    // I/O: the clock thread publishes zero timestamps, host_out plays the output ring.
+    // I/O: the clock thread publishes zero timestamps, host_out plays the output ring. Only the device
+    // that runs I/O drives host_out (N41: the Speaker amp; its Codec / Voice / Reference connections stay idle).
+    std::atomic<uint32_t> dev{kCodecDev};
     std::atomic<bool> running{false};
     std::thread clock;
     void start_io() {
@@ -254,15 +273,17 @@ struct CodecClient : UserClient {
             }
         });
         // Play ~46 ms behind the clock: the HAL writes each cycle's frames a little ahead of it.
+        g_play_dev = dev.load();
+        if (g_trace) fprintf(stderr, "[audio] %p start I/O, device %u, gain %.3f\n", (void*)this, dev.load(), output_gain());
         if (host_enabled()) {
             audio::host::set_gain(output_gain());
             audio::host::start(ring, kRingFrames, kRate, t0, ticks_per_frame, 2048);
         }
     }
     void stop_io() {
-        running = false;
+        bool was = running.exchange(false);
         if (clock.joinable()) clock.join();
-        audio::host::stop();
+        if (was) audio::host::stop();   // not when another device's idle connection closes
     }
 };
 
@@ -292,19 +313,24 @@ std::string streams_xml(uint32_t id, uint32_t flags) {
            kv("available formats", "<array>" + format(false, kFlagsMixable) + format(false, kFlagsNonMixable) + "</array>") + "</dict></array>";
 }
 
-std::string device_props() {
+// uid "Codec" (the codec, control IDs from 300) or another of the device's ports (Device::audio_extra, IDs
+// from 500 in steps of 100; output_gain() reads the controls of whichever device runs I/O).
+struct DataSource { uint32_t scope; bool multi; std::vector<uint32_t> ids; };   // selector items; multi: all selected
+using DataSources = std::vector<DataSource>;
+std::string device_props(const char* uid = "Codec", uint32_t first_id = kCodecDev, const DataSources& dsrc = {}) {
     // Controls. VirtualAudio (GetElementForPortType, VirtualAudio+0x21334) maps its output ports
     // to device elements: 1 headphones 'phpw' (and TTY), 2 line out 'plou', 3 receiver 'prec',
     // 4 speaker 'pspk'. Per element: volume ('levl'/'vlme', 0..100 steps over -64..0 dB) + mute;
     // the headphone jack ('togl'/'jack', element 1) reads unplugged.
-    uint32_t next_id = 300;
-    auto ctl = [&](uint32_t base, uint32_t cls, uint32_t scope, uint32_t elem, uint32_t value, const std::string& extra) {
+    uint32_t next_id = first_id;
+    auto ctl = [&](uint32_t base, uint32_t cls, uint32_t scope, uint32_t elem, uint32_t value, const std::string& extra,
+                   const std::string& value_xml = "") {
         {
             std::lock_guard<std::mutex> g(g_ctl_mu);
-            g_controls[next_id] = Control{cls, scope, elem, value};
+            g_controls[next_id] = Control{cls, scope, elem, value, first_id};
         }
         return "<dict>" + kv("control ID", num(next_id++)) + kv("base class", num(base)) + kv("class", num(cls)) + kv("scope", num(scope)) +
-               kv("element", num(elem)) + kv("read only", num(0)) + kv("variant", num(0)) + kv("value", num(value)) + extra + "</dict>";
+               kv("element", num(elem)) + kv("read only", num(0)) + kv("variant", num(0)) + kv("value", value_xml.empty() ? num(value) : value_xml) + extra + "</dict>";
     };
     std::string range = kv("range map", "<array><dict>" + kv("start int value", num(0)) + kv("start db value", num((uint64_t)(-64ll << 32), 64)) +
                                             kv("integer steps", num(100)) + kv("db per step", num((uint64_t)(64ll << 32) / 100, 64)) +
@@ -321,7 +347,28 @@ std::string device_props() {
         return ctl(fourcc("togl"), fourcc(cls), fourcc(scope), elem, 0, kv("property selectors", "<array>" + num(fourcc(cls)) + "</array>"));
     };
     controls += prop_toggle("dmut", "outp", 0);
-    return "<dict>" + kv("device name", "<string>Codec</string>") + kv("device UID", "<string>Codec</string>") +
+    // DataSource selectors from the profile (Device::audio_extra "scope=id/id..."; element 0; IOAudio2 shape:
+    // base 'slct', class 'dsrc', 'selectors' items as on a Mac's CS42L84 Input). The first item is current.
+    // N41 VirtualAudio needs, per device UID:
+    //   Voice, Reference  'glob': the data routes of their DeviceTree audio-data node ("data-sources",
+    //                     IDs stored little-endian: Voice ap2v "Codec" + ap2d "DSP", Reference ap2x).
+    //                     Device_Voice_Aspen::SetPropertyData sets 'ap2v' and throws '!siz' when the
+    //                     physical device has no global DataSource.
+    //   Speaker           'inpt': the CS35L19 speaker-protection sense taps. VirtualAudio scans the input
+    //                     DataSources ('ssc#'), maps each through its sub-port -> port table (spV0..spF0
+    //                     -> 'pspr', VirtualAudio+0x17f7b0) and builds the Speaker Protection Monitor from
+    //                     map['pspr']; with no entry it copies garbage and throws length_error.
+    for (const auto& [scope, multi, ids] : dsrc) {
+        std::string items = "<array>", all = "<array>";
+        for (uint32_t id : ids) {
+            char n[5] = {char(id >> 24), char(id >> 16), char(id >> 8), char(id), 0};
+            items += "<dict>" + kv("value", num(id)) + kv("name", std::string("<string>") + n + "</string>") + "</dict>";
+            all += num(id);
+        }
+        controls += ctl(fourcc("slct"), fourcc("dsrc"), scope, 0, ids.empty() ? 0 : ids[0],
+                        kv("selectors", items + "</array>") + (multi ? kv("multi-selector", "<true/>") : ""), multi ? all + "</array>" : "");
+    }
+    return "<dict>" + kv("device name", std::string("<string>") + uid + "</string>") + kv("device UID", std::string("<string>") + uid + "</string>") +
            kv("device manufacturer", "<string>Apple Inc.</string>") + kv("transport type", num(fourcc("bltn"))) +
            kv("clock domain", num(0)) + kv("is private", "<false/>") + kv("is running", "<false/>") +
            kv("exclusive access owner", num(0xffffffff)) + kv("sample rate", num((uint64_t)kRate << 32, 64)) +
@@ -334,7 +381,33 @@ std::string device_props() {
 }  // namespace
 
 void register_ios6() {
-    kern::iokit::register_service("AppleCS42L61Audio", {"AppleCS42L61Audio", "IOAudio2Device"}, device_props());
+    kern::iokit::register_service(profile::dev().audio_class, {profile::dev().audio_class, "IOAudio2Device"}, device_props());
+    if (const char* x = profile::dev().audio_extra) {   // "Class:UID[:scope=id/id...]... ..."
+        uint32_t first_id = kExtraDev;
+        for (const char* p = x; *p;) {
+            const char* e = p + strcspn(p, " ");
+            std::vector<std::string> f;   // Class, UID, then DataSource lists
+            for (const char* q = p; q < e;) {
+                const char* c = std::find(q, e, ':');
+                f.emplace_back(q, c);
+                q = c < e ? c + 1 : e;
+            }
+            DataSources dsrc;
+            for (size_t i = 2; i < f.size(); i++) {
+                const bool multi = f[i].size() > 5 && f[i][4] == '*';   // "scope*=": multi-selector
+                const size_t at = multi ? 6 : 5;
+                if (f[i].size() < at || f[i][at - 1] != '=') continue;
+                std::vector<uint32_t> ids;
+                for (size_t q = at; q + 4 <= f[i].size(); q += 5) ids.push_back(fourcc(f[i].c_str() + q));
+                dsrc.push_back({fourcc(f[i].c_str()), multi, ids});
+            }
+            const std::string& cls = f[0];
+            const std::string& uid = f.size() > 1 ? f[1] : f[0];
+            kern::iokit::register_service(cls, {cls, "IOAudio2Device"}, device_props(uid.c_str(), first_id, dsrc));
+            first_id += kDevIds;
+            p = *e ? e + 1 : e;
+        }
+    }
     kern::iokit::register_user_client("IOAudio2Device", [](const std::string& c, uint32_t t) { return std::make_unique<CodecClient>(c, t); });
 }
 

@@ -280,8 +280,21 @@ struct CoreSurfaceClient : UserClient {
                 if (r) g->surfaces.erase(s->id);
                 return r;
             }
-            case 7: case 10: case 14: case 15: case 21: case 25:  // 25 (iOS 6, 1 scalar): accepted; YCbCr set/get, bind accel, remove notify: accepted
+            case 7: case 10: case 14: case 15: case 21:  // YCbCr set/get, bind accel, remove notify: accepted
                 return kIOReturnSuccess;
+            case 24: {  // IOSurfaceClientSetTiled {id, tiled} (iOS 6): accepted, the surface stays linear (we never tile)
+                if (nIn < 2) return kIOReturnBadArgument;
+                std::lock_guard<std::mutex> lk(g->mu);
+                return g->find((uint32_t)sIn[0]) ? kIOReturnSuccess : kIOReturnNotFound;
+            }
+            case 25: {  // IOSurfaceClientIsTiled {id} -> tiled (iOS 6): always 0
+                if (nIn < 1) return kIOReturnBadArgument;
+                std::lock_guard<std::mutex> lk(g->mu);
+                auto s = g->find((uint32_t)sIn[0]);
+                if (!s) return kIOReturnNotFound;
+                if (sOut && nOut) { sOut[0] = s->tiled ? 1 : 0; *nOut = 1; }
+                return kIOReturnSuccess;
+            }
             case 11: case 13: {  // setValue / removeValue {id} + XML array
                 if (stInSize < 5) return kIOReturnBadArgument;
                 std::string x((const char*)in + 4, strnlen((const char*)in + 4, stInSize - 4));
