@@ -73,6 +73,9 @@ struct Os {
     // host's %. Null: shown = CurrentCapacity.
     const uint8_t* battery_shown_unplugged = nullptr;
     const uint8_t* battery_shown_charging = nullptr;
+    // Main thread stack top, also sysctl kern.usrstack (just below dyld's __TEXT: iOS 6 dyld at 0x2fe00000;
+    // iOS 7 dyld at 0x2be00000, and its 194 MB shared cache covers 0x2c000000-0x38266000).
+    uint32_t usrstack = 0x2fe00000;
 };
 
 struct Profile {

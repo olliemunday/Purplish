@@ -281,7 +281,7 @@ Node& build_tree() {
         lint(ipc, 9, "nmbclusters", [] { return (int64_t)4096; });
         lint(ipc, 10, "soqlimitcompat", [] { return (int64_t)1; });
     }
-    lint(kn, 35, "usrstack", [] { return (int64_t)0x2fe00000; });   // KERN_USRSTACK32
+    lint(kn, 35, "usrstack", [] { return (int64_t)profile::os().usrstack; });   // KERN_USRSTACK32
     lint(kn, 40, "netboot", [] { return (int64_t)0; });             // launchctl: not a netboot
     {
         Node& n = kn.add(38, "procargs", T_OPAQ | F_RD | F_ANY | F_LOCKED, "S");

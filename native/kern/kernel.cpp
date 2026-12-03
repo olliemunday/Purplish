@@ -226,7 +226,7 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
         }
     }
     if (cache_lo) m.cow_copy_from(*cache_template, cache_lo, cache_hi - cache_lo);
-    const uint32_t stack_top = 0x2fe00000, stack_size = 1 << 20;
+    const uint32_t stack_top = profile::os().usrstack, stack_size = 1 << 20;
     // apple[0] is the bare executable path as given to exec.
     uint32_t sp = loader::build_stack(m, stack_top, stack_size, main_img.mach_header, argv, envp, {path});
     sysctl_record_args(&m, path, argv, envp);   // kern.procargs / kern.procargs2 (kern/sysctl.cpp)
@@ -960,7 +960,21 @@ void Kernel::dump_task(Task& t, bool ipc_locked) {
         }
         for (Thread* th : t.threads) {
             int32_t n = th->in_sys.load();
-            if (!n) { fprintf(stderr, "[dump]   t%llu running\n", (unsigned long long)th->tid); continue; }
+            if (!n) {
+                // Racy read of a running thread's registers (debug only): last JIT-exit pc/lr, r7 chain, last syscall site.
+                uint32_t pc = th->cpu ? th->cpu->reg(15) : 0, lr = th->cpu ? th->cpu->reg(14) : 0, fp = th->cpu ? th->cpu->reg(7) : 0;
+                fprintf(stderr, "[dump]   t%llu running pc~0x%08x lr~0x%08x last-sys pc=0x%08x lr=0x%08x bt:", (unsigned long long)th->tid, pc, lr,
+                        th->sys_pc, th->sys_lr);
+                for (int i = 0; i < 16 && fp; i++) {
+                    uint32_t fr[2] = {};
+                    if (!t.mem->read(fp, fr, 8)) break;
+                    fprintf(stderr, " %08x", fr[1]);
+                    if (fr[0] <= fp) break;
+                    fp = fr[0];
+                }
+                fprintf(stderr, "\n");
+                continue;
+            }
             const char* nm = n == kInSysGles ? "gles" : n < 0 ? "mach" : name_of(table.bsd_names, n >= 0x10000 ? n - 0x10000 : n);
             fprintf(stderr, "[dump]   t%llu %s %d(0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x) pc=0x%08x lr=0x%08x", (unsigned long long)th->tid, nm, n,
                     th->sys_r[0], th->sys_r[1], th->sys_r[2], th->sys_r[3], th->sys_r[4], th->sys_r[5], th->sys_pc, th->sys_lr);

@@ -59,7 +59,8 @@ static const Os kOses[] = {
     // iOS 7.1.2 (xnu-2423), bring-up on branch ios7-n90ap. Starts from the iOS 6 table and flags;
     // deltas get added as the boot finds them.
     {"ios7.1.2", "11D257", "7.1.2", "14.0.0", 199506, "xnu-2423.10.71~1", &kern::ios7_table,
-     0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging},
+     0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
+     0x2be00000},
 #if __has_include("legacy/oses.inc")   // local only, not working (legacy/README.md)
 #include "legacy/oses.inc"
 #endif
