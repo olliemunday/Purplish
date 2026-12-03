@@ -214,6 +214,13 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
                 if (kr == ipc::KERN_SUCCESS) t.mem->read(tb, tr, 60);
                 fprintf(stderr, "[kq] t%llu machport 0x%x direct receive -> 0x%x size %llu (bits 0x%x remote 0x%x local 0x%x id 0x%x; trailer type %u size %u seq %u ctx 0x%x%08x)\n",
                         (unsigned long long)k.thread().tid, rname, (uint32_t)kr, (unsigned long long)ev.ext1, h[0], h[2], h[3], h[5], tr[0], tr[1], tr[2], tr[14], tr[13]);
+                if (kr == ipc::KERN_SUCCESS && h[1] > 24) {
+                    uint32_t w[16] = {}, n = std::min<uint32_t>((h[1] - 24) / 4, 16);
+                    t.mem->read(b + 24, w, n * 4);
+                    fprintf(stderr, "[kq]   body:");
+                    for (uint32_t i = 0; i < n; i++) fprintf(stderr, " %08x", w[i]);
+                    fprintf(stderr, "\n");
+                }
             }
         }
         out.push_back(ev);

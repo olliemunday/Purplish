@@ -766,10 +766,16 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         simple(kr);
         break;
     }
-    case 3233:    // mach_port_guard(name, u64 guard, strict) (xnu-2423): guards not modeled
+    case 3233:    // mach_port_guard(name, u64 guard, strict) (xnu-2423)
     case 3234: {  // mach_port_unguard(name, u64 guard)
+        // xnu mach_port_guard_locked: the guard IS the port context (ip_context = guard), so the
+        // receive trailer's msgh_context carries it; libxpc keeps its reply object pointer there.
+        // unguard clears it. Guard violations (wrong guard, strict) are not enforced.
         int32_t kr;
-        translate_receive(tt, q.arg(0), kr);
+        Entry* e = translate_receive(tt, q.arg(0), kr);
+        if (e) e->port->context = m.id == 3233 ? q.arg64(1) : 0;
+        if (trace) fprintf(stderr, "[mig]   mach_port_%sguard(0x%x, 0x%llx) = %d\n", m.id == 3233 ? "" : "un", q.arg(0),
+                           (unsigned long long)q.arg64(1), kr);
         simple(kr);
         break;
     }
