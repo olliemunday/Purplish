@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- TrollStore build (apprt/ios/tipa.sh signs with ldid). TrollStore keeps these as-is.
+     JIT: main.mm try_self_jit spawns the app as a ptrace helper (no-sandbox to spawn, task_for_pid-allow +
+     cs.debugger to attach, persona-mgmt for the root retry); the attach sets CS_DEBUGGED.
+     dynamic-codesigning: lets the MAP_JIT probe in purplish_jit_granted() succeed once CS_DEBUGGED is set (JIT itself
+     comes from CS_DEBUGGED: dual_map.cpp maps plain RX regions). No no-container: the app keeps its data container. -->
+<plist version="1.0"><dict>
+<key>get-task-allow</key><true/>
+<key>dynamic-codesigning</key><true/>
+<key>platform-application</key><true/>
+<key>com.apple.private.security.no-sandbox</key><true/>
+<key>task_for_pid-allow</key><true/>
+<key>com.apple.private.cs.debugger</key><true/>
+<key>com.apple.private.persona-mgmt</key><true/>
+<key>com.apple.developer.kernel.increased-memory-limit</key><true/>
+<key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>
+</dict></plist>

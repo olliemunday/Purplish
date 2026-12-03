@@ -1,18 +1,28 @@
 import SwiftUI
-import UIKit
+#if os(iOS)
+import os
+#endif
 
-/// An iOS app installed in the emulator (icon rows).
-struct AppDef: Identifiable, Hashable {
-    let id: String          // bundle id
-    let name: String
-    let version: String
-    let size: String
-    let symbol: String
-    let top: Color
-    let bottom: Color
+enum Route: Hashable { case graphics }
+
+/// How the running phone is shown. real: the 3D model at real size, resting at the bottom (as the drawn phone was);
+/// free: the 3D model centred, turned and zoomed by hand; adaptive: the screen fills the width (2D, no model).
+enum DisplayMode: String, CaseIterable {
+    case real, free, adaptive
+    var title: String { ["Real Size", "Free", "Adaptive"][Self.allCases.firstIndex(of: self)!] }
+    var symbol: String { ["iphone", "rotate.3d", "arrow.up.left.and.arrow.down.right"][Self.allCases.firstIndex(of: self)!] }
 }
 
-enum Route: Hashable { case about }
+/// A device the startup picker shows (as its 3D model). The host boots the selected one (its --profile), each with
+/// its own iOS package (App Support/.../ios6-ipsw[-<board>]).
+struct DeviceDef: Identifiable, Hashable {
+    let id: String          // board, e.g. n90ap
+    let name: String
+    let os: String
+    let model: String       // Resources/<model>.usdz (3d/<model>/<model>.usdz)
+    let profile: String     // native/profile: ios-user --profile
+    let spec: PhoneSpec     // sizes (ui/Sources/Phone.swift)
+}
 enum Tab: Hashable { case devices, settings }
 
 /// IPA installs (guest installd, apprt/ios/guest/appinstalld.c): what the Install App row shows.
@@ -27,7 +37,7 @@ struct InstallState: Equatable {
 
 /// Startup phase, as reported by the host app (apprt/ios/main.mm purplish_ui_poll).
 /// ready = JIT done, waiting for the device to be picked in the startup list (raw 5; `order` gives the startup order).
-/// needRootfs = no iOS package yet, waiting for buildRootfs(); installing = building it from the IPSW (before JIT).
+/// needRootfs = no iOS package yet, waiting for buildRootfs(); installing = building it from the IPSW (after JIT).
 /// priming = a new install's first boot, hidden behind the startup page; then booting/running at Setup.app.
 /// off = iOS was powered off; picking the device boots it again (no app restart: the JIT stays set up).
 enum Phase: Int {
@@ -51,12 +61,13 @@ enum Phase: Int {
 /// Hardware buttons (native/host/display_ios.mm purplish_button ids).
 enum HWButton: Int { case home = 0, power = 1, volUp = 2, volDown = 3, ringer = 4 }   // ringer: down = ring, up = silent
 
-/// The seam to the emulator. Device: apprt/ios/Bridge.swift. Simulator: ui/Sim/SimApp.swift (mock).
+/// The seam to the emulator. iPhone: apprt/ios/Bridge.swift. Mac: apprt/mac/MacApp.swift. Simulator: ui/Sim/SimApp.swift (mock).
 protocol EmulatorBackend: AnyObject {
-    func screenView() -> UIView
+    func screenView() -> PlatformView
     func button(_ b: HWButton, down: Bool)
     func openJITHelper()
     func start()        // boot iOS (phase .ready waits for it)
+    func setProfile(_ p: String) -> Bool   // device picked (--profile, e.g. ios6.1.3:n41ap), before boot only; false = refused
     func buildRootfs()  // get iOS from Apple's IPSW (phase .needRootfs waits for it)
     func rootfsProgress() -> Double   // 0...1 while .installing
     func eraseIOS() -> Bool   // fresh iOS install (Setup.app at the next start), never boots; true = iOS was running and powers off
@@ -65,6 +76,32 @@ protocol EmulatorBackend: AnyObject {
     func poll() -> (phase: Int, status: String, frames: UInt64)
     func jailbreak()    // Cydia bootstrap into iOS's data (download, then iOS restarts for it if it runs)
     func jailbreakPoll() -> (state: Int, progress: Double, message: String)   // state: JailbreakState raw value
+    func setUpscale(mode: Int, stops: Float)   // native/host/upscale.mm: 0 smooth, 1 FSR; stops 0 = sharpest
+    func frameImage() -> CGImage?   // latest guest frame (3D phone)
+    func touch(phase: Int, x: Int, y: Int)   // one finger in guest screen pixels: 0 began, 1 moved, 2 ended
+    func touches(_ t: [ScreenTouch])          // multitouch: the fingers that changed in one host event (3D phone)
+}
+
+/// One guest finger in screen pixels; id stays the same while the finger is down (UITouch pointer, 0 for the mouse).
+struct ScreenTouch { let id: UInt64; let phase: Int; let x: Int; let y: Int }
+
+/// Settings > Graphics > Upscaling. Sharp = AMD FSR1 when the screen is drawn bigger than 640x960.
+enum Upscaler: Int, CaseIterable { case smooth = 0, sharp = 1 }
+/// FSR sharpen strength, as RCAS stops (0 = sharpest).
+enum Sharpness: Int, CaseIterable {
+    case low = 0, medium = 1, high = 2
+    var stops: Float { [1.0, 0.2, 0.0][rawValue] }
+    var title: String { ["Low", "Medium", "High"][rawValue] }
+}
+
+/// 3D phone (ui/Sources/Phone3D.swift): the live frame for the model's display, and touches from it. Defaults keep
+/// other backends (the Simulator mock) building.
+extension EmulatorBackend {
+    func frameImage() -> CGImage? { nil }
+    func touch(phase: Int, x: Int, y: Int) {}
+    /// Backends without multitouch (macOS mouse, Simulator mock): the first finger only.
+    func touches(_ t: [ScreenTouch]) { if let f = t.first { touch(phase: f.phase, x: f.x, y: f.y) } }
+    func setProfile(_ p: String) -> Bool { true }
 }
 
 /// Settings > Jailbreak (apprt/ios/main.mm purplish_jailbreak_poll). done = Cydia is in iOS's data (Erase removes it).
@@ -72,12 +109,16 @@ enum JailbreakState: Int { case failed = -1, none = 0, downloading = 1, pending 
 
 final class EmuModel: ObservableObject {
     let backend: EmulatorBackend
-    let deviceName = "iPhone 4"
-    let osVersion = "6.1.3"
+    var deviceName: String { device.name }
+    var osVersion: String { device.os }
 
     @Published var phase: Phase = .starting
     @Published var status = ""
-    @Published var showPhone = false       // phone screen vs startup page
+    /// Phone screen vs startup page. Showing the phone always lands in Real Size (the 3D model glides down from the
+    /// picker); Free and Adaptive are picked afterwards from the corner menu.
+    @Published var showPhone = false {
+        didSet { if showPhone && !oldValue && Phone3DController.available { displayMode = .real } }
+    }
     @Published var showSettings = false    // startup page as a sheet over the phone
     @Published var path: [Route] = []
     @Published var tab: Tab = .devices { didSet { if tab != oldValue { path = [] } } }
@@ -88,6 +129,8 @@ final class EmuModel: ObservableObject {
     // Saved to Documents/purplish.env, read by the app at launch (main.mm): apply next start.
     @Published var graphics: Bool { didSet { setEnv("PURPLISH_GL", graphics ? nil : "off") } }
     @Published var perfLog: Bool { didSet { setEnv("PURPLISH_PERF", perfLog ? "1" : nil) } }
+    /// JIT cache (code pool) in MB, 0 = Automatic (JitCache.auto). iPhone only: the Mac has no pool.
+    @Published var jitCacheMB: Int { didSet { setEnv("PURPLISH_POOL_MB", jitCacheMB > 0 ? String(jitCacheMB) : nil) } }
     @Published var rootfsProgress = 0.0
     @Published var eraseQueued = false
     /// Erase iPhone: never starts iOS. Running = it powers off and is erased (the page shows it off); off = erased now;
@@ -106,6 +149,51 @@ final class EmuModel: ObservableObject {
         tick()
     }
     @Published var settingsChanged = false
+    /// Adaptive screen: the iOS screen fills the width, only the Home button below; off = iPhone 4 drawn at real size.
+    /// A UI choice, applies at once (UserDefaults, not purplish.env).
+    @Published var displayMode: DisplayMode = EmuModel.savedDisplayMode() {
+        didSet { UserDefaults.standard.set(displayMode.rawValue, forKey: "displayMode") }
+    }
+    /// The 2D adaptive layout (PhoneView). Also when the 3D model is missing from the bundle: then PhoneView draws
+    /// the phone for Real Size and Free too.
+    var adaptive: Bool {
+        get { displayMode == .adaptive }
+        set { displayMode = newValue ? .adaptive : .real }
+    }
+    private static func savedDisplayMode() -> DisplayMode {
+        let d = UserDefaults.standard
+        if let s = d.string(forKey: "displayMode"), let m = DisplayMode(rawValue: s) { return m }
+        return d.bool(forKey: "adaptiveScreen") ? .adaptive : d.bool(forKey: "phone3D") ? .free : .real   // older settings
+    }
+    let devices = [
+        DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4", profile: "ios6.1.3", spec: .iphone4),
+        DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5", profile: "ios6.1.3:n41ap", spec: .iphone5),
+    ]
+    /// The picked device. Switching works while iOS is not running (canSwitchDevice: before the first boot or powered
+    /// off; the host then starts a fresh run for it). The host checks that device's iOS package (phase .ready or .needRootfs). Saved in purplish.env (PURPLISH_PROFILE) for the next launch.
+    @Published var deviceIndex = 0 {
+        didSet {
+            guard deviceIndex != oldValue else { return }
+            if !backend.setProfile(device.profile) { deviceIndex = oldValue; return }
+            PhoneSpec.current = device.spec
+            writeEnv("PURPLISH_PROFILE", device.profile == devices[0].profile ? nil : device.profile)
+        }
+    }
+    var device: DeviceDef { devices[deviceIndex] }
+    /// Picker swipe: next (+1) or previous (-1) device, wrapping.
+    func switchDevice(by d: Int) {
+        guard canSwitchDevice else { return }
+        withAnimation { deviceIndex = (deviceIndex + d + devices.count) % devices.count }
+    }
+    var canSwitchDevice: Bool { devices.count > 1 && (phase == .ready || phase == .needRootfs || phase == .off) }
+    /// Screen upscaling: UI choice, applies at once (UserDefaults).
+    @Published var upscaler = Upscaler(rawValue: UserDefaults.standard.object(forKey: "upscaler") as? Int ?? 1) ?? .sharp {
+        didSet { UserDefaults.standard.set(upscaler.rawValue, forKey: "upscaler"); applyUpscale() }
+    }
+    @Published var sharpness = Sharpness(rawValue: UserDefaults.standard.object(forKey: "sharpness") as? Int ?? 1) ?? .medium {
+        didSet { UserDefaults.standard.set(sharpness.rawValue, forKey: "sharpness"); applyUpscale() }
+    }
+    func applyUpscale() { backend.setUpscale(mode: upscaler.rawValue, stops: sharpness.stops) }
     @Published var silent = false   // ring/silent switch (the guest boots with ring)
     @Published var install = InstallState()
     @Published var installError: String?
@@ -137,14 +225,23 @@ final class EmuModel: ObservableObject {
 
     private var timer: Timer?
     private var autoShown = false
+    private var restoring = false     // a restore ran: its first boot shows the phone at once (Real Size)
     private let envURL: URL
 
     init(backend: EmulatorBackend) {
         self.backend = backend
-        envURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("purplish.env")
+        envURL = PlatformInfo.documentsURL.appendingPathComponent("purplish.env")
         let env = EmuModel.readEnv(envURL)
         graphics = env["PURPLISH_GL"] != "off"
         perfLog = (Int(env["PURPLISH_PERF"] ?? "0") ?? 0) != 0
+        jitCacheMB = Int(env["PURPLISH_POOL_MB"] ?? "") ?? 0
+        // The device the host boots: launch env (tests) wins over purplish.env, as in the host.
+        let prof = ProcessInfo.processInfo.environment["PURPLISH_PROFILE"] ?? env["PURPLISH_PROFILE"] ?? devices[0].profile
+        if let i = devices.firstIndex(where: { $0.profile == prof }) {
+            _deviceIndex = Published(initialValue: i)
+            PhoneSpec.current = devices[i].spec
+        }
+        applyUpscale()   // didSet does not run for the saved values
         // The Pushed Package switch is gone: drop a saved PURPLISH_ROOTFS so the app boots the IPSW build again.
         // (Testing with the pushed package: launch env from apprt/ios/run.sh, which purplish.env does not touch.)
         if env["PURPLISH_ROOTFS"] != nil, let s = try? String(contentsOf: envURL, encoding: .utf8) {
@@ -152,7 +249,7 @@ final class EmuModel: ObservableObject {
             try? (lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")).write(to: envURL, atomically: true, encoding: .utf8)
         }
         // StikDebug sends the app to the background: count JIT wait from the app coming back, not from the start.
-        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        NotificationCenter.default.addObserver(forName: PlatformInfo.didBecomeActive, object: nil, queue: .main) { [weak self] _ in
             self?.jitWait = 0
             self?.jitStuck = false
         }
@@ -171,9 +268,15 @@ final class EmuModel: ObservableObject {
             withAnimation(.easeInOut(duration: 0.4)) { showPhone = false }
         }
         if ph != phase { phase = ph }
+        if ph == .installing || ph == .priming { restoring = true }
+        if restoring && (ph == .booting || ph == .running) {
+            restoring = false
+            autoShown = true
+            withAnimation(.easeInOut(duration: 0.4)) { showPhone = true }
+        } else if ph == .needRootfs || ph == .failed { restoring = false }
         if p.status != status { status = p.status }
         if ph == .jit {
-            if UIApplication.shared.applicationState == .active { jitWait += 0.25 }
+            if PlatformInfo.isActive { jitWait += 0.25 }
         } else { jitWait = 0 }
         let stuck = jitWait >= 10
         if stuck != jitStuck { jitStuck = stuck }
@@ -222,9 +325,10 @@ final class EmuModel: ObservableObject {
         openPhone()
     }
 
-    /// Download tapped while .needRootfs.
+    /// Restore tapped while .needRootfs.
     func buildRootfs() {
         guard phase == .needRootfs else { return }
+        showSettings = false      // the restore plays on the 3D phone
         rootfsProgress = 0
         phase = .installing
         backend.buildRootfs()
@@ -252,34 +356,38 @@ final class EmuModel: ObservableObject {
 
     /// value nil = remove the key (use the app default).
     private func setEnv(_ key: String, _ value: String?) {
+        writeEnv(key, value)
+        settingsChanged = true
+    }
+
+    /// Saves without the "quit and open again" note (the host already uses the value).
+    private func writeEnv(_ key: String, _ value: String?) {
         let old = (try? String(contentsOf: envURL, encoding: .utf8)) ?? ""
         var lines = old.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.hasPrefix(key + "=") }
         if let value { lines.append("\(key)=\(value)") }
         try? (lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")).write(to: envURL, atomically: true, encoding: .utf8)
-        settingsChanged = true
     }
 }
 
-struct AppIconView: View {
-    let app: AppDef
-    var size: CGFloat = 57
-
-    var body: some View {
-        let radius = size * 0.225
-        ZStack {
-            RoundedRectangle(cornerRadius: radius)
-                .fill(LinearGradient(colors: [app.top, app.bottom], startPoint: .top, endPoint: .bottom))
-            Image(systemName: app.symbol)
-                .font(.system(size: size * 0.5, weight: .semibold))
-                .foregroundColor(.white)
-                .shadow(color: .black.opacity(0.35), radius: 1, y: 1)
-            GlossShape()
-                .fill(LinearGradient(colors: [.white.opacity(0.6), .white.opacity(0.1)], startPoint: .top, endPoint: .bottom))
-                .clipShape(RoundedRectangle(cornerRadius: radius))
-                .padding(0.5)
-            RoundedRectangle(cornerRadius: radius).strokeBorder(.black.opacity(0.35), lineWidth: 0.7)
-        }
-        .frame(width: size, height: size)
-        .shadow(color: .black.opacity(size > 40 ? 0.45 : 0.2), radius: size > 40 ? 2 : 0.5, y: size > 40 ? 2 : 0)
+/// JIT cache sizes for Settings. Automatic matches auto_pool_mb() in apprt/ios/main.mm: tier by RAM
+/// (7 GB+ 384 (8 GB phones report ~7.4), 6 GB 256, 4 GB 192, less 128), capped so pool + ~1.2 GB emulator + 300 MB spare fit under the
+/// memory iOS lets the app use (os_proc_available_memory).
+enum JitCache {
+    static let choices = [128, 192, 256, 384, 512]
+    static var ramGB: Int { Int((ProcessInfo.processInfo.physicalMemory + (512 << 20)) >> 30) }
+    static var availableMB: Int {
+        #if os(iOS)
+        return Int(os_proc_available_memory() >> 20)
+        #else
+        return 0
+        #endif
     }
+    static var auto: Int {
+        var mb = ramGB >= 7 ? 384 : ramGB >= 6 ? 256 : ramGB >= 4 ? 192 : 128
+        let avail = availableMB
+        if avail > 0 { while mb > 96 && mb > avail - 1500 { mb -= 32 } }
+        return mb
+    }
+    /// A fixed size that leaves less than 300 MB spare now: may be killed by iOS (jetsam) under load.
+    static func risky(_ mb: Int) -> Bool { availableMB > 0 && mb > availableMB - 1500 }
 }

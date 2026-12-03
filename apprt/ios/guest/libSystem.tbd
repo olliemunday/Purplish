@@ -7,6 +7,6 @@ exports:
   - targets: [ armv7-ios ]
     symbols: [ dyld_stub_binder, ___stack_chk_guard, ___stack_chk_fail, _exit, __exit, _fork, _execv, _getpid, _kill,
                _usleep, _open, _read, _write, _close, _rename, _link, _unlink, _mkdir, _chmod, _opendir, _readdir, _closedir,
-               _strlen, _strcmp, _memcpy, _memset, _snprintf, _dlopen, _dlsym,
-               __dyld_get_image_header, __dyld_get_image_vmaddr_slide ]
+               _strlen, _strcmp, _memcmp, _memcpy, _memset, _snprintf, _dlopen, _dlsym,
+               __dyld_get_image_header, __dyld_get_image_vmaddr_slide, _time, _stat64, _notify_post, __NSConcreteGlobalBlock ]
 ...

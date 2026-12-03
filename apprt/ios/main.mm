@@ -8,7 +8,7 @@
 // Free-team signing: get-task-allow only. PURPLISH_NO_WAIT=1 skips the wait (debugging only).
 //
 // Launch environment (devicectl -e / run.sh):
-//   PURPLISH_POOL_MB   JIT pool size in MB (default 384, the PERFORMANCE.md setting)
+//   PURPLISH_POOL_MB   JIT pool size in MB (default: purplish.env, else auto_pool_mb() from RAM; 384 on 8 GB)
 //   PURPLISH_IDLE_S    seconds to idle after detach before starting the guest (default 6; time spent waiting
 //                      for the device pick counts toward it)
 //   PURPLISH_AUTOSTART 1 = boot mode starts without waiting for the device pick (test mode and
@@ -40,11 +40,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <crt_externs.h>
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
 #include <os/proc.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <signal.h>
+#include <spawn.h>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -57,10 +60,12 @@
 #include <thread>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
 #include "ipsw.h"   // native/ipsw: IPSW -> package
+#include "../shared/ipa_server.h"   // apprt/shared: App Store-style IPA installs
 #ifdef PURPLISH_HAVE_GLES_SELFTEST
 #include "gles_selftest.h"
 #endif
@@ -143,6 +148,7 @@ static bool is_traced(void) {
 }
 
 extern "C" int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
+extern "C" bool purplish_jit_granted(void);   // native/cpu/dual_map.cpp
 static bool cs_debugged(void) {   // CS_DEBUGGED: StikJIT says wait for it before any brk
     uint32_t f = 0;
     return csops(getpid(), 0 /* CS_OPS_STATUS */, &f, sizeof f) == 0 && (f & 0x10000000u);
@@ -156,6 +162,8 @@ static std::string env_or(const char* k, const char* d) { const char* v = getenv
 // image init, before main(): the debugger must already be attached then.
 static double g_ctor_t, g_ctor_fp, g_ctor_av, g_main_t, g_main_fp, g_main_av;
 static bool g_ctor_traced;
+static char g_selfjit[96] = "self-jit: not tried";   // try_self_jit result, logged to run.log from didFinishLaunching
+static char g_pool_why[96];                              // how early_ctor picked the pool size
 static char g_pool_mb[16];   // plain array: set before this file's own C++ global init could run
 
 extern "C" int purplish_pkg_fixup(const char* pkg, FILE* log);          // ios-device-rootfs/tools/rootfs_tool.c
@@ -164,9 +172,81 @@ extern "C" uint64_t purplish_frames_presented(void);                   // native
 
 // ---- iOS package source (PURPLISH_ROOTFS) ----
 static bool rootfs_pushed(void) { return env_or("PURPLISH_ROOTFS", "ipsw") == "pushed"; }
+
+// Guest binaries in the bundle (<name>.guest: armv6/armv7 Mach-Os with their own ldid signatures) are stored behind
+// a 16-byte header (CMakeLists.txt), so they are not Mach-O files at rest. Sideload re-signers (AirSign, LiveContainer,
+// ...) re-sign every Mach-O in an IPA and fail on 32-bit ARM ("Failed to re-sign embedded frameworks"), and a re-sign
+// would also replace the ldid signature that carries appinstalld's entitlements. Returns a path to the plain binary:
+// unwrapped once into Library/Caches/purplish-guest (again when the bundle copy changes), or the bundle file itself
+// when it has no header (older builds). Empty when the resource is missing.
+static const char kGuestMagic[16] = {'P', 'U', 'R', 'P', 'L', 'I', 'S', 'H', '-', 'G', 'U', 'E', 'S', 'T', '1', '\n'};
+static std::string guest_resource(NSString* name) {
+    NSString* p = [NSBundle.mainBundle pathForResource:name ofType:@"guest"];
+    if (!p) return "";
+    std::string src = p.UTF8String;
+    FILE* f = fopen(src.c_str(), "rb");
+    if (!f) return "";
+    char h[16];
+    if (fread(h, 1, 16, f) != 16 || memcmp(h, kGuestMagic, 16) != 0) { fclose(f); return src; }
+    struct stat ss;
+    fstat(fileno(f), &ss);
+    std::string dir = std::string(NSHomeDirectory().UTF8String) + "/Library/Caches/purplish-guest";
+    std::string out = dir + "/" + name.UTF8String;
+    struct stat os;
+    if (stat(out.c_str(), &os) == 0 && os.st_size == ss.st_size - 16 && os.st_mtime >= ss.st_mtime) { fclose(f); return out; }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::string tmp = out + ".part";
+    FILE* o = fopen(tmp.c_str(), "wb");
+    bool ok = o != nullptr;
+    char buf[65536];
+    size_t n;
+    while (ok && (n = fread(buf, 1, sizeof buf, f)) > 0) ok = fwrite(buf, 1, n, o) == n;
+    ok = ok && !ferror(f);
+    fclose(f);
+    if (o && fclose(o) != 0) ok = false;
+    if (!ok || rename(tmp.c_str(), out.c_str()) != 0) {
+        unlink(tmp.c_str());
+        LOG("guest %s: unpack failed (%s)", name.UTF8String, strerror(errno));
+        return "";
+    }
+    chmod(out.c_str(), 0755);
+    return out;
+}
+// Device picked in the UI (purplish_set_profile, before boot only): the --profile and the per-board package.
+static std::mutex g_profile_mu;
+static std::string g_profile;                        // empty: PURPLISH_PROFILE (launch env, purplish.env), else ios6.1.3
+static std::atomic<bool> g_profile_changed{false};   // set by the UI; ends the pre-boot waits so they check again
+static bool g_profile_fixed = false;                 // under g_profile_mu: booting, the device can no longer change
+static std::string profile_name(void) {
+    std::lock_guard<std::mutex> lk(g_profile_mu);
+    return g_profile.empty() ? env_or("PURPLISH_PROFILE", "ios6.1.3") : g_profile;
+}
+extern "C" bool purplish_set_profile(const char* p) {
+    if (!p || !ipsw::known_firmware(p)) return false;
+    std::lock_guard<std::mutex> lk(g_profile_mu);
+    int ph = g_ui_phase.load();
+    if (g_profile_fixed || ph == UI_INSTALLING || ph == UI_PRIMING) return false;
+    if (g_profile != p) { g_profile = p; g_profile_changed = true; }
+    return true;
+}
+// Ends the pre-boot wait. False when the device changed meanwhile: wait again, for that device's package.
+static bool fix_profile(void) {
+    std::lock_guard<std::mutex> lk(g_profile_mu);
+    if (g_profile_changed) return false;
+    g_profile_fixed = true;
+    return true;
+}
+// iOS powered off: the device may change again (purplish_set_profile in UI_OFF).
+static void unfix_profile(void) {
+    std::lock_guard<std::mutex> lk(g_profile_mu);
+    g_profile_changed = false;
+    g_profile_fixed = false;
+}
+static std::atomic<bool> g_switched{false};   // a device switch started this run: no start-up idle
 // iPhone 4 (first row of the OS) keeps "ios6-ipsw"; other boards get "ios6-ipsw-<board>" (PURPLISH_PROFILE ios6.1.3:n41ap).
 static std::string pkg_suffix(void) {
-    const ipsw::Firmware* fw = ipsw::known_firmware(env_or("PURPLISH_PROFILE", "ios6.1.3"));
+    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
     return fw && fw != ipsw::known_firmware("ios6.1.3") ? std::string("-") + fw->board : "";
 }
 static std::string ipsw_pkg_dir(void) { return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios6-ipsw" + pkg_suffix(); }
@@ -192,8 +272,8 @@ static std::string ipsw_source(const ipsw::Firmware* fw, bool* local) {
 
 // Builds the ipsw package (blocking, emulator thread). Phase UI_INSTALLING with progress; false = failed (status says why).
 static bool build_ipsw_package(void) {
-    const ipsw::Firmware* fw = ipsw::known_firmware(env_or("PURPLISH_PROFILE", "ios6.1.3"));
-    if (!fw) { LOG("No IPSW is known for profile %s.", env_or("PURPLISH_PROFILE", "ios6.1.3").c_str()); return false; }
+    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
+    if (!fw) { LOG("No IPSW is known for profile %s.", profile_name().c_str()); return false; }
     bool local = false;
     std::string src = ipsw_source(fw, &local);
     std::string pkg = ipsw_pkg_dir();
@@ -215,7 +295,7 @@ static bool build_ipsw_package(void) {
     ipsw::parse_hex(fw->dt_key, &po.keys.dt_key);
     ipsw::parse_hex(fw->dt_iv, &po.keys.dt_iv);
     NSBundle* b = NSBundle.mainBundle;
-    if (NSString* g = [b pathForResource:@"OpenGLES" ofType:@"guest"]) po.gles_override = g.UTF8String;
+    if (std::string g = guest_resource(@"OpenGLES"); !g.empty()) po.gles_override = g;
     else LOG("warning: no guest OpenGLES override in the app (GL off in the guest)");
     // GSCapabilities-<board>.plist (iPhone 5: n41ap) when bundled, else the iPhone 4 one.
     NSString* gsdev = [NSString stringWithFormat:@"GSCapabilities-%s", fw->board];
@@ -261,20 +341,21 @@ static bool build_ipsw_package(void) {
     return true;
 }
 
-// Boot mode, before JIT: make sure the ipsw package exists (the download must not run while StikDebug has the
-// app in the background). Waits for purplish_rootfs_build(); a failed build goes back to waiting (retry).
-static void ensure_rootfs(void) {
-    if (!env_or("PURPLISH_ARGS", "").empty() || rootfs_pushed()) return;
-    if (ipsw::package_ready(ipsw_pkg_dir())) return;
-    LOG("iOS %s is not on this iPhone yet.", env_or("PURPLISH_PROFILE", "ios6.1.3").c_str() + 3);
+// Boot mode, after JIT (the pool is set up and the debugger detached): make sure the ipsw package exists.
+// Waits for purplish_rootfs_build(); a failed build goes back to waiting (retry).
+static bool ensure_rootfs(void) {   // false: the device changed while waiting (check again)
+    if (!env_or("PURPLISH_ARGS", "").empty() || rootfs_pushed()) return true;
+    if (ipsw::package_ready(ipsw_pkg_dir())) return true;
+    LOG("iOS %s is not on this iPhone yet.", profile_name().c_str() + 3);
     for (;;) {
         g_ui_phase = UI_NEED_ROOTFS;
         g_build_requested = false;
         // PURPLISH_AUTOSTART=1 (run.sh, scripted runs): no tap needed.
         if (env_or("PURPLISH_AUTOSTART", "0") == "1") g_build_requested = true;
-        while (!g_build_requested) usleep(100000);
+        while (!g_build_requested && !g_profile_changed) usleep(100000);
+        if (!g_build_requested) return false;
         g_ui_phase = UI_INSTALLING;   // at once, so the UI's poll does not flip back to the Download button
-        if (build_ipsw_package()) return;
+        if (build_ipsw_package()) return true;
     }
 }
 
@@ -350,12 +431,12 @@ static std::string ipa_queue_dir(void) { return std::string(NSHomeDirectory().UT
 // too. Seeded to /usr/lib/purplish/appcompat.dylib every boot and inserted into user apps through the kernel's
 // IOSUSER_EXEC_ENV (appended to any value from purplish.env). Each fix checks for its exact binary first.
 static void seed_app_compat(const std::string& ov) {
-    NSString* dylib = [NSBundle.mainBundle pathForResource:@"appcompat" ofType:@"guest"];
-    if (!dylib) { LOG("no appcompat.dylib in this build (apprt/ios/guest not built): app fixes are off"); return; }
+    std::string dylib = guest_resource(@"appcompat");
+    if (dylib.empty()) { LOG("no appcompat.dylib in this build (apprt/ios/guest not built): app fixes are off"); return; }
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::create_directories(ov + "/usr/lib/purplish", ec);
-    if (!fs::copy_file(dylib.UTF8String, ov + "/usr/lib/purplish/appcompat.dylib", fs::copy_options::overwrite_existing, ec)) {
+    if (!fs::copy_file(dylib, ov + "/usr/lib/purplish/appcompat.dylib", fs::copy_options::overwrite_existing, ec)) {
         LOG("appcompat: seed failed (%s)", ec.message().c_str());
         return;
     }
@@ -370,10 +451,8 @@ static void seed_app_compat(const std::string& ov) {
 
 static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     seed_app_compat(ov);
-    NSBundle* b = NSBundle.mainBundle;
-    NSString* inst = [b pathForResource:@"appinstalld" ofType:@"guest"];
-    NSString* wrap = [b pathForResource:@"syslogd-wrap" ofType:@"guest"];
-    if (!inst || !wrap) { LOG("no IPA installer in this build (apprt/ios/guest not built): app installs are off"); return false; }
+    std::string inst = guest_resource(@"appinstalld"), wrap = guest_resource(@"syslogd-wrap");
+    if (inst.empty() || wrap.empty()) { LOG("no IPA installer in this build (apprt/ios/guest not built): app installs are off"); return false; }
     std::string real = ov + "/usr/sbin/syslogd.real", rootsl = pkg + "/rootfs/usr/sbin/syslogd";
     std::error_code ec;
     namespace fs = std::filesystem;
@@ -383,14 +462,21 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
         LOG("IPA installer: cannot copy %s (%s)", rootsl.c_str(), ec.message().c_str());
         return false;
     }
-    bool ok = fs::copy_file(inst.UTF8String, ov + "/usr/local/bin/appinstalld", fs::copy_options::overwrite_existing, ec) &&
-              fs::copy_file(wrap.UTF8String, ov + "/usr/sbin/syslogd", fs::copy_options::overwrite_existing, ec);
+    bool ok = fs::copy_file(inst, ov + "/usr/local/bin/appinstalld", fs::copy_options::overwrite_existing, ec) &&
+              fs::copy_file(wrap, ov + "/usr/sbin/syslogd", fs::copy_options::overwrite_existing, ec);
     if (!ok) { LOG("IPA installer: seed failed (%s)", ec.message().c_str()); return false; }
     for (auto p : {real, ov + "/usr/local/bin/appinstalld", ov + "/usr/sbin/syslogd"}) chmod(p.c_str(), 0755);
     std::string m = ov + kIpaMedia;
     fs::create_directories(m + "/inbox", ec);
     unlink((m + "/appinstalld.pid").c_str());
     unlink((m + "/status").c_str());
+    // App Store-style installs (placeholder icon + progress): appinstalld reads the server's URL from here.
+    fs::create_directories(m + "/work", ec);
+    std::string url = ipa_server_start(m + "/work");
+    if (url.empty()) unlink((m + "/server").c_str());
+    else if (FILE* f = fopen((m + "/server").c_str(), "w")) { fprintf(f, "%s\n", url.c_str()); fclose(f); }
+    ipa_server_seed_prefs(ov, url);
+    ipa_server_seed_internal_build(ov, pkg + "/rootfs");
     return true;
 }
 
@@ -640,6 +726,30 @@ extern "C" void purplish_open_jit_helper(void) {
     });
 }
 
+// Another device picked while iOS is off: this run's iOS is gone (every task ended, guest memory freed), so a fresh
+// run for the new device starts on its own thread from boot_thread() (its package, Restore iOS if missing, then
+// Power On), and this thread, the old run's last one, stays parked. The JIT pool and the screen view carry over.
+static void* boot_thread(void*);
+[[noreturn]] static void switch_device(void) {
+    LOG("Switching to %s", profile_name().c_str());
+    {
+        std::lock_guard<std::mutex> lk(g_ipa_mu);
+        g_overlay.clear();   // IPAs wait for the new device's boot
+    }
+    g_boot_pkg.clear(); g_boot_ov.clear();
+    g_start_picked = false;
+    g_switched = true;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INITIATED, 0);
+    pthread_attr_setstacksize(&at, 16u << 20);
+    pthread_t th;
+    pthread_create(&th, &at, boot_thread, nullptr);
+    pthread_attr_destroy(&at);
+    for (;;) pause();
+}
+
 // ---- Power off / restart without leaving the app (ios-user --on-reboot warm) ----
 // iOS shut down (launchd's reboot()), every guest task has ended; the JIT pool, display and GL host stay. Restart
 // (RB_AUTOBOOT) boots again at once; power off (RB_HALT) shows the startup page until the device is picked again.
@@ -654,8 +764,13 @@ extern "C" int ios_user_reboot_hook(int howto) {
     erase_overlay_now();      // Erase iPhone powered iOS off: wipe now, while off (also if erased while off: purplish_erase_ios)
     if (halt) {
         g_start_picked = false;
+        unfix_profile();   // off: the UI may pick another device
         g_ui_phase = UI_OFF;
-        while (!g_start_picked) usleep(50000);
+        for (;;) {
+            while (!g_start_picked && !g_profile_changed) usleep(50000);
+            if (g_profile_changed) switch_device();
+            if (fix_profile()) break;
+        }
         LOG("Starting iOS again");
     }
     erase_overlay_now();
@@ -715,6 +830,7 @@ static void jb_fail(const std::string& e) {
 // Flag set, iOS down: unpack into the boot overlay. After erase_overlay_now() (an erase queued with it wins first).
 static void jailbreak_overlay_now(void) {
     std::lock_guard<std::mutex> elk(g_erase_mu);
+    if (!g_boot_ov.empty() && !rootfs_pushed()) ipsw::repair_setuid_marks(bootstrap_path(), g_boot_ov);
     if (g_boot_ov.empty() || rootfs_pushed() || access(jailbreak_flag().c_str(), F_OK) != 0) return;
     g_jb_state = JB_INSTALLING;
     double t = now_s();
@@ -792,9 +908,10 @@ static void* emu_thread(void*) {
                 g_main_t - g_ctor_t, g_main_fp, g_main_av, mb.c_str(), prep_ms);
         fclose(f);
     }
-    // 2b. iOS package first (may download ~0.9 GB): before StikDebug sends the app to the background.
-    ensure_rootfs();
-    if (!is_traced()) {
+    // JIT already there (LiveContainer launched with JIT, or StikDebug enabled it and left): no StikDebug trip.
+    const bool granted = !is_traced() && purplish_jit_granted();
+    if (granted) LOG("JIT already enabled (CS_DEBUGGED, no debugger): skipping StikDebug");
+    if (!is_traced() && !granted) {
         // Late attach: StikDebug (or run.sh's lldb) attaches after launch. Wait for it, then prepare the pool.
         // PURPLISH_NO_STIK=1: just wait.
         g_ui_phase = UI_JIT;
@@ -816,30 +933,47 @@ static void* emu_thread(void*) {
         purplish_jit_pool_usage(&live, &hw, &sz);
         LOG("JIT pool late setup: %s (%zu MB)", pool ? "on" : "FAILED", sz >> 20);
     }
-    // 3. Detach the debugger.
-    purplish_jit_detach();
-    for (int i = 0; i < 100 && is_traced(); i++) usleep(50000);
-    LOG("debugger %s", is_traced() ? "STILL ATTACHED" : "detached");
+    // 3. Detach the debugger (none when JIT was already granted: the brk would SIGTRAP).
+    if (is_traced()) {
+        purplish_jit_detach();
+        for (int i = 0; i < 100 && is_traced(); i++) usleep(50000);
+        LOG("debugger %s", is_traced() ? "STILL ATTACHED" : "detached");
+    }
     if (!pool) {
         g_ui_phase = UI_FAILED;
         LOG("JIT memory setup failed. Quit Purplish, then open it again from StikDebug.");
         return nullptr;
     }
     footprint_line("after-detach");
+    return boot_thread(nullptr);
+}
+
+// After JIT: the device's package, the pick, the boot. Also the start of a run for another device (switch_device).
+static void* boot_thread(void*) {
+    pthread_setname_np("emu main");
+    // 3b. iOS package (may download ~0.9 GB), after JIT: the app is back in front once StikDebug has attached and the
+    // debugger is gone, so the download runs in the foreground and the restore flows straight into the first boot.
     std::vector<std::string> args;
     std::string ga = env_or("PURPLISH_ARGS", "");
     // 4. Boot mode waits until the device is picked in the startup list (purplish_start); test mode,
     // scripted runs and PURPLISH_AUTOSTART=1 start at once. The wait counts toward the idle below.
-    double idle = atof(env_or("PURPLISH_IDLE_S", "6").c_str());
-    // A new install goes straight on to its priming boot (part of installing; no pick needed).
-    bool prime = ga.empty() && needs_prime();
-    if (ga.empty() && !prime && env_or("PURPLISH_SCRIPT", "").empty() && env_or("PURPLISH_AUTOSTART", "0") != "1") {
-        g_ui_phase = UI_READY;
-        LOG("Ready: pick the device to start iOS");
-        double w0 = now_s();
-        while (!g_start_picked) usleep(50000);
-        idle -= now_s() - w0;
-        LOG("device picked after %.1f s", now_s() - w0);
+    // Until then the UI may switch devices (purplish_set_profile), each with its own package.
+    double idle = g_switched ? 0 : atof(env_or("PURPLISH_IDLE_S", "6").c_str());
+    bool prime;
+    for (;;) {
+        g_profile_changed = false;
+        if (!ensure_rootfs()) continue;
+        // A new install goes straight on to its priming boot (part of installing; no pick needed).
+        prime = ga.empty() && needs_prime();
+        if (ga.empty() && !prime && env_or("PURPLISH_SCRIPT", "").empty() && env_or("PURPLISH_AUTOSTART", "0") != "1") {
+            g_ui_phase = UI_READY;
+            LOG("Ready: pick the device to start iOS");
+            double w0 = now_s();
+            while (!g_start_picked && !g_profile_changed) usleep(50000);
+            idle -= now_s() - w0;
+            if (g_start_picked) LOG("device picked after %.1f s", now_s() - w0);
+        }
+        if (fix_profile()) break;
     }
     g_ui_phase = UI_BOOTING;
     // Idle a little (footprint of the prepared pool alone), then run the guest.
@@ -848,7 +982,7 @@ static void* emu_thread(void*) {
         // Test mode: Documents/root (dyld + shared cache + native/tests), one tool.
         std::string root = g_docs + "/root", ov = g_docs + "/overlay";
         [[NSFileManager defaultManager] removeItemAtPath:[NSString stringWithUTF8String:ov.c_str()] error:nil];
-        args = {"ios-user", "--root", root, "--overlay", ov, "--profile", env_or("PURPLISH_PROFILE", "ios6.1.3"), "--net", "off"};
+        args = {"ios-user", "--root", root, "--overlay", ov, "--profile", profile_name(), "--net", "off"};
         if (access((root + "/DeviceTree.bin").c_str(), R_OK) == 0) { args.push_back("--devicetree"); args.push_back(root + "/DeviceTree.bin"); }
         for (size_t p = 0; p < ga.size();) {
             size_t q = ga.find(' ', p);
@@ -868,7 +1002,7 @@ static void* emu_thread(void*) {
             flush_ipa_queue_locked();
         }
         args = {"ios-user", "--root", pkg + "/rootfs", "--overlay", ovp, "--devicetree", pkg + "/DeviceTree.bin",
-                "--profile", env_or("PURPLISH_PROFILE", "ios6.1.3"), "--net", env_or("PURPLISH_NET", "on"),
+                "--profile", profile_name(), "--net", env_or("PURPLISH_NET", "on"),
                 "--gl", env_or("PURPLISH_GL", "on"), "--on-reboot", "warm",
                 "--png-dir", g_docs + "/png", "--png-every", env_or("PURPLISH_PNG_EVERY", "10")};
         std::string script = env_or("PURPLISH_SCRIPT", "");
@@ -900,6 +1034,18 @@ static void* emu_thread(void*) {
     LOG("iOS stopped (ios_user_main returned %d). Quit Purplish and open it again.", rc);
     footprint_line("emulator-returned");
     return nullptr;
+}
+
+// Fatal end of the run (native/main.cpp finish, JIT cache exhausted): show it, keep the app open for Share Log.
+extern "C" bool ios_user_fatal_ui(void) { return true; }
+extern "C" void ios_user_fatal_hook(int code, const char* why) {
+    footprint_line("fatal");
+    g_ui_phase = UI_FAILED;
+    if (strstr(why, "JIT cache"))
+        LOG("iOS stopped: out of JIT cache. Pick a bigger size in Settings > Graphics > JIT Cache, then open Purplish again.");
+    else
+        LOG("iOS stopped: %s (code %d). Share Log from Settings, then quit Purplish and open it again.", why, code);
+    for (;;) pause();
 }
 
 extern "C" void purplish_on_first_frame(void) { footprint_line("FIRST-FRAME (exact)"); }
@@ -961,11 +1107,18 @@ static void* footprint_thread(void*) {
     g_docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject.UTF8String;
     // run.log gets the emulator's and the guest's stdout/stderr (guest fds 1/2 pass through to the host's).
     unlink((g_docs + "/footprint.log").c_str());
+    // Keep the last run's log: after iOS kills the app (jetsam) the user reopens it to share, and Share Log
+    // (ui/Sources/Pages.swift RunLog) sends run.prev.log too.
+    rename((g_docs + "/run.log").c_str(), (g_docs + "/run.prev.log").c_str());
     int fd = open((g_docs + "/run.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
     setvbuf(stdout, nullptr, _IOLBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     LOG("launched, pid %d, docs %s", getpid(), g_docs.c_str());
+    LOG("%s", g_selfjit);
+    LOG("%s", g_pool_why);
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil
+        queue:nil usingBlock:^(NSNotification*) { footprint_line("MEMORY WARNING from iOS"); }];
     // Documents/purplish.env: KEY=VALUE lines set before the emulator starts (A/B switches run.sh does not
     // forward, e.g. PURPLISH_HOSTVSYNC=0). Missing or empty: nothing.
     if (FILE* f = fopen((g_docs + "/purplish.env").c_str(), "r")) {
@@ -1040,7 +1193,101 @@ static void skip_jit_brk(int sig, siginfo_t*, void* ctx) {
     signal(SIGTRAP, SIG_DFL);   // any other trap: default action on return
 }
 
+// ---- Self-JIT (TrollStore, iOS < 26) ----
+// A TrollStore install can carry Purplish-trollstore.entitlements (no-sandbox, task_for_pid-allow, cs.debugger,
+// persona-mgmt). Then the app spawns itself as a helper ("--purplish-jit-helper <pid>") that ptrace-attaches to
+// the app and detaches: XNU's attach calls cs_allow_invalid() on the target, which sets CS_DEBUGGED, the same
+// state TrollStore's "Open with JIT" (or StikDebug) leaves. purplish_jit_granted() then holds and the pool is
+// prepared with no brk handshake. Sideloaded builds are sandboxed: the spawn fails and nothing changes.
+extern "C" int ptrace(int req, pid_t pid, caddr_t addr, int data);
+extern "C" int posix_spawnattr_set_persona_np(const posix_spawnattr_t*, uid_t, uint32_t);
+extern "C" int posix_spawnattr_set_persona_uid_np(const posix_spawnattr_t*, uid_t);
+extern "C" int posix_spawnattr_set_persona_gid_np(const posix_spawnattr_t*, uid_t);
+static const char kJitHelperArg[] = "--purplish-jit-helper";
+
+// Helper side: attach, let the stop land, detach, continue the app. Exit status 0 = attached.
+[[noreturn]] static void jit_helper_main(pid_t target) {
+    enum { PT_DETACH_ = 11, PT_ATTACHEXC_ = 14 };
+    if (ptrace(PT_ATTACHEXC_, target, nullptr, 0) != 0) _exit(errno ? errno : 1);
+    // PT_DETACH fails until the target has stopped; a tracer exiting while still attached kills the target.
+    for (int i = 0; i < 100; i++) {
+        if (ptrace(PT_DETACH_, target, nullptr, 0) == 0) {
+            kill(target, SIGCONT);   // the attach's SIGSTOP must not leave the app stopped
+            _exit(0);
+        }
+        usleep(20000);
+    }
+    _exit(2);
+}
+
+static int spawn_jit_helper(bool as_root) {
+    char exe[PATH_MAX]; uint32_t n = sizeof exe;
+    if (_NSGetExecutablePath(exe, &n) != 0) return -1;
+    char pid[16]; snprintf(pid, sizeof pid, "%d", getpid());
+    char* argv[] = {exe, (char*)kJitHelperArg, pid, nullptr};
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    if (as_root) {
+        posix_spawnattr_set_persona_np(&attr, 99, 1 /* POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE */);
+        posix_spawnattr_set_persona_uid_np(&attr, 0);
+        posix_spawnattr_set_persona_gid_np(&attr, 0);
+    }
+    pid_t child = 0;
+    int rc = posix_spawn(&child, exe, nullptr, &attr, argv, *_NSGetEnviron());
+    posix_spawnattr_destroy(&attr);
+    if (rc != 0) return rc;
+    int st = 0;
+    for (int i = 0; i < 50; i++) {   // up to 5 s; WNOHANG so the attach's stop/continue cannot wedge us
+        pid_t r = waitpid(child, &st, WNOHANG);
+        if (r == child) return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (r < 0 && errno != EINTR) return -1;
+        usleep(100000);
+    }
+    kill(child, SIGKILL);
+    waitpid(child, &st, 0);
+    return -1;
+}
+
+// App side, from early_ctor: get CS_DEBUGGED ourselves when nothing gave it. PURPLISH_NO_SELFJIT=1 skips it.
+static void try_self_jit(void) {
+    const char* skip = getenv("PURPLISH_NO_SELFJIT") ? "PURPLISH_NO_SELFJIT" : is_traced() ? "debugger attached"
+                     : cs_debugged() ? "JIT already on (CS_DEBUGGED)" : nullptr;
+    char v[32] = {}; size_t vn = sizeof v - 1;
+    if (!skip && (sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26)) skip = "iOS 26+ (debugger only)";
+    if (skip) { snprintf(g_selfjit, sizeof g_selfjit, "self-jit: skipped, %s", skip); stage(g_selfjit); return; }
+    int rc = spawn_jit_helper(false);
+    int rc_root = 0;
+    if (rc != 0 && !cs_debugged()) rc_root = spawn_jit_helper(true);
+    // rc: posix_spawn error (1 EPERM = sandboxed, not a TrollStore install) or the helper's exit (ptrace errno, 2 = no detach).
+    snprintf(g_selfjit, sizeof g_selfjit, "self-jit: helper rc=%d root rc=%d -> %s", rc, rc_root,
+             cs_debugged() ? "JIT ON" : "no JIT (needs Open with JIT / StikDebug)");
+    stage(g_selfjit);
+}
+
+// Automatic JIT pool size (MB). Keep in step with JitCache.auto in ui/Sources/Model.swift.
+// Tier by RAM, then cap so the pool plus the rest of the emulator (~1.2 GB measured with Citadel, PERFORMANCE.md R3)
+// stays under what jetsam allows this app now (os_proc_available_memory: includes increased-memory-limit), with
+// 300 MB spare for GL and the UI.
+static int auto_pool_mb(void) {
+    uint64_t ram = 0; size_t n = sizeof ram;
+    sysctlbyname("hw.memsize", &ram, &n, nullptr, 0);
+    const int gb = (int)((ram + (512ull << 20)) >> 30);
+    // hw.memsize is below the marketed size (8 GB iPhone 16 Pro: ~7.4 GiB), so tiers start at marketed - 1.
+    int mb = gb >= 7 ? 384 : gb >= 6 ? 256 : gb >= 4 ? 192 : 128;
+    const long avail = (long)(os_proc_available_memory() >> 20);
+    if (avail > 0) {
+        const long room = avail - 1200 - 300;
+        while (mb > 96 && mb > room) mb -= 32;
+    }
+    return mb;
+}
+
 __attribute__((constructor(101))) static void early_ctor(void) {
+    {
+        // JIT helper process: do the attach and exit before any other initializer of this image runs.
+        int argc = *_NSGetArgc(); char** argv = *_NSGetArgv();
+        if (argc == 3 && strcmp(argv[1], kJitHelperArg) == 0) jit_helper_main((pid_t)atoi(argv[2]));
+    }
     const char* h = getenv("HOME");
     if (h) unlink((std::string(h) + "/Documents/stage.log").c_str());
     stage("ctor");
@@ -1058,6 +1305,7 @@ __attribute__((constructor(101))) static void early_ctor(void) {
     }
     g_ctor_t = now_s();
     footprint(&g_ctor_fp, &g_ctor_av);
+    try_self_jit();
     // Wait up to 15 s for apprt/ios/run.sh's debugger (it attaches ~2 s after launch). Longer would trip the
     // launch watchdog when the user taps the icon.
     // Documents/jit-wait.txt (one integer, seconds) overrides the 3 s. A debugger that attaches later is
@@ -1071,7 +1319,7 @@ __attribute__((constructor(101))) static void early_ctor(void) {
         }
     }
     double wait_t0 = now_s();
-    if (!getenv("PURPLISH_NO_WAIT"))
+    if (!getenv("PURPLISH_NO_WAIT") && !cs_debugged())   // JIT already granted (TrollStore): no debugger coming
         for (int i = 0; i < wait_s * 10; i++) {
             int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
             struct kinfo_proc kp; size_t n = sizeof kp;
@@ -1092,8 +1340,26 @@ __attribute__((constructor(101))) static void early_ctor(void) {
         sa.sa_flags = SA_SIGINFO;
         sigaction(SIGTRAP, &sa, nullptr);
     }
+    // Pool size: launch env, else Documents/purplish.env (Settings > Performance > JIT Cache; main() reads the
+    // rest of that file later, after static init has already set up the pool), else from RAM (auto_pool_mb).
     const char* pm = getenv("PURPLISH_POOL_MB");
-    strlcpy(g_pool_mb, pm && *pm ? pm : "384", sizeof g_pool_mb);
+    char saved[16] = {};
+    if ((!pm || !*pm) && h) {
+        if (FILE* ef = fopen((std::string(h) + "/Documents/purplish.env").c_str(), "r")) {
+            char ln[256];
+            while (fgets(ln, sizeof ln, ef))
+                if (strncmp(ln, "PURPLISH_POOL_MB=", 17) == 0) { strlcpy(saved, ln + 17, sizeof saved); saved[strcspn(saved, "\r\n")] = 0; }
+            fclose(ef);
+        }
+        if (atoi(saved) > 0) pm = saved;
+    }
+    uint64_t ram = 0; size_t rn = sizeof ram;
+    sysctlbyname("hw.memsize", &ram, &rn, nullptr, 0);
+    const char* src = pm == saved ? "Settings" : pm && *pm ? "launch env" : "Automatic";
+    if (pm && *pm && atoi(pm) > 0) strlcpy(g_pool_mb, pm, sizeof g_pool_mb);
+    else snprintf(g_pool_mb, sizeof g_pool_mb, "%d", auto_pool_mb());
+    snprintf(g_pool_why, sizeof g_pool_why, "JIT cache %s MB (%s; RAM %.1f GB, app may use %ld MB)", g_pool_mb, src,
+             ram / 1073741824.0, (long)(os_proc_available_memory() >> 20));
     setenv("IOSUSER_JIT_POOL_MB", g_pool_mb, 1);
     g_ctor_t = now_s();
     stage(g_ctor_traced ? "ctor: traced" : "ctor: NOT traced");

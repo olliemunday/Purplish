@@ -1,45 +1,65 @@
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#endif
 
-/// Root: the phone (always alive, so the screen view stays bound) with the startup page over it until
-/// the first frame. Later the startup page comes back as a sheet from the corner menu.
+/// Root: the 2D phone (always alive, so the screen view stays bound; shown in Adaptive) under the 3D stage, which is
+/// the device picker until iOS boots and then the phone itself (Real Size, Free). The settings pages come up as a
+/// sheet. Without the 3D model in the bundle: the old startup list over the drawn phone.
 struct RootView: View {
     @EnvironmentObject var m: EmuModel
 
     var body: some View {
         ZStack {
             PhoneView()
-            if !m.showPhone {
+            if Phone3DController.available {
+                if !m.showPhone || !m.adaptive {
+                    Stage3DView().transition(.opacity)
+                }
+            } else if !m.showPhone {
                 StartNav().transition(.move(edge: .leading))
             }
         }
-        .statusBarHidden(m.showPhone)
-        .sheet(isPresented: $m.showSettings) { StartNav(inSheet: true).environmentObject(m) }
+        .phoneChrome(hidden: m.showPhone)
+        .sheet(isPresented: $m.showSettings) { StartNav(inSheet: true).environmentObject(m).sheetFrame() }
     }
 }
 
-/// The emulator's screen view. Nothing above it takes touches, so every finger reaches the guest.
-struct ScreenHost: UIViewRepresentable {
-    let view: UIView
-    func makeUIView(context: Context) -> UIView { view }
-    func updateUIView(_ v: UIView, context: Context) {}
-}
+/// Phone sizes in mm, per device. The drawn phone (PhoneView) and the 3D stage (Phone3D) use `current`, which the
+/// device picker sets (EmuModel.deviceIndex).
+struct PhoneSpec: Hashable {
+    let bodyW: CGFloat, bodyH: CGFloat, corner: CGFloat
+    let screenW: CGFloat, screenH: CGFloat, screenTop: CGFloat
+    let homeD: CGFloat, homeY: CGFloat                  // centre, from the body top
+    let earY: CGFloat, earW: CGFloat, earH: CGFloat
+    let camDX: CGFloat, camDY: CGFloat, camD: CGFloat   // front camera, from the earpiece centre
+    let band: CGFloat                                   // steel band seen from the front
+    let screenPx: CGSize                                // guest framebuffer
+    let bodyUnits: CGFloat, bodyMidY: CGFloat           // 3D model: body height (units), body centre above the origin
+    // top bezel cut allowed on short hosts, then chin cut (Home-button hosts). Mac: never cut, the window can grow.
+    var maxTrim: CGFloat { PlatformInfo.isMac ? 0 : 5.0 }
+    var maxTrimChin: CGFloat { PlatformInfo.isMac ? 0 : 3.0 }
 
-/// Real iPhone 4 sizes in mm (Apple spec: body 58.66 x 115.2, 3.5" 3:2 display; the rest measured on
-/// an iPhone 4 front drawing, scaled to the body width).
-enum IPhone4 {
-    static let bodyW: CGFloat = 58.66, bodyH: CGFloat = 115.2, corner: CGFloat = 8.8
-    static let screenW: CGFloat = 49.31, screenH: CGFloat = 73.97, screenTop: CGFloat = 20.0
-    static let homeD: CGFloat = 10.7, homeY: CGFloat = 105.0                 // centre, from the body top
-    static let earY: CGFloat = 10.3, earW: CGFloat = 9.9, earH: CGFloat = 1.3
-    static let camDX: CGFloat = -10.1, camD: CGFloat = 2.3
-    static let band: CGFloat = 0.75                                         // steel band seen from the front
-    static let maxTrim: CGFloat = 5.0                                       // top bezel cut allowed on short hosts
-    static let maxTrimChin: CGFloat = 3.0                                   // then chin cut (Home-button hosts)
+    /// iPhone 4: Apple spec (body 58.66 x 115.2, 3.5" 3:2 display); the rest measured on a front drawing.
+    static let iphone4 = PhoneSpec(bodyW: 58.66, bodyH: 115.2, corner: 8.8,
+                                   screenW: 49.31, screenH: 73.97, screenTop: 20.0, homeD: 10.7, homeY: 105.0,
+                                   earY: 10.3, earW: 9.9, earH: 1.3, camDX: -10.1, camDY: 0, camD: 2.3, band: 0.75,
+                                   screenPx: CGSize(width: 640, height: 960), bodyUnits: 4.8603, bodyMidY: -0.01725)
+    /// iPhone 5: Apple spec (body 58.6 x 123.8, 4" 640x1136); screen and Home measured on 3d/iphone5/iphone5.usdz
+    /// (1 unit = 23.70 mm): display 50.3 x 88.3 at 17.8 from the top, Home 11.2 at 114.7. Camera above the earpiece.
+    static let iphone5 = PhoneSpec(bodyW: 58.6, bodyH: 123.8, corner: 9.0,
+                                   screenW: 50.29, screenH: 88.31, screenTop: 17.83, homeD: 11.16, homeY: 114.73,
+                                   earY: 9.4, earW: 9.9, earH: 1.3, camDX: 0, camDY: -4.0, camD: 2.3, band: 0.75,
+                                   screenPx: CGSize(width: 640, height: 1136), bodyUnits: 5.2232, bodyMidY: 0)
+    static var current = PhoneSpec.iphone4
 }
 
 /// Points per millimetre on this display, from its pixel density (native pixels per point).
+/// Mac: no cap, the phone fills the window.
 enum HostDisplay {
+#if os(macOS)
+    static let ptPerMM: CGFloat = .greatestFiniteMagnitude
+#else
     static let ptPerMM: CGFloat = {
         var u = utsname(); uname(&u)
         var model = withUnsafeBytes(of: &u.machine) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
@@ -58,6 +78,7 @@ enum HostDisplay {
         }
         return ppi / native / 25.4
     }()
+#endif
 }
 
 /// iPhone 4 drawn at real size (1 mm on screen = 1 mm on an iPhone 4), resting just above the host's
@@ -67,69 +88,103 @@ struct PhoneView: View {
     @EnvironmentObject var m: EmuModel
     @State private var menuOpen = false
 
+    /// Where things go, in full-screen points. One view tree for both modes, so the shared screen view is
+    /// never re-hosted when Adaptive Screen flips: only frames move (and animate).
+    struct Layout {
+        var k: CGFloat = 0, trim: CGFloat = 0, top: CGFloat = 0, f: CGFloat = 1
+        var bw: CGFloat = 0, bh: CGFloat = 0, bx: CGFloat = 0, by: CGFloat = 0
+        var sw: CGFloat, sh: CGFloat, sy: CGFloat
+        var home: CGFloat, hy: CGFloat
+    }
+
     var body: some View {
         GeometryReader { g in
             // g respects the safe area; the drawing ignores it, so lay out in full-screen coordinates.
             let ins = g.safeAreaInsets
             let W = g.size.width + ins.leading + ins.trailing
             let H = g.size.height + ins.top + ins.bottom
-            // Host with a home indicator: the phone sits low, the Home button rests just above the
-            // indicator and the chin runs off the bottom edge, so fit only needs body top to Home button
-            // bottom. Host with a Home button (iPhone SE, no indicator): the whole body shows.
-            // Width sets the size. If the phone (Sleep/Wake button included) then runs off a short host
-            // (SE: 667 pt), the top bezel is trimmed up to maxTrim mm, then the chin up to maxTrimChin mm;
-            // only past that does it shrink.
-            let whole = ins.bottom == 0
-            let bottomGap = whole ? 6 : max(ins.bottom, 8) + 4, topGap = ins.top + 6
-            let avail = H - bottomGap - topGap
-            let k0 = min(HostDisplay.ptPerMM, (g.size.width - 8) / (IPhone4.bodyW + 2))
-            let shown = 0.7 + (whole ? IPhone4.bodyH : IPhone4.homeY + IPhone4.homeD / 2)   // 0.7: Sleep/Wake bump
-            let over = max(0, shown - avail / k0)
-            let trim = min(over, IPhone4.maxTrim)
-            let trimChin = whole ? min(over - trim, IPhone4.maxTrimChin) : 0
-            let k = min(k0, avail / (shown - trim - trimChin))
-            let top = IPhone4.screenTop - trim                             // body top to screen top, mm
-            let f = top / IPhone4.screenTop                                // squeeze for parts in the top bezel
-            let chin = IPhone4.bodyH - IPhone4.screenTop - IPhone4.screenH // screen bottom to body bottom, mm
-            let homeOff = (IPhone4.homeY - IPhone4.screenTop - IPhone4.screenH) * (chin - trimChin) / chin
-            let bw = IPhone4.bodyW * k, bh = (IPhone4.bodyH - trim - trimChin) * k
-            let by = whole ? H - bottomGap - bh
-                           : H - bottomGap - IPhone4.homeD * k / 2 - (top + IPhone4.screenH + homeOff) * k
-            let hy = by + (top + IPhone4.screenH + homeOff) * k
-            let bx = (W - bw) / 2
+            let L = m.adaptive ? adaptiveLayout(W: W, H: H, ins: ins) : PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins)
             let cx = W / 2
-            let sw = IPhone4.screenW * k, sh = IPhone4.screenH * k
-            let sy = by + top * k + sh / 2
             ZStack(alignment: .topLeading) {
                 Color.black
-                PhoneBody(k: k).frame(width: bw, height: bh).position(x: cx, y: by + bh / 2)
-                SideButtons(k: k, trim: trim, origin: CGPoint(x: bx, y: by))
-                Earpiece(width: IPhone4.earW * k, height: IPhone4.earH * k).position(x: cx, y: by + IPhone4.earY * f * k)
-                FrontCamera(size: IPhone4.camD * k).position(x: cx + IPhone4.camDX * k, y: by + IPhone4.earY * f * k)
-                RoundedRectangle(cornerRadius: 0.4 * k)
-                    .fill(Color(white: 0.02))
-                    .overlay(RoundedRectangle(cornerRadius: 0.4 * k).stroke(Color(white: 0.17), lineWidth: 0.5))
-                    .frame(width: sw + 1.4 * k, height: sh + 1.4 * k)
-                    .position(x: cx, y: sy)
+                if !m.adaptive {
+                    PhoneBody(k: L.k).frame(width: L.bw, height: L.bh).position(x: cx, y: L.by + L.bh / 2)
+                    SideButtons(k: L.k, trim: L.trim, origin: CGPoint(x: L.bx, y: L.by))
+                    Earpiece(width: PhoneSpec.current.earW * L.k, height: PhoneSpec.current.earH * L.k).position(x: cx, y: L.by + PhoneSpec.current.earY * L.f * L.k)
+                    FrontCamera(size: PhoneSpec.current.camD * L.k).position(x: cx + PhoneSpec.current.camDX * L.k, y: L.by + (PhoneSpec.current.earY + PhoneSpec.current.camDY) * L.f * L.k)
+                    RoundedRectangle(cornerRadius: 0.4 * L.k)
+                        .fill(Color(white: 0.02))
+                        .overlay(RoundedRectangle(cornerRadius: 0.4 * L.k).stroke(Color(white: 0.17), lineWidth: 0.5))
+                        .frame(width: L.sw + 1.4 * L.k, height: L.sh + 1.4 * L.k)
+                        .position(x: cx, y: L.sy)
+                }
                 ZStack {
                     ScreenHost(view: m.backend.screenView())
                     if m.phase != .running { bootOverlay }
                 }
-                .frame(width: sw, height: sh)
-                .position(x: cx, y: sy)
-                HomeButton(size: IPhone4.homeD * k) { down in m.backend.button(.home, down: down) }
-                    .position(x: cx, y: hy)
+                .frame(width: L.sw, height: L.sh)
+                .position(x: cx, y: L.sy)
+                HomeButton(size: L.home) { down in m.backend.button(.home, down: down) }
+                    .position(x: cx, y: L.hy)
                 CornerMenu(open: $menuOpen)
                     .padding(.trailing, 22)
-                    .padding(.top, ins.top > 40 ? 16 : ins.top + 8)
+                    .padding(.top, PlatformInfo.isMac ? 8 : ins.top > 40 ? 16 : ins.top + 8)
                     .frame(width: W, height: H, alignment: .topTrailing)
             }
             .frame(width: W, height: H)
             .ignoresSafeArea()
         }
         .background(Color.black.ignoresSafeArea())
-        .persistentSystemOverlays(.hidden)
-        .defersSystemGestures(on: .bottom)
+        .phoneScreenChrome()
+    }
+
+    /// Adaptive: the iOS screen (device aspect) takes the full width, the Home button centred below it. No drawn body
+    /// or side buttons (Mac: Device menu; corner menu: Sleep/Wake). Short host: the screen shrinks to fit.
+    private func adaptiveLayout(W: CGFloat, H: CGFloat, ins: EdgeInsets) -> Layout {
+        // Bottom-aligned: Home button just above the host's home indicator, screen just above it with a small gap.
+        let topGap = PlatformInfo.isMac ? 46 : ins.top
+        let bottomGap = PlatformInfo.isMac ? 10 : ins.bottom > 0 ? max(ins.bottom - 12, 8) : 8   // indicator is ~13 pt tall from the edge
+        let gap: CGFloat = 12
+        let home = min(64, max(44, W * 0.15))
+        let hy = H - bottomGap - home / 2
+        let px = PhoneSpec.current.screenPx
+        let r = px.height / px.width                    // 1.5 iPhone 4, 1.775 iPhone 5
+        let sw = min(W, (hy - home / 2 - gap - topGap) / r)
+        let sh = sw * r
+        return Layout(sw: sw, sh: sh, sy: hy - home / 2 - gap - sh / 2, home: home, hy: hy)
+    }
+
+    /// iPhone 4 at real size.
+    /// Also places the 3D phone in Real Size (Phone3D.swift). width: the safe-area width.
+    static func realLayout(width gw: CGFloat, W: CGFloat, H: CGFloat, ins: EdgeInsets) -> Layout {
+        // Host with a home indicator: the phone sits low, the Home button rests just above the
+        // indicator and the chin runs off the bottom edge, so fit only needs body top to Home button
+        // bottom. Host with a Home button (iPhone SE, no indicator): the whole body shows.
+        // Width sets the size. If the phone (Sleep/Wake button included) then runs off a short host
+        // (SE: 667 pt), the top bezel is trimmed up to maxTrim mm, then the chin up to maxTrimChin mm;
+        // only past that does it shrink.
+        let whole = ins.bottom == 0
+        // Mac: room for the window buttons and the menu button above the phone, a margin below and at the sides.
+        let bottomGap: CGFloat = PlatformInfo.isMac ? 18 : whole ? 6 : max(ins.bottom, 8) + 4
+        let topGap = PlatformInfo.isMac ? 46 : ins.top + 6
+        let avail = H - bottomGap - topGap
+        let k0 = min(HostDisplay.ptPerMM, (gw - (PlatformInfo.isMac ? 40 : 8)) / (PhoneSpec.current.bodyW + 2))
+        let shown = 0.7 + (whole ? PhoneSpec.current.bodyH : PhoneSpec.current.homeY + PhoneSpec.current.homeD / 2)   // 0.7: Sleep/Wake bump
+        let over = max(0, shown - avail / k0)
+        let trim = min(over, PhoneSpec.current.maxTrim)
+        let trimChin = whole ? min(over - trim, PhoneSpec.current.maxTrimChin) : 0
+        let k = min(k0, avail / (shown - trim - trimChin))
+        let top = PhoneSpec.current.screenTop - trim                             // body top to screen top, mm
+        let chin = PhoneSpec.current.bodyH - PhoneSpec.current.screenTop - PhoneSpec.current.screenH // screen bottom to body bottom, mm
+        let homeOff = (PhoneSpec.current.homeY - PhoneSpec.current.screenTop - PhoneSpec.current.screenH) * (chin - trimChin) / chin
+        let bw = PhoneSpec.current.bodyW * k, bh = (PhoneSpec.current.bodyH - trim - trimChin) * k
+        let by = whole ? H - bottomGap - bh
+                       : H - bottomGap - PhoneSpec.current.homeD * k / 2 - (top + PhoneSpec.current.screenH + homeOff) * k
+        let sh = PhoneSpec.current.screenH * k
+        return Layout(k: k, trim: trim, top: top, f: top / PhoneSpec.current.screenTop,   // f: squeeze for parts in the top bezel
+                      bw: bw, bh: bh, bx: (W - bw) / 2, by: by,
+                      sw: PhoneSpec.current.screenW * k, sh: sh, sy: by + top * k + sh / 2,
+                      home: PhoneSpec.current.homeD * k, hy: by + (top + PhoneSpec.current.screenH + homeOff) * k)
     }
 
     /// Until the first frame: black while off, the Apple boot logo
@@ -139,12 +194,13 @@ struct PhoneView: View {
             switch m.phase {
             case .booting:
                 if let img = PhoneView.bootImage {
-                    Image(uiImage: img).resizable().interpolation(.high).scaledToFill()
+                    // 640x960 logo; on a taller screen (iPhone 5) it sits in the middle, as on the device.
+                    ZStack { Color.black; Image(platformImage: img).resizable().interpolation(.high).scaledToFit() }
                 } else { Color.black }
             case .failed:
                 ZStack {
                     Color.black
-                    Text("Could not start").font(hv(14, bold: true)).foregroundColor(.white.opacity(0.8))
+                    Text(m.status.hasPrefix("iOS stopped") ? "iOS stopped" : "Could not start").font(.subheadline.weight(.semibold)).foregroundColor(.white.opacity(0.8))
                 }
             default:
                 Color.black
@@ -153,14 +209,14 @@ struct PhoneView: View {
         .allowsHitTesting(false)
     }
 
-    static let bootImage: UIImage? = Bundle.main.path(forResource: "boot", ofType: "jpeg").flatMap(UIImage.init(contentsOfFile:))
+    static let bootImage: PlatformImage? = Bundle.main.path(forResource: "boot", ofType: "jpeg").flatMap(PlatformImage.init(contentsOfFile:))
 }
 
 /// Black glass front inside the steel band.
 private struct PhoneBody: View {
     let k: CGFloat
     var body: some View {
-        let r = IPhone4.corner * k, b = IPhone4.band * k
+        let r = PhoneSpec.current.corner * k, b = PhoneSpec.current.band * k
         ZStack {
             RoundedRectangle(cornerRadius: r, style: .continuous)
                 .fill(LinearGradient(stops: [
@@ -190,7 +246,7 @@ private struct SideButtons: View {
 
     var body: some View {
         let out = 0.7 * k
-        let f = (IPhone4.screenTop - trim) / IPhone4.screenTop   // the switch sits in the top bezel: squeeze
+        let f = (PhoneSpec.current.screenTop - trim) / PhoneSpec.current.screenTop   // the switch sits in the top bezel: squeeze
         let drop = 0.25 * trim                                   // trimmed: nudge down, off the top corner
         ZStack(alignment: .topLeading) {
             RingerSwitch(k: k, silent: m.silent) { m.toggleRinger() }
@@ -230,7 +286,7 @@ private struct EdgeButton: View {
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0).updating($down) { _, s, _ in s = true })
         .onChange(of: down) { d in
-            if d { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+            if d { Haptic.light() }
             press(d)
         }
         .accessibilityAddTraits(.isButton)
@@ -263,7 +319,7 @@ private struct RingerSwitch: View {
         .frame(width: 30, height: len + 12)
         .contentShape(Rectangle())
         .onTapGesture {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            Haptic.medium()
             withAnimation(.easeOut(duration: 0.12)) { toggle() }
         }
         .accessibilityLabel(silent ? "Ring/Silent switch: silent" : "Ring/Silent switch: ring")
@@ -318,7 +374,6 @@ struct HomeButton: View {
     let size: CGFloat
     let press: (Bool) -> Void
     @GestureState private var down = false   // resets on cancel too, so the guest never sees a stuck button
-    private let haptic = UIImpactFeedbackGenerator(style: .light)
 
     var body: some View {
         ZStack {
@@ -341,7 +396,7 @@ struct HomeButton: View {
         .contentShape(Circle())
         .gesture(DragGesture(minimumDistance: 0).updating($down) { _, s, _ in s = true })
         .onChange(of: down) { d in
-            if d { haptic.impactOccurred() }
+            if d { Haptic.light() }
             press(d)
         }
         .accessibilityLabel("Home")
@@ -353,55 +408,53 @@ struct HomeButton: View {
 /// The side buttons and ring/silent switch live on the drawn phone only.
 struct CornerMenu: View {
     @EnvironmentObject var m: EmuModel
-    @Binding var open: Bool
+    @Binding var open: Bool          // kept for callers; the system menu tracks its own state
     @State private var picking = false
 
+    private var displayMode: Binding<DisplayMode> {
+        Binding(get: { m.displayMode }, set: { v in withAnimation(.easeInOut(duration: 0.35)) { m.displayMode = v } })
+    }
+
     var body: some View {
-        VStack(alignment: .trailing, spacing: 10) {
+        Menu {
+            Button { picking = true } label: { Label("Install App…", systemImage: "square.and.arrow.down") }
+            // Free and Real Size need the 3D model.
+            Picker("Display", selection: displayMode) {
+                ForEach(DisplayMode.allCases.filter { $0 == .adaptive || Phone3DController.available }, id: \.self) { mode in
+                    Label(mode.title, systemImage: mode.symbol).tag(mode)
+                }
+            }
+            .pickerStyle(.inline)
+            Section {
+                if Phone3DController.available && !m.adaptive {
+                    // the 3D model has no ring/silent switch to flip
+                    Button { m.toggleRinger() } label: {
+                        Label(m.silent ? "Ring" : "Silent", systemImage: m.silent ? "bell" : "bell.slash")
+                    }
+                }
+                if m.adaptive {
+                    // no side buttons in adaptive mode: Sleep/Wake lives here
+                    Button {
+                        m.backend.button(.power, down: true)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { m.backend.button(.power, down: false) }
+                    } label: { Label("Sleep/Wake", systemImage: "power") }
+                }
+            }
             Button {
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { open.toggle() }
-            } label: {
-                ZStack {
-                    Circle().fill(LinearGradient(colors: [Color(white: 0.24), Color(white: 0.10)], startPoint: .top, endPoint: .bottom))
-                    Circle().stroke(Color.white.opacity(0.18), lineWidth: 1)
-                    Image(systemName: open ? "xmark" : "ellipsis")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(Color(white: 0.75))
-                }
-                .frame(width: 30, height: 30)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(open ? "Close menu" : "Menu")
-            if open {
-                VStack(spacing: 0) {
-                    Button {
-                        withAnimation(.easeOut(duration: 0.15)) { open = false }
-                        picking = true
-                    } label: {
-                        HUDLabel(title: "Install App…", symbol: "square.and.arrow.down.fill")
-                    }
-                    .buttonStyle(HUDButtonStyle())
-                    divider
-                    Button {
-                        withAnimation(.easeOut(duration: 0.15)) { open = false }
-                        m.tab = .settings; m.path = []
-                        m.showSettings = true
-                    } label: {
-                        HUDLabel(title: "Purplish Settings", symbol: "gearshape.fill")
-                    }
-                    .buttonStyle(HUDButtonStyle())
-                }
-                .frame(width: 228)
-                .background(
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(LinearGradient(colors: [Color(white: 0.20).opacity(0.94), Color(white: 0.04).opacity(0.94)],
-                                             startPoint: .top, endPoint: .bottom)))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.22), lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .shadow(color: .black.opacity(0.6), radius: 8, y: 3)
-                .transition(.scale(scale: 0.6, anchor: .topTrailing).combined(with: .opacity))
-            }
+                m.tab = .settings; m.path = []
+                m.showSettings = true
+            } label: { Label("Settings", systemImage: "gearshape") }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 22, height: 22)
         }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .circleAction()
+        .tint(.white)
+        .environment(\.colorScheme, .dark)
+        .accessibilityLabel("Menu")
         .fileImporter(isPresented: $picking, allowedContentTypes: ipaTypes, allowsMultipleSelection: true) { r in
             if case .success(let urls) = r { urls.forEach(m.installIPA(from:)) }
         }
@@ -409,30 +462,5 @@ struct CornerMenu: View {
                                                    set: { if !$0 { m.installError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(m.installError ?? "") }
-    }
-
-    private var divider: some View { Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1) }
-}
-
-private struct HUDLabel: View {
-    let title: String
-    let symbol: String
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol).font(.system(size: 15, weight: .semibold)).frame(width: 22)
-            Text(title).font(hv(16, bold: true))
-            Spacer()
-        }
-        .foregroundColor(.white)
-        .shadow(color: .black.opacity(0.6), radius: 0, y: -1)
-        .padding(.horizontal, 14)
-        .frame(height: 46)
-        .contentShape(Rectangle())
-    }
-}
-
-private struct HUDButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.overlay(configuration.isPressed ? Color.white.opacity(0.15) : Color.clear)
     }
 }

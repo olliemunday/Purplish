@@ -1,0 +1,77 @@
+#!/bin/bash
+# Build Purplish.app for macOS (Apple silicon) without an xcodeproj.
+#   apprt/mac/build.sh [run]        Output: ~/Developer/ios-mac-app-build/Purplish.app
+# Env: PURPLISH_MAC_OUT (build dir), GLES_OVERRIDE (guest OpenGLES binary, default ~/Developer/ios-web-assets/OpenGLES).
+# The core is native/ built with IOS_USER_HOST_APP=ON (static lib, NSView screen) and miniglib (no Homebrew glib in the
+# bundle). gles/ is GPL-2: the app is a GPL-2 combined work unless the core is built with IOS_USER_GLES=OFF.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+OUT="${PURPLISH_MAC_OUT:-$HOME/Developer/ios-mac-app-build}"
+CORE="$OUT/core" IPSWB="$OUT/ipsw" OBJ="$OUT/obj" GUEST="$OUT/guest"
+APP="$OUT/Purplish.app"
+GLES_OVERRIDE="${GLES_OVERRIDE:-$HOME/Developer/ios-web-assets/OpenGLES}"
+MIN=14.0
+mkdir -p "$OBJ" "$GUEST"
+
+# 1. Emulator core + IPSW library.
+cmake -S "$ROOT/native" -B "$CORE" -G Ninja -DCMAKE_BUILD_TYPE=Release -DIOS_USER_HOST_APP=ON -DIOS_USER_GLES_MINIGLIB=ON \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=$MIN >/dev/null
+ninja -C "$CORE" ios-user
+cmake -S "$ROOT/native/ipsw" -B "$IPSWB" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=$MIN >/dev/null
+ninja -C "$IPSWB" purplish_ipsw
+
+# 2. Host (Objective-C++).
+xcrun clang++ -std=c++20 -O2 -fobjc-arc -mmacosx-version-min=$MIN -I"$ROOT/native/ipsw" \
+  -c "$HERE/host.mm" -o "$OBJ/host.o"
+xcrun clang++ -std=c++20 -O2 -mmacosx-version-min=$MIN -I"$ROOT/native/ipsw" \
+  -c "$ROOT/apprt/shared/ipa_server.cpp" -o "$OBJ/ipa_server.o"
+
+# 3. SwiftUI layer + link.
+GLES_LIB=()
+[ -f "$CORE/gles/libios_user_gles.a" ] && GLES_LIB=("$CORE/gles/libios_user_gles.a" -framework OpenGL -framework IOSurface)
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+xcrun swiftc -swift-version 5 -O -parse-as-library -target "arm64-apple-macos$MIN" \
+  -import-objc-header "$HERE/Bridge.h" \
+  "$ROOT"/ui/Sources/*.swift "$HERE/MacApp.swift" \
+  "$OBJ/host.o" "$OBJ/ipa_server.o" "$CORE/libios-user.a" "${GLES_LIB[@]}" "$IPSWB/libpurplish_ipsw.a" \
+  "$CORE/dynarmic/src/dynarmic/libdynarmic.a" "$CORE/dynarmic/externals/fmt/libfmt.a" \
+  "$CORE/dynarmic/externals/mcl/src/libmcl.a" \
+  -lc++ -lz -lbz2 \
+  -framework AppKit -framework SceneKit -framework Metal -framework QuartzCore -framework ImageIO -framework CoreGraphics \
+  -framework UniformTypeIdentifiers -framework AudioToolbox -framework CoreAudio \
+  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation \
+  -o "$APP/Contents/MacOS/Purplish"
+
+# 4. Resources: boot logo, iOS 6 GSCapabilities, guest GL override, IPA installer helpers, icon.
+R="$APP/Contents/Resources"
+cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
+cp "$ROOT/ui/boot.jpeg" "$R/boot.jpeg"
+cp "$ROOT/3d/iphone4/iphone4.usdz" "$R/iphone4.usdz"   # 3D phones (exported from 3d/<model>/<model>.blend)
+cp "$ROOT/3d/iphone5/iphone5.usdz" "$R/iphone5.usdz"
+cp "$ROOT/native/tools/ios6/GSCapabilities.plist" "$R/GSCapabilities.plist"
+cp "$ROOT/native/tools/ios6/GSCapabilities-n41ap.plist" "$R/GSCapabilities-n41ap.plist"
+if [ -f "$GLES_OVERRIDE" ]; then cp "$GLES_OVERRIDE" "$R/OpenGLES.guest"
+else echo "warning: no guest OpenGLES override at $GLES_OVERRIDE: packages built by the app get no guest GL" >&2; fi
+if command -v ldid >/dev/null && "$ROOT/apprt/ios/guest/build.sh" "$GUEST"; then
+  cp "$GUEST/appinstalld" "$R/appinstalld.guest"
+  cp "$GUEST/syslogd-wrap" "$R/syslogd-wrap.guest"
+  cp "$GUEST/appcompat.dylib" "$R/appcompat.guest"
+else
+  echo "warning: guest helpers not built (needs ldid): the app is built without IPA installs" >&2
+fi
+ICON="$ROOT/apprt/ios/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+if [ -f "$ICON" ]; then
+  IS="$OUT/AppIcon.iconset"; rm -rf "$IS"; mkdir -p "$IS"
+  for s in 16 32 128 256 512; do
+    sips -z $s $s "$ICON" --out "$IS/icon_${s}x${s}.png" >/dev/null
+    sips -z $((s * 2)) $((s * 2)) "$ICON" --out "$IS/icon_${s}x${s}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$IS" -o "$R/AppIcon.icns"
+fi
+
+# 5. Sign (ad hoc; no hardened runtime, so MAP_JIT needs no entitlement).
+codesign --force --deep --sign - "$APP"
+echo "built $APP"
+if [ "${1:-}" = run ]; then open "$APP"; fi

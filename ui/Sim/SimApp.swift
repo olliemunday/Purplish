@@ -11,7 +11,7 @@ struct PurplishSimApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(model)
-                .preferredColorScheme(.light)
+                
         }
     }
 }
@@ -42,6 +42,8 @@ final class MockBackend: EmulatorBackend {
     }()
     func screenView() -> UIView { screen }
     func button(_ b: HWButton, down: Bool) { NSLog("button %@ %@", "\(b)", down ? "down" : "up") }
+    func setUpscale(mode: Int, stops: Float) {}
+    func touch(phase: Int, x: Int, y: Int) { NSLog("touch %d %d,%d", phase, x, y) }   // 3D phone screen
     func openJITHelper() { print("open StikDebug") }
     func start() { tapped = Date() }
     func buildRootfs() { buildT = Date() }

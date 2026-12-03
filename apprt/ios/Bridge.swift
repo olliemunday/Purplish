@@ -7,8 +7,16 @@ final class DeviceBackend: EmulatorBackend {
     private lazy var screen: UIView = purplish_make_screen_view()
     func screenView() -> UIView { screen }
     func button(_ b: HWButton, down: Bool) { purplish_button(Int32(b.rawValue), down) }
+    func frameImage() -> CGImage? { purplish_copy_frame_image() }
+    func touch(phase: Int, x: Int, y: Int) { purplish_touch(Int32(phase), Int32(x), Int32(y)) }
+    func touches(_ t: [ScreenTouch]) {
+        let c = t.map { PurplishTouch(id: $0.id, phase: Int32($0.phase), x: Int32($0.x), y: Int32($0.y)) }
+        c.withUnsafeBufferPointer { purplish_touches($0.baseAddress, Int32($0.count)) }
+    }
+    func setUpscale(mode: Int, stops: Float) { purplish_set_upscale(Int32(mode), stops) }
     func openJITHelper() { purplish_open_jit_helper() }
     func start() { purplish_start() }
+    func setProfile(_ p: String) -> Bool { purplish_set_profile(p) }
     func buildRootfs() { purplish_rootfs_build() }
     func eraseIOS() -> Bool { purplish_erase_ios() != 0 }
     func rootfsProgress() -> Double { purplish_rootfs_progress() }
@@ -37,7 +45,7 @@ final class DeviceBackend: EmulatorBackend {
 func purplish_make_root_vc() -> UnsafeMutableRawPointer {
     MainActor.assumeIsolated {
         let m = EmuModel(backend: DeviceBackend())
-        let vc = UIHostingController(rootView: RootView().environmentObject(m).preferredColorScheme(.light))
+        let vc = UIHostingController(rootView: RootView().environmentObject(m))
         vc.view.backgroundColor = .black
         return Unmanaged.passRetained(vc as UIViewController).toOpaque()
     }

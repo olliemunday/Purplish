@@ -1,0 +1,28 @@
+// Swift bridging header for the Mac app: host-app and emulator C functions the SwiftUI layer (ui/Sources,
+// MacApp.swift) calls. Same names as apprt/ios/Bridge.h, so the shared model drives both apps.
+#import <AppKit/AppKit.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+NSView* purplish_make_screen_view(void);        // native/host/display_macapp.mm
+void purplish_button(int b, bool down);         // 0 home, 1 power, 2 vol+, 3 vol-, 4 ringer (true = ring)
+void purplish_set_upscale(int mode, float stops); // native/host/upscale.mm: 0 smooth, 1 FSR; stops 0 = sharpest
+uint64_t purplish_frames_presented(void);
+bool purplish_frame_lit(void);                  // first non-black frame presented
+CGImageRef purplish_copy_frame_image(void) CF_RETURNS_RETAINED; // latest frame (3D phone), NULL before a display
+void purplish_touch(int phase, int x, int y);   // one finger, screen pixels: 0 began, 1 moved, 2 ended
+bool purplish_save_png(const char* path);       // screenshot of the latest frame
+void purplish_host_launch(void);                // apprt/mac/host.mm: start the emulator thread (once)
+const char* purplish_state_dir(void);           // ~/Library/Application Support/Purplish
+int purplish_ui_poll(char* buf, size_t n);      // phase + last status line
+void purplish_open_jit_helper(void);            // no-op on the Mac
+void purplish_rootfs_build(void);               // build the iOS package (phase 6 = waiting for this)
+double purplish_rootfs_progress(void);          // 0...1 while phase 7 (building) and phase 8 (first boot)
+int purplish_erase_ios(void);                   // fresh iOS overlay, never boots; 1 = iOS powers off now
+bool purplish_set_profile(const char* profile);  // device picked (ios6.1.3:n41ap), before boot only; false = refused
+void purplish_start(void);                      // boot iOS (phase 5 = waiting for this)
+bool purplish_install_ipa(const char* path);    // queue an IPA (moved from path) for guest installd
+void purplish_jailbreak(void);                  // Settings > Jailbreak (Cydia bootstrap into the overlay)
+int purplish_jailbreak_poll(double* progress, char* buf, size_t n);
+int purplish_install_poll(char* buf, size_t n); // IPAs waiting; buf = guest status line

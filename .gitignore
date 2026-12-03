@@ -62,3 +62,6 @@ CLAUDE.local.md
 
 # Legacy iOS 3 / iOS 4 profiles: untested, NOT WORKING, do not use (native/legacy/README.md)
 /native/legacy/
+
+# Blender backups
+*.blend1
