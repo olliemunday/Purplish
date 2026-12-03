@@ -127,7 +127,7 @@ static void seed_itdbprep(const std::string& root, const std::string& overlay) {
 // any-telephony stays true, so Phone and Messages stay on the Home screen.
 // Written when absent; IOSUSER_TELEPHONY=1 leaves the stock plist.
 static void seed_no_telephony(const std::string& root, const std::string& overlay) {
-    if (getenv("IOSUSER_TELEPHONY") || !profile::os().gfx_v6) return;
+    if (getenv("IOSUSER_TELEPHONY") || atoi(profile::os().version) < 4) return;
     std::string rel = std::string("/System/Library/CoreServices/SpringBoard.app/") + profile::dev().hw_model + ".plist";
     std::string dir = overlay + "/System/Library/CoreServices/SpringBoard.app", path = overlay + rel;
     struct stat st;
