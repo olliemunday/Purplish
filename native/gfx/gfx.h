@@ -105,7 +105,7 @@ public:
     void writeState(Surface& s);  // push seed/use count into the guest state block
 
     // Apply the swap block (CONTRACTS.md "Swap block") to the persistent layer state, compose, present.
-    void composeAndPresent(const uint8_t* swap140);
+    void composeAndPresent(const uint8_t* swap140, size_t n = 0);   // n = block size (312: iOS 7 layout)
     // A connection's UserClientHost is going away: forget surfaces/state blocks that live in it.
     void dropHost(UserClientHost* host);
     std::mutex screenMu;           // guards screen and serialises present()

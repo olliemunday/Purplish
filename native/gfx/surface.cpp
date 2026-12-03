@@ -389,18 +389,22 @@ uint32_t paceSerial(const Surface& s) {
     return s.address ? perf::pace_lookup(s.address, s.width, s.height) : 0;
 }
 
-void Gfx::composeAndPresent(const uint8_t* sw) {
+void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
     perf::swap_begin();
 #ifndef IOS_USER_COOPERATIVE
     kern::qos::note_swap();   // R5b: the composing task (backboardd / SpringBoard) goes user-interactive
 #endif
     // Bit L of +0x70 = layer L is specified by this swap (surface id 0 takes it off screen); layers not
     // named keep their previous surface and rects. Bit 31 = background color specified.
-    const uint32_t mask = get32(sw + (cfg.v6 ? 184 : 0x70));
-    const uint32_t srcOff = 0x10, dstOff = cfg.v6 ? 136 : 0x40, bgOff = cfg.v6 ? 192 : 0x78;
+    // iOS 7 (312 bytes): two u64 times, then +24 swap id, +28 four layer ids, +44 src rects, +108 rects,
+    // +172 two words per layer, +204 dst rects, +268 mask, +276 bg (read from backboardd's blocks).
+    const bool v7 = n >= 312;
+    const uint32_t mask = get32(sw + (v7 ? 268 : cfg.v6 ? 184 : 0x70));
+    const uint32_t idOff = v7 ? 28 : 0x04, srcOff = v7 ? 44 : 0x10, dstOff = v7 ? 204 : cfg.v6 ? 136 : 0x40,
+                   bgOff = v7 ? 276 : cfg.v6 ? 192 : 0x78;
     if (cfg.trace)
-        fprintf(stderr, "[gfx] swap mask 0x%x ids %u %u %u L0 src %d,%d %dx%d dst %d,%d %dx%d bg 0x%x\n", mask, get32(sw + 4), get32(sw + 8),
-                get32(sw + 12), (int)get32(sw + srcOff), (int)get32(sw + srcOff + 4), (int)get32(sw + srcOff + 8), (int)get32(sw + srcOff + 12),
+        fprintf(stderr, "[gfx] swap mask 0x%x ids %u %u %u L0 src %d,%d %dx%d dst %d,%d %dx%d bg 0x%x\n", mask, get32(sw + idOff), get32(sw + idOff + 4),
+                get32(sw + idOff + 8), (int)get32(sw + srcOff), (int)get32(sw + srcOff + 4), (int)get32(sw + srcOff + 8), (int)get32(sw + srcOff + 12),
                 (int)get32(sw + dstOff), (int)get32(sw + dstOff + 4), (int)get32(sw + dstOff + 8), (int)get32(sw + dstOff + 12), get32(sw + bgOff));
     Layer cur[3];
     uint32_t bg;
@@ -408,9 +412,9 @@ void Gfx::composeAndPresent(const uint8_t* sw) {
         std::lock_guard<std::mutex> lk(screenMu);
         for (int L = 0; L < 3; L++) {
             if (!(mask & (1u << L))) continue;
-            layers[L].id = get32(sw + 0x04 + 4 * L);
+            layers[L].id = get32(sw + idOff + 4 * L);
             for (int i = 0; i < 4; i++) {
-                layers[L].src[i] = (int32_t)get32(sw + 0x10 + 16 * L + 4 * i);
+                layers[L].src[i] = (int32_t)get32(sw + srcOff + 16 * L + 4 * i);
                 layers[L].dst[i] = (int32_t)get32(sw + dstOff + 16 * L + 4 * i);
             }
         }

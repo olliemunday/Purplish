@@ -239,7 +239,7 @@ struct ClcdClient : UserClient {
                     for (uint32_t i = 0; i + 4 <= stInSize; i += 4) { snprintf(b, sizeof b, "%s%08x", i ? " " : "", *(const uint32_t*)((const uint8_t*)stIn + i)); h += b; }
                     fprintf(stderr, "[gfx] swap block (%u): %s\n", (unsigned)stInSize, h.c_str());
                 }
-                g->composeAndPresent((const uint8_t*)stIn);
+                g->composeAndPresent((const uint8_t*)stIn, stInSize);
                 return kIOReturnSuccess;
             case 6:   // SwapWait: SwapEnd presents synchronously, so every swap is already done
             case 20:  // SwapSignal (EAGL's per-swap signal)
