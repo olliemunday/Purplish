@@ -242,7 +242,10 @@ Ret sys_open(Kernel& k, const uint32_t* a) {
 static std::string shm_path(Kernel& k, uint32_t name) {
     std::string n = k.str(name);
     for (char& c : n) if (c == '/') c = '_';
-    return k.vfs.resolve_write("/private/var/shm/" + n);
+    std::string h = k.vfs.resolve_write("/private/var/shm/" + n);
+    // xnu's shm namespace is not in the filesystem: make the backing dir if this overlay lacks it.
+    if (size_t sl = h.rfind('/'); sl != std::string::npos) mkdir(h.substr(0, sl).c_str(), 0755);
+    return h;
 }
 Ret sys_shm_open(Kernel& k, const uint32_t* a) {
     std::string h = shm_path(k, a[0]);

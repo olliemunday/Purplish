@@ -49,6 +49,7 @@ ios_user_target(ios-user
     kern/kernel.cpp
     kern/syscalls_ios4.cpp
     kern/syscalls_ios6.cpp
+    kern/syscalls_ios7.cpp
     kern/bsd_ios6.cpp
     kern/psynch.cpp
     kern/bsd_file.cpp
@@ -62,6 +63,7 @@ ios_user_target(ios-user
     kern/bsd_thread.cpp
     kern/bsd_kqueue.cpp
     kern/bsd_net.cpp
+    kern/host_sockinfo.cpp
     kern/fd.cpp
     kern/pty.cpp
     kern/proc.cpp

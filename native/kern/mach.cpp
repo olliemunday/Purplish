@@ -393,8 +393,10 @@ void Kernel::mach_trap(int num) {
     case -93: ret = timers->arm(t, r0, (uint64_t)c.reg(1) | ((uint64_t)c.reg(2) << 32)); break;             // mk_timer_arm(name, u64)
     case -94: ret = timers->cancel(t, r0, c.reg(1)); break;                                                 // mk_timer_cancel(name, *u64)
     case -10: case -12: case -14: case -16: case -17: case -18: case -19: case -20: case -21: case -22: case -23:
+    case -15: case -24: case -25: case -41: case -42:
         // iOS 6 _kernelrpc_mach_vm_* / mach_port_* traps: libsystem_kernel falls back to the MIG call
-        // on MACH_SEND_INVALID_DEST (the 8C148 libSystem never issues these).
+        // on MACH_SEND_INVALID_DEST (the 8C148 libSystem never issues these). iOS 7 (xnu-2423) adds
+        // vm_map (-15), port_construct/destruct (-24/-25), port_guard/unguard (-41/-42), same fallback.
         ret = (int32_t)0x10000003;
         break;
     default: {
@@ -694,6 +696,76 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         Desc* d = q.desc(0);
         Right r = d ? std::move(d->right) : Right{};
         simple(insert_at(*this, tt, q.arg(0), std::move(r)));
+        break;
+    }
+    case 3209: {  // mach_port_peek(name, trailer_type, inout seqno) -> seqno, size, id, trailer[] (xnu-2423)
+        // xnu ipc_mqueue_peek: seqno 0 = the first queued message, else the one with that seqno;
+        // nothing there = KERN_FAILURE. launchd counts a service's queued messages with it.
+        uint32_t name = q.arg(0), ttype = q.arg(1), seq = q.arg(2);
+        int32_t kr;
+        Entry* e = translate_receive(tt, name, kr);
+        if (!kr && ((ttype >> 28) & 0xf) != 0) kr = KERN_INVALID_VALUE;   // MACH_RCV_TRAILER_TYPE != FORMAT_0
+        const Message* msg = nullptr;
+        if (!kr) {
+            Port& p = *e->port;
+            uint32_t idx = seq ? seq - p.seqno : 0;
+            if (seq && seq < p.seqno) idx = UINT32_MAX;
+            if (idx < p.queue.size()) { msg = p.queue[idx].get(); seq = p.seqno + idx; }
+            else kr = KERN_FAILURE;
+        }
+        if (kr) { simple(kr); break; }
+        static const uint8_t kTrailer[16] = {8, 12, 20, 52, 60, 64, 64, 64, 68, 68, 68, 68, 68, 68, 68, 68};   // ipc.cpp trailer_size
+        uint32_t tsize = kTrailer[(ttype >> 24) & 0xf];
+        uint32_t tr[17] = {};
+        tr[1] = tsize; tr[2] = seq;
+        tr[3] = msg->sender_euid; tr[4] = msg->sender_egid;
+        tr[5] = msg->sender_euid; tr[6] = msg->sender_euid; tr[7] = msg->sender_egid; tr[8] = msg->sender_uid; tr[9] = msg->sender_gid;
+        tr[10] = (uint32_t)msg->sender_pid;
+        memcpy(&tr[13], &e->port->context, 8);
+        Reply r(m); r.ndr(); r.u32(0); r.u32(seq); r.u32((uint32_t)msg->data.size()); r.u32((uint32_t)msg->id);
+        r.u32(tsize);
+        for (uint32_t i = 0; i < tsize / 4; i++) r.u32(tr[i]);
+        rep = r.build();
+        break;
+    }
+    case 3231: {  // mach_port_construct(options OOL (mach_port_options_t, 24 bytes), u64 context) -> name (xnu-2423)
+        // options: flags, mpl_qlimit, reserved[2]. Flags: 0x1 CONTEXT_AS_GUARD, 0x2 QLIMIT, 0x4 TEMPOWNER,
+        // 0x8 IMPORTANCE_RECEIVER, 0x10 INSERT_SEND_RIGHT, 0x20 STRICT. Guards and importance are not modeled.
+        Desc* d = q.desc(0);
+        uint32_t flags = 0, qlimit = 0;
+        if (d && d->ool.size() >= 8) { memcpy(&flags, d->ool.data(), 4); memcpy(&qlimit, d->ool.data() + 4, 4); }
+        uint32_t name = 0;
+        int32_t kr = d ? ipc.allocate(tt, RIGHT_RECEIVE, name, 0) : KERN_INVALID_ARGUMENT;
+        if (!kr && (flags & 0x2)) {
+            int32_t k2;
+            if (Entry* e = translate_receive(tt, name, k2)) e->port->qlimit = qlimit;
+        }
+        if (!kr && (flags & 0x10)) {
+            Right s;
+            kr = ipc.copyin(tt, name, 20 /* MACH_MSG_TYPE_MAKE_SEND */, s);
+            if (!kr) kr = insert_at(*this, tt, name, std::move(s));
+            if (kr) { ipc.drop_entry(tt, name); name = 0; }
+        }
+        Reply r(m); r.ndr(); r.u32(kr); r.u32(kr ? 0 : name);
+        rep = r.build();
+        break;
+    }
+    case 3232: {  // mach_port_destruct(name, srdelta, u64 guard) (xnu-2423): drop -srdelta send refs, destroy receive
+        uint32_t name = q.arg(0);
+        int32_t srd = (int32_t)q.arg(1), kr;
+        Entry* e = translate_receive(tt, name, kr);
+        if (e) {
+            if (srd < 0) kr = ipc.mod_refs(tt, name, RIGHT_SEND, srd);
+            if (!kr) kr = ipc.mod_refs(tt, name, RIGHT_RECEIVE, -1);
+        }
+        simple(kr);
+        break;
+    }
+    case 3233:    // mach_port_guard(name, u64 guard, strict) (xnu-2423): guards not modeled
+    case 3234: {  // mach_port_unguard(name, u64 guard)
+        int32_t kr;
+        translate_receive(tt, q.arg(0), kr);
+        simple(kr);
         break;
     }
     case 3215: {  // mach_port_extract_right(name, msgt_name) -> poly

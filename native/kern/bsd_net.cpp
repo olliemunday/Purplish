@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -24,6 +25,7 @@
 #include "net/net.h"
 
 namespace kern {
+bool host_sockinfo(int hfd, uint64_t* so, uint64_t* conn);   // kern/host_sockinfo.cpp
 namespace {
 
 // Guest sockaddr -> host sockaddr (AF_UNIX: guest path -> path relative to the overlay root).
@@ -67,6 +69,47 @@ std::mutex g_nsp_mu;
 std::unordered_set<int> g_nsp;
 bool nosigpipe_get(int hfd) { std::lock_guard<std::mutex> g(g_nsp_mu); return g_nsp.count(hfd) != 0; }
 void nosigpipe_set(int hfd, bool on) { std::lock_guard<std::mutex> g(g_nsp_mu); if (on) g_nsp.insert(hfd); else g_nsp.erase(hfd); }
+// AF_UNIX peer credentials. Every guest task lives in this one host process, so the host's
+// LOCAL_PEERCRED / LOCAL_PEERPID name the emulator (host uid), not the guest peer. launchd (iOS 7)
+// closes /var/tmp/launchd/sock clients whose cr_uid != its euid. Each end gets the guest creds of
+// the task that connected / created it, keyed by the host kernel socket id (soi_so); a query looks
+// the peer up through unsi_conn_so. Stale ids are overwritten when the kernel reuses them.
+struct PeerCred { int pid; uint32_t euid, egid; };
+std::mutex g_peer_mu;
+std::unordered_map<uint64_t, PeerCred> g_peer;
+void note_peer(Kernel& k, int hfd) {
+    uint64_t so = 0;
+    if (!host_sockinfo(hfd, &so, nullptr) || !so) return;
+    std::lock_guard<std::mutex> g(g_peer_mu);
+    g_peer[so] = {k.task().pid, k.task().euid, k.task().egid};
+}
+// LOCAL_PEERCRED (1) / LOCAL_PEERPID (2) at SOL_LOCAL (0). False: not ours, use the host answer.
+bool peer_opt(Kernel& k, int hfd, uint32_t opt, uint32_t optval, uint32_t optlen_p) {
+    uint64_t conn = 0;
+    if (!host_sockinfo(hfd, nullptr, &conn) || !conn) return false;
+    PeerCred pc;
+    {
+        std::lock_guard<std::mutex> g(g_peer_mu);
+        auto it = g_peer.find(conn);
+        if (it == g_peer.end()) return false;
+        pc = it->second;
+    }
+    uint32_t l = optlen_p ? k.mem().r32(optlen_p) : 0;
+    if (opt == 1) {   // struct xucred: cr_version, cr_uid, short cr_ngroups, gid_t cr_groups[16] (76 bytes)
+        uint8_t x[76] = {};
+        uint32_t uid = pc.euid; uint16_t ng = 1;
+        memcpy(x + 4, &uid, 4); memcpy(x + 8, &ng, 2); memcpy(x + 12, &pc.egid, 4);
+        l = std::min<uint32_t>(l, sizeof x);
+        if (optval && l) k.mem().write(optval, x, l);
+    } else {
+        int32_t v = pc.pid;
+        l = std::min<uint32_t>(l, 4);
+        if (optval && l) k.mem().write(optval, &v, l);
+    }
+    if (optlen_p) k.mem().w32(optlen_p, l);
+    return true;
+}
+
 void host_nosigpipe(int hfd) {
     int one = 1;
     hostio::setsockopt(hfd, gabi::SOL_SOCKET_, gabi::SO_NOSIGPIPE_, &one, sizeof one);
@@ -114,6 +157,7 @@ Ret sys_connect(Kernel& k, const uint32_t* a) {
     int r = hostio::connect(s, (sockaddr*)&sa, l);
     const int err = r < 0 ? errno : 0;
     net::log_connect(k.task().pid, &sa, l, r, err);
+    if (r == 0 && sa.ss_family == AF_UNIX) note_peer(k, s);
     if (k.trace || r < 0) fprintf(stderr, "[net] %d connect(family %d) -> %d %s\n", k.task().pid, sa.ss_family, r, r < 0 ? strerror(err) : "");
     return r < 0 ? Ret::fail(err) : Ret::ok(0);
 }
@@ -132,6 +176,7 @@ Ret sys_accept(Kernel& k, const uint32_t* a) {
     int c = hostio::accept(s, (sockaddr*)&sa, &l);
     if (c < 0) return Ret::fail(errno);
     host_nosigpipe(c);
+    note_peer(k, c);   // the connector asking LOCAL_PEERCRED sees the acceptor
     sa_out(k, a[1], a[2], sa, l);
     return Ret::ok(k.new_fd(c));
 }
@@ -140,6 +185,7 @@ Ret sys_socketpair(Kernel& k, const uint32_t* a) {
     int sv[2];
     if (hostio::socketpair((int)a[0], (int)a[1], (int)a[2], sv) < 0) return Ret::fail(errno);
     host_nosigpipe(sv[0]); host_nosigpipe(sv[1]);
+    if (a[0] == AF_UNIX) { note_peer(k, sv[0]); note_peer(k, sv[1]); }
     uint32_t g[2] = {(uint32_t)k.new_fd(sv[0]), (uint32_t)k.new_fd(sv[1])};
     k.mem().write(a[3], g, 8);
     return Ret::ok(0);
@@ -200,6 +246,7 @@ Ret sys_setsockopt(Kernel& k, const uint32_t* a) {
 Ret sys_getsockopt(Kernel& k, const uint32_t* a) {
     int s = k.hfd(a[0]);
     if (s < 0) return Ret::fail(EBADF);
+    if (a[1] == 0 && (a[2] == 1 || a[2] == 2) && peer_opt(k, s, a[2], a[3], a[4])) return Ret::ok(0);
     socklen_t l = a[4] ? k.mem().r32(a[4]) : 0;
     if (a[1] == 0xffff && a[2] == gabi::SO_NOSIGPIPE_) {   // the guest's own setting, not the host's forced 1
         int32_t v = nosigpipe_get(s) ? 1 : 0;
