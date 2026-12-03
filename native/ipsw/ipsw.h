@@ -123,5 +123,8 @@ struct JailbreakResult { bool ok = false; std::string error; uint64_t files = 0,
 // iOS must be down (the emulator caches the overlay). Never writes into rootfs.
 JailbreakResult install_bootstrap(const JailbreakOptions& o);
 bool overlay_jailbroken(const std::string& overlay);   // Cydia.app is in the overlay
+// Overlays unpacked before the set-user-ID marks existed: mark the bootstrap's setuid files (login, su, cydo)
+// that the host stripped. Once per overlay (<overlay>/.ios-user-suid-bootstrap); iOS must be down.
+void repair_setuid_marks(const std::string& tarball, const std::string& overlay);
 
 } // namespace ipsw

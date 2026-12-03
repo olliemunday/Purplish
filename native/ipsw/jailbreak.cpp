@@ -11,6 +11,8 @@
 #include <zlib.h>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <set>
 
 namespace ipsw {
 
@@ -175,6 +177,14 @@ bool clean_name(const std::string& n, std::string* out) {
     return true;
 }
 
+// The app container may refuse S_ISUID (login, su, cydo): the emulator then takes the mark from
+// <overlay>/.ios-user-suid, host inode numbers one per line (kern/vfs.cpp Vfs::is_setuid).
+static void note_setuid(const std::string& overlay, const std::string& path, mode_t mode) {
+    struct stat st;
+    if (!(mode & S_ISUID) || stat(path.c_str(), &st) != 0 || (st.st_mode & S_ISUID)) return;
+    if (FILE* f = fopen((overlay + "/.ios-user-suid").c_str(), "a")) { fprintf(f, "%llu\n", (unsigned long long)st.st_ino); fclose(f); }
+}
+
 bool write_file(const std::string& path, const uint8_t* p, size_t n, mode_t mode) {
     unlink(path.c_str());
     int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
@@ -191,6 +201,54 @@ bool write_file(const std::string& path, const uint8_t* p, size_t n, mode_t mode
 }
 
 } // namespace
+
+void repair_setuid_marks(const std::string& tarball, const std::string& overlay) {
+    const std::string done = overlay + "/.ios-user-suid-bootstrap";
+    struct stat st;
+    if (!overlay_jailbroken(overlay) || stat(done.c_str(), &st) == 0) return;
+    gzFile gz = gzopen(tarball.c_str(), "rb");
+    if (!gz) return;
+    std::vector<uint8_t> tar, buf(1 << 20);
+    int n;
+    while ((n = gzread(gz, buf.data(), (unsigned)buf.size())) > 0) tar.insert(tar.end(), buf.begin(), buf.begin() + n);
+    gzclose(gz);
+    if (n < 0) return;
+    std::set<uint64_t> have;
+    {
+        std::ifstream f(overlay + "/.ios-user-suid");
+        uint64_t ino;
+        while (f >> ino) have.insert(ino);
+    }
+    std::string longname;
+    for (size_t off = 0; off + 512 <= tar.size();) {
+        const char* h = (const char*)&tar[off];
+        if (!h[0]) break;
+        uint64_t size = octal(h + 124, 12);
+        char type = h[156];
+        size_t data = off + 512;
+        if (data + size > tar.size()) break;
+        off = data + ((size + 511) & ~(uint64_t)511);
+        std::string name = longname.empty() ? std::string(h, strnlen(h, 100)) : longname;
+        if (longname.empty() && !memcmp(h + 257, "ustar", 5) && h[345]) name = std::string(h + 345, strnlen(h + 345, 155)) + "/" + name;
+        if (type == 'L') { longname.assign((const char*)&tar[data], strnlen((const char*)&tar[data], (size_t)size)); continue; }
+        if (type == 'x') {
+            std::string recs((const char*)&tar[data], (size_t)size);
+            size_t p = recs.find(" path=");
+            if (p != std::string::npos) longname = recs.substr(p + 6, recs.find('\n', p) - p - 6);
+            continue;
+        }
+        longname.clear();
+        mode_t mode = (mode_t)octal(h + 100, 8);
+        std::string rel;
+        if (!(mode & S_ISUID) || (type != '0' && type != '\0' && type != '7' && type != '1') || !clean_name(name, &rel) || rel.empty()) continue;
+        if (stat((overlay + rel).c_str(), &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & S_ISUID)) continue;
+        if (have.insert((uint64_t)st.st_ino).second) {
+            if (FILE* f = fopen((overlay + "/.ios-user-suid").c_str(), "a")) { fprintf(f, "%llu\n", (unsigned long long)st.st_ino); fclose(f); }
+            fprintf(stderr, "[jailbreak] set-user-ID mark: %s\n", rel.c_str());
+        }
+    }
+    write_file(done, nullptr, 0, 0644);
+}
 
 bool overlay_jailbroken(const std::string& overlay) {
     struct stat st;
@@ -292,12 +350,14 @@ JailbreakResult install_bootstrap(const JailbreakOptions& o) {
                 struct stat ss;
                 stat(src.c_str(), &ss);
                 if (!f || !write_file(host, d.data(), d.size(), ss.st_mode)) { R.errors++; break; }
+                note_setuid(o.overlay, host, ss.st_mode);
                 R.files++;
                 break;
             }
             case '0': case '\0': case '7':
                 if (have == S_IFDIR || have == S_IFLNK) { R.skipped++; break; }
                 if (!write_file(host, &tar[data], (size_t)size, mode)) { R.errors++; break; }
+                note_setuid(o.overlay, host, mode);
                 R.files++;
                 R.bytes += size;
                 break;

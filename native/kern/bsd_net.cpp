@@ -109,6 +109,7 @@ Ret sys_connect(Kernel& k, const uint32_t* a) {
     sockaddr_storage sa;
     socklen_t l;
     if (!sa_in(k, a[1], a[2], sa, l, false)) return Ret::fail(EINVAL);
+    if (Ret rr; net::connect_hook(k, a[0], &sa, l, rr)) return rr;   // PF_SYSTEM kernel controls (net/)
     net::rewrite_connect(&sa, l);
     int r = hostio::connect(s, (sockaddr*)&sa, l);
     const int err = r < 0 ? errno : 0;

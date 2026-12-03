@@ -77,7 +77,7 @@ struct Pool {
         return p;
     }
     void ref(const uint8_t* p) { hdr(p)->ref[idx(p)].fetch_add(1, std::memory_order_relaxed); }
-    uint32_t refs(const uint8_t* p) { return hdr(p)->ref[idx(p)].load(std::memory_order_relaxed); }
+    uint32_t refs(const uint8_t* p) { return hdr(p)->ref[idx(p)].load(std::memory_order_acquire); }
     void unref(uint8_t* p) {
         ChunkHdr* h = hdr(p);
         if (h->ref[idx(p)].fetch_sub(1, std::memory_order_acq_rel) != 1) return;
@@ -507,9 +507,12 @@ bool GuestMem::read(uint32_t a, void* dst, size_t n) const {
 bool GuestMem::write(uint32_t a, const void* src, size_t n) {
     for (size_t i = 0; i < n;) {
         uint32_t cur = a + (uint32_t)i;
+        size_t chunk = std::min<size_t>(n - i, kPageSize - (cur & kPageMask));
+        // Under mu: fork_from (also under mu) must not share this frame between page_ptr and the copy,
+        // or the bytes land in the frame the child now shares and the parent's later COW copy can miss them.
+        std::lock_guard<std::recursive_mutex> g(mu);
         uint8_t* p = page_ptr(cur, true);
         if (!p) return false;
-        size_t chunk = std::min<size_t>(n - i, kPageSize - (cur & kPageMask));
         memcpy(p, (const uint8_t*)src + i, chunk);
         i += chunk;
     }

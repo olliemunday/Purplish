@@ -15,6 +15,13 @@
 //          [0x42] decode error, [0x43] decrypt error, [0x44..] frame info. The framework hands the slot it
 //          passed in to VideoToolbox right after the call (decode order), so the pixels must be there.
 //   sel 1  flush: out 264 B {[1] count, [2..] slots to release}.
+//
+// AppleVXD390 (iPhone 5 / A6, MSVDX; AppleVXD390Framework + H264H4/MP4VH4.videodecoder) speaks the same
+// protocol with bigger structs: sel 0 in is 188 B with the config at [26] (user address: the bitstream
+// surface base, where the framework copied it) and its length at [27] & 0xffffff; [27] >> 24 is the NAL
+// length size of config and frames (the avcC lengthSize, 2 or 4). [22] = bitstream surface id. sel 2 in is
+// 88 B, words 0..5 as above ([8] = a second output slot, only with a debug pref). The bitstream surface
+// is bound as slot 0x80. Out structs are unchanged. VXD-NOTES.md has the details.
 // Ours first: the Apple headers below #define kIOReturn* as macros (same values).
 #include "gfx/gfx.h"
 #include "kern/iokit/user_client.h"
@@ -50,6 +57,7 @@ bool trace() {
 
 struct VxdClient : UserClient {
     std::shared_ptr<gfx::Gfx> g;
+    bool v390 = false;   // AppleVXD390 struct layout (see top)
     uint32_t codec = 0, width = 0, height = 0;
     uint32_t slots[64] = {};  // slot -> IOSurface id
     CMVideoFormatDescriptionRef fmt = nullptr;
@@ -59,7 +67,7 @@ struct VxdClient : UserClient {
     OSStatus lastStatus = 0;
     uint64_t decoded = 0, failed = 0;
 
-    explicit VxdClient(std::shared_ptr<gfx::Gfx> gg) : g(std::move(gg)) {}
+    VxdClient(std::shared_ptr<gfx::Gfx> gg, bool is390) : g(std::move(gg)), v390(is390) {}
     ~VxdClient() override { closeSession(); }
 
     void closeSession() {
@@ -82,14 +90,16 @@ struct VxdClient : UserClient {
         self->lastImage = image ? CVPixelBufferRetain(image) : nullptr;
     }
 
-    // Config = 4-byte big-endian length + NAL, repeated (SPS type 7, PPS type 8).
-    bool openH264(const std::vector<uint8_t>& cfg) {
+    // Config = `nal`-byte (4, or 2 on VXD390 streams) big-endian length + NAL, repeated (SPS type 7, PPS type 8).
+    // Frames use the same length size.
+    bool openH264(const std::vector<uint8_t>& cfg, int nal = 4) {
         closeSession();
         std::vector<const uint8_t*> sps, pps;
         std::vector<size_t> spsN, ppsN;
-        for (size_t p = 0; p + 4 <= cfg.size();) {
-            uint32_t n = (uint32_t)cfg[p] << 24 | cfg[p + 1] << 16 | cfg[p + 2] << 8 | cfg[p + 3];
-            p += 4;
+        for (size_t p = 0; p + nal <= cfg.size();) {
+            uint32_t n = nal == 2 ? (uint32_t)cfg[p] << 8 | cfg[p + 1]
+                                  : (uint32_t)cfg[p] << 24 | cfg[p + 1] << 16 | cfg[p + 2] << 8 | cfg[p + 3];
+            p += nal;
             if (!n || p + n > cfg.size()) break;
             uint8_t t = cfg[p] & 0x1f;
             if (t == 7) { sps.push_back(&cfg[p]); spsN.push_back(n); }
@@ -104,11 +114,12 @@ struct VxdClient : UserClient {
         std::vector<size_t> sizes(spsN);
         ps.insert(ps.end(), pps.begin(), pps.end());
         sizes.insert(sizes.end(), ppsN.begin(), ppsN.end());
-        OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, ps.size(), ps.data(), sizes.data(), 4, &fmt);
+        OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, ps.size(), ps.data(), sizes.data(), nal, &fmt);
         if (st) { fprintf(stderr, "[vxd] CMVideoFormatDescriptionCreateFromH264ParameterSets: %d\n", (int)st); fmt = nullptr; return false; }
         if (!createSession()) return false;
         CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(fmt);
-        fprintf(stderr, "[vxd] H.264 session %dx%d (sps %zu pps %zu)\n", d.width, d.height, sps.size(), pps.size());
+        fprintf(stderr, "[vxd] H.264 session %dx%d (sps %zu pps %zu)%s\n", d.width, d.height, sps.size(), pps.size(),
+                nal == 4 ? "" : " NAL length 2");
         return true;
     }
 
@@ -238,7 +249,7 @@ struct VxdClient : UserClient {
         const uint32_t* w = (const uint32_t*)sin;
         if (trace() || sel == 0 || sel == 1) {
             fprintf(stderr, "[vxd] selector %u struct=%zu soutMax=%zu |", sel, sinSize, soutSize ? *soutSize : 0);
-            for (size_t i = 0; sin && i + 4 <= sinSize && i < 96; i += 4) fprintf(stderr, " %x", w[i / 4]);
+            for (size_t i = 0; sin && i + 4 <= sinSize && i < (v390 ? 192u : 96u); i += 4) fprintf(stderr, " %x", w[i / 4]);
             fprintf(stderr, "\n");
         }
         if (nout) *nout = 0;
@@ -247,13 +258,15 @@ struct VxdClient : UserClient {
         uint32_t* o = (uint32_t*)sout;
         switch (sel) {
             case 0: {
-                if (!o || outMax < 40 || sinSize < 88) return kIOReturnSuccess;
+                if (!o || outMax < 40 || sinSize < (v390 ? 112u : 88u)) return kIOReturnSuccess;
                 memset(o, 0, 40);
                 width = w[0];
                 height = w[1];
                 codec = w[2];
                 std::vector<uint8_t> cfg;
-                if (codec == 2 && readGuest(w[20], cfg, w[21] & 0xffffff)) openH264(cfg);
+                uint32_t cfgAddr = v390 ? w[26] : w[20], cfgLen = v390 ? w[27] : w[21];
+                int nal = v390 && (cfgLen >> 24) == 2 ? 2 : 4;
+                if (codec == 2 && readGuest(cfgAddr, cfg, cfgLen & 0xffffff)) openH264(cfg, nal);
                 else if (codec == 1) closeSession();  // MPEG-4: config arrives with the first frame (sel 2)
                 else fprintf(stderr, "[vxd] codec %u not decoded on the host\n", codec);
                 o[0] = 4;   // DPB size: the framework keeps out[0] + 3 output slots
@@ -273,6 +286,10 @@ struct VxdClient : UserClient {
                 if (!o || outMax < 0x41c || sinSize < 28) return kIOReturnSuccess;
                 memset(o, 0, 0x41c);
                 uint32_t slot = w[3];
+                if (v390 && sinSize >= 36 && w[8] != 0xffffffffu) {
+                    static int warned;
+                    if (warned++ < 4) fprintf(stderr, "[vxd] second output slot %u ignored\n", w[8]);
+                }
                 std::vector<uint8_t> au;
                 if (codec == 2 && readGuest(w[0], au, w[1])) {
                     if (CVImageBufferRef img = decode(au)) {
@@ -320,12 +337,13 @@ struct VxdClient : UserClient {
 }  // namespace
 
 void registerUserClients(std::shared_ptr<gfx::Gfx> g) {
-    const char* cls = profile::dev().vxd_class;   // nullptr: the device's decoder speaks another protocol
+    const char* cls = profile::dev().vxd_class;   // nullptr: no video decoder service
     if (!cls) return;
+    bool is390 = !strcmp(cls, "AppleVXD390");     // otherwise AppleVXD375
     kern::iokit::register_service(cls, {cls}, "<dict></dict>");
-    kern::iokit::register_user_client(cls, [g](const std::string&, uint32_t type) {
+    kern::iokit::register_user_client(cls, [g, is390](const std::string&, uint32_t type) {
         fprintf(stderr, "[vxd] open type %u\n", type);
-        return std::make_unique<VxdClient>(g);
+        return std::make_unique<VxdClient>(g, is390);
     });
 }
 

@@ -66,6 +66,9 @@ public:
     // The shared cache is loaded once into this template and COW-remapped into each task.
     std::unique_ptr<mem::GuestMem> cache_template;
     uint32_t cache_lo = 0, cache_hi = 0;
+    // dyld's all_image_infos (load_image): dyld always loads at its preferred address, so one value for every task.
+    // task_info TASK_DYLD_INFO returns it (xnu task_set_dyld_info at exec); cynject finds dyld in its target with it.
+    std::atomic<uint32_t> dyld_info_addr{0}, dyld_info_size{0};
     // All threads of a task have left their Jits: release its resources, become a zombie,
     // notify the parent (SIGCHLD, EVFILT_PROC). Ipc::mu held.
     void task_died(Task& t);
@@ -79,6 +82,9 @@ public:
     // Signals (kern/proc.cpp).
     // Ipc::mu held. `only`: aim at that thread (pthread_kill). `info`: siginfo (default SI_USER from the caller).
     void post_signal(Task& t, int sig, const SigInfoRec* info = nullptr, Thread* only = nullptr);
+    // JIT code pool full (cpu::set_pool_victim): SIGKILL the installed app (/var/mobile/Applications) with the most
+    // translated code, as jetsam would. Never system processes. False: nothing to kill.
+    bool kill_for_code_pool();
     // Job control and pid_suspend (Ipc::mu held). stop_task: default action of SIGSTOP/TSTP/TTIN/TTOU, parks every
     // thread at its next safe point and tells the parent (SIGCHLD CLD_STOPPED). continue_task: SIGCONT.
     // hold_task: pid_suspend / pid_resume / POSIX_SPAWN_START_SUSPENDED, invisible to wait4. Native only
@@ -88,7 +94,13 @@ public:
     void hold_task(Task& t, uint8_t bit, bool on);
     Thread* thread_from_port(Task& t, uint32_t name);   // thread kobject behind a port name, or null
     void kick(Thread& th);                     // interrupt: leave the Jit / host syscall to look at signals
-    void suspend_point(Thread& th);            // block while thread_suspend'ed (native only)
+    void suspend_point(Thread& th);
+    // Soft memory fork: fork_from marks the parent's pages copy-on-write while its other threads may hold a
+    // page-table entry read just before (a Jit store, GuestMem::write): that store then lands in a frame the
+    // parent may leave on its next write fault, and is lost. fork_quiesce parks the other threads outside the
+    // Jit (or in a syscall) first, as xnu's fork runs with the map locked; fork_gate_wait is their park point.
+    void fork_quiesce(Task& t, bool on);
+    void fork_gate_wait(Thread& th);            // block while thread_suspend'ed (native only)
     bool deliver_signals(Thread& th);          // at a syscall boundary or after a kick; true if a frame was built
     void sigreturn(uint32_t uctx);
     // Host fd of a guest fd in the current task (-1 if none).
@@ -116,6 +128,7 @@ public:
     // Called from the Jit of the current thread.
     void on_svc(uint32_t imm);
     void dump_threads();   // debug: every live thread's syscall + frame chain (stderr)
+    void dump_task(Task& t, bool ipc_locked);   // debug: same for one task
     void print_frames(Task& t, uint32_t fp);   // debug: r7 frame chain, images outside the shared cache located
     bool on_unmapped_read(uint32_t addr, int size, uint64_t& out);
 
@@ -130,6 +143,8 @@ public:
     // src: who asked ([perf] jit_inval_src; order = perf.cpp kInvalSrcName).
     enum class Inval : uint8_t { Mmap, Munmap, Mprotect, VmAlloc, VmDealloc, VmWrite, VmMap, OolDealloc, CacheFlush, Exec, Other, Count };
     void invalidate(Task& t, uint32_t addr, uint32_t len, Inval src = Inval::Other);
+    // Diagnostic: report an unmap that frees another live thread's kernel-allocated stack.
+    void check_stack_unmap(Task& t, uint32_t addr, uint32_t len, const char* via);
 
     Vfs& vfs;
     const SyscallTable& table;
@@ -148,11 +163,20 @@ public:
     // reboot(2) from launchd (pid 1) at the end of a system shutdown: main.cpp ends the run
     // (RB_HALT: "iOS powered off") or restarts it. Called on a guest thread; does not return.
     std::function<void(int howto)> on_reboot;
+    // A task's address space is going away (task_died, under ipc.mu): main.cpp tells the GL host to drop
+    // the native contexts that task made. Must not block or take ipc.mu.
+    std::function<void(mem::GuestMem*)> on_task_mem_gone;
+    // A task has exited (task_died, under ipc.mu, after its "[proc] ... exited" line). Must not block or take ipc.mu.
+    std::function<void(const Task&)> on_task_exit;
 
     // helpers
     std::string str(uint32_t a) { return mem().read_cstr(a); }
     void stop(int code) { exit_task(task(), code); }
-    uint32_t do_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int fd, int64_t off, int& err);
+    uint32_t do_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int fd, int64_t off, int& err) {
+        return do_mmap(task(), addr, len, prot, flags, fd, off, err);
+    }
+    // In task t's map (mach_vm_allocate / vm_map on another task: cynject into launchd).
+    uint32_t do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int fd, int64_t off, int& err);
     const char* mig_name(int id) const;
 
     // Kernel MIG server for task/thread/host/clock ports (kern/mach.cpp).

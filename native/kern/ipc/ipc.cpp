@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 
 #include "kern/kernel.h"
 #include "kern/task.h"
@@ -447,7 +448,20 @@ int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, u
             } else if (d.type == 1 || d.type == 3) {
                 uint32_t a = m->u32(off), size = m->u32(off + 4);
                 bool dealloc = m->data[off + 8];
-                d.ool.resize(size);
+                // XNU vm_map_copyin fails a range that wraps or has an unmapped page (MACH_SEND_INVALID_MEMORY).
+                // Check before allocating: a bogus guest size used to throw bad_alloc and abort the host app.
+                bool ok = (uint64_t)a + size <= 0x100000000ull;
+                for (uint64_t p = a & ~0xfffull; ok && size && p < (uint64_t)a + size; p += 0x1000) ok = t.mem->is_mapped((uint32_t)p);
+                if (!ok) {
+                    fprintf(stderr, "[ipc] send id %d pid %d: bad OOL 0x%08x size %u -> INVALID_MEMORY\n", m->id, t.pid, a, size);
+                    { release(m->reply, true); destroy_message(std::move(m)); }
+                    return SEND_INVALID_MEMORY;
+                }
+                try { d.ool.resize(size); } catch (const std::bad_alloc&) {
+                    fprintf(stderr, "[ipc] send id %d pid %d: OOL size %u: host out of memory -> NO_BUFFER\n", m->id, t.pid, size);
+                    { release(m->reply, true); destroy_message(std::move(m)); }
+                    return (int32_t)0x1000000d;   // MACH_SEND_NO_BUFFER
+                }
                 if (size && !t.mem->read(a, d.ool.data(), size)) { { release(m->reply, true); destroy_message(std::move(m)); } return SEND_INVALID_MEMORY; }
                 if (size >= 65536 && getenv("IOSUSER_OOL_STATS")) {   // debug: content of big OOL buffers (CA images)
                     size_t nz = 0;
@@ -457,6 +471,7 @@ int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, u
                 }
                 if (dealloc && size) {
                     uint32_t s0 = a & ~mem::kPageMask, e0 = (a + size + mem::kPageMask) & ~mem::kPageMask;
+                    k_.check_stack_unmap(t, s0, e0 - s0, "ool dealloc");
                     t.mem->unmap(s0, e0 - s0);
                     k_.invalidate(t, s0, e0 - s0, Kernel::Inval::OolDealloc);
                 }
@@ -473,6 +488,7 @@ int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, u
                 if (!d.ports_type) d.ports_type = (disp == MAKE_SEND_ONCE || disp == MOVE_SEND_ONCE) ? PORT_SEND_ONCE : disp == MOVE_RECEIVE ? PORT_RECEIVE : PORT_SEND;
                 if (dealloc && count) {
                     uint32_t s0 = a & ~mem::kPageMask, e0 = (a + 4 * count + mem::kPageMask) & ~mem::kPageMask;
+                    k_.check_stack_unmap(t, s0, e0 - s0, "ool ports dealloc");
                     t.mem->unmap(s0, e0 - s0);
                 }
             } else {

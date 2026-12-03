@@ -26,6 +26,8 @@ namespace cpu { class ExclusiveMonitorHandle; }
 
 namespace kern {
 
+constexpr int32_t kInSysGles = 0x40000000;   // Thread::in_sys while in a guest GL call
+
 struct Thread;
 
 struct SigAction { uint32_t handler = 0, tramp = 0, mask = 0, flags = 0; };
@@ -48,6 +50,8 @@ struct HostFile {
     bool nosigpipe = false;     // fcntl F_SETNOSIGPIPE on a non-socket (stored per open file description)
     std::shared_ptr<void> psem; // POSIX named semaphore behind this fd (kern/bsd_extra.cpp); fd is -1
     std::shared_ptr<void> net;  // net/: emulated PF_ROUTE / PF_SYSTEM socket state (peer end), dropped with the file
+    std::shared_ptr<void> fsev; // /dev/fsevents clone (kern/bsd_file.cpp): owns the pipe write end, closed with the file
+    std::shared_ptr<struct PtyEnd> pty;   // pty master or slave (kern/pty.cpp)
     explicit HostFile(int f, bool k = false) : fd(f), keep(k) {}
     ~HostFile();
 };
@@ -128,10 +132,12 @@ struct Task {
     ExcHandler exc[14];                      // task_set_exception_ports, by exception type (EXC_TYPES_COUNT)
     ipc::PortRef registered[3];              // mach_ports_register / lookup
     uint32_t mmap_hint = 0x00100000;
+    std::atomic<int> fork_gate{0};           // soft memory: forks in progress; other threads park outside the Jit (Kernel::fork_quiesce)
     std::atomic<bool> exiting{false};
     std::atomic<uint64_t> insns{0};          // IOSUSER_STATS: guest instructions run by this task
     bool zombie = false;                     // all threads gone, waiting for wait4 (under Ipc::mu)
     bool reaped = false;
+    uint32_t p_dirty = 0;                    // xnu proc p_dirty (P_DIRTY_* bits), proc_info DIRTYCONTROL / TERMINATE (under Ipc::mu)
     int exit_code = 0;
     int wait_status = 0;                     // wait4 status word
     uint32_t umask = 022;
@@ -182,6 +188,8 @@ struct Thread {
     pthread_t hthread{};                   // host thread (for interrupting blocked syscalls)
     std::atomic<bool> kicked{false};
     uint32_t sigmask = 0;
+    bool assumed_id = false;                 // settid: per-thread override identity (xnu UT_SETUID)
+    uint32_t tid_uid = 0, tid_gid = 0;       // that identity (gettid)
     uint32_t sigpend_thr = 0;                // signals aimed at this thread only (pthread_kill, faults)
     uint32_t alt_sp = 0, alt_size = 0, alt_flags = 4;   // sigaltstack (flags 4 = SS_DISABLE)
     int suspend_count = 0;                   // thread_suspend / thread_resume (under Ipc::mu)
@@ -194,12 +202,14 @@ struct Thread {
     bool wq = false;                         // workqueue thread
     uint32_t wq_self = 0, wq_stack = 0, wq_kport = 0;
     bool port_dies = false;                  // thread_terminate (Mach): destroy the thread port at exit (holders get dead names)
+    uint32_t stk_lo = 0, stk_hi = 0;         // kernel-allocated stack block [lo, hi) (bsdthread_create / workq)
     bool terminate = false;                  // leave the run loop for good (bsdthread_terminate, exec, wq retire)
     bool exec_pending = false;               // exec: reload regs from exec_ctx and run again
     cpu::Context exec_ctx;
     std::atomic<bool> done{false};
     // Debug: the syscall this thread is in (0 = none), with its entry registers (dump_threads).
-    std::atomic<int32_t> in_sys{0};
+    std::atomic<bool> gated{false};          // parked at the fork gate (Kernel::fork_gate_wait)
+    std::atomic<int32_t> in_sys{0};      // kInSysGles: in a guest GL call (main.cpp gles_service)
     uint32_t sys_r[8] = {}, sys_pc = 0, sys_lr = 0, sys_r7 = 0;
     uint32_t qos_epoch = 0;                  // R5b: kern::qos::g_epoch this thread last checked (owner only)
     bool qos_raised = false;                 // R5b: this host thread is user-interactive (never lowered)

@@ -70,6 +70,7 @@ bool spawn_wq_thread(Kernel& k, Task& t, uint32_t item, int prio = 0) {
     nt->sigmask = kWqSigMask;
     nt->wq_self = self;
     nt->wq_stack = stack;
+    nt->stk_lo = base; nt->stk_hi = self + pth;
     nt->port->srights++;
     nt->wq_kport = k.ipc.insert(t, ipc::Right{nt->port, ipc::PORT_SEND});
     t.wq_threads++;

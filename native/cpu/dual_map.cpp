@@ -28,6 +28,26 @@ static bool jit_traced() {
     size_t n = sizeof kp;
     return sysctl(mib, 4, &kp, &n, nullptr, 0) == 0 && (kp.kp_proc.p_flag & P_TRACED);
 }
+extern "C" int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
+// JIT already granted with no debugger attached now (e.g. LiveContainer launched with JIT, or StikDebug
+// enabled it and detached): CS_DEBUGGED is set, the OS is pre-TXM-JIT (< 26), and a MAP_JIT RWX mapping
+// works. Then plain RX + RW alias regions need no brk prepare. iOS 26+ (TXM) always needs the debugger.
+// The probe only maps and unmaps; it never executes, so it cannot crash.
+extern "C" bool purplish_jit_granted(void) {
+    // Only a grant is cached: CS_DEBUGGED can appear later (self-JIT helper, TrollStore "Open with JIT").
+    static bool cached = false;
+    if (cached) return true;
+    uint32_t f = 0;
+    if (csops(getpid(), 0 /* CS_OPS_STATUS */, &f, sizeof f) != 0 || !(f & 0x10000000u /* CS_DEBUGGED */)) return false;
+    char v[32] = {}; size_t vn = sizeof v - 1;
+    if (sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26) return false;
+    void* p = mmap(nullptr, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    if (p == MAP_FAILED) return false;
+    munmap(p, 0x4000);
+    cached = true;
+    fprintf(stderr, "[jit] JIT already granted (CS_DEBUGGED, iOS %s): no debugger needed\n", v);
+    return true;
+}
 #endif
 
 // Block links left to the dispatcher because the target was out of branch range (dynarmic, address_space.cpp).
@@ -44,7 +64,8 @@ namespace {
 // One dual-mapped region (RX + RW alias) of `size` bytes.
 bool map_region(size_t size, void** rx, void** rw) {
 #if TARGET_OS_IPHONE
-    if (!jit_traced()) {
+    const bool traced = jit_traced();
+    if (!traced && !purplish_jit_granted()) {
         // No debugger to prepare the region: refuse (callers get no JIT memory, CodeBlock throws
         // bad_alloc) instead of dying on the brk.
         static bool said = false;
@@ -53,7 +74,7 @@ bool map_region(size_t size, void** rx, void** rw) {
     }
     void* x = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (x == MAP_FAILED) return false;
-    purplish_jit_prepare(x, size);
+    if (traced) purplish_jit_prepare(x, size);   // granted JIT (no debugger): no prepare needed
     vm_address_t w = 0;
     vm_prot_t cur, max;
     kern_return_t kr = vm_remap(mach_task_self(), &w, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),

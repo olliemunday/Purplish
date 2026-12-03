@@ -6,13 +6,19 @@
 
 UIView* purplish_make_screen_view(void);        // native/host/display_ios.mm
 void purplish_button(int b, bool down);         // 0 home, 1 power, 2 vol+, 3 vol-, 4 ringer (true = ring)
+void purplish_set_upscale(int mode, float stops); // native/host/upscale.mm: 0 smooth, 1 FSR; stops 0 = sharpest
 uint64_t purplish_frames_presented(void);
 bool purplish_frame_lit(void);                  // native/host/display_ios.mm: first non-black frame presented
+CGImageRef purplish_copy_frame_image(void) CF_RETURNS_RETAINED; // latest frame (3D phone), NULL before a display
+void purplish_touch(int phase, int x, int y);   // one finger, screen pixels: 0 began, 1 moved, 2 ended
+typedef struct { uint64_t id; int32_t phase, x, y; } PurplishTouch;   // one finger; id stable while it is down
+void purplish_touches(const PurplishTouch* t, int n);   // multitouch: the changed fingers of one event, one HID frame
 int purplish_ui_poll(char* buf, size_t n);      // apprt/ios/main.mm: phase + last status line
 void purplish_open_jit_helper(void);            // apprt/ios/main.mm: stikdebug://enable-jit
 void purplish_rootfs_build(void);              // apprt/ios/main.mm: build the iOS package (phase 6 = waiting for this)
 double purplish_rootfs_progress(void);          // 0...1 while phase 7 (building) and phase 8 (first boot)
 int purplish_erase_ios(void);                   // apprt/ios/main.mm: fresh iOS overlay, never boots; 1 = iOS powers off now
+bool purplish_set_profile(const char* profile);  // apprt/ios/main.mm: device picked (ios6.1.3:n41ap), before boot only
 void purplish_start(void);                      // apprt/ios/main.mm: boot iOS (phase 5 = waiting for this)
 bool purplish_install_ipa(const char* path);    // apprt/ios/main.mm: queue an IPA (moved from path) for guest installd
 void purplish_jailbreak(void);                  // apprt/ios/main.mm: Settings > Jailbreak (Cydia bootstrap into the overlay)

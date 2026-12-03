@@ -19,10 +19,10 @@ static const Device kDevices[] = {
     {"n90ap", "N90AP", "iPhone3,1", "N90AP", "N90DEV", "MC603", "B", "s5l8930x", "RELEASE_ARM_S5L8930X",
      640, 960, 512, 524288, "AppleD1815PMUPowerSource", 1420, nullptr},
     // iPhone 5 (GSM), 16 GB black. 640x1136 retina, 1 GB, A6 (Swift, armv7s, 2 cores). Class names from the
-    // 10B329 n41 kernelcache. No VXD390 protocol yet.
+    // 10B329 n41 kernelcache. Video decoder: AppleVXD390 (media/vxd.cpp).
     {"n41ap", "N41AP", "iPhone5,1", "N41AP", "N41DEV", "MD297", "B", "s5l8950x", "RELEASE_ARM_S5L8950X",
      640, 1136, 1024, 1048576, "AppleD1972PMUPowerSource", 1440, nullptr,
-     "armv7s", 11, 0x1e2d6381, 1300000000, "AppleCS42L65Audio", nullptr,
+     "armv7s", 11, 0x1e2d6381, 1300000000, "AppleCS42L65Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
      "AppleCS42L65Audio:Reference:glob=ap2x", 2},
 #if __has_include("legacy/devices.inc")   // local only, not working (legacy/README.md)
@@ -170,6 +170,15 @@ uint32_t ncpu() {
         return n >= 1 && n <= 8 ? (uint32_t)n : 0u;
     }();
     return over ? over : dev().ncpu;
+}
+
+uint32_t physmem_mb() {
+    static const uint32_t over = [] {
+        const char* v = getenv("PURPLISH_PHYSMEM_MB");
+        int n = v ? atoi(v) : 0;
+        return n >= 128 && n <= 4096 ? (uint32_t)n : 0u;
+    }();
+    return over ? over : dev().physmem_mb;
 }
 
 void list(FILE* f) {

@@ -57,6 +57,9 @@ public:
 
     // Drop every host context (guest reboot). Handles stay monotonic.
     void reset();
+    // A guest task died: `opaque` is the GuestMemory::opaque its calls carried. The native contexts and
+    // sharegroups it made and never deleted are deleted at the next call (any thread; takes no GL itself).
+    void drop_owner(void* opaque);
     void dump_stats();  // per-slot call counts to stderr
 };
 

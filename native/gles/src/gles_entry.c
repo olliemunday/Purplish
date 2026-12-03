@@ -136,8 +136,94 @@ static int64_t gles_run_batch(CPUState *cpu, qc_gles_args_t *a)
     return 0;
 }
 
+/* ---- native contexts per guest task ----
+ * A guest process that dies without DELETE_CONTEXT (SIGKILL from SpringBoard or jetsam, a crash) used to leave
+ * its host contexts and sharegroups (textures, renderbuffers, buffers: ~1.6 GB for Epic Citadel) alive until
+ * the host process ended. Each handle remembers the address space (CPUState.opaque, one per task) that made
+ * it; gles_ios_drop_owner queues a dead task's space and the next call (gles_ios_call, under gles_mu, on a
+ * guest GL thread, so after the app's GL gate on iOS) deletes what it still owns, contexts before
+ * sharegroups, as if the task had sent the deletes itself. Queued, not done at once: task death runs under
+ * the kernel's lock, possibly while the iOS app is inactive (no GL allowed). A space reused by a new task
+ * is safe: its first call runs the queued drop before anything new is created. */
+typedef struct { uint32_t handle; bool group; void *owner; } GlesOwned;
+static GlesOwned *gles_owned;
+static size_t gles_owned_n, gles_owned_cap;
+static pthread_mutex_t gles_dead_mu = PTHREAD_MUTEX_INITIALIZER;
+static void **gles_dead;              /* queued dead owners (under gles_dead_mu) */
+static size_t gles_dead_n, gles_dead_cap;
+static volatile int gles_dead_pending;
+
+static void gles_owned_add(uint32_t handle, bool group, void *owner)
+{
+    if (gles_owned_n == gles_owned_cap) {
+        size_t cap = gles_owned_cap ? gles_owned_cap * 2 : 64;
+        GlesOwned *p = realloc(gles_owned, cap * sizeof *p);
+        if (!p) return;
+        gles_owned = p; gles_owned_cap = cap;
+    }
+    gles_owned[gles_owned_n++] = (GlesOwned){ handle, group, owner };
+}
+
+static void gles_owned_remove(uint32_t handle)
+{
+    for (size_t i = 0; i < gles_owned_n; i++)
+        if (gles_owned[i].handle == handle) { gles_owned[i] = gles_owned[--gles_owned_n]; return; }
+}
+
+/* Track the lifecycle ops (never batched: their slots are >= GLES_OP_BASE). */
+static void gles_owned_note(CPUState *cpu, uint32_t slot, uint32_t ctx, const uint32_t *args, uint32_t argc, int64_t r)
+{
+    if ((slot == GLES_OP_NEW_SHAREGROUP || slot == GLES_OP_NEW_CONTEXT) && r > 0)
+        gles_owned_add((uint32_t)r, slot == GLES_OP_NEW_SHAREGROUP, cpu ? cpu->opaque : NULL);
+    else if (slot == GLES_OP_DELETE_CONTEXT && r == 0) gles_owned_remove(ctx);
+    else if (slot == GLES_OP_DELETE_SHAREGROUP && r == 0 && argc >= 1) gles_owned_remove(args[0]);
+}
+
+/* Under gles_mu. */
+static void gles_drop_dead(void)
+{
+    if (!gles_dead_pending) return;
+    pthread_mutex_lock(&gles_dead_mu);
+    void **dead = gles_dead;
+    size_t n = gles_dead_n;
+    gles_dead = NULL; gles_dead_n = gles_dead_cap = 0;
+    gles_dead_pending = 0;
+    pthread_mutex_unlock(&gles_dead_mu);
+    for (size_t d = 0; d < n; d++) {
+        unsigned nctx = 0, ngrp = 0;
+        CPUState none = { dead[d], NULL, NULL };   /* the lifecycle ops never touch guest memory */
+        for (int pass = 0; pass < 2; pass++)       /* contexts first: each holds a ref on its sharegroup */
+            for (size_t i = 0; i < gles_owned_n;) {
+                GlesOwned o = gles_owned[i];
+                if (o.owner != dead[d] || o.group != (pass == 1)) { i++; continue; }
+                gles_owned[i] = gles_owned[--gles_owned_n];
+                uint32_t h = o.handle;
+                if (o.group) { gles_host_call(&none, GLES_OP_DELETE_SHAREGROUP, 0, 1, &h); ngrp++; }
+                else { gles_host_call(&none, GLES_OP_DELETE_CONTEXT, h, 0, NULL); nctx++; }
+            }
+        if (nctx || ngrp) fprintf(stderr, "[gles] dead task: dropped %u contexts, %u sharegroups\n", nctx, ngrp);
+    }
+    free(dead);
+}
+
+void gles_ios_drop_owner(void *owner)
+{
+    if (!owner) return;
+    pthread_mutex_lock(&gles_dead_mu);
+    if (gles_dead_n == gles_dead_cap) {
+        size_t cap = gles_dead_cap ? gles_dead_cap * 2 : 16;
+        void **p = realloc(gles_dead, cap * sizeof *p);
+        if (!p) { pthread_mutex_unlock(&gles_dead_mu); return; }
+        gles_dead = p; gles_dead_cap = cap;
+    }
+    gles_dead[gles_dead_n++] = owner;
+    gles_dead_pending = 1;
+    pthread_mutex_unlock(&gles_dead_mu);
+}
+
 static int64_t gles_handle_call(CPUState *cpu, qc_gles_args_t *a)
 {
+    gles_drop_dead();
     if (a->slot == GLES_OP_BATCH) return gles_run_batch(cpu, a);
     if (a->slot >= GLES_MAX_SLOTS) {
         gles_bad_slots++;
@@ -170,7 +256,9 @@ static int64_t gles_handle_call(CPUState *cpu, qc_gles_args_t *a)
             return -1;
         }
     }
-    return gles_host_call(cpu, a->slot, a->ctx, argc, args);
+    int64_t r = gles_host_call(cpu, a->slot, a->ctx, argc, args);
+    if (a->slot >= GLES_OP_NEW_SHAREGROUP && a->slot <= GLES_OP_DELETE_CONTEXT) gles_owned_note(cpu, a->slot, a->ctx, args, argc, r);
+    return r;
 }
 
 int64_t qc_handle_gles(CPUState *cpu, qc_gles_args_t *a)
@@ -208,6 +296,7 @@ void gles_ios_reset(void)
 {
     gles_mu_lock();
     gles_host_reset();
+    gles_owned_n = 0;   /* every native context is gone */
     pthread_mutex_unlock(&gles_mu);
 }
 

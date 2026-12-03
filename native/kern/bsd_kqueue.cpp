@@ -10,6 +10,7 @@
 
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -153,8 +154,12 @@ Ret sys_kqueue(Kernel& k, const uint32_t*) {
         q.w = w;
         g_kqs[fd] = q;
     }
-    static std::once_flag once;
-    std::call_once(once, [&] { k.ipc.on_enqueue = on_enqueue; });
+    // Once per Kernel (the host app runs a new one when it switches devices).
+    static std::atomic<void*> armed{nullptr};
+    if (armed.load() != &k.ipc) {
+        std::lock_guard<std::mutex> g(g_mu);
+        if (armed.load() != &k.ipc) { k.ipc.on_enqueue = on_enqueue; armed = &k.ipc; }
+    }
     return Ret::ok(k.new_fd(fd, false, true));
 }
 

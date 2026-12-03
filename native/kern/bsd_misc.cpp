@@ -44,6 +44,7 @@ Ret sys_mmap(Kernel& k, const uint32_t* a) {
     return err ? Ret::fail(err) : Ret::ok(r);
 }
 Ret sys_munmap(Kernel& k, const uint32_t* a) {
+    k.check_stack_unmap(k.task(), a[0], a[1], "munmap");
     k.mem().unmap(a[0], a[1]);
     k.invalidate(k.task(), a[0], a[1], Kernel::Inval::Munmap);
     return Ret::ok(0);

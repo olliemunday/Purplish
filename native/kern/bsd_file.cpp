@@ -27,10 +27,12 @@
 #include "net/net.h"
 #include "kern/stats.h"
 #include "kern/hostio.h"
+#include "kern/pty.h"
 #include "kern/guest_abi.h"
 #include "kern/vfsops.h"
 
 namespace kern {
+std::string open_write_path(Kernel& k, const std::string& g, const std::string& cwd, int flags);
 namespace {
 
 #pragma pack(push, 4)
@@ -104,6 +106,11 @@ Ret sys_write(Kernel& k, const uint32_t* a) {
     if (!k.mem().is_mapped(a[1]) && a[2]) return Ret::fail(EFAULT);
     if (Ret r; net::write_hook(k, a[0], a[1], a[2], r)) return r;   // PF_ROUTE / PF_SYSTEM (net/)
     mem::GuestSpan buf(k.mem(), a[1], a[2], true, false);
+    if (auto f = k.task().fds.get((int)a[0]); f && f->pty) {   // pty line discipline (kern/pty.cpp)
+        Ret r;
+        pty::write_hook(k, *f, buf.data(), a[2], r);
+        return r;
+    }
     ssize_t n = hostio::write(k.hfd(a[0]), buf.data(), a[2]);
     // Debug knob: IOSUSER_ECHO_STDERR=1 copies every guest write to fd 2 to host stderr (daemons'
     // stderr is usually a launchd pipe or /dev/null, which hides assertion messages).
@@ -136,6 +143,13 @@ Ret sys_writev(Kernel& k, const uint32_t* a) {
         sp.emplace_back(k.mem(), b, l, true, false);
         iov[i] = {sp.back().data(), l};
     }
+    if (auto f = k.task().fds.get((int)a[0]); f && f->pty) {   // pty: one gathered write through the line discipline
+        std::string all;
+        for (auto& v : iov) all.append((const char*)v.iov_base, v.iov_len);
+        Ret r;
+        pty::write_hook(k, *f, all.data(), all.size(), r);
+        return r;
+    }
     ssize_t n = hostio::writev(k.hfd(a[0]), iov.data(), (int)a[2]);
     return n < 0 ? Ret::fail(errno) : Ret::ok(n);
 }
@@ -154,26 +168,66 @@ Ret sys_readv(Kernel& k, const uint32_t* a) {
     if (stats::on && n > 0) stats::fd_read(k.hfd(a[0]), -1, n);
     return n < 0 ? Ret::fail(errno) : Ret::ok(n);
 }
+// /dev/fsevents (xnu bsd/vfs/vfs_fsevents.c). fseventsd opens it, FSEVENTS_CLONE makes a watcher fd and
+// its reader thread blocks in read() on that fd. At shutdown its SIGTERM handler closes the clone fd;
+// xnu's fseventsf_drain then sets WATCHER_CLOSING and fmod_watch returns 0, so the reader wakes, sees the
+// flag and exits. Without the device the reader thread gives up at start and fseventsd never exits
+// (launchd's 20 s exit timeout, then SIGKILL). No events are generated yet: a clone is a host pipe
+// whose write end the host holds, and closing the clone (last reference) closes the write end, which
+// wakes a blocked read() with EOF (0 bytes, as fmod_watch returns for a closing watcher).
+static const char kFseventsDev[] = "/dev/fsevents";
+static bool fsevents_open(Kernel& k, const std::string& g, int flags, Ret& r) {
+    if (k.vfs.normalize(g, k.task().cwd) != kFseventsDev) return false;
+    int fd = open("/dev/null", O_RDONLY);
+    if (fd < 0) { r = Ret::fail(errno); return true; }
+    auto f = std::make_shared<HostFile>(fd);
+    f->gpath = kFseventsDev;
+    int gfd = k.task().fds.install(f, 0, (flags & O_CLOEXEC) != 0);
+    r = gfd < 0 ? Ret::fail(EMFILE) : Ret::ok(gfd);
+    return true;
+}
+static bool fsevents_ioctl(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, Ret& r) {
+    if (f.gpath != kFseventsDev) return false;
+    if (!f.fsev) {
+        // The device itself: only FSEVENTS_CLONE _IOW('s', 1, fsevent_clone_args {int8_t* event_list;
+        // int32_t num_events, event_queue_depth; int32_t* fd}).
+        if (cmd != 0x80107301) { r = Ret::fail(EINVAL); return true; }
+        uint32_t nev = k.mem().r32(arg + 4), depth = k.mem().r32(arg + 8), pfd = k.mem().r32(arg + 12);
+        if ((int32_t)nev < 0 || nev > 4096) { r = Ret::fail(EINVAL); return true; }
+        int p[2];
+        if (hostio::pipe(p) < 0) { r = Ret::fail(errno); return true; }   // as sys_pipe
+        auto c = std::make_shared<HostFile>(p[0]);
+        c->gpath = kFseventsDev;
+        int w = p[1];
+        c->fsev = std::shared_ptr<void>(new int(w), [](void* q) { int* pw = (int*)q; hostio::close(*pw); delete pw; });
+        int gfd = k.task().fds.install(c);
+        if (gfd < 0) { r = Ret::fail(EMFILE); return true; }
+        if (!k.mem().write(pfd, &gfd, 4)) { k.task().fds.close(gfd); r = Ret::fail(EFAULT); return true; }
+        if (k.trace) fprintf(stderr, "[fsevents] %d clone -> fd %d (%u event types, depth %u)\n", k.task().pid, gfd, nev, depth);
+        r = Ret::ok(0);
+        return true;
+    }
+    // A clone (fseventsf_ioctl): FSEVENTS_GET_CURRENT_ID _IOR('s', 103, uint64_t) gets the last event id;
+    // WANT_COMPACT_EVENTS (101), WANT_EXTENDED_INFO (102), DEVICE_FILTER (100), UNMOUNT_PENDING_ACK (104)
+    // only change what later events look like. FIONBIO / FIONREAD were handled above.
+    switch (cmd) {
+    case 0x40087367: { uint64_t id = 0; r = k.mem().write(arg, &id, 8) ? Ret::ok(0) : Ret::fail(EFAULT); return true; }
+    case 0x20007365: case 0x20007366: case 0x80047368: r = Ret::ok(0); return true;
+    }
+    if (((cmd >> 8) & 0xff) == 's' && (cmd & 0xff) == 100) { r = Ret::ok(0); return true; }   // DEVICE_FILTER
+    r = Ret::fail(EINVAL);
+    return true;
+}
+
 Ret sys_open(Kernel& k, const uint32_t* a) {
     std::string g = k.gpath(a[0]);
     int flags = (int)a[1];
     if (Ret r; net::open_hook(k, g, flags, r)) return r;   // /dev/bpf* (net/)
+    if (Ret r; fsevents_open(k, g, flags, r)) return r;
+    if (Ret r; pty::open_hook(k, g, flags, r)) return r;   // /dev/ptmx, /dev/ttysNNN, /dev/tty (kern/pty.cpp)
     bool wr = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
     bool nofollow = flags & O_NOFOLLOW;
-    std::string h = wr ? k.vfs.resolve_write(g, k.task().cwd, !nofollow) : k.vfs.resolve(g, k.task().cwd, !nofollow);
-    // Copy-up: writing to a file that exists only on the read-only rootfs.
-    if (wr && !(flags & O_TRUNC) && h.rfind(k.vfs.overlay, 0) == 0 && !k.vfs.overlay.empty()) {
-        struct stat so, sr;
-        std::string r = k.vfs.root + k.vfs.canonical(g, k.task().cwd);
-        if (stat(h.c_str(), &so) < 0 && stat(r.c_str(), &sr) == 0 && S_ISREG(sr.st_mode)) {
-            int in = open(r.c_str(), O_RDONLY), out = open(h.c_str(), O_WRONLY | O_CREAT, sr.st_mode & 0777);
-            char buf[65536];
-            ssize_t n;
-            while (in >= 0 && out >= 0 && (n = hostio::read(in, buf, sizeof buf)) > 0) hostio::write(out, buf, n);
-            if (in >= 0) hostio::close(in);
-            if (out >= 0) hostio::close(out);
-        }
-    }
+    std::string h = wr ? open_write_path(k, g, k.task().cwd, flags) : k.vfs.resolve(g, k.task().cwd, !nofollow);
     int fd = open(h.c_str(), flags & ~O_CLOEXEC, (mode_t)(a[2] & ~k.task().umask));
     if (k.trace || fd < 0) fprintf(stderr, "[vfs] %d open %s -> %s = %d%s\n", k.task().pid, g.c_str(), h.c_str(), fd, fd < 0 ? strerror(errno) : "");
     if (fd < 0) return Ret::fail(errno);
@@ -215,6 +269,15 @@ Ret sys_close(Kernel& k, const uint32_t* a) {
 Ret sys_access(Kernel& k, const uint32_t* a) {
     std::string h = k.hpath(a[0]);
     int amode = (int)a[1] & ~W_OK;  // rootfs is read-only on the host; pretend writable
+    // X_OK from the mode bits: the iOS app sandbox answers access(X_OK) with EPERM, and
+    // MobileTerminal then finds no login or shell it can run.
+    if (amode & X_OK) {
+        struct stat st;
+        if (stat(h.c_str(), &st) < 0) return Ret::fail(errno);
+        if (!S_ISDIR(st.st_mode) && !(st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH))) return Ret::fail(EACCES);
+        amode &= ~X_OK;
+        if (!amode) return Ret::ok(0);
+    }
     return access(h.c_str(), amode) < 0 ? Ret::fail(errno) : Ret::ok(0);
 }
 // What the guest sees for a path it reached: one st_dev per fake mount, and the fake disk
@@ -231,6 +294,7 @@ static void guest_stat(Kernel& k, const std::string& g, struct stat& s) {
     s.st_dev = k.vfs.guest_dev(g);
 }
 Ret do_stat(Kernel& k, const uint32_t* a, bool is64, bool l) {
+    if (struct stat ps; pty::stat_hook(k, k.str(a[0]), ps)) return put_stat(k, a[1], ps, is64);
     std::string g;
     std::string h = k.vfs.resolve(k.str(a[0]), k.task().cwd, !l, &g);
     struct stat s;
@@ -252,6 +316,7 @@ Ret do_fstat(Kernel& k, const uint32_t* a, bool is64) {
     if (!f) return Ret::fail(EBADF);
     if (hostio::fstat(f->fd, &s) < 0) return Ret::fail(errno);
     if (S_ISREG(s.st_mode) || S_ISDIR(s.st_mode)) guest_stat(k, f->gpath, s);
+    pty::fstat_hook(*f, s);
     return put_stat(k, a[1], s, is64);
 }
 Ret sys_fstat(Kernel& k, const uint32_t* a) { return do_fstat(k, a, false); }
@@ -487,6 +552,7 @@ static void default_termios(gtermios& t) {
 Ret sys_ioctl(Kernel& k, const uint32_t* a) {
     auto f = k.task().fds.get((int)a[0]);
     if (!f) return Ret::fail(EBADF);
+    if (Ret r; pty::ioctl_hook(k, *f, a[1], a[2], r)) return r;   // termios / ptmx ioctls (kern/pty.cpp)
     switch (a[1]) {
     case 0x8004667e: {  // FIONBIO
         int on = (int)k.mem().r32(a[2]);
@@ -513,6 +579,7 @@ Ret sys_ioctl(Kernel& k, const uint32_t* a) {
         return k.mem().write(a[2], &w, 8) ? Ret::ok(0) : Ret::fail(EFAULT);
     }
     }
+    if (Ret r; fsevents_ioctl(k, *f, a[1], a[2], r)) return r;
     // Fake disk nodes (kern/vfs.h disk_dev): the disk(4) ioctls fsck_hfs / mount_hfs ask.
     if (int d = Vfs::disk_dev(f->gpath)) {
         uint64_t blocks = (d & 0xf) == 1 ? root_disk_bytes() / 512 : kDataDiskBytes / 512;
@@ -636,12 +703,15 @@ static bool list_dir(Kernel& k, HostFile& f) {
         if (!d) continue;
         bool lower = union_dir && !k.vfs.overlay.empty() && hi == hosts.size() - 1 && hosts.size() > 1;
         while (dirent* e = readdir(d)) {
-            if (root_dir && hi == 0 && !k.vfs.overlay.empty() && !strcmp(e->d_name, ".ios-user-wh")) continue;   // whiteout log
+            if (root_dir && hi == 0 && !k.vfs.overlay.empty() && !strncmp(e->d_name, ".ios-user-", 10)) continue;   // vfs logs
             if (lower && k.vfs.is_whiteout((root_dir ? "" : f.gpath) + "/" + e->d_name)) continue;   // deleted by the guest
             if (seen.insert(e->d_name).second) f.ents.push_back({e->d_name, e->d_type, e->d_ino});
         }
         closedir(d);
     }
+    if (f.gpath == "/dev")   // ptmx and the live ttysNNN (ttyname walks /dev for the slave's st_rdev)
+        for (auto& n : pty::dev_names())
+            if (seen.insert(n).second) f.ents.push_back({n, DT_CHR, 0x7000000u + (uint64_t)f.ents.size()});
     f.listed = true;
     f.dpos = 0;
     return true;
@@ -885,19 +955,40 @@ Ret sys_mkfifo(Kernel& k, const uint32_t* a) { return do_mkfifo(k, a[0], a[1]); 
 Ret sys_chmod(Kernel& k, const uint32_t* a) {
     std::string h = k.hpath(a[0]);
     if (access(h.c_str(), F_OK) < 0) return Ret::fail(ENOENT);
-    if (in_overlay(k, h)) chmod(h.c_str(), (mode_t)a[1]);
+    if (in_overlay(k, h)) { chmod(h.c_str(), (mode_t)a[1]); k.vfs.note_mode(h, -1, a[1]); }
     return Ret::ok(0);
+}
+// fd-based attribute calls follow their path twins and never change the rootfs: the host fd itself is
+// touched only when it is an overlay file. In the apps the rootfs is a plain host dir owned by the user,
+// so fchmod/futimens/fchflags on a read-only rootfs fd would succeed and survive Erase iPhone.
+static bool fd_in_overlay(Kernel& k, int fd) {
+    char p[MAXPATHLEN];
+    return !k.vfs.overlay.empty() && hostio::fcntl(fd, gabi::F_GETPATH_, p) == 0 && std::string(p).rfind(k.vfs.overlay + "/", 0) == 0;
+}
+static std::string attr_target(Kernel& k, const std::string& g, const std::string& h);
+// Overlay host path standing in for a non-overlay fd (its rootfs file copied up, as utimes does), "" = none.
+static std::string fd_attr_path(Kernel& k, const HostFile& f) {
+    if (f.gpath.empty() || f.gpath[0] != '/') return "";
+    std::string g, h = k.vfs.resolve(f.gpath, "/", true, &g);
+    return attr_target(k, g, h);
 }
 Ret sys_fchmod(Kernel& k, const uint32_t* a) {
     int fd = k.hfd(a[0]);
     if (fd < 0) return Ret::fail(EBADF);
+    if (!fd_in_overlay(k, fd)) return Ret::ok(0);   // rootfs file: accepted, as chmod does
     hostio::fchmod(fd, (mode_t)a[1]);
+    k.vfs.note_mode("", fd, a[1]);
     return Ret::ok(0);
 }
-Ret sys_chown(Kernel& k, const uint32_t* a) {
-    std::string h = k.hpath(a[0], false);
-    return access(h.c_str(), F_OK) < 0 && errno == ENOENT ? Ret::fail(ENOENT) : Ret::ok(0);
+// Ownership is not kept. chown follows guest links (vfs.resolve); lchown must not: a host
+// access() would follow the link itself, and a dangling or guest-absolute target gave ENOENT
+// (dpkg lchown()s every unpacked symlink, e.g. coreutils' /usr/bin/chown.dpkg-new).
+static Ret chown_path(Kernel& k, uint32_t path, bool follow) {
+    struct stat st;
+    return lstat(k.hpath(path, follow).c_str(), &st) < 0 ? Ret::fail(errno) : Ret::ok(0);
 }
+Ret sys_chown(Kernel& k, const uint32_t* a) { return chown_path(k, a[0], true); }
+Ret sys_lchown(Kernel& k, const uint32_t* a) { return chown_path(k, a[0], false); }
 Ret sys_fchown(Kernel& k, const uint32_t* a) { return k.hfd(a[0]) < 0 ? Ret::fail(EBADF) : Ret::ok(0); }
 Ret sys_fd_ok(Kernel& k, const uint32_t* a) { return k.hfd(a[0]) < 0 ? Ret::fail(EBADF) : Ret::ok(0); }   // fsync
 // flock(fd, op): whole-file locks per open file description, which is exactly what the host's flock
@@ -958,7 +1049,9 @@ Ret sys_futimes(Kernel& k, const uint32_t* a) {
     if (!f) return Ret::fail(EBADF);
     struct timespec ts[2];
     if (int e = read_times(k, a[1], ts)) return Ret::fail(e);
-    if (f->fd >= 0) futimens(f->fd, ts);
+    if (f->fd < 0) return Ret::ok(0);
+    if (fd_in_overlay(k, f->fd)) futimens(f->fd, ts);
+    else if (std::string t = fd_attr_path(k, *f); !t.empty()) utimensat(AT_FDCWD, t.c_str(), ts, 0);
     return Ret::ok(0);
 }
 // chflags / fchflags: only UF_NODUMP and UF_HIDDEN reach the host file (UF_IMMUTABLE, UF_APPEND would
@@ -985,7 +1078,9 @@ Ret sys_chflags(Kernel& k, const uint32_t* a) {
 Ret sys_fchflags(Kernel& k, const uint32_t* a) {
     auto f = k.task().fds.get((int)a[0]);
     if (!f) return Ret::fail(EBADF);
-    if (f->fd >= 0) host_chflags("", a[1], true, f->fd);
+    if (f->fd < 0) return Ret::ok(0);
+    if (fd_in_overlay(k, f->fd)) host_chflags("", a[1], true, f->fd);
+    else if (std::string t = fd_attr_path(k, *f); !t.empty()) host_chflags(t, a[1], true);
     return Ret::ok(0);
 }
 Ret sys_truncate(Kernel& k, const uint32_t* a) {
@@ -1336,6 +1431,20 @@ Ret sys_statfs64(Kernel& k, const uint32_t* a) {
 
 }  // namespace
 
+// Host path for a guest open() that may write (open, posix_spawn file actions): always in the overlay.
+// A visible rootfs-only regular file is copied up first (O_TRUNC empties it anyway), so writes never
+// reach the rootfs. A file the guest deleted (whiteout) comes back empty, not with its old contents.
+std::string open_write_path(Kernel& k, const std::string& g, const std::string& cwd, int flags) {
+    bool follow = !(flags & O_NOFOLLOW);
+    struct stat lr;
+    bool lower = !k.vfs.overlay.empty() && !(flags & O_TRUNC) &&
+                 k.vfs.lower_exists(k.vfs.canonical(g, cwd, follow), &lr) && S_ISREG(lr.st_mode);
+    std::string h = k.vfs.resolve_write(g, cwd, follow);   // lifts a whiteout: check `lower` first
+    struct stat so;
+    if (lower && in_overlay(k, h) && lstat(h.c_str(), &so) < 0) copy_up(k, k.vfs.canonical(g, cwd, follow));
+    return h;
+}
+
 #ifdef IOS_USER_VFS_EXTERN
 // The web glue's getattrlist/fgetattrlist (glue/vfs_glue.cpp) pack through the same code.
 Ret web_do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, uint32_t alp, uint32_t buf, uint32_t size, uint32_t opts) {
@@ -1490,7 +1599,7 @@ void register_bsd_file(SyscallTable& t) {
     t.bsd[34] = sys_chflags;    // proc.cpp's later sys_ok registration still wins until removed
     t.bsd[35] = sys_fchflags;
     t.bsd[344] = sys_getdirentries64;
-    t.bsd[364] = sys_chown;     // lchown
+    t.bsd[364] = sys_lchown;
     t.bsd[408] = sys_fd_ok;     // fsync_nocancel
     t.bsd[347] = sys_getfsstat64;
     // *_nocancel variants (xnu-1504 numbering)

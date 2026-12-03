@@ -63,6 +63,8 @@ struct UserClient {
 // Extra registry services published by modules (registered before Registry::load_device_tree).
 // Each becomes a child of the platform entry with the given class chain (most derived first;
 // IOService/IORegistryEntry/OSObject are appended) and properties as IOCFSerialize XML <dict>.
+// Drops every register_service() entry: a new run (host app device switch) registers its own device's set.
+void clear_services();
 void register_service(const std::string& name, const std::vector<std::string>& classes, const std::string& props_xml);
 
 // service class name -> factory(connect type). Later registrations win.

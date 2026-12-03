@@ -197,6 +197,26 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
         if (type == 22 && config().known_network && g_assoc.exchange(false)) {   // DISASSOCIATE
             post_wifi_status(4, nullptr, 0);
         }
+        // iOS 4/6 (wifid adopts the boot association): a user join ("Other...", Setup, a rejoin after a
+        // drop) is DISASSOCIATE then ASSOCIATE, and wifid waits for the driver's kernel events. Without
+        // them the join sat at "Joining..." forever. The card never really leaves the network, so post
+        // what a real driver posts: link down on DISASSOCIATE; on ASSOCIATE, SSID/BSSID changed,
+        // ASSOC_DONE (status 0) and link up at -45 dBm.
+        if (!config().known_network && (type == 22 || type == 20)) {
+            uint8_t ev[48] = {'e', 'n', '0'};
+            int32_t rssi = -45;
+            if (type == 22) {
+                uint32_t down = 1;
+                memcpy(ev + 16, &down, 4);
+                post_kev(1, 6, 1, 4, ev, sizeof ev);    // LINK_CHANGED: down
+            } else {
+                post_kev(1, 6, 1, 2, ev, 16);           // SSID_CHANGED
+                post_kev(1, 6, 1, 3, ev, 16);           // BSSID_CHANGED
+                post_kev(1, 6, 1, 9, ev, sizeof ev);    // ASSOC_DONE: status 0 (success) at 16
+                memcpy(ev + 20, &rssi, 4);
+                post_kev(1, 6, 1, 4, ev, sizeof ev);    // LINK_CHANGED: up, rssi at 20
+            }
+        }
         return kern::Ret::ok(0);
     }
     if (!associated() && (type == 201 || type == 103 || type == 1 || type == 9 || type == 50)) {   // not associated: no current network
@@ -301,7 +321,7 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
     case 50: oval = 0; w = {1, 0}; break;                                                     // ASSOCIATION_STATUS: success
     case 51: w = {1}; bytes = {'U', 'S', 0, 0}; break;                                        // COUNTRY_CODE
     case 10: case 20: err = true; break;                                                      // scan / associate requests: not gettable
-    case 21: oval = config().known_network ? 1 : 0; w = {1, (uint32_t)oval}; break;           // ASSOCIATE_RESULT: success (iOS 3 Apple80211: 1)
+    case 21: oval = 1; w = {1, (uint32_t)oval}; break;   // ASSOCIATE_RESULT: SUCCESS (1; 0 is UNAVAILABLE, which iOS 6 wifid polls until its join times out)
     case 106:   // RSSI bounds {min, max, threshold}: iOS 6 wifid logs them as "Device RSSI bounds" (RSSI_MIN/MAX);
                 // real-driver-like values instead of zeros (the Wi-Fi bars come from the link event, not these)
         w = {1, (uint32_t)-90, (uint32_t)-40, (uint32_t)-80};

@@ -45,19 +45,24 @@ Config& config();
 inline bool enabled() { return config().enabled; }
 
 // net/prefs.cpp: Wi-Fi service in <overlay>/private/var/preferences/SystemConfiguration/preferences.plist
-// unless it already has NetworkServices.
+// unless ours is already there (any other NetworkServices, e.g. configd's DHCP default, is replaced).
 void seed_preferences(const std::string& overlay);
 // net/prefs.cpp: config().ssid as a known open network in com.apple.wifi.plist, unless the list exists.
 void seed_known_network(const std::string& overlay);
 
 // main.cpp: before Registry::load_device_tree. Seeds the overlay and publishes the IOKit entries.
 void setup(const std::string& overlay, const std::string& root, bool trace);
+// main.cpp warm reboot: the overlay seeding of setup() again (the host app may have erased the overlay). No-op
+// with networking off.
+void reseed(const std::string& overlay);
 
 // sysctl CTL_NET.PF_ROUTE.0.af.{NET_RT_DUMP=1, NET_RT_FLAGS=2, NET_RT_IFLIST=3}.arg
 std::vector<uint8_t> route_sysctl(int af, int op, int arg);
 
 // socket(): PF_ROUTE and PF_SYSTEM are emulated. Returns true (and sets r) when handled.
 bool socket_hook(kern::Kernel& k, int domain, int type, int proto, kern::Ret& r);
+// connect() on an emulated PF_SYSTEM control socket (sockaddr_ctl). Returns true when handled.
+bool connect_hook(kern::Kernel& k, uint32_t gfd, const void* sockaddr, unsigned len, kern::Ret& r);
 // write()/sendto() on an emulated socket: answered synchronously. Returns true when handled.
 bool write_hook(kern::Kernel& k, uint32_t gfd, uint32_t buf, uint32_t len, kern::Ret& r);
 // open("/dev/bpfN"): emulated bpf on en0 (ARP only). Returns true when handled.

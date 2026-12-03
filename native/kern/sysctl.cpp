@@ -161,8 +161,8 @@ int64_t cpu_hz() {
     if (m.compare(0, 8, "iPhone1,") == 0) return 412000000;
     return 800000000;                                             // A4 (iPhone 4)
 }
-int64_t phys_bytes() { return (int64_t)profile::dev().physmem_mb << 20; }
-int64_t user_bytes() { return (int64_t)(profile::dev().physmem_mb * 25 / 32) << 20; }   // 400 of 512 MB, as before
+int64_t phys_bytes() { return (int64_t)profile::physmem_mb() << 20; }
+int64_t user_bytes() { return (int64_t)(profile::physmem_mb() * 25 / 32) << 20; }   // 400 of 512 MB, as before
 
 std::string os_str(const char* what) {
     const auto& os = profile::os();
@@ -224,7 +224,7 @@ Node& build_tree() {
     lstr(kn, 2, "osrelease", [] { return os_str("osrelease"); });
     lint(kn, 3, "osrevision", [] { return (int64_t)profile::os().osrevision; });
     lstr(kn, 4, "version", [] { return os_str("version"); });
-    rwint(kn, 5, "maxvnodes", std::max<int64_t>(4096, (int64_t)profile::dev().physmem_mb * 8));
+    rwint(kn, 5, "maxvnodes", std::max<int64_t>(4096, (int64_t)profile::physmem_mb() * 8));
     rwint(kn, 6, "maxproc", 532);
     rwint(kn, 7, "maxfiles", 12288);
     lint(kn, 8, "argmax", [] { return (int64_t)262144; });
@@ -329,7 +329,7 @@ Node& build_tree() {
     });
     lint(vm, 300, "shared_region_version", [] { return (int64_t)3; });   // xnu-1357; iOS 3 dyld asks (ours); iOS 4+ dyld never does
     lint(vm, 0x101, "pagesize", [] { return (int64_t)4096; });
-    lint(vm, 0x102, "page_free_count", [] { return (int64_t)(profile::dev().physmem_mb * 256 / 10); });   // ~10% of pages
+    lint(vm, 0x102, "page_free_count", [] { return (int64_t)(profile::physmem_mb() * 256 / 10); });   // ~10% of pages
     lint(vm, 0x103, "page_speculative_count", [] { return (int64_t)0; });
     lint(vm, 0x104, "page_purgeable_count", [] { return (int64_t)0; });
     lint(vm, 0x105, "page_free_wanted", [] { return (int64_t)0; });

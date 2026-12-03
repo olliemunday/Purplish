@@ -121,16 +121,24 @@ static bool purplish_jit_pool_usage(size_t*, size_t*, size_t*) { return false; }
 #endif
 // The pool cannot supply code memory however long we wait (everything left is in use by running code):
 // a logged, controlled end of the run instead of an uncaught bad_alloc.
+extern "C" bool ios_user_fatal_ui(void);                     // native/main.cpp (weak default), host app overrides
+extern "C" void ios_user_fatal_hook(int code, const char* why);
 [[noreturn]] static void code_pool_exhausted(const char* what) {
     size_t live = 0, hw = 0, size = 0;
     purplish_jit_pool_usage(&live, &hw, &size);
     fprintf(stderr, "ios-user: JIT code pool exhausted (%s; live %zu MB, high-water %zu MB of %zu MB); "
-                    "raise IOSUSER_JIT_POOL_MB. Exiting.\n", what, live >> 20, hw >> 20, size >> 20);
+                    "raise IOSUSER_JIT_POOL_MB (iPhone app: Settings > Graphics > JIT Cache). Exiting.\n", what, live >> 20, hw >> 20, size >> 20);
     fflush(stderr);
+    if (ios_user_fatal_ui()) ios_user_fatal_hook(4, "out of JIT cache");   // host app: shows it, does not return
     _exit(4);
 }
+static PoolVictimFn g_pool_victim = nullptr;
+void set_pool_victim(PoolVictimFn fn) { g_pool_victim = fn; }
+// When the last JIT-cache kill happened (steady_clock ticks; 0 = never): one kill per window for all threads.
+static std::atomic<std::chrono::steady_clock::rep> g_last_pool_kill{0};
 // Waits for code memory: reclaim idle task spaces, back off. again() returns false once `limit` has
-// passed without code memory (the caller gives up); a zero limit means "exit the emulator" instead.
+// passed without code memory (the caller gives up). A zero limit (running thread): after 30 s kill one guest
+// task (the kernel picks the biggest app) and wait again; only with nothing left to kill does the run end.
 struct CodeMemoryWait {
     std::chrono::steady_clock::time_point since{};
     unsigned n = 0;
@@ -139,7 +147,15 @@ struct CodeMemoryWait {
         if (n++ == 0) since = now;
         else if (now - since > (limit.count() ? limit : std::chrono::seconds(30))) {
             if (limit.count()) return false;
-            code_pool_exhausted(what);
+            const auto last = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_last_pool_kill.load()));
+            if (g_last_pool_kill.load() != 0 && last > since) {
+                since = last;   // another thread already killed a task during this wait: give that a full window
+            } else if (g_pool_victim && g_pool_victim()) {
+                g_last_pool_kill.store(now.time_since_epoch().count());
+                since = now;
+            } else {
+                code_pool_exhausted(what);
+            }
         }
         uint64_t pt = perf::wait_begin(perf::kKeyLabel | perf::kLabelJitPool);   // [jank-thr] wait "jit_pool_wait"
         dynarmic_jit_reclaim(16u << 20);

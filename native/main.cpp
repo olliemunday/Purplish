@@ -33,10 +33,12 @@
 #include "gfx/gfx.h"
 #include "hid/hid.h"
 #include "host/display.h"
+#include "host/spinner.h"
 #include "audio/audio.h"
 #include "net/net.h"
 #include "net/wifi.h"
 #include "kern/iokit/registry.h"
+#include "kern/iokit/user_client.h"
 #include "kern/kernel.h"
 #include "kern/seed.h"
 #include "kern/vfs.h"
@@ -69,6 +71,13 @@ extern "C" int _NSGetExecutablePath(char* buf, uint32_t* bufsize);   // <mach-o/
 // 0 = end the run. Called on a host thread; may block (e.g. until the user starts iOS again). This weak default (Mac:
 // no host app) returns -1: RB_AUTOBOOT boots again, RB_HALT ends the run. apprt/ios/main.mm defines the real one.
 // IOSUSER_BOOT_AFTER_HALT=1 (test): boot again after a power off too, as the app does once the device is picked.
+// Fatal end of the run (guest launchd died, restart failed, JIT code pool exhausted). The host app defines it
+// (apprt/ios/main.mm): shows the reason in its UI and never returns, so the user can share the log instead of the
+// app just vanishing. ios_user_fatal_ui() says whether the host defines it. These weak defaults (CLI, tests, Mac
+// app): nothing; the run _exits with the code as before.
+extern "C" __attribute__((weak)) bool ios_user_fatal_ui(void) { return false; }
+extern "C" __attribute__((weak)) void ios_user_fatal_hook(int code, const char* why) { (void)code; (void)why; }
+
 extern "C" __attribute__((weak)) int ios_user_reboot_hook(int howto) {
     (void)howto;
     // IOSUSER_TEST_ERASE_BASE=<dir> (test): replace the overlay (the host cwd) with a copy of <dir>, as the app's Erase does.
@@ -145,7 +154,15 @@ static void gles_service(mem::GuestMem& m, uint32_t rt) {
     gm.opaque = &m;
     gm.rw = gles_rw;
     gm.translate = gles_translate;
+    // Debug: dump_task shows a thread here (or blocked on the app-inactive gate) as "gles" + its r7 chain.
+    kern::Thread* th = kern::Kernel::current();
+    bool mark = th && th->cpu && th->in_sys.load() == 0;
+    if (mark) {
+        th->sys_pc = th->cpu->reg(15); th->sys_lr = th->cpu->reg(14); th->sys_r7 = th->cpu->reg(7);
+        th->in_sys = kern::kInSysGles;
+    }
     g_gles->handle_call(gm, rt);
+    if (mark) th->in_sys = 0;
 }
 #endif
 
@@ -327,6 +344,7 @@ int main(int argc, char** argv) {
     bool gl = false;
 #endif
     std::vector<std::string> env = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "USER=root", "SHELL=/bin/sh", "TERM=vt100"};
+    const size_t n_default_env = env.size();
     int i = 1;
     for (; i < argc; i++) {
         std::string a = argv[i];
@@ -439,13 +457,19 @@ int main(int argc, char** argv) {
     if (gl) {
         gles::Host::Config gc;
         gc.trace = getenv("IOS_USER_GLES_TRACE") != nullptr;
-        g_gles = new gles::Host(gc);  // never destroyed: guest threads may trap until _exit
+        // Never destroyed: guest threads may trap until _exit. One per process (a second aborts): a host app that
+        // switches devices runs this main again in the same process, so a later run reuses it, minus the old run's
+        // contexts (every task of that run has ended).
+        if (!g_gles) g_gles = new gles::Host(gc);
+        else g_gles->reset();
         cpu::set_guest_service(&gles_service);
     }
 #endif
     fprintf(stderr, "ios-user: display %s, GL %s\n", headless ? "headless" : "window", gl ? "on (gles host)" : "off (software CA)");
 
-    // Display, input and the IOKit user clients behind them.
+    // Display, input and the IOKit user clients behind them. A host app that switches devices calls this main again
+    // in the same process: start from an empty service list (this run's device only).
+    kern::iokit::clear_services();
     std::shared_ptr<hid::Hid> hidDev;
     {
         hid::Config hc;
@@ -493,6 +517,10 @@ int main(int argc, char** argv) {
     if (!display) { fprintf(stderr, "ios-user: cannot create the display window\n"); return 1; }
     host::Display* disp = display.get();
     std::atomic<bool> first_frame{false};
+    // Shutdown spinner (host/spinner.h): runs from the display server's clean exit (or reboot()) until the run ends
+    // or the guest presents again (warm boot).
+    std::atomic<bool> spinning{false};
+    std::atomic<double> spin_t0{0};
     std::shared_ptr<gfx::Gfx> gfxDev;
     {
         gfx::Config gc;
@@ -500,7 +528,8 @@ int main(int argc, char** argv) {
         gc.v6 = profile::os().gfx_v6;
         gc.width = pdev.screen_w;
         gc.height = pdev.screen_h;
-        gc.present = [disp, &first_frame](const uint32_t* px, uint32_t w, uint32_t) {
+        gc.present = [disp, &first_frame, &spinning](const uint32_t* px, uint32_t w, uint32_t) {
+            spinning.store(false, std::memory_order_relaxed);
             disp->present(px, (int)w);
             if (!first_frame.exchange(true))
             {
@@ -528,10 +557,17 @@ int main(int argc, char** argv) {
     vfs.overlay = overlay;
 
     kern::Kernel k(vfs, profile::os().table(), trace);
+    static kern::Kernel* s_pool_k = &k;   // JIT cache full: kill one guest app instead of ending the run
+    cpu::set_pool_victim([] { return s_pool_k->kill_for_code_pool(); });
     k.registry->load_device_tree(devicetree);
     net::wifi::attach(k);   // net/: entitlement lookups by pid (AppleMobileFileIntegrity)
     cpu::Context ctx;
     std::string err, guest;
+    // xnu starts launchd with no environment (load_init_program); launchd then sets USER / HOME / SHELL
+    // per job from its UserName (job_postfork_become_user, no overwrite). Our shell-style defaults would
+    // reach every app as USER=root HOME=/var/root via SpringBoard, so MobileTerminal ran `login -fp root`.
+    if (exe.size() >= 13 && exe.compare(exe.size() - 13, 13, "/sbin/launchd") == 0)
+        env.erase(env.begin(), env.begin() + n_default_env);
     if (!k.load_image(m, exe, gargv, env, ctx, err, &guest)) { fprintf(stderr, "ios-user: %s: %s\n", exe.c_str(), err.c_str()); return 1; }
     // /sbin/launchd runs as pid 1 and owns the bootstrap namespace; anything else is a
     // standalone tool (pid 100) talking to the host-side bootstrap stand-in.
@@ -661,6 +697,17 @@ int main(int argc, char** argv) {
                 (unsigned long long)disp->framesShown(), live_tasks, live_threads, k.tasks.size(), k.all_threads.size());
         if (!png_dir.empty() && first_frame) disp->savePNG(png_dir + "/last.png");
         fflush(stderr);
+        if (ios_user_fatal_ui()) {
+            // Host app: end every guest task (no CPU left burning), then hand over; the hook does not return.
+            // try_lock: finish can be reached with Ipc::mu held (as the live count above assumes).
+            {
+                std::unique_lock<std::mutex> lk(k.ipc.mu, std::try_to_lock);
+                if (lk.owns_lock())
+                    for (auto& t : k.tasks)
+                        if (!t->zombie) k.exit_task_locked(*t, 0, false);
+            }
+            ios_user_fatal_hook(code, why);
+        }
         // Threads of other tasks may still run or sit in host I/O: leave without destructors.
         _exit(code);
     };
@@ -672,6 +719,31 @@ int main(int argc, char** argv) {
     // --on-reboot warm: reboot inside this process. The guest's tasks all end, then (RB_AUTOBOOT, or when the host's
     // ios_user_reboot_hook says so) a fresh /sbin/launchd starts as pid 1 over the same overlay, Kernel, display, IOKit
     // registry, GL host and JIT pool. Runs on its own host thread (on_reboot comes from launchd's own guest thread).
+    // The shutdown spinner. A real iPhone shows it once the UI is gone until power off; iOS 6 userland never draws it.
+    const int sw = (int)pdev.screen_w, sh = (int)pdev.screen_h;
+    auto start_spinner = [&, disp, sw, sh] {
+        if (spinning.exchange(true)) return;
+        spin_t0 = since_start();
+        std::thread([&, disp, sw, sh] {
+            std::vector<uint32_t> fb((size_t)sw * sh);
+            for (int step = 0;; step++) {
+                host::draw_spinner(fb.data(), sw, sh, step);
+                if (!spinning.load(std::memory_order_relaxed)) break;
+                disp->present(fb.data(), sw);
+                std::this_thread::sleep_for(std::chrono::milliseconds(host::kSpinnerStepMs));
+            }
+        }).detach();
+    };
+    // Power off: keep the wheel up a little, as a device does (our shutdown is quicker than a real one).
+    auto spinner_before_off = [&] {
+        start_spinner();
+        double left = spin_t0 + 2.0 - since_start();
+        if (left > 0) std::this_thread::sleep_for(std::chrono::duration<double>(left));
+    };
+    // backboardd exit(0) only happens when it hands off to launchd for a shutdown or restart (a crash is a signal).
+    k.on_task_exit = [&](const kern::Task& t) {
+        if (t.wait_status == 0 && t.exe.size() >= 11 && t.exe.compare(t.exe.size() - 11, 11, "/backboardd") == 0) start_spinner();
+    };
     std::atomic<kern::Task*> root_task{task};
     std::atomic<bool> rebooting{false};
     auto warm_reboot = [&](int howto) {
@@ -698,6 +770,12 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ios-user: iOS %s: %zu tasks ended in %.2f s\n", (howto & 8) ? "powered off" : "restarting", k.tasks.size(),
                 since_start() - t0);
         fflush(stderr);
+        if (howto & 8) spinner_before_off();
+        if (spinning.exchange(false)) {   // black until the next boot's first frame (the host may show its own page)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2 * host::kSpinnerStepMs));
+            std::vector<uint32_t> fb((size_t)sw * sh, 0xff000000u);
+            disp->present(fb.data(), sw);
+        }
         bool again = !(howto & 8);
         if (int h = ios_user_reboot_hook(howto); h >= 0) again = h != 0;   // host app: may wait for the user
         if (!again) finish(0, "iOS powered off");
@@ -705,6 +783,7 @@ int main(int argc, char** argv) {
         if (!overlay.empty() && chdir(overlay.c_str()) < 0) perror("chdir overlay");
         vfs.reset_whiteouts();
         seed_overlay_dir();
+        net::reseed(overlay);   // Wi-Fi service: an erased overlay has none, and configd would write a DHCP one
         auto nm = std::make_unique<mem::GuestMem>();
         cpu::Context c2;
         std::string e2, g2;
@@ -721,13 +800,19 @@ int main(int argc, char** argv) {
         }
         fprintf(stderr, "ios-user: iOS booting again (warm) at %.1f s\n", since_start());
     };
+#ifdef IOS_USER_GLES
+    if (g_gles) k.on_task_mem_gone = [](mem::GuestMem* m) { g_gles->drop_owner(m); };   // gles_service's opaque
+#endif
     k.on_reboot = [&, argv](int howto) {
         if (reboot_mode == RebootMode::Warm) {
             if (rebooting.exchange(true)) return;
             std::thread(warm_reboot, howto).detach();
             return;   // sys_reboot returns; warm_reboot ends this task with the others
         }
-        if (howto & 8) finish(0, "iOS powered off");
+        if (howto & 8) {
+            spinner_before_off();
+            finish(0, "iOS powered off");
+        }
         if (reboot_mode == RebootMode::Exit) finish(3, "iOS restart requested (exit 3)");
         fprintf(stderr, "ios-user: iOS restarting after %.1f s\n", since_start());
         fflush(stdout);

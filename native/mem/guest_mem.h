@@ -136,8 +136,8 @@ public:
     uint32_t xchg32(uint32_t a, uint32_t v) { return __atomic_exchange_n((uint32_t*)(base_ + a), v, __ATOMIC_SEQ_CST); }
     void store32_sc(uint32_t a, uint32_t v) { __atomic_store_n((uint32_t*)(base_ + a), v, __ATOMIC_SEQ_CST); }
 #else
-    uint32_t xchg32(uint32_t a, uint32_t v) { return __atomic_exchange_n((uint32_t*)page_ptr(a, true), v, __ATOMIC_SEQ_CST); }
-    void store32_sc(uint32_t a, uint32_t v) { __atomic_store_n((uint32_t*)page_ptr(a, true), v, __ATOMIC_SEQ_CST); }
+    uint32_t xchg32(uint32_t a, uint32_t v) { std::lock_guard<std::recursive_mutex> g(mu); return __atomic_exchange_n((uint32_t*)page_ptr(a, true), v, __ATOMIC_SEQ_CST); }
+    void store32_sc(uint32_t a, uint32_t v) { std::lock_guard<std::recursive_mutex> g(mu); __atomic_store_n((uint32_t*)page_ptr(a, true), v, __ATOMIC_SEQ_CST); }
 #endif
     // Share [src_addr, src_addr+len) of src into this space at/above `from` (mach_vm_remap
     // without copy). Returns the guest address or 0. Same alignment rules as map_shared.

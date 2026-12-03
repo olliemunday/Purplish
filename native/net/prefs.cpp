@@ -46,10 +46,20 @@ void seed_preferences(const std::string& overlay) {
         else if (pl) CFRelease(pl);
     }
     if (!prefs) prefs = D();
+    // Ours already (kServiceID; guest Settings edits keep the ID): leave it alone. Anything else is replaced: when
+    // configd starts without our service it writes its own default, en0 on DHCP, and with no DHCP server here
+    // IPConfiguration never finishes (Wi-Fi spins, no network) and the file stuck that way for good. System/Model
+    // and other keys stay.
     CFStringRef ns_key = S("NetworkServices");
-    bool have = CFDictionaryContainsKey(prefs, ns_key);
+    CFDictionaryRef have_ns = (CFDictionaryRef)CFDictionaryGetValue(prefs, ns_key);
     CFRelease(ns_key);
-    if (have) { CFRelease(prefs); return; }   // a configured network: leave it alone
+    bool replacing = have_ns && CFGetTypeID(have_ns) == CFDictionaryGetTypeID();
+    if (replacing) {
+        CFStringRef id = S(kServiceID);
+        bool ours = CFDictionaryContainsKey(have_ns, id);
+        CFRelease(id);
+        if (ours) { CFRelease(prefs); return; }
+    }
 
     const Config& c = config();
     CFMutableDictionaryRef svc = D();
@@ -111,8 +121,8 @@ void seed_preferences(const std::string& overlay) {
         CFRelease(out);
     }
     CFRelease(prefs);
-    fprintf(stderr, "[net] seeded %s: Wi-Fi service en0 %s/%s router %s dns %s%s\n", path.c_str(), ip(c.addr).c_str(), ip(c.mask).c_str(),
-            ip(c.router).c_str(), c.dns.empty() ? "-" : c.dns[0].c_str(), c.dns.size() > 1 ? " ..." : "");
+    fprintf(stderr, "[net] seeded %s%s: Wi-Fi service en0 %s/%s router %s dns %s%s\n", path.c_str(), replacing ? " (replaced a foreign config)" : "",
+            ip(c.addr).c_str(), ip(c.mask).c_str(), ip(c.router).c_str(), c.dns.empty() ? "-" : c.dns[0].c_str(), c.dns.size() > 1 ? " ..." : "");
 }
 
 // iOS 3 WiFiManager ignores the driver's current association and autojoins only networks in its

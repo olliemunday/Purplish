@@ -3,7 +3,7 @@
 cmake_minimum_required(VERSION 3.20)
 set(CMAKE_SYSTEM_NAME iOS)
 set(CMAKE_OSX_ARCHITECTURES arm64)
-set(CMAKE_OSX_DEPLOYMENT_TARGET 17.4)
+set(CMAKE_OSX_DEPLOYMENT_TARGET 17.0)
 project(PurplishApp OBJCXX CXX C Swift)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_Swift_LANGUAGE_VERSION 5)
@@ -11,6 +11,8 @@ set(CMAKE_Swift_LANGUAGE_VERSION 5)
 set(EMU_BUILD "$ENV{HOME}/Developer/ios-purplish-build-iphone" CACHE PATH "emulator cross-build dir (libios-user.a)")
 set(TEAM "" CACHE STRING "development team id (free or paid; only get-task-allow is used)")
 set(BUNDLE_ID "com.olliemunday.purplish" CACHE STRING "bundle identifier")
+# TROLLSTORE=ON: unsigned build for tipa.sh (ldid signs it with Purplish-trollstore.entitlements).
+option(TROLLSTORE "unsigned build for a TrollStore .tipa (apprt/ios/tipa.sh)" OFF)
 
 set(ROOTFS_TOOL "$ENV{HOME}/Developer/ios-device-rootfs/tools/rootfs_tool.c" CACHE FILEPATH "package fixup/check (purplish_pkg_fixup)")
 # SwiftUI layer: the shared ui/Sources views (ui/build.sh previews them in the Simulator) + Bridge.swift.
@@ -18,6 +20,8 @@ set(ROOTFS_TOOL "$ENV{HOME}/Developer/ios-device-rootfs/tools/rootfs_tool.c" CAC
 file(GLOB UI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/Sources/*.swift")
 # ui/boot.jpeg: the Apple logo the phone screen shows while iOS boots (PhoneView.bootImage).
 set(UI_BOOT_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot.jpeg")
+# 3d/iphone4.usdz, 3d/iphone5.usdz: the 3D phones (ui/Sources/Phone3D.swift; 3d/seal_and_export.py, 3d/iphone5_export.py).
+set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5.usdz")
 # native/ipsw: the app builds its iOS package from Apple's IPSW (main.mm ensure_rootfs). Resources it seeds the
 # overlay with: the guest OpenGLES override (gles-public build, native/gles/README.md; not in git, so a path) and
 # the iOS 6 GSCapabilities plist.
@@ -30,8 +34,11 @@ set(GSCAP_N41_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapab
 set(PKG_RESOURCES "${GSCAP_PLIST}" "${GSCAP_N41_PLIST}")
 if(EXISTS "${GLES_OVERRIDE}")
     # Renamed to OpenGLES.guest (a Resources file named like a framework binary confuses tools); main.mm looks it up.
+    # Wrapped (guest/wrap.sh): not a Mach-O at rest, so sideload re-signers leave it alone.
     set(GLES_GUEST "${CMAKE_CURRENT_BINARY_DIR}/OpenGLES.guest")
-    configure_file("${GLES_OVERRIDE}" "${GLES_GUEST}" COPYONLY)
+    add_custom_command(OUTPUT "${GLES_GUEST}"
+        COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/guest/wrap.sh" "${GLES_OVERRIDE}" "${GLES_GUEST}"
+        DEPENDS "${GLES_OVERRIDE}" "${CMAKE_CURRENT_SOURCE_DIR}/guest/wrap.sh")
     list(APPEND PKG_RESOURCES "${GLES_GUEST}")
 else()
     message(WARNING "no guest OpenGLES override at ${GLES_OVERRIDE}: packages built by the app get no guest GL")
@@ -44,10 +51,10 @@ find_program(LDID ldid)
 if(LDID)
     add_custom_command(OUTPUT "${GUEST_OUT}/appinstalld.guest" "${GUEST_OUT}/syslogd-wrap.guest" "${GUEST_OUT}/appcompat.guest"
         COMMAND "${GUEST_DIR}/build.sh" "${GUEST_OUT}"
-        COMMAND ${CMAKE_COMMAND} -E copy "${GUEST_OUT}/appinstalld" "${GUEST_OUT}/appinstalld.guest"
-        COMMAND ${CMAKE_COMMAND} -E copy "${GUEST_OUT}/syslogd-wrap" "${GUEST_OUT}/syslogd-wrap.guest"
-        COMMAND ${CMAKE_COMMAND} -E copy "${GUEST_OUT}/appcompat.dylib" "${GUEST_OUT}/appcompat.guest"
-        DEPENDS "${GUEST_DIR}/build.sh" "${GUEST_DIR}/appinstalld.c" "${GUEST_DIR}/syslogd-wrap.c" "${GUEST_DIR}/start.s"
+        COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/appinstalld" "${GUEST_OUT}/appinstalld.guest"
+        COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/syslogd-wrap" "${GUEST_OUT}/syslogd-wrap.guest"
+        COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/appcompat.dylib" "${GUEST_OUT}/appcompat.guest"
+        DEPENDS "${GUEST_DIR}/build.sh" "${GUEST_DIR}/wrap.sh" "${GUEST_DIR}/appinstalld.c" "${GUEST_DIR}/syslogd-wrap.c" "${GUEST_DIR}/start.s"
                 "${GUEST_DIR}/appcompat.c" "${GUEST_DIR}/libSystem.tbd" "${GUEST_DIR}/libobjc.tbd"
                 "${GUEST_DIR}/appinstalld.entitlements"
         COMMENT "guest IPA installer + app compat dylib (armv7)")
@@ -57,9 +64,9 @@ else()
 endif()
 # App icon: Assets.xcassets (AppIcon, one 1024 PNG; actool makes the sizes). Source: art/make-icon.swift.
 set(APP_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/Assets.xcassets")
-add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" Bridge.swift ${UI_SOURCES} "${UI_BOOT_IMAGE}"
+add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" Bridge.swift ${UI_SOURCES} "${UI_BOOT_IMAGE}" ${UI_PHONE_MODEL}
     "${APP_ASSETS}" ${IPSW_SOURCES} ${PKG_RESOURCES})
-set_source_files_properties("${UI_BOOT_IMAGE}" "${APP_ASSETS}" ${PKG_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+set_source_files_properties("${UI_BOOT_IMAGE}" ${UI_PHONE_MODEL} "${APP_ASSETS}" ${PKG_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 target_include_directories(Purplish PRIVATE "${IPSW_DIR}")
 target_link_libraries(Purplish PRIVATE
     "${EMU_BUILD}/libios-user.a"
@@ -69,7 +76,7 @@ target_link_libraries(Purplish PRIVATE
     c++ z bz2
     "-framework UIKit" "-framework QuartzCore" "-framework ImageIO" "-framework CoreGraphics"
     "-framework UniformTypeIdentifiers" "-framework AudioToolbox" "-framework CoreAudio"
-    "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreMotion")
+    "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreMotion" "-framework Metal" "-framework SceneKit")
 
 # GL host (native/gles for iphoneos in ${EMU_BUILD}/gles, EAGL backend): linked when present. It is there when the
 # emulator was configured with -DIOS_USER_GLES=ON (libios-user.a then needs it: hardware GL in the guest), or when
@@ -98,10 +105,17 @@ set_target_properties(Purplish PROPERTIES
     XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "Apple Development"
     XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "${CMAKE_CURRENT_SOURCE_DIR}/Purplish.entitlements"
     XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
-    XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET 17.4
+    XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET 17.0
     XCODE_ATTRIBUTE_ENABLE_BITCODE NO
     XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC YES
     XCODE_ATTRIBUTE_SWIFT_OBJC_BRIDGING_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/Bridge.h"
     XCODE_ATTRIBUTE_SWIFT_OPTIMIZATION_LEVEL "-O"
     XCODE_ATTRIBUTE_GCC_OPTIMIZATION_LEVEL s
     XCODE_ATTRIBUTE_DEBUG_INFORMATION_FORMAT dwarf-with-dsym)
+if(TROLLSTORE)
+    set_target_properties(Purplish PROPERTIES
+        XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED NO
+        XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED NO
+        XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY ""
+        XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "")
+endif()

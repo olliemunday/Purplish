@@ -98,7 +98,7 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
         *(g_commpage + 0x34) = ncpu;   // _COMM_PAGE_ACTIVE_CPUS
         *(g_commpage + 0x35) = ncpu;   // _COMM_PAGE_PHYSICAL_CPUS
         *(g_commpage + 0x36) = ncpu;   // _COMM_PAGE_LOGICAL_CPUS
-        w32(0x38, profile::dev().physmem_mb << 20);   // _COMM_PAGE_MEMORY_SIZE
+        w32(0x38, profile::physmem_mb() << 20);   // _COMM_PAGE_MEMORY_SIZE
     }
 
     struct sigaction sa{};
@@ -209,6 +209,7 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
     if (!loader::load_macho(m, vfs.resolve(guest), main_img, err)) return false;
     if (main_img.dylinker.empty()) { err = "static executables not supported"; return false; }
     if (!loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err)) { err = "dyld: " + err; return false; }
+    if (dyld_img.all_image_info) { dyld_info_addr = dyld_img.all_image_info; dyld_info_size = dyld_img.all_image_info_size; }
     {
         static std::mutex cmu;
         std::lock_guard<std::mutex> g(cmu);
@@ -255,6 +256,11 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
     raw->port = ipc.new_port("thread", make_thread_kobject(*this, raw));
     raw->main = !start;
     t.threads.push_back(raw);
+    static const bool thr_log = getenv("IOSUSER_THR_LOG") != nullptr;
+    if (thr_log) {
+        Thread* cur = current();
+        fprintf(stderr, "[thr+] %d %s tid %llu by tid %llu\n", t.pid, t.exe.c_str(), (unsigned long long)raw->tid, cur ? (unsigned long long)cur->tid : 0ull);
+    }
     {
         std::lock_guard<std::mutex> g(threads_mu);
         all_threads.push_back(std::move(th));
@@ -380,6 +386,7 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
 void Kernel::run_current(Thread& th) {
     for (;;) {
         th.cpu->run();
+        if (th.task->fork_gate.load(std::memory_order_relaxed)) fork_gate_wait(th);
         if (th.task->exiting) break;
         if (th.fault_sig) { th.cpu->resume(); deliver_signals(th); continue; }
         if (th.exec_pending) {
@@ -406,6 +413,10 @@ void Kernel::thread_exit(Thread& th) {
 #endif
     th.done = true;
     Task& t = *th.task;
+    static const bool thr_log = getenv("IOSUSER_THR_LOG") != nullptr;
+    if (thr_log)
+        fprintf(stderr, "[thr-] %d %s tid %llu %s%s%s pc 0x%x lr 0x%x\n", t.pid, t.exe.c_str(), (unsigned long long)th.tid, t.exiting ? "task-exit " : "",
+                th.terminate ? "terminate " : "", th.wq ? "wq " : "", th.cpu ? th.cpu->reg(15) : 0, th.cpu ? th.cpu->reg(14) : 0);
     auto& v = t.threads;
     v.erase(std::remove(v.begin(), v.end(), &th), v.end());
     {
@@ -463,6 +474,48 @@ void Kernel::suspend_point(Thread& th) {
 #endif
 }
 
+void Kernel::fork_gate_wait(Thread& th) {
+    std::unique_lock<std::mutex> lk(ipc.mu);
+    Task& t = *th.task;
+    if (t.fork_gate.load() <= 0) return;
+    th.gated = true;
+    ipc.cv.notify_key(&th.gated);
+    while (t.fork_gate.load() > 0 && !t.exiting)
+        ipc.cv.wait_key_until(lk, &t.fork_gate, std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
+    th.gated = false;
+}
+
+void Kernel::fork_quiesce(Task& t, bool on) {
+    Thread* me = current();
+    std::unique_lock<std::mutex> lk(ipc.mu);
+    if (!on) {
+        t.fork_gate--;
+        ipc.cv.notify_key(&t.fork_gate);
+        return;
+    }
+    t.fork_gate++;
+    for (Thread* th : t.threads)
+        if (th != me && th->cpu) th->cpu->halt();
+    // A thread in a syscall stays out of the Jit until fork_gate_wait at its end; others stop at a block end.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    for (;;) {
+        Thread* busy = nullptr;
+        for (Thread* th : t.threads)
+            if (th != me && !th->done && !th->gated.load() && th->cpu) {
+                int32_t is = th->in_sys.load();
+                if (is != 0 && is != kInSysGles) continue;   // syscall: copyouts lock mem->mu, gate at its end
+                busy = th; break;                             // Jit or GL call (holds host pointers): wait
+            }
+        if (!busy || t.exiting) return;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            fprintf(stderr, "[proc] fork %d: tid %llu did not park (forking anyway)\n", t.pid, (unsigned long long)busy->tid);
+            return;
+        }
+        busy->cpu->halt();
+        ipc.cv.wait_key_until(lk, &busy->gated, std::chrono::steady_clock::now() + std::chrono::milliseconds(5));
+    }
+}
+
 void Kernel::kick(Thread& th) {
     th.kicked = true;
     if (&th == current()) return;   // delivered at the end of this syscall
@@ -505,6 +558,20 @@ void Kernel::invalidate(Task& t, uint32_t addr, uint32_t len, Inval src) {
         if (th->task == &t && th->cpu && !th->done) th->cpu->invalidate(addr, len);
     for (auto& sp : t.spare_cpu)
         if (sp.second) sp.second->invalidate(addr, len);
+}
+
+void Kernel::check_stack_unmap(Task& t, uint32_t addr, uint32_t len, const char* via) {
+    if (!len) return;
+    const uint64_t e = (uint64_t)addr + len;
+    Thread* me = current();
+    std::lock_guard<std::mutex> g(threads_mu);
+    for (auto& th : all_threads) {
+        if (th->task != &t || th.get() == me || th->done || th->terminate || !th->stk_hi) continue;
+        if (addr >= th->stk_hi || e <= th->stk_lo) continue;
+        fprintf(stderr, "[stk] %d %s: tid %llu %s [0x%x, +0x%x) frees live stack [0x%x, 0x%x) of tid %llu (pc 0x%x lr 0x%x)\n", t.pid,
+                t.exe.c_str(), me ? (unsigned long long)me->tid : 0ull, via, addr, len, th->stk_lo, th->stk_hi, (unsigned long long)th->tid,
+                me && me->cpu ? me->cpu->reg(15) : 0, me && me->cpu ? me->cpu->reg(14) : 0);
+    }
 }
 
 bool Kernel::on_unmapped_read(uint32_t addr, int size, uint64_t& out) {
@@ -806,7 +873,9 @@ void Kernel::on_svc(uint32_t imm) {
     cur.sys_r[7] = c.reg(8);
     cur.sys_pc = c.reg(15); cur.sys_lr = c.reg(14); cur.sys_r7 = c.reg(7);
     cur.in_sys = r12 ? r12 : 0x10000 + (int32_t)c.reg(0);
-    struct Clear { Thread& t; ~Clear() { t.in_sys = 0; } } clear{cur};
+    // in_sys = 0 BEFORE reading fork_gate (both seq_cst): fork_quiesce bumps fork_gate, then reads in_sys.
+    // Either it sees 0 (and waits for this thread to gate at the block end), or this thread sees the gate.
+    struct Clear { Kernel& k; Thread& t; ~Clear() { t.in_sys.store(0); if (t.task->fork_gate.load()) k.fork_gate_wait(t); } } clear{*this, cur};
     if (r12 < 0) {
         mach_trap(r12);
 #ifdef IOS_USER_COOPERATIVE
@@ -850,9 +919,13 @@ void Kernel::print_frames(Task& t, uint32_t fp) {
 void Kernel::dump_threads() {
     std::unique_lock<std::mutex> lk(ipc.mu, std::defer_lock);
     for (int i = 0; i < 50 && !lk.try_lock(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    for (auto& tp : tasks) {
-        Task& t = *tp;
-        if (t.zombie || !t.mem) continue;
+    for (auto& tp : tasks)
+        if (!tp->zombie && tp->mem) dump_task(*tp, lk.owns_lock());
+}
+
+// One task's threads: syscall + entry args, receive port for mach_msg waits (only with Ipc::mu held), r7 chain.
+void Kernel::dump_task(Task& t, bool ipc_locked) {
+    {
         fprintf(stderr, "[dump] pid %d %s (%zu threads)\n", t.pid, t.exe.c_str(), t.threads.size());
         if (const char* dm = getenv("IOSUSER_DUMP_MEM")) {   // "hexaddr:len,..." words of guest memory
             std::string spec(dm);
@@ -874,10 +947,10 @@ void Kernel::dump_threads() {
         for (Thread* th : t.threads) {
             int32_t n = th->in_sys.load();
             if (!n) { fprintf(stderr, "[dump]   t%llu running\n", (unsigned long long)th->tid); continue; }
-            const char* nm = n < 0 ? "mach" : name_of(table.bsd_names, n >= 0x10000 ? n - 0x10000 : n);
+            const char* nm = n == kInSysGles ? "gles" : n < 0 ? "mach" : name_of(table.bsd_names, n >= 0x10000 ? n - 0x10000 : n);
             fprintf(stderr, "[dump]   t%llu %s %d(0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x) pc=0x%08x lr=0x%08x", (unsigned long long)th->tid, nm, n,
                     th->sys_r[0], th->sys_r[1], th->sys_r[2], th->sys_r[3], th->sys_r[4], th->sys_r[5], th->sys_pc, th->sys_lr);
-            if (n == -31 && (th->sys_r[1] & 2) && lk.owns_lock()) {
+            if (n == -31 && (th->sys_r[1] & 2) && ipc_locked) {
                 uint32_t rn = th->sys_r[4];
                 ipc::Entry* e = t.space.find(rn);
                 if (e && e->port) fprintf(stderr, " rcv %s#%llu q=%zu%s", e->port->label.c_str(), (unsigned long long)e->port->serial, e->port->queue.size(),
@@ -960,12 +1033,11 @@ void Kernel::platform(uint32_t r3) {
     }
 }
 
-uint32_t Kernel::do_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int gfd, int64_t off, int& err) {
-    // gfd is a guest fd (-1 for anonymous).
+uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int gfd, int64_t off, int& err) {
+    // gfd is a guest fd of t (-1 for anonymous).
     const uint32_t MAP_SHARED_ = 1, MAP_FIXED_ = 0x10, MAP_ANON_ = 0x1000;
     err = 0;
     if (len == 0) { err = EINVAL; return 0; }
-    Task& t = task();
     mem::GuestMem& m = *t.mem;
     bool anon = (flags & MAP_ANON_) || gfd < 0;
     int fd = anon ? -1 : t.fds.host(gfd);

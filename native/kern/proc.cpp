@@ -33,6 +33,8 @@ extern "C" unsigned pthread_mach_thread_np(pthread_t);
 
 namespace kern {
 
+std::string open_write_path(Kernel& k, const std::string& g, const std::string& cwd, int flags);   // kern/bsd_file.cpp
+
 namespace {
 
 #ifdef IOS_USER_VFS_EXTERN
@@ -117,7 +119,13 @@ Ret do_fork(Kernel& k, bool vfork) {
     Task& p = k.task();
     auto t0 = now_ns();
     auto m = std::make_unique<mem::GuestMem>();
+#ifdef IOSUSER_SOFTMEM
+    k.fork_quiesce(p, true);
     m->fork_from(*p.mem);
+    k.fork_quiesce(p, false);
+#else
+    m->fork_from(*p.mem);
+#endif
     cpu::Context ctx;
     k.cpu().save(ctx);
     ctx.cpsr &= ~(1u << 29);   // carry clear: success
@@ -159,12 +167,25 @@ int check_exec(Kernel& k, Task& t, const std::string& path) {
     return 0;
 }
 
+// xnu exec_handle_sugid: a set-user-ID image runs with its owner as effective (and saved) uid. File
+// ownership is not tracked (chown is not stored), so the owner is taken to be root, which it is for the
+// setuid binaries on the device (login, su, passwd, cydo; on the stock rootfs only scselect).
+static void apply_setuid_image(Kernel& k, Task& t, const std::string& guest) {
+    if (k.vfs.is_setuid(k.vfs.resolve(guest))) {
+        t.euid = t.svuid = 0;
+        fprintf(stderr, "[proc] %d %s: set-user-ID root\n", t.pid, guest.c_str());
+    }
+}
+
 Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::string>& argv, const std::vector<std::string>& envp,
                   const char* how) {
     Task& t = k.task();
     Thread& me = k.thread();
     std::string guest = k.vfs.canonical(path, t.cwd);
-    if (int e = check_exec(k, t, path)) return Ret::fail(e);
+    if (int e = check_exec(k, t, path)) {
+        fprintf(stderr, "[proc] %d %s: %s %s -> %s\n", t.pid, t.exe.c_str(), how, guest.c_str(), strerror(e));
+        return Ret::fail(e);
+    }
     // Stop every other thread of the task.
     bool drained = false;
     {
@@ -237,6 +258,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         // code-signing flags start over.
         me.alt_sp = me.alt_size = 0; me.alt_flags = 4;
         t.execed = true;
+        apply_setuid_image(k, t, guest);
         t.sugid = t.euid != t.uid || t.egid != t.gid;
         t.csflags = 1;
         t.threadstart = t.wqthread = t.pthsize = 0;
@@ -301,7 +323,11 @@ int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t
             std::string gp = k.mem().read_cstr(act + 14, 1024);
             if ((int32_t)fd < 0 || fd >= maxfd) return EBADF;
             bool wr = (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+#ifdef IOS_USER_VFS_EXTERN
             std::string hp = wr ? k.vfs.resolve_write(gp, cwd) : k.vfs.resolve(gp, cwd);
+#else
+            std::string hp = wr ? open_write_path(k, gp, cwd, oflag) : k.vfs.resolve(gp, cwd);   // copy-up, as open() does
+#endif
             int hfd = open(hp.c_str(), oflag & ~O_CLOEXEC, (unsigned)(mode & ~umask & 07777));
             if (k.trace || hfd < 0) fprintf(stderr, "[proc] spawn file action open(%s, 0x%x) -> fd %u%s\n", gp.c_str(), oflag, fd, hfd < 0 ? " FAILED" : "");
             if (hfd < 0) return errno;
@@ -440,6 +466,7 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     }
     if (flags & kPS_SETPGROUP) c->pgid = pgroup ? pgroup : c->pid;
     if (flags & kPS_RESETIDS) { c->euid = c->uid; c->egid = c->gid; }
+    apply_setuid_image(k, *c, path);
     c->sugid = c->euid != c->uid || c->egid != c->gid;
     // Port actions: special ports from the parent's name space.
     if (ad[5]) {
@@ -1125,9 +1152,11 @@ void Kernel::task_died(Task& t) {
             if (th->task == &t) th->cpu.reset();
         t.spare_cpu.clear();
     }
+    if (t.own_mem && on_task_mem_gone) on_task_mem_gone(t.own_mem.get());   // GL contexts it never deleted (SIGKILL, crash)
     if (t.own_mem) { t.own_mem.reset(); t.mem = nullptr; }
     bool sig = (t.wait_status & 0x7f) != 0;
     fprintf(stderr, "[proc] pid %d (%s) %s %d t=%.3f\n", t.pid, t.exe.c_str(), sig ? "killed by signal" : "exited with", sig ? (t.wait_status & 0x7f) : ((t.wait_status >> 8) & 0xff), perf::t_s());
+    if (on_task_exit) on_task_exit(t);
     kq_post_proc(t.pid, 0x80000000u /* NOTE_EXIT */, t.wait_status);
     Task* init = find_task(1);
     for (auto& c : tasks)
@@ -1183,6 +1212,9 @@ void Kernel::stop_task(Task& t, int sig) {
     t.cont_unreported = false;
     hold_task(t, 1, true);
     fprintf(stderr, "[sig] pid %d (%s) stopped by signal %d\n", t.pid, t.exe.c_str(), sig);
+    // A stop sent by another task is usually a watchdog (backboardd "failed to resume in time", then
+    // ReportCrash) about to kill a hung app: log where each thread is waiting. CPUs are halted above.
+    if (Thread* cur = current(); t.mem && (!cur || cur->task != &t)) dump_task(t, true);
     Task* parent = find_task(t.ppid);
     if (parent && !parent->zombie && parent != &t && !(parent->sig[kSIGCHLD].flags & kSA_NOCLDSTOP)) {
         SigInfoRec ri;
@@ -1688,18 +1720,61 @@ Ret sys_proc_info(Kernel& k, const uint32_t* a) {
     case 2: return proc_pidinfo(k, pid, a[2], arg, buf, size);
     case 3: return proc_pidfdinfo(k, pid, a[2], (int)(uint32_t)arg, buf, size);
     case 5: return Ret::ok(0);  // SETCONTROL (e.g. vm resource owner): accept
+    case 7:     // TERMINATE: proc_terminate(), sudden termination
     case 8: {   // DIRTYCONTROL (iOS 6 launchd / proc_*_dirty): 1 TRACK, 2 SET, 3 GET
-        static std::map<int, std::pair<uint32_t, uint32_t>> dirty;   // pid -> (track flags, dirty)
-        Task* t = pid ? k.find_task(pid) : &k.task();
+        // xnu proc_terminate() / proc_dirtycontrol(), bsd/kern/proc_info.c. p_dirty bits (sys/proc.h):
+        // TRACK 1, ALLOW_IDLE_EXIT 2, DIRTY 4 (set by self), SHUTDOWN 8 (set by others), TERMINATED 0x10.
+        // launchd tracks EnableTransactions jobs; libvproc marks them dirty while a transaction is open.
+        // At shutdown launchd calls proc_terminate on each job: clean tracked jobs get SIGKILL, others
+        // SIGTERM. Without it launchd falls back to SIGTERM, which these daemons ignore, and waits its
+        // 20 s exit timeout before SIGKILL.
+        enum : uint32_t { TRACK = 1, IDLE = 2, DIRTY = 4, SHUT = 8, TERM = 0x10 };
+        // pid 0 is not "self" here: in xnu it names the kernel proc, which is never dirty-tracked, so
+        // a SET fails there too (launchd sends one SET for pid 0 at boot).
+        if (pid <= 0) return Ret::fail(call == 7 ? EINVAL : ESRCH);
+        Task* t = k.find_task(pid);
         if (!t || t->reaped) return Ret::fail(ESRCH);
-        auto& d = dirty[t->pid];
-        if (a[2] == 1) { d.first = a[3]; return Ret::ok(0); }
-        if (a[2] == 2) { d.second = a[3] ? 1 : 0; return Ret::ok(0); }
-        if (a[2] == 3) {
-            // PROC_DIRTY_TRACKED 1, ALLOWS_IDLE_EXIT 2, IS_DIRTY 4
-            uint32_t f = d.first ? (1u | ((d.first & 2) ? 2u : 0u) | (d.second ? 4u : 0u)) : 0u;
-            if (buf && size >= 4) k.mem().w32(buf, f);
+        Task& me = k.task();
+        auto kill_it = [&](int sig) {
+            if (t->zombie) return;
+            SigInfoRec ri; ri.pid = me.pid; ri.uid = me.uid;
+            fprintf(stderr, "[sig] %d: proc_%s(%d) -> signal %d\n", me.pid, call == 7 ? "terminate" : "set_dirty", pid, sig);
+            k.post_signal(*t, sig, &ri);
+        };
+        if (call == 7) {
+            t->p_dirty |= TERM;
+            int sig = (t->p_dirty & (TRACK | DIRTY | SHUT)) == TRACK ? 9 /* SIGKILL */ : 15 /* SIGTERM */;
+            kill_it(sig);
+            return Ret::ok((uint32_t)sig);
+        }
+        uint32_t pc = a[3];
+        bool self = t == &me;
+        if (a[2] == 1) {
+            if ((pc & (TRACK | IDLE)) == IDLE || (t->p_dirty & TERM)) return Ret::fail(EINVAL);
+            t->p_dirty |= pc & (TRACK | IDLE);   // cumulative
             return Ret::ok(0);
+        }
+        if (a[2] == 2) {
+            if (!(t->p_dirty & TRACK)) return Ret::fail(EINVAL);
+            if (pc && (t->p_dirty & TERM)) return Ret::fail(EBUSY);
+            uint32_t flag = self ? DIRTY : SHUT;
+            bool kill = false;
+            if (pc && !(t->p_dirty & flag)) t->p_dirty |= flag;
+            else if (!pc && (t->p_dirty & flag)) {
+                // xnu tests (!p_dirty & P_DIRTY), which is always false for a non-zero p_dirty: clearing
+                // SHUTDOWN never kills there. Kept as is.
+                if (flag == DIRTY && (t->p_dirty & TERM)) kill = true;
+                if (kill) t->p_dirty |= TERM;
+                t->p_dirty &= ~flag;
+            } else return Ret::fail(EALREADY);
+            if (kill) kill_it(9);
+            return Ret::ok(0);
+        }
+        if (a[2] == 3) {
+            // Flags are the return value (libproc proc_get_dirty: *flags = __proc_info(...)).
+            uint32_t f = 0;
+            if (t->p_dirty & TRACK) f = 1u | ((t->p_dirty & IDLE) ? 2u : 0u) | ((t->p_dirty & DIRTY) ? 4u : 0u);
+            return Ret::ok(f);
         }
         return Ret::fail(EINVAL);
     }
@@ -1751,6 +1826,29 @@ void register_bsd_proc(SyscallTable& t) {
     t.bsd[244] = sys_posix_spawn;
     t.bsd[310] = sys_getsid;
     t.bsd[328] = sys_pthread_kill;
+}
+
+bool Kernel::kill_for_code_pool() {
+    std::lock_guard<std::mutex> lk(ipc.mu);
+    // Only installed (App Store / IPA) apps: system daemons are respawned by launchd and would just fill the
+    // cache again. With none running, the cache is too small for iOS itself: the run ends (out of JIT cache).
+    Task* best = nullptr;
+    size_t best_n = 0;
+    for (auto& tp : tasks) {
+        Task& t = *tp;
+        if (t.zombie || t.exiting || t.pid <= 1) continue;
+        if (t.exe.find("/var/mobile/Applications/") == std::string::npos) continue;
+        const size_t n = t.code_pages.count();
+        if (!best || n > best_n) { best = &t; best_n = n; }
+    }
+    if (!best) {
+        fprintf(stderr, "[jit] JIT cache full and no installed app to close\n");
+        return false;
+    }
+    fprintf(stderr, "[jit] JIT cache full: killing pid %d (%s, %zu KB of translated guest code) to free it\n", best->pid,
+            best->exe.c_str(), best_n * 4);
+    terminate_by_signal(*this, *best, kSIGKILL);
+    return true;
 }
 
 }  // namespace kern

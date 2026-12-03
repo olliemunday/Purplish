@@ -170,7 +170,7 @@ Right* host_special() { static Right* a = new Right[21]; return a; }
 // Fake host statistics, scaled from the profile's memory (4 KB pages).
 struct VmStats { uint32_t free, active, inactive, wire; };
 VmStats vm_stats() {
-    uint64_t total = (uint64_t)profile::dev().physmem_mb << 8;
+    uint64_t total = (uint64_t)profile::physmem_mb() << 8;
     return {(uint32_t)(total * 44 / 100), (uint32_t)(total * 24 / 100), (uint32_t)(total * 14 / 100), (uint32_t)(total * 17 / 100)};
 }
 void cpu_ticks(uint32_t t[4]) {   // user, system, idle, nice (100 Hz, from the wall clock)
@@ -478,7 +478,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         if (size == 0) {}
         else if (!(flags & 1) && addr == 0) err = 1;
         else if (!(flags & 1) && !(flags & 0x4000)) where = map_fixed_if_free(*this, tt, addr, size, err);
-        else where = do_mmap(addr, size, 3, (flags & 1) ? 0x1002 : 0x1012, -1, 0, err);
+        else where = do_mmap(tt, addr, size, 3, (flags & 1) ? 0x1002 : 0x1012, -1, 0, err);
         Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); r.u64(where);
         rep = r.build();
         if (trace) fprintf(stderr, "[mig]   mach_vm_allocate64(0x%x, 0x%x, flags %u) = 0x%x\n", addr, size, flags, where);
@@ -486,7 +486,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     }
     case 104801: {  // mach_vm_deallocate(u64 address, u64 size)
         uint32_t addr = q.arg(0), size = q.arg(2);
-        if (size) { tt.mem->unmap(addr, size); invalidate(tt, addr, size, Inval::VmDealloc); }
+        if (size) { check_stack_unmap(tt, addr, size, "vm_deallocate"); tt.mem->unmap(addr, size); invalidate(tt, addr, size, Inval::VmDealloc); }
         simple(0);
         break;
     }
@@ -503,10 +503,12 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         simple(range_mapped(tt, a, sz) ? KERN_SUCCESS : KERN_INVALID_ADDRESS);
         break;
     }
+    case 3807:      // vm_write(address, data OOL, dataCnt): cynject writes its loader into launchd with it
     case 104806: {  // mach_vm_write(u64 address, data OOL, dataCnt) into the target task
         Desc* d = q.desc(0);
-        uint64_t a = q.arg64(0);
-        uint32_t cnt = q.arg(2);
+        const bool w = mid == 104806;
+        uint64_t a = w ? q.arg64(0) : q.arg(0);
+        uint32_t cnt = w ? q.arg(2) : q.arg(1);
         if (!d || d->ool.size() < cnt) { simple(KERN_INVALID_ARGUMENT); break; }
         bool ok = a + cnt <= 0x100000000ull && tt.mem->write((uint32_t)a, d->ool.data(), cnt);
         if (ok) invalidate(tt, (uint32_t)a, cnt, Inval::VmWrite);
@@ -826,7 +828,8 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         case 15:          // TASK_AUDIT_TOKEN: auid, euid, egid, ruid, rgid, pid, asid, pidversion
             n = 8; info[0] = tt.uid; info[1] = tt.euid; info[2] = tt.egid; info[3] = tt.uid; info[4] = tt.gid; info[5] = (uint32_t)tt.pid; break;
         case 16: n = 4; break;   // TASK_AFFINITY_TAG_INFO
-        case 17: n = 5; break;   // TASK_DYLD_INFO: all_image_info_addr/size (u64), format; not tracked, so zero (format 0 = 32-bit)
+        case 17:          // TASK_DYLD_INFO: all_image_info_addr/size (u64), format (0 = 32-bit); legacy count 4 has no format
+            n = cnt == 4 ? 4 : 5; info[0] = dyld_info_addr; info[2] = dyld_info_size; break;
         default: simple(KERN_INVALID_ARGUMENT); break;
         }
         if (!n) break;
@@ -1088,7 +1091,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         // Fixed without VM_FLAGS_OVERWRITE (0x4000) fails on an occupied range (malloc's realloc
         // grows large blocks in place this way).
         else if (!(flags & 1) && !(flags & 0x4000)) where = map_fixed_if_free(*this, tt, addr, size, err);
-        else where = do_mmap(addr, size, 3, (flags & 1) ? 0x1002 : 0x1012, -1, 0, err);
+        else where = do_mmap(tt, addr, size, 3, (flags & 1) ? 0x1002 : 0x1012, -1, 0, err);
         Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); r.u32(where);
         rep = r.build();
         if (trace) fprintf(stderr, "[mig]   vm_allocate(0x%x, 0x%x, flags %u) = 0x%x\n", addr, size, flags, where);
@@ -1097,7 +1100,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 3802:    // vm_deallocate
     case 4801: {  // mach_vm_deallocate(address, size)
         uint32_t addr = q.arg(0), size = q.arg(1);
-        if (size) { tt.mem->unmap(addr, size); invalidate(tt, addr, size, Inval::VmDealloc); }
+        if (size) { check_stack_unmap(tt, addr, size, "vm_deallocate"); tt.mem->unmap(addr, size); invalidate(tt, addr, size, Inval::VmDealloc); }
         simple(0);
         break;
     }
@@ -1273,7 +1276,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
                 where = map_fixed_if_free(*this, tt, taddr, size, err);
                 if (err) where = 0;
             } else {
-                where = do_mmap(taddr, size, 3, 0x1012, -1, 0, err);
+                where = do_mmap(tt, taddr, size, 3, 0x1012, -1, 0, err);
                 if (err) where = 0;
             }
             if (where) { tt.mem->write(where, buf.data(), size); invalidate(tt, where, size, Inval::VmMap); }
@@ -1359,7 +1362,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         } else if (!(flags & 0x4000)) {
             where = map_fixed_if_free(*this, tt, addr, size, err);
         } else {
-            where = do_mmap(addr, size, 3, 0x1012, -1, 0, err);
+            where = do_mmap(tt, addr, size, 3, 0x1012, -1, 0, err);
         }
         if (!err && where && copy_src) { tt.mem->write(where, copy_src, size); invalidate(tt, where, size, Inval::VmMap); }
         Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); if (w64) r.u64(where); else r.u32(where);
@@ -1423,7 +1426,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         uint32_t n = 0;
         int32_t kr = 0;
         if (flavor == 1) {  // HOST_BASIC_INFO: 5-word old form below 12 words (xnu: < 5 is KERN_FAILURE)
-            uint64_t mm = (uint64_t)profile::dev().physmem_mb << 20;
+            uint64_t mm = (uint64_t)profile::physmem_mb() << 20;
             const uint32_t nc = profile::ncpu();   // max_cpus, avail_cpus, physical/logical (+_max)
             info[0] = nc; info[1] = nc; info[2] = (uint32_t)std::min<uint64_t>(mm, 0x7fffffffu); info[3] = 12; info[4] = profile::dev().cpu_subtype; info[5] = 0;   // memory_size capped at 2 GB
             info[6] = nc; info[7] = nc; info[8] = nc; info[9] = nc; memcpy(&info[10], &mm, 8);

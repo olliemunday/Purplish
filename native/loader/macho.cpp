@@ -100,6 +100,13 @@ bool load_macho(mem::GuestMem& m, const std::string& path, Image& out, std::stri
                 if (fileoff == 0 && filesize) out.mach_header = vmaddr;
                 out.end = std::max(out.end, vmaddr + vmsize);
             }
+            if (!strcmp(name, "__DATA")) {   // section_32: sectname[16] segname[16] addr size ...
+                uint32_t nsects = le32(lc + 48);
+                for (uint32_t s = 0; s < nsects && 56 + (s + 1) * 68 <= cmdsize; s++) {
+                    const uint8_t* sc = lc + 56 + s * 68;
+                    if (!strncmp((const char*)sc, "__all_image_info", 16)) { out.all_image_info = le32(sc + 32); out.all_image_info_size = le32(sc + 36); }
+                }
+            }
         } else if (cmd == LC_UNIXTHREAD) {
             // flavor, count, then ARM_THREAD_STATE: r0-r12, sp, lr, pc, cpsr
             out.entry = le32(lc + 16 + 15 * 4);
