@@ -47,6 +47,15 @@ static const Firmware kFirmware[] = {
      "b2ee5018ef7d02e45ef67449d9e2ed5f876efae949de64a9a93dbcf7ff9ed84e041e9167",
      "91fb8c543820ad313578a175d28e74caac973759a766167e423d872dae361ca7",
      "ea8153bd8ef0b7965e1855959f8706ed"},
+    // iOS 3.1.3 on the iPhone 3GS, bring-up (branch ios-versions). Keys "SUNorthstarTwo_7E18_(iPhone2,1)" from
+    // api.ipsw.me/v4/keys/ipsw/iPhone2,1/7E18; URL, size, SHA-1 (8cb3775e62c6f72059a962bf891b4e145b965052)
+    // from api.ipsw.me/v4/ipsw/iPhone2,1/7E18.
+    {"ios3.1.3", "iPhone2,1", "3.1.3", "7E18", "n88ap",
+     "https://secure-appldnld.apple.com/iPhone/061-7472.20100202.8tugj/iPhone2,1_3.1.3_7E18_Restore.ipsw",
+     "iPhone2,1_3.1.3_7E18_Restore.ipsw", 305122343ull,
+     "9b3fd35bad7d5307d85ce4b38b8e56bd680ef5a72a8f3b615f8d4f16c14bdcf3c3b24c6c",
+     "2427e2c9330e9fdbc1b48111fe5c0c1e48f3460774079ebe5db8d504463e38db",
+     "10ec8038e1464807987c360d3cf84de8"},
 };
 
 // "<os>" = the OS's first row (iPhone 4); "<os>:<board>" = that board's row.

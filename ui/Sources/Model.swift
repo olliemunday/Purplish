@@ -180,6 +180,8 @@ final class EmuModel: ObservableObject {
                   extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2", beta: true),
                                    FirmwareDef(os: "4.2.1", profile: "ios4.2.1", beta: true)]),
         DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5", profile: "ios6.1.3:n41ap", spec: .iphone5),
+        // iPhone 3GS: iOS 3.1.3 only (bring-up); shown with the iPhone 4 model until it has its own.
+        DeviceDef(id: "n88ap", name: "iPhone 3GS", os: "3.1.3", model: "iphone4", profile: "ios3.1.3:n88ap", spec: .iphone3gs),
     ]
     /// The picked device. Switching works while iOS is not running (canSwitchDevice: before the first boot or powered
     /// off; the host then starts a fresh run for it). The host checks that device's iOS package (phase .ready or .needRootfs). Saved in purplish.env (PURPLISH_PROFILE) for the next launch.

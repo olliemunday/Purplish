@@ -678,7 +678,9 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     /// Taller screens (iPhone 5, 640 x 1136): the same, centred. p nil = the boot logo alone.
     private static let bootCG: CGImage? = PhoneView.bootImage.flatMap(cg)
     static func restoreImage(_ p: Double?) -> CGImage? {
-        let w = 640, h = Int(PhoneSpec.current.screenPx.height), dy = CGFloat(h - 960) / 2
+        // Drawn at 640 wide (a 320x480 screen, iPhone 3GS, gets the same 640x960 picture, scaled down when shown).
+        let px = PhoneSpec.current.screenPx
+        let w = 640, h = max(960, Int(px.height * 640 / px.width)), dy = CGFloat(h - 960) / 2
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         ctx.setFillColor(CGColor(gray: 0, alpha: 1))

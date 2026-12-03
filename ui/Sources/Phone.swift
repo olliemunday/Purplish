@@ -51,6 +51,11 @@ struct PhoneSpec: Hashable {
                                    screenW: 50.29, screenH: 88.31, screenTop: 17.83, homeD: 11.16, homeY: 114.73,
                                    earY: 9.4, earW: 9.9, earH: 1.3, camDX: 0, camDY: -4.0, camD: 2.3, band: 0.75,
                                    screenPx: CGSize(width: 640, height: 1136), bodyUnits: 5.2232, bodyMidY: 0)
+    /// iPhone 3GS (320x480): the iPhone 4 body and screen for now (it is drawn with the iPhone 4 model).
+    static let iphone3gs = PhoneSpec(bodyW: 58.66, bodyH: 115.2, corner: 8.8,
+                                     screenW: 49.31, screenH: 73.97, screenTop: 20.0, homeD: 10.7, homeY: 105.0,
+                                     earY: 10.3, earW: 9.9, earH: 1.3, camDX: -10.1, camDY: 0, camD: 2.3, band: 0.75,
+                                     screenPx: CGSize(width: 320, height: 480), bodyUnits: 4.8603, bodyMidY: -0.01725)
     static var current = PhoneSpec.iphone4
 }
 
