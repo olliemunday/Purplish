@@ -40,7 +40,7 @@ struct Device {
     uint32_t cpu_family = 0x0f8fbc06;          // hw.cpufamily: CPUFAMILY_ARM_13 (Cortex-A8; A6: CPUFAMILY_ARM_SWIFT)
     int64_t cpu_hz = 0;                        // hw.cpufrequency (0 = from hw_machine, kern/sysctl.cpp cpu_hz)
     const char* audio_class = "AppleCS42L61Audio";   // IOAudio2Device codec service (audio/)
-    const char* vxd_class = "AppleVXD375";     // video decoder service (media/vxd.cpp speaks the VXD375 protocol), or nullptr
+    const char* vxd_class = "AppleVXD375";     // video decoder service, media/vxd.cpp (AppleVXD375 or AppleVXD390), or nullptr
     const char* audio_extra = nullptr;         // more IOAudio2Devices, "Class:UID[:scope=id/id...]... ...": UID plus
                                                // DataSource selector lists per scope (N41 VirtualAudio looks up "Speaker"
                                                // (amp), "Voice", "Reference" by UID; see audio/audio.cpp), or nullptr
@@ -91,6 +91,7 @@ const Profile& current();
 inline const Os& os() { return *current().os; }
 inline const Device& dev() { return *current().dev; }
 uint32_t ncpu();                 // dev().ncpu, or PURPLISH_NCPU (1..8) to override for tests
+uint32_t physmem_mb();           // dev().physmem_mb, or PURPLISH_PHYSMEM_MB (128..4096) to override for tests
 void list(FILE* f);
 
 }  // namespace profile

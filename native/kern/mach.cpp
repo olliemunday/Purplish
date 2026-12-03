@@ -170,7 +170,7 @@ Right* host_special() { static Right* a = new Right[21]; return a; }
 // Fake host statistics, scaled from the profile's memory (4 KB pages).
 struct VmStats { uint32_t free, active, inactive, wire; };
 VmStats vm_stats() {
-    uint64_t total = (uint64_t)profile::dev().physmem_mb << 8;
+    uint64_t total = (uint64_t)profile::physmem_mb() << 8;
     return {(uint32_t)(total * 44 / 100), (uint32_t)(total * 24 / 100), (uint32_t)(total * 14 / 100), (uint32_t)(total * 17 / 100)};
 }
 void cpu_ticks(uint32_t t[4]) {   // user, system, idle, nice (100 Hz, from the wall clock)
@@ -1423,7 +1423,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         uint32_t n = 0;
         int32_t kr = 0;
         if (flavor == 1) {  // HOST_BASIC_INFO: 5-word old form below 12 words (xnu: < 5 is KERN_FAILURE)
-            uint64_t mm = (uint64_t)profile::dev().physmem_mb << 20;
+            uint64_t mm = (uint64_t)profile::physmem_mb() << 20;
             const uint32_t nc = profile::ncpu();   // max_cpus, avail_cpus, physical/logical (+_max)
             info[0] = nc; info[1] = nc; info[2] = (uint32_t)std::min<uint64_t>(mm, 0x7fffffffu); info[3] = 12; info[4] = profile::dev().cpu_subtype; info[5] = 0;   // memory_size capped at 2 GB
             info[6] = nc; info[7] = nc; info[8] = nc; info[9] = nc; memcpy(&info[10], &mm, 8);

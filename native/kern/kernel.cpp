@@ -98,7 +98,7 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
         *(g_commpage + 0x34) = ncpu;   // _COMM_PAGE_ACTIVE_CPUS
         *(g_commpage + 0x35) = ncpu;   // _COMM_PAGE_PHYSICAL_CPUS
         *(g_commpage + 0x36) = ncpu;   // _COMM_PAGE_LOGICAL_CPUS
-        w32(0x38, profile::dev().physmem_mb << 20);   // _COMM_PAGE_MEMORY_SIZE
+        w32(0x38, profile::physmem_mb() << 20);   // _COMM_PAGE_MEMORY_SIZE
     }
 
     struct sigaction sa{};
