@@ -1156,6 +1156,7 @@ void Kernel::task_died(Task& t) {
     if (t.own_mem) { t.own_mem.reset(); t.mem = nullptr; }
     bool sig = (t.wait_status & 0x7f) != 0;
     fprintf(stderr, "[proc] pid %d (%s) %s %d t=%.3f\n", t.pid, t.exe.c_str(), sig ? "killed by signal" : "exited with", sig ? (t.wait_status & 0x7f) : ((t.wait_status >> 8) & 0xff), perf::t_s());
+    if (on_task_exit) on_task_exit(t);
     kq_post_proc(t.pid, 0x80000000u /* NOTE_EXIT */, t.wait_status);
     Task* init = find_task(1);
     for (auto& c : tasks)

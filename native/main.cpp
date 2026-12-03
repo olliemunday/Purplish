@@ -33,6 +33,7 @@
 #include "gfx/gfx.h"
 #include "hid/hid.h"
 #include "host/display.h"
+#include "host/spinner.h"
 #include "audio/audio.h"
 #include "net/net.h"
 #include "net/wifi.h"
@@ -509,6 +510,10 @@ int main(int argc, char** argv) {
     if (!display) { fprintf(stderr, "ios-user: cannot create the display window\n"); return 1; }
     host::Display* disp = display.get();
     std::atomic<bool> first_frame{false};
+    // Shutdown spinner (host/spinner.h): runs from the display server's clean exit (or reboot()) until the run ends
+    // or the guest presents again (warm boot).
+    std::atomic<bool> spinning{false};
+    std::atomic<double> spin_t0{0};
     std::shared_ptr<gfx::Gfx> gfxDev;
     {
         gfx::Config gc;
@@ -516,7 +521,8 @@ int main(int argc, char** argv) {
         gc.v6 = profile::os().gfx_v6;
         gc.width = pdev.screen_w;
         gc.height = pdev.screen_h;
-        gc.present = [disp, &first_frame](const uint32_t* px, uint32_t w, uint32_t) {
+        gc.present = [disp, &first_frame, &spinning](const uint32_t* px, uint32_t w, uint32_t) {
+            spinning.store(false, std::memory_order_relaxed);
             disp->present(px, (int)w);
             if (!first_frame.exchange(true))
             {
@@ -706,6 +712,31 @@ int main(int argc, char** argv) {
     // --on-reboot warm: reboot inside this process. The guest's tasks all end, then (RB_AUTOBOOT, or when the host's
     // ios_user_reboot_hook says so) a fresh /sbin/launchd starts as pid 1 over the same overlay, Kernel, display, IOKit
     // registry, GL host and JIT pool. Runs on its own host thread (on_reboot comes from launchd's own guest thread).
+    // The shutdown spinner. A real iPhone shows it once the UI is gone until power off; iOS 6 userland never draws it.
+    const int sw = (int)pdev.screen_w, sh = (int)pdev.screen_h;
+    auto start_spinner = [&, disp, sw, sh] {
+        if (spinning.exchange(true)) return;
+        spin_t0 = since_start();
+        std::thread([&, disp, sw, sh] {
+            std::vector<uint32_t> fb((size_t)sw * sh);
+            for (int step = 0;; step++) {
+                host::draw_spinner(fb.data(), sw, sh, step);
+                if (!spinning.load(std::memory_order_relaxed)) break;
+                disp->present(fb.data(), sw);
+                std::this_thread::sleep_for(std::chrono::milliseconds(host::kSpinnerStepMs));
+            }
+        }).detach();
+    };
+    // Power off: keep the wheel up a little, as a device does (our shutdown is quicker than a real one).
+    auto spinner_before_off = [&] {
+        start_spinner();
+        double left = spin_t0 + 2.0 - since_start();
+        if (left > 0) std::this_thread::sleep_for(std::chrono::duration<double>(left));
+    };
+    // backboardd exit(0) only happens when it hands off to launchd for a shutdown or restart (a crash is a signal).
+    k.on_task_exit = [&](const kern::Task& t) {
+        if (t.wait_status == 0 && t.exe.size() >= 11 && t.exe.compare(t.exe.size() - 11, 11, "/backboardd") == 0) start_spinner();
+    };
     std::atomic<kern::Task*> root_task{task};
     std::atomic<bool> rebooting{false};
     auto warm_reboot = [&](int howto) {
@@ -732,6 +763,12 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ios-user: iOS %s: %zu tasks ended in %.2f s\n", (howto & 8) ? "powered off" : "restarting", k.tasks.size(),
                 since_start() - t0);
         fflush(stderr);
+        if (howto & 8) spinner_before_off();
+        if (spinning.exchange(false)) {   // black until the next boot's first frame (the host may show its own page)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2 * host::kSpinnerStepMs));
+            std::vector<uint32_t> fb((size_t)sw * sh, 0xff000000u);
+            disp->present(fb.data(), sw);
+        }
         bool again = !(howto & 8);
         if (int h = ios_user_reboot_hook(howto); h >= 0) again = h != 0;   // host app: may wait for the user
         if (!again) finish(0, "iOS powered off");
@@ -765,7 +802,10 @@ int main(int argc, char** argv) {
             std::thread(warm_reboot, howto).detach();
             return;   // sys_reboot returns; warm_reboot ends this task with the others
         }
-        if (howto & 8) finish(0, "iOS powered off");
+        if (howto & 8) {
+            spinner_before_off();
+            finish(0, "iOS powered off");
+        }
         if (reboot_mode == RebootMode::Exit) finish(3, "iOS restart requested (exit 3)");
         fprintf(stderr, "ios-user: iOS restarting after %.1f s\n", since_start());
         fflush(stdout);
