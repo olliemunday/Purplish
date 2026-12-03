@@ -179,7 +179,8 @@ final class EmuModel: ObservableObject {
         DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4", profile: "ios6.1.3", spec: .iphone4,
                   extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2", beta: true),
                                    FirmwareDef(os: "4.2.1", profile: "ios4.2.1", beta: true)]),
-        DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5", profile: "ios6.1.3:n41ap", spec: .iphone5),
+        DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5", profile: "ios6.1.3:n41ap", spec: .iphone5,
+                  extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2:n41ap", beta: true)]),
         // iPhone 3GS: iOS 3.1.3 only (bring-up); shown with the iPhone 4 model until it has its own.
         DeviceDef(id: "n88ap", name: "iPhone 3GS", os: "3.1.3", model: "iphone3gs", profile: "ios3.1.3:n88ap", spec: .iphone3gs),
     ]

@@ -24,7 +24,7 @@ static const Device kDevices[] = {
      640, 1136, 1024, 1048576, "AppleD1972PMUPowerSource", 1440, nullptr,
      "armv7s", 11, 0x1e2d6381, 1300000000, "AppleCS42L65Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
-     "AppleCS42L65Audio:Reference:glob=ap2x", 2},
+     "AppleCS42L65Audio:Reference:glob=ap2x", 2, true},
     // iPhone 3GS (iOS 3.1.3 bring-up, branch ios-versions), 16 GB black. 320x480, 256 MB, S5L8920 (Cortex-A8), PMU D1755.
     {"n88ap", "N88AP", "iPhone2,1", "N88AP", "N88DEV", "MC131", "B", "s5l8920x", "RELEASE_ARM_S5L8920X",
      320, 480, 256, 262144, "AppleD1755PMUPowerSource", 1219, "AppleM2CLCD"},

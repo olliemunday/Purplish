@@ -38,6 +38,14 @@ static const Firmware kFirmware[] = {
      "38d0320d099b9dd34ffb3308c53d397f14955b347d6a433fe173acc2ced1ae78756b3684",
      "b93c3a564dc36e184871e246fa8df725ecebafb38c042b6302b333c39e7d1787",
      "d2f224a2d7e04461ec12ac81f91d657a"},
+    // iOS 7.1.2 on the iPhone 5 (GSM), bring-up. Keys "Sochi_11D257_(iPhone5,1)" from api.ipsw.me/v4/keys/ipsw/iPhone5,1/11D257;
+    // URL, size, SHA-1 (bf9be36c5141da03213507d2ca1813421fed83e3) from api.ipsw.me/v4/ipsw/iPhone5,1/11D257.
+    {"ios7.1.2", "iPhone5,1", "7.1.2", "11D257", "n41ap",
+     "https://secure-appldnld.apple.com/iOS7.1/031-4773.20140627.undN4/iPhone5,1_7.1.2_11D257_Restore.ipsw",
+     "iPhone5,1_7.1.2_11D257_Restore.ipsw", 1363433485ull,
+     "8c30eed8dd8eadf2176503e7572dfb2e224cde1a23a592fc2494809c31a06c8b2e072738",
+     "8beb5689ce60d11ead1a186555b356396cb78074dc202c22a99dc778d5985bfe",
+     "30b5c905dd1418a0ee860b81fb311672"},
     // iOS 4.2.1 on the iPhone 4, bring-up (branch ios-versions). Keys "Jasper_8C148_(iPhone3,1)" from
     // api.ipsw.me/v4/keys/ipsw/iPhone3,1/8C148; URL, size, SHA-1 (b8b485c111fc25515487dbada0f2e630b66ccdb1)
     // from api.ipsw.me/v4/ipsw/iPhone3,1/8C148.

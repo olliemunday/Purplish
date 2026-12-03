@@ -563,6 +563,14 @@ int main(int argc, char** argv) {
         gfx::registerUserClients(gfxDev);
     }
     media::registerUserClients(gfxDev);
+    // iPhone 5 on iOS 7: the launchd job for this board is the new CommCenter, whose AppleBasebandManager
+    // (libBasebandManager TEMSModule::init) asserts fModemController when IOServiceGetMatchingService
+    // finds no AppleBaseband; CommCenter then crash-loops and SpringBoard blocks in CoreTelephony's sync
+    // XPC calls (boot 35 s slower, touch dead). An AppleBaseband entry with no working modem is enough:
+    // ABM checks in, its user client calls fail, CommCenter stays up showing "Searching". The iPhone 4
+    // runs CommCenterClassic (no ABM); iOS 6 left as it was.
+    if (profile::dev().abm_baseband && atoi(profile::os().version) >= 7)
+        kern::iokit::register_service("AppleBaseband", {"AppleBaseband"}, "<dict></dict>");
 
     mem::GuestMem m;
     kern::Vfs vfs;

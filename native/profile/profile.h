@@ -46,6 +46,8 @@ struct Device {
                                                // (amp), "Voice", "Reference" by UID; see audio/audio.cpp), or nullptr
     uint32_t ncpu = 1;                         // CPU cores the guest sees (hw.ncpu, commpage, host_info; A6: 2). Guest
                                                // threads run in parallel on host threads either way.
+    bool abm_baseband = false;                 // CommCenter uses AppleBasebandManager (iPhone 5): iOS 7+ gets an
+                                               // AppleBaseband IOKit entry (main.cpp), or CommCenter asserts
 };
 
 struct Os {
