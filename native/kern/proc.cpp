@@ -1588,6 +1588,8 @@ Ret proc_pidinfo(Kernel& k, int pid, uint32_t flavor, uint64_t arg, uint32_t buf
         need = 16;
         break;
     case 13: need = 64; break;             // PIDT_SHORTBSDINFO
+    case 17: need = 56; break;             // PIDUNIQIDENTIFIERINFO (xnu-2422)
+    case 18: need = 136 + 56; break;       // PIDT_BSDINFOWITHUNIQID (xnu-2422): bsdinfo + uniqidentifierinfo
     default: return Ret::fail(EINVAL);
     }
     if (size < need && flavor != 11) return Ret::fail(ENOMEM);
@@ -1595,7 +1597,7 @@ Ret proc_pidinfo(Kernel& k, int pid, uint32_t flavor, uint64_t arg, uint32_t buf
     Task* t = k.find_task(pid);
     // BSDINFO / SHORTBSDINFO / PATHINFO may look at zombies (arg != 0 for the first two); the rest need a live task.
     if (!t || t->reaped) return Ret::fail(ESRCH);
-    if (t->zombie && flavor != 11 && flavor != 13 && flavor != 3) return Ret::fail(ESRCH);
+    if (t->zombie && flavor != 11 && flavor != 13 && flavor != 3 && flavor != 18) return Ret::fail(ESRCH);
     switch (flavor) {
     case 1: return proc_listfds(k, *t, buf, size);
     case 2: case 3: {
@@ -1638,6 +1640,17 @@ Ret proc_pidinfo(Kernel& k, int pid, uint32_t flavor, uint64_t arg, uint32_t buf
         uint32_t b[4] = {(uint32_t)t->wq_threads, (uint32_t)std::max(0, t->wq_threads - t->wq_idle), 0, 0};
         if (!k.mem().write(buf, b, 16)) return Ret::fail(EFAULT);
         return Ret::ok(16);
+    }
+    case 17: case 18: {
+        // proc_uniqidentifierinfo: p_uuid[16] (executable LC_UUID; not tracked, zero), u64 p_uniqueid,
+        // u64 p_puniqueid, 3 reserved u64. Pids are never reused here, so the pid serves as unique id.
+        uint8_t b[136 + 56] = {};
+        uint8_t* u = b;
+        if (flavor == 18) { fill_bsdinfo(*t, b); u = b + 136; }
+        uint64_t uid = (uint64_t)t->pid, puid = (uint64_t)t->ppid;
+        memcpy(u + 16, &uid, 8); memcpy(u + 24, &puid, 8);
+        if (!k.mem().write(buf, b, need)) return Ret::fail(EFAULT);
+        return Ret::ok(need);
     }
     case 13: {
         uint8_t b[64] = {};
