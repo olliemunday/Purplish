@@ -26,6 +26,12 @@ Not every app works yet, but most do. Each update makes it more stable.
 
 ## Demos
 
+<p align="center">
+  <img src="demos/screen1.png" width="280" alt="Purplish screenshot 1">
+  &nbsp;&nbsp;
+  <img src="demos/screen2.png" width="280" alt="Purplish screenshot 2">
+</p>
+
 - [Demo 1](demos/demo1.mp4)
 - [OpenGL ES demo](demos/demo-gl.mp4)
 
