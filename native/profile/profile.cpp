@@ -61,7 +61,10 @@ static const Os kOses[] = {
     {"ios7.1.2", "11D257", "7.1.2", "14.0.0", 199506, "xnu-2423.10.71~1", &kern::ios7_table,
      0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
      0x2be00000},
-#if __has_include("legacy/oses.inc")   // local only, not working (legacy/README.md)
+    // iOS 4.2.1 (xnu-1504), the first bring-up target; back in bring-up on branch ios-versions (untested).
+    {"ios4.2.1", "8C148", "4.2.1", "10.4.0", 199506, "xnu-1504.58.28~3", &kern::ios4_table,
+     2, 1, 1, true, true, 108037ull * 8192, false, false},
+#if __has_include("legacy/oses.inc")   // local only, iOS 3, not working (legacy/README.md)
 #include "legacy/oses.inc"
 #endif
 };
@@ -152,9 +155,11 @@ bool select(const std::string& spec, const std::string& root, const std::string&
             if (!compat.empty()) fprintf(stderr, "ios-user: DeviceTree \"%s\" has no device profile; using %s\n", compat.c_str(), d->id);
         }
     }
-    if (o->version[0] == '3' || o->version[0] == '4')
+    if (o->version[0] == '3')
         fprintf(stderr, "ios-user: WARNING: profile %s is legacy, untested and NOT WORKING. Do not use; iOS 6.1.3 is the "
                         "only supported target (native/legacy/README.md).\n", o->id);
+    else if (o->version[0] == '4')
+        fprintf(stderr, "ios-user: WARNING: profile %s is in bring-up and untested; iOS 6.1.3 is the supported target.\n", o->id);
     g_cur.os = o;
     g_cur.dev = d;
     g_cur.root_disk_bytes = o->root_disk_bytes;
