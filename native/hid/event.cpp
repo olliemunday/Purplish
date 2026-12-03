@@ -1,8 +1,10 @@
 // Serialized IOHIDEvent writer (format: CONTRACTS.md section 5).
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #include "hid.h"
+#include "profile/profile.h"
 
 namespace hid {
 namespace {
@@ -18,12 +20,23 @@ constexpr uint32_t kOrientationQuality = 2;
 // _IOHIDEventCreateKeyboardEvent 0x31d21650): header 0x10 {u64 ts, u32 options, u32 count}; event base
 // 0x20 {size, type, u64 ts, options, u8 depth, 3 reserved, 8 bytes}; an event whose depth is greater than
 // the previous one's becomes its child. Digitizer 0x68, keyboard 0x28; all fields move by +0xc.
+// iOS 7 (11D257 IOKit __IOHIDEventCreateWithBytes 0x2e16437c, _IOHIDEventCreateDigitizerEvent 0x2e16262c,
+// _IOHIDEventCreateKeyboardEvent 0x2e161f60): header 0x1c {u64 ts, u64 senderID, u32 options, u32 attribute
+// length, u32 count}, events after the attribute bytes; event base 0x10 {size, type, options, u8 depth, 3
+// reserved} (the timestamp is the header's). Digitizer 0x58, keyboard 0x18; fields as iOS 6, from the base.
 struct Layout {
     uint32_t header, base, keyboard, digitizer, motion;
-    bool v6;
+    bool v6, v7;
 };
-constexpr Layout kV4{0x18, 0x14, 0x1c, 0x5c, 0x28, false};
-constexpr Layout kV6{0x10, 0x20, 0x28, 0x68, 0x34, true};
+constexpr Layout kV4{0x18, 0x14, 0x1c, 0x5c, 0x28, false, false};
+constexpr Layout kV6{0x10, 0x20, 0x28, 0x68, 0x34, true, false};
+constexpr Layout kV7{0x1c, 0x10, 0x18, 0x58, 0x24, true, true};
+
+// v6: the iOS 6 family layout, which iOS 7 changed (profile version 7+).
+const Layout& layout(bool v6) {
+    static const bool ios7 = atoi(profile::os().version) >= 7;
+    return !v6 ? kV4 : ios7 ? kV7 : kV6;
+}
 
 void put32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
 void put16(uint8_t* p, uint16_t v) { memcpy(p, &v, 2); }
@@ -33,7 +46,9 @@ int32_t fixed(float v) { return (int32_t)lroundf(v * 65536.0f); }
 void header(const Layout& L, std::vector<uint8_t>& out, uint64_t ts, uint32_t count) {
     out.assign(L.header, 0);
     put64(&out[0x00], ts);
-    if (L.v6) {
+    if (L.v7) {
+        put32(&out[0x18], count);   // senderID, options, attribute length: 0
+    } else if (L.v6) {
         put32(&out[0x08], 0);  // options
         put32(&out[0x0c], count);
     } else {
@@ -51,6 +66,11 @@ uint8_t* base(const Layout& L, std::vector<uint8_t>& out, uint32_t size, uint32_
     uint8_t* p = &out[off];
     put32(p + 0x00, size);
     put32(p + 0x04, type);
+    if (L.v7) {
+        put32(p + 0x08, options);
+        p[0x0c] = depth;
+        return p;
+    }
     put64(p + 0x08, ts);
     put32(p + 0x10, options);
     if (L.v6) p[0x14] = depth;
@@ -87,7 +107,7 @@ void digitizer(const Layout& L, std::vector<uint8_t>& out, uint64_t ts, uint8_t 
 
 std::vector<uint8_t> encodeDigitizer(uint64_t ts, uint32_t parentMask, bool parentTouch,
                                      const std::vector<Finger>& fingers, bool v6) {
-    const Layout& L = v6 ? kV6 : kV4;
+    const Layout& L = layout(v6);
     std::vector<uint8_t> out;
     header(L, out, ts, 1 + (uint32_t)fingers.size());
     uint32_t childMask = 0;
@@ -100,7 +120,7 @@ std::vector<uint8_t> encodeDigitizer(uint64_t ts, uint32_t parentMask, bool pare
 }
 
 std::vector<uint8_t> encodeKeyboard(uint64_t ts, uint16_t usagePage, uint16_t usage, bool down, bool v6) {
-    const Layout& L = v6 ? kV6 : kV4;
+    const Layout& L = layout(v6);
     std::vector<uint8_t> out;
     header(L, out, ts, 1);
     // iOS 6: no options, like the kernel button drivers. Option bit 0 on a keyboard event makes
@@ -115,7 +135,7 @@ std::vector<uint8_t> encodeKeyboard(uint64_t ts, uint16_t usagePage, uint16_t us
 }
 
 std::vector<uint8_t> encodeMotion(uint64_t ts, Sensor s, float x, float y, float z, bool v6) {
-    const Layout& L = v6 ? kV6 : kV4;
+    const Layout& L = layout(v6);
     std::vector<uint8_t> out;
     header(L, out, ts, 1);
     uint8_t* p = base(L, out, L.motion, s == Sensor::Gyro ? kTypeGyro : kTypeAccel, ts, 0, 0);

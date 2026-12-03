@@ -2,12 +2,15 @@
 #include <string>
 
 #include "hid.h"
+#include "profile/profile.h"
+
+#include <cstdlib>
 
 namespace hid {
 
 // Registry properties per CONTRACTS.md section 2. IOHIDEventSystem matches
 // {IOProviderClass=IOService, IOPropertyMatch={HIDServiceSupport=true}}; the class only picks our factory.
-static std::string props(int page, int usage, const char* product) {
+static std::string props(int page, int usage, const char* product, bool display = false) {
     auto num = [](int v) { return "<integer size=\"32\">" + std::to_string(v) + "</integer>"; };
     std::string x = "<dict>";
     x += "<key>HIDServiceSupport</key><true/>";
@@ -23,6 +26,12 @@ static std::string props(int page, int usage, const char* product) {
     x += "<key>SerialNumber</key><string></string>";
     for (const char* k : {"VendorID", "ProductID", "VersionNumber", "CountryCode", "LocationID"})
         x += std::string("<key>") + k + "</key>" + num(0);
+    // iOS 7 backboardd asks every service for Built-In / DisplayIntegrated (IOHIDEventService::start sets them on
+    // hardware); iOS 6 never does, so its registry stays as it was.
+    if (atoi(profile::os().version) >= 7) {
+        x += "<key>Built-In</key><true/>";
+        if (display) x += "<key>DisplayIntegrated</key><true/>";
+    }
     x += "</dict>";
     return x;
 }
@@ -30,7 +39,7 @@ static std::string props(int page, int usage, const char* product) {
 void registerUserClients(std::shared_ptr<Hid> h, bool sensors) {
     using kern::iokit::register_user_client;
     using kern::iokit::register_service;
-    register_service(kTouchscreenClass, {kTouchscreenClass, "IOHIDEventService"}, props(0x0d, 0x0c, "Multitouch"));
+    register_service(kTouchscreenClass, {kTouchscreenClass, "IOHIDEventService"}, props(0x0d, 0x0c, "Multitouch", true));
     register_service(kButtonsClass, {kButtonsClass, "IOHIDEventService"}, props(0x0c, 0x01, "Buttons"));
     register_user_client(kTouchscreenClass, [h](const std::string&, uint32_t) { return makeTouchscreenClient(h); });
     register_user_client(kButtonsClass, [h](const std::string&, uint32_t) { return makeButtonsClient(h); });
