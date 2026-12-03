@@ -328,11 +328,9 @@ int main(int argc, char** argv) {
     // boot a fresh launchd in this process (the host app: no exec on iOS, and the JIT pool must survive).
     enum class RebootMode { Restart, Exit, Warm } reboot_mode = RebootMode::Restart;
     char start_cwd[PATH_MAX] = {};
-    // IOSUSER_DUMP_SYSCALLS=4|6 (3 with local legacy/): print the registered BSD syscall numbers of that iOS table, exit.
+    // IOSUSER_DUMP_SYSCALLS=3|4|6: print the registered BSD syscall numbers of that iOS table, exit.
     if (const char* ds = getenv("IOSUSER_DUMP_SYSCALLS")) {
-#if __has_include("legacy/syscalls_ios3.inc")
         if (*ds == '3') { for (auto& e : kern::ios3_table().bsd) printf("bsd %d\n", e.first); return 0; }
-#endif
         const kern::SyscallTable& st = *ds == '4' ? kern::ios4_table() : kern::ios6_table();
         std::vector<int> nums;
         for (auto& e : st.bsd) nums.push_back(e.first);

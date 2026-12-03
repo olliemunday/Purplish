@@ -41,9 +41,7 @@ struct SyscallTable {
     std::map<int, const char*> mig_names;
 };
 const SyscallTable& ios4_table();   // xnu-1504 base table (ios6_table builds on it)
-#if __has_include("legacy/syscalls_ios3.inc")
-const SyscallTable& ios3_table();   // legacy, not working: ios4_table + xnu-1357 deltas
-#endif
+const SyscallTable& ios3_table();   // ios4_table + xnu-1357 deltas (kern/syscalls_ios4.cpp)
 const SyscallTable& ios6_table();   // ios4_table + xnu-2107 deltas (kern/syscalls_ios6.cpp)
 const SyscallTable& ios7_table();   // ios6_table + xnu-2423 deltas (kern/syscalls_ios7.cpp)
 

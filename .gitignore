@@ -60,7 +60,7 @@ CLAUDE.local.md
 /native/gles/tests/
 /apprt/ios/run.sh
 
-# Legacy iOS 3 profile (iOS 4 is tracked on ios-versions): untested, NOT WORKING, do not use (native/legacy/README.md)
+# Old local-only iOS 3/4 profiles (both tracked on ios-versions now; folder no longer used)
 /native/legacy/
 
 # Blender backups

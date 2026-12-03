@@ -25,9 +25,9 @@ static const Device kDevices[] = {
      "armv7s", 11, 0x1e2d6381, 1300000000, "AppleCS42L65Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
      "AppleCS42L65Audio:Reference:glob=ap2x", 2},
-#if __has_include("legacy/devices.inc")   // local only, not working (legacy/README.md)
-#include "legacy/devices.inc"
-#endif
+    // iPhone 3GS (iOS 3.1.3 bring-up, branch ios-versions), 16 GB black. 320x480, 256 MB, S5L8920 (Cortex-A8), PMU D1755.
+    {"n88ap", "N88AP", "iPhone2,1", "N88AP", "N88DEV", "MC131", "B", "s5l8920x", "RELEASE_ARM_S5L8920X",
+     320, 480, 256, 262144, "AppleD1755PMUPowerSource", 1219, "AppleM2CLCD"},
 };
 
 // iOS 6.1.3 status bar % per CurrentCapacity (UIKit _UIDeviceBatteryDisplayLevel). Unplugged it is
@@ -64,9 +64,10 @@ static const Os kOses[] = {
     // iOS 4.2.1 (xnu-1504), the first bring-up target; back in bring-up on branch ios-versions (untested).
     {"ios4.2.1", "8C148", "4.2.1", "10.4.0", 199506, "xnu-1504.58.28~3", &kern::ios4_table,
      2, 1, 1, true, true, 108037ull * 8192, false, false, 0x40000000, false, false, true},
-#if __has_include("legacy/oses.inc")   // local only, iOS 3, not working (legacy/README.md)
-#include "legacy/oses.inc"
-#endif
+    // iOS 3.1.3 (xnu-1357), bring-up on branch ios-versions (iPhone 3GS). Same syscall numbers as the iOS 4 table for everything it calls so far;
+    // threads come from Mach thread_create_running, not bsdthread_create; no libdispatch.
+    {"ios3.1.3", "7E18", "3.1.3", "10.0.0d3", 199506, "xnu-1357.5.30~6", &kern::ios3_table,
+     2, 1, 1, true, false, 0, true, true},
 };
 
 static Profile g_cur;
@@ -150,15 +151,12 @@ bool select(const std::string& spec, const std::string& root, const std::string&
         d = find_dev(compat);
         if (!d) {
             // No DeviceTree (or an unknown board): the device the OS row was first brought up on.
-            const Device* d3gs = find_dev("n88ap");   // only with local legacy/ (iOS 3)
+            const Device* d3gs = find_dev("n88ap");   // iOS 3 was brought up on the 3GS
             d = !strcmp(o->build, "7E18") && d3gs ? d3gs : &kDevices[0];
             if (!compat.empty()) fprintf(stderr, "ios-user: DeviceTree \"%s\" has no device profile; using %s\n", compat.c_str(), d->id);
         }
     }
-    if (o->version[0] == '3')
-        fprintf(stderr, "ios-user: WARNING: profile %s is legacy, untested and NOT WORKING. Do not use; iOS 6.1.3 is the "
-                        "only supported target (native/legacy/README.md).\n", o->id);
-    else if (o->version[0] == '4')
+    if (o->version[0] == '3' || o->version[0] == '4')
         fprintf(stderr, "ios-user: WARNING: profile %s is in bring-up and untested; iOS 6.1.3 is the supported target.\n", o->id);
     g_cur.os = o;
     g_cur.dev = d;
