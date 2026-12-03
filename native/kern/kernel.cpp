@@ -360,7 +360,10 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
     return raw;
 #endif
     if (start) {
-        raw->host = std::thread([this, raw, setup] {
+        // Host thread for the guest thread. Not std::thread: its 512 KB default stack overflowed in dynarmic's
+        // IR passes compiling a large SpringBoard block on iOS 7 (SIGBUS at Inst::GetArg entry, ~22 s into
+        // boot, timing-dependent). Detached, 8 MB stack.
+        auto* body = new std::function<void()>([this, raw, setup] {
             { std::lock_guard<std::mutex> g(ipc.mu); }  // the creator holds the lock until it has finished (thread port name...)
 #ifdef __APPLE__
             {   // host thread name <pid>.<exe>.<tid> (Instruments, perf top threads, crash logs)
@@ -376,7 +379,18 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
             if (setup()) run_current(*raw);
             else thread_exit(*raw);
         });
-        raw->host.detach();
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 8u << 20);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t pt;
+        int rc = pthread_create(&pt, &attr, [](void* p) -> void* {
+            std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()>*>(p));
+            (*f)();
+            return nullptr;
+        }, body);
+        pthread_attr_destroy(&attr);
+        if (rc != 0) { delete body; throw std::system_error(rc, std::generic_category(), "guest host thread"); }
     } else {
         setup();
     }
