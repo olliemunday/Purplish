@@ -559,6 +559,32 @@ extern "C" int purplish_install_poll(char* buf, size_t n) {
 
 // Leftovers of the previous run in a kept overlay, as mkoverlay.sh cleans them: daemon sockets and pid files
 // (a guest killed with the app never removes them).
+// Deletes an overlay tree the guest wrote: read-only folders and chflags (uchg) made NSFileManager stop half way,
+// leaving a partial overlay that prepare_package then kept (no System/: no GL override). Returns true when gone.
+static bool remove_tree(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(path, ec))) return true;
+    lchflags(path.c_str(), 0);
+    chmod(path.c_str(), 0755);
+    for (auto it = fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const std::string q = it->path().string();
+        lchflags(q.c_str(), 0);
+        if (it->is_directory(ec) && !it->is_symlink(ec)) chmod(q.c_str(), 0755);
+    }
+    ec.clear();
+    fs::remove_all(path, ec);
+    if (ec || fs::exists(fs::symlink_status(path, ec))) {
+        // Last resort: move it aside so a fresh copy can take its place.
+        std::string aside = path + ".old-" + std::to_string((long)time(nullptr));
+        if (rename(path.c_str(), aside.c_str()) == 0) { LOG("overlay: could not delete all of it; moved aside"); return true; }
+        LOG("overlay: delete failed: %s", ec.message().c_str());
+        return false;
+    }
+    return true;
+}
+
 static void clean_overlay(const std::string& ov) {
     std::error_code ec;
     namespace fs = std::filesystem;
@@ -610,12 +636,23 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
         ovp = pkg + "/overlay";
         NSString* ov = [NSString stringWithUTF8String:ovp.c_str()];
         if (access(erase_flag().c_str(), F_OK) == 0) {
-            [fm removeItemAtPath:ov error:nil];
+            remove_tree(ovp);
             unlink(primed_stamp().c_str());
             unlink(erase_flag().c_str());
             LOG("erased: fresh iOS install");
         }
-        if ([fm fileExistsAtPath:ov]) { clean_overlay(ovp); return true; }
+        if ([fm fileExistsAtPath:ov]) {
+            clean_overlay(ovp);
+            // A half-erased overlay (older builds) lost the GL override: put it back from overlay-base.
+            const std::string rel = "/System/Library/Frameworks/OpenGLES.framework/OpenGLES";
+            const std::string bin = ovp + rel, src = pkg + "/overlay-base" + rel;
+            std::error_code ec;
+            if (access(bin.c_str(), F_OK) != 0 && access(src.c_str(), R_OK) == 0) {
+                std::filesystem::create_directories(std::filesystem::path(bin).parent_path(), ec);
+                if (std::filesystem::copy_file(src, bin, ec)) LOG("overlay: GL override restored");
+            }
+            return true;
+        }
         unlink(primed_stamp().c_str());
         if (![fm copyItemAtPath:[P stringByAppendingPathComponent:@"overlay-base"] toPath:ov error:&err]) {
             LOG("overlay copy failed: %s", err.localizedDescription.UTF8String);
@@ -811,7 +848,7 @@ static void erase_overlay_now(void) {
         NSFileManager* fm = [NSFileManager defaultManager];
         NSString* ov = [NSString stringWithUTF8String:g_boot_ov.c_str()];
         NSString* base = [[NSString stringWithUTF8String:g_boot_pkg.c_str()] stringByAppendingPathComponent:@"overlay-base"];
-        [fm removeItemAtPath:ov error:nil];
+        remove_tree(g_boot_ov);
         NSError* err = nil;
         if (![fm copyItemAtPath:base toPath:ov error:&err]) {
             LOG("erase: overlay copy failed: %s", err.localizedDescription.UTF8String);
