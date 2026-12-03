@@ -1826,4 +1826,27 @@ void register_bsd_proc(SyscallTable& t) {
     t.bsd[328] = sys_pthread_kill;
 }
 
+bool Kernel::kill_for_code_pool() {
+    std::lock_guard<std::mutex> lk(ipc.mu);
+    // Only installed (App Store / IPA) apps: system daemons are respawned by launchd and would just fill the
+    // cache again. With none running, the cache is too small for iOS itself: the run ends (out of JIT cache).
+    Task* best = nullptr;
+    size_t best_n = 0;
+    for (auto& tp : tasks) {
+        Task& t = *tp;
+        if (t.zombie || t.exiting || t.pid <= 1) continue;
+        if (t.exe.find("/var/mobile/Applications/") == std::string::npos) continue;
+        const size_t n = t.code_pages.count();
+        if (!best || n > best_n) { best = &t; best_n = n; }
+    }
+    if (!best) {
+        fprintf(stderr, "[jit] JIT cache full and no installed app to close\n");
+        return false;
+    }
+    fprintf(stderr, "[jit] JIT cache full: killing pid %d (%s, %zu KB of translated guest code) to free it\n", best->pid,
+            best->exe.c_str(), best_n * 4);
+    terminate_by_signal(*this, *best, kSIGKILL);
+    return true;
+}
+
 }  // namespace kern

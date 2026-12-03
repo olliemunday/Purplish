@@ -20,6 +20,10 @@ std::unique_ptr<Cpu> make_dynarmic_a32(mem::GuestMem& mem, bool trace, std::shar
 // Set once at startup, before any Jit exists; unset = the mcr is a no-op.
 using GuestServiceFn = void (*)(mem::GuestMem& mem, uint32_t rt);
 void set_guest_service(GuestServiceFn fn);
+// JIT code pool still full after a running thread waited 30 s: kill one guest task to free code memory (the kernel
+// picks it). Returns false when there is nothing to kill; the run then ends (code_pool_exhausted).
+using PoolVictimFn = bool (*)();
+void set_pool_victim(PoolVictimFn fn);
 // Guest PCs in [lo,hi) hold identical code in every task (dyld shared cache): translate once, share (needs the dual-map JIT).
 void set_shared_code_range(uint32_t lo, uint32_t hi);
 

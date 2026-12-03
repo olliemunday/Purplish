@@ -69,6 +69,13 @@ extern "C" int _NSGetExecutablePath(char* buf, uint32_t* bufsize);   // <mach-o/
 // 0 = end the run. Called on a host thread; may block (e.g. until the user starts iOS again). This weak default (Mac:
 // no host app) returns -1: RB_AUTOBOOT boots again, RB_HALT ends the run. apprt/ios/main.mm defines the real one.
 // IOSUSER_BOOT_AFTER_HALT=1 (test): boot again after a power off too, as the app does once the device is picked.
+// Fatal end of the run (guest launchd died, restart failed, JIT code pool exhausted). The host app defines it
+// (apprt/ios/main.mm): shows the reason in its UI and never returns, so the user can share the log instead of the
+// app just vanishing. ios_user_fatal_ui() says whether the host defines it. These weak defaults (CLI, tests, Mac
+// app): nothing; the run _exits with the code as before.
+extern "C" __attribute__((weak)) bool ios_user_fatal_ui(void) { return false; }
+extern "C" __attribute__((weak)) void ios_user_fatal_hook(int code, const char* why) { (void)code; (void)why; }
+
 extern "C" __attribute__((weak)) int ios_user_reboot_hook(int howto) {
     (void)howto;
     // IOSUSER_TEST_ERASE_BASE=<dir> (test): replace the overlay (the host cwd) with a copy of <dir>, as the app's Erase does.
@@ -537,6 +544,8 @@ int main(int argc, char** argv) {
     vfs.overlay = overlay;
 
     kern::Kernel k(vfs, profile::os().table(), trace);
+    static kern::Kernel* s_pool_k = &k;   // JIT cache full: kill one guest app instead of ending the run
+    cpu::set_pool_victim([] { return s_pool_k->kill_for_code_pool(); });
     k.registry->load_device_tree(devicetree);
     net::wifi::attach(k);   // net/: entitlement lookups by pid (AppleMobileFileIntegrity)
     cpu::Context ctx;
@@ -675,6 +684,17 @@ int main(int argc, char** argv) {
                 (unsigned long long)disp->framesShown(), live_tasks, live_threads, k.tasks.size(), k.all_threads.size());
         if (!png_dir.empty() && first_frame) disp->savePNG(png_dir + "/last.png");
         fflush(stderr);
+        if (ios_user_fatal_ui()) {
+            // Host app: end every guest task (no CPU left burning), then hand over; the hook does not return.
+            // try_lock: finish can be reached with Ipc::mu held (as the live count above assumes).
+            {
+                std::unique_lock<std::mutex> lk(k.ipc.mu, std::try_to_lock);
+                if (lk.owns_lock())
+                    for (auto& t : k.tasks)
+                        if (!t->zombie) k.exit_task_locked(*t, 0, false);
+            }
+            ios_user_fatal_hook(code, why);
+        }
         // Threads of other tasks may still run or sit in host I/O: leave without destructors.
         _exit(code);
     };

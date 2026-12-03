@@ -82,6 +82,9 @@ public:
     // Signals (kern/proc.cpp).
     // Ipc::mu held. `only`: aim at that thread (pthread_kill). `info`: siginfo (default SI_USER from the caller).
     void post_signal(Task& t, int sig, const SigInfoRec* info = nullptr, Thread* only = nullptr);
+    // JIT code pool full (cpu::set_pool_victim): SIGKILL the installed app (/var/mobile/Applications) with the most
+    // translated code, as jetsam would. Never system processes. False: nothing to kill.
+    bool kill_for_code_pool();
     // Job control and pid_suspend (Ipc::mu held). stop_task: default action of SIGSTOP/TSTP/TTIN/TTOU, parks every
     // thread at its next safe point and tells the parent (SIGCHLD CLD_STOPPED). continue_task: SIGCONT.
     // hold_task: pid_suspend / pid_resume / POSIX_SPAWN_START_SUSPENDED, invisible to wait4. Native only

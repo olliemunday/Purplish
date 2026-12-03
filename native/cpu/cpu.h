@@ -46,6 +46,13 @@ public:
         }
         return false;
     }
+    // Pages marked (translated code pages of the task): the JIT-cache victim pick (Kernel::kill_for_code_pool).
+    size_t count() const {
+        if (!w_) return 0;
+        size_t n = 0;
+        for (uint32_t i = 0; i < kWords; i++) n += (size_t)__builtin_popcountll(w_[i].load(std::memory_order_relaxed));
+        return n;
+    }
     // Exec: only after the full invalidation of the old image is queued on every Jit of the task.
     void clear() {
         if (!w_) return;
