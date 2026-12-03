@@ -177,7 +177,8 @@ final class EmuModel: ObservableObject {
     }
     let devices = [
         DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4", profile: "ios6.1.3", spec: .iphone4,
-                  extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2", beta: true)]),
+                  extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2", beta: true),
+                                   FirmwareDef(os: "4.2.1", profile: "ios4.2.1", beta: true)]),
         DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5", profile: "ios6.1.3:n41ap", spec: .iphone5),
     ]
     /// The picked device. Switching works while iOS is not running (canSwitchDevice: before the first boot or powered

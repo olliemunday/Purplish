@@ -178,7 +178,8 @@ static bool build_ipsw_package(void) {
     else LOG("warning: no guest OpenGLES override in the app (GL off in the guest)");
     // GSCapabilities-<board>.plist (iPhone 5: n41ap) when bundled, else the iPhone 4 one.
     NSString* gsdev = [NSString stringWithFormat:@"GSCapabilities-%s", fw->board];
-    if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
+    if (strcmp(fw->version, "6") < 0 || strcmp(fw->version, "7") >= 0) {}   // iOS 6 data (as apprt/ios/main.mm)
+    else if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
     double t0 = now_s(), last_log = 0;
     po.progress = [&](const char* st, uint64_t d, uint64_t t) {
         double f = t ? (double)d / t : 1;

@@ -38,6 +38,15 @@ static const Firmware kFirmware[] = {
      "38d0320d099b9dd34ffb3308c53d397f14955b347d6a433fe173acc2ced1ae78756b3684",
      "b93c3a564dc36e184871e246fa8df725ecebafb38c042b6302b333c39e7d1787",
      "d2f224a2d7e04461ec12ac81f91d657a"},
+    // iOS 4.2.1 on the iPhone 4, bring-up (branch ios-versions). Keys "Jasper_8C148_(iPhone3,1)" from
+    // api.ipsw.me/v4/keys/ipsw/iPhone3,1/8C148; URL, size, SHA-1 (b8b485c111fc25515487dbada0f2e630b66ccdb1)
+    // from api.ipsw.me/v4/ipsw/iPhone3,1/8C148.
+    {"ios4.2.1", "iPhone3,1", "4.2.1", "8C148", "n90ap",
+     "https://secure-appldnld.apple.com/iPhone4/061-9858.20101122.Er456/iPhone3,1_4.2.1_8C148_Restore.ipsw",
+     "iPhone3,1_4.2.1_8C148_Restore.ipsw", 654550096ull,
+     "b2ee5018ef7d02e45ef67449d9e2ed5f876efae949de64a9a93dbcf7ff9ed84e041e9167",
+     "91fb8c543820ad313578a175d28e74caac973759a766167e423d872dae361ca7",
+     "ea8153bd8ef0b7965e1855959f8706ed"},
 };
 
 // "<os>" = the OS's first row (iPhone 4); "<os>:<board>" = that board's row.
