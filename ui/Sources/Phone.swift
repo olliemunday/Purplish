@@ -289,6 +289,7 @@ private struct EdgeButton: View {
             if d { Haptic.light() }
             press(d)
         }
+        .onDisappear { if down { press(false) } }   // view gone mid-press: release, never leave the key held
         .accessibilityAddTraits(.isButton)
     }
 }
@@ -399,6 +400,7 @@ struct HomeButton: View {
             if d { Haptic.light() }
             press(d)
         }
+        .onDisappear { if down { press(false) } }   // view gone mid-press: release, never leave the key held
         .accessibilityLabel("Home")
         .accessibilityAddTraits(.isButton)
     }

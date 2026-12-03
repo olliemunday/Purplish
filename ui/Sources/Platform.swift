@@ -37,6 +37,7 @@ enum PlatformInfo {
     /// The app is in front (the JIT wait only counts then; the Mac never waits for JIT).
     static var isActive: Bool { NSApplication.shared.isActive }
     static let didBecomeActive = NSApplication.didBecomeActiveNotification
+    static let willResignActive = NSApplication.willResignActiveNotification
 }
 
 extension View {
@@ -75,6 +76,7 @@ enum PlatformInfo {
     static let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     static var isActive: Bool { UIApplication.shared.applicationState == .active }
     static let didBecomeActive = UIApplication.didBecomeActiveNotification
+    static let willResignActive = UIApplication.willResignActiveNotification
 }
 
 extension View {

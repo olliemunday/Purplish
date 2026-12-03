@@ -343,6 +343,8 @@ static bool build_ipsw_package(void) {
 
 // Boot mode, after JIT (the pool is set up and the debugger detached): make sure the ipsw package exists.
 // Waits for purplish_rootfs_build(); a failed build goes back to waiting (retry).
+// A restore finished in this run: its first boot follows at once (no Power On tap). Any other boot waits for the tap.
+static bool g_just_restored = false;
 static bool ensure_rootfs(void) {   // false: the device changed while waiting (check again)
     if (!env_or("PURPLISH_ARGS", "").empty() || rootfs_pushed()) return true;
     if (ipsw::package_ready(ipsw_pkg_dir())) return true;
@@ -355,7 +357,7 @@ static bool ensure_rootfs(void) {   // false: the device changed while waiting (
         while (!g_build_requested && !g_profile_changed) usleep(100000);
         if (!g_build_requested) return false;
         g_ui_phase = UI_INSTALLING;   // at once, so the UI's poll does not flip back to the Download button
-        if (build_ipsw_package()) return true;
+        if (build_ipsw_package()) { g_just_restored = true; return true; }
     }
 }
 
@@ -962,10 +964,12 @@ static void* boot_thread(void*) {
     bool prime;
     for (;;) {
         g_profile_changed = false;
+        g_just_restored = false;
         if (!ensure_rootfs()) continue;
-        // A new install goes straight on to its priming boot (part of installing; no pick needed).
+        // A restore that just finished goes straight on to its first boot (part of installing; no pick needed).
+        // Never otherwise: an unprimed package (another device) or a queued erase still waits for Power On.
         prime = ga.empty() && needs_prime();
-        if (ga.empty() && !prime && env_or("PURPLISH_SCRIPT", "").empty() && env_or("PURPLISH_AUTOSTART", "0") != "1") {
+        if (ga.empty() && !g_just_restored && env_or("PURPLISH_SCRIPT", "").empty() && env_or("PURPLISH_AUTOSTART", "0") != "1") {
             g_ui_phase = UI_READY;
             LOG("Ready: pick the device to start iOS");
             double w0 = now_s();
@@ -974,6 +978,7 @@ static void* boot_thread(void*) {
             if (g_start_picked) LOG("device picked after %.1f s", now_s() - w0);
         }
         if (fix_profile()) break;
+        g_start_picked = false;   // a tap for the old device does not boot the new one
     }
     g_ui_phase = UI_BOOTING;
     // Idle a little (footprint of the prepared pool alone), then run the guest.

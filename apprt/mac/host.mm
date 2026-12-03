@@ -206,6 +206,8 @@ static bool build_ipsw_package(void) {
 }
 
 // Make sure the package exists. Waits for purplish_rootfs_build(); a failed build goes back to waiting (retry).
+// A restore finished in this run: its first boot follows at once (no Power On click). Any other boot waits for it.
+static bool g_just_restored = false;
 static bool ensure_rootfs(void) {   // false: the device changed while waiting (check again)
     if (dev_pkg() || ipsw::package_ready(ipsw_pkg_dir())) return true;
     LOG("iOS %s is not on this Mac yet.", profile_name().c_str() + 3);
@@ -216,7 +218,7 @@ static bool ensure_rootfs(void) {   // false: the device changed while waiting (
         while (!g_build_requested && !g_profile_changed) usleep(100000);
         if (!g_build_requested) return false;
         g_ui_phase = UI_INSTALLING;
-        if (build_ipsw_package()) return true;
+        if (build_ipsw_package()) { g_just_restored = true; return true; }
     }
 }
 
@@ -597,14 +599,17 @@ static void* emu_thread(void*) {
     bool prime;
     for (;;) {
         g_profile_changed = false;
+        g_just_restored = false;
         if (!ensure_rootfs()) continue;
         prime = needs_prime();
-        if (!prime && env_or("PURPLISH_SCRIPT", "").empty() && env_or("PURPLISH_AUTOSTART", "0") != "1") {
+        // Only a restore that just finished boots without the click (not an unprimed package or a queued erase).
+        if (!g_just_restored && env_or("PURPLISH_SCRIPT", "").empty() && env_or("PURPLISH_AUTOSTART", "0") != "1") {
             g_ui_phase = UI_READY;
             LOG("Ready: pick the device to start iOS");
             while (!g_start_picked && !g_profile_changed) usleep(50000);
         }
         if (fix_profile()) break;
+        g_start_picked = false;   // a click for the old device does not boot the new one
     }
     g_ui_phase = UI_BOOTING;
     std::string pkg, ovp;

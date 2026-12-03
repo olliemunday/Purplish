@@ -104,7 +104,8 @@ struct Stage3DView: View {
 
     static let panelHeight: CGFloat = 165
     /// Panel sits low: it may reach a little into the home indicator area.
-    static func bottomGap(_ ins: EdgeInsets) -> CGFloat { PlatformInfo.isMac ? 12 : max(ins.bottom - 14, 10) }
+    /// Clear of the home indicator: a swipe up from the bottom edge must not start on the panel's button.
+    static func bottomGap(_ ins: EdgeInsets) -> CGFloat { PlatformInfo.isMac ? 12 : max(ins.bottom + 6, 10) }
 
     /// The model's body rect in full-screen points for each mode.
     static func target(_ mode: StageMode, safeWidth: CGFloat, W: CGFloat, H: CGFloat, ins: EdgeInsets,
@@ -167,6 +168,9 @@ private struct JITWaitView: View {
 /// power on, enable JIT, show the running phone). Options, Install App and Settings live in the cog (PickerCog).
 struct DevicePickerPanel: View {
     @EnvironmentObject var m: EmuModel
+    /// Bumped when the app leaves or comes back: rebuilds the button, so a press the system took over (swipe up from
+    /// the bottom edge to Home) does not stay highlighted.
+    @State private var pressReset = 0
 
     private var subtitle: String { "iOS \(m.device.os)" }
 
@@ -194,7 +198,9 @@ struct DevicePickerPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
             }
-            action.frame(minHeight: 50).padding(.top, 12)
+            action.id(pressReset).frame(minHeight: 50).padding(.top, 12)
+                .onReceive(NotificationCenter.default.publisher(for: PlatformInfo.willResignActive)) { _ in pressReset += 1 }
+                .onReceive(NotificationCenter.default.publisher(for: PlatformInfo.didBecomeActive)) { _ in pressReset += 1 }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
