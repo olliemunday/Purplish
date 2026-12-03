@@ -30,7 +30,7 @@ static const Firmware kFirmware[] = {
      "de2a02689a24f1e2a52b7a796a657bfc9569d308d84fc27c1b4c621ae8fad32eeaa092cb",
      "2654f2831d53b29305f058aa6b10c56d89746f40c9aeb49e5b98d8babd405011",
      "808ad8f82e5c0fa986dc52fd1c0e1b01"},
-    // iOS 7.1.2 on the iPhone 4, bring-up (branch ios7-n90ap). "Keys:Sochi_11D257_(iPhone3,1)"; URL, size, SHA-1
+    // iOS 7.1.2 on the iPhone 4, bring-up, incomplete (branch ios-versions). "Keys:Sochi_11D257_(iPhone3,1)"; URL, size, SHA-1
     // (81da17b3e893a61508fe203849b7e1f60e2127b1) from api.ipsw.me.
     {"ios7.1.2", "iPhone3,1", "7.1.2", "11D257", "n90ap",
      "https://secure-appldnld.apple.com/iOS7.1/031-4812.20140627.cq6y8/iPhone3,1_7.1.2_11D257_Restore.ipsw",

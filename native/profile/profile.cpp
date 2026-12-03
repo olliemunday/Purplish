@@ -56,7 +56,7 @@ static const Os kOses[] = {
     // (they fall back to MIG), launchd with XPC. The only supported profile, and the default.
     {"ios6.1.3", "10B329", "6.1.3", "13.0.0", 199506, "xnu-2107.2.34~4", &kern::ios6_table,
      0, 0, 0, true, true, 0, false, false, 0xffff1000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging},
-    // iOS 7.1.2 (xnu-2423), bring-up on branch ios7-n90ap. Starts from the iOS 6 table and flags;
+    // iOS 7.1.2 (xnu-2423), bring-up, incomplete (branch ios-versions). Starts from the iOS 6 table and flags;
     // deltas get added as the boot finds them.
     {"ios7.1.2", "11D257", "7.1.2", "14.0.0", 199506, "xnu-2423.10.71~1", &kern::ios7_table,
      0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
