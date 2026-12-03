@@ -78,8 +78,26 @@ Ret sys_psynch_mutexdrop(Kernel& k, const uint32_t* a) {
 // -1 and libpthread adds the 0x100 itself. A signal with nobody blocked yet (the waiter bumped
 // lgen but has not entered the kernel) is kept as a prepost credit, bounded by the number of
 // waits libpthread says are outstanding, so no wakeup is lost.
-struct Cv { int waiting = 0, wakes = 0, pre = 0; };
+// Each waiter queues with its sequence (L after its own bump). A signal goes to a chosen waiter as in
+// xnu-2050 psynch_cvsignal / ksyn_queue_find_signalseq: signalseq = U + 0x100 is the oldest wait not yet
+// released, so the lowest waiter at or above it (and at or below the signaller's L) is woken; if only
+// older waiters are queued, the signal becomes a broadcast. (Waking whichever host thread got there
+// first let a signal meant for an older waiter go to a newer one, and the older one slept forever:
+// Cydia's main thread hung behind a worker in pthread_cond_wait while installing WinterBoard.)
+struct CvW { uint32_t seq; bool woken = false; };
+struct Cv { std::deque<CvW*> q; int pre = 0; };
 std::map<std::pair<Task*, uint32_t>, Cv> g_cvs;
+inline bool cv_lower(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
+
+void cv_wake(Kernel& k, Cv& cv, CvW* w) {
+    w->woken = true;
+    cv.q.erase(std::remove(cv.q.begin(), cv.q.end(), w), cv.q.end());
+    k.ipc.cv.notify_key(w);
+}
+void cv_wake_all(Kernel& k, Cv& cv) {
+    for (CvW* w : cv.q) { w->woken = true; k.ipc.cv.notify_key(w); }
+    cv.q.clear();
+}
 
 // psynch_cvwait(cv, lsgen_lo, lsgen_hi, ugen, mutex, mugen_lo, mugen_hi | stack: flags, sec_lo, sec_hi, nsec)
 Ret sys_psynch_cvwait(Kernel& k, const uint32_t* a) {
@@ -91,16 +109,22 @@ Ret sys_psynch_cvwait(Kernel& k, const uint32_t* a) {
     // The mutex: libpthread already did the unlock and passes it only when a waiter needs the
     // handoff (a[5], a[6] = its L and U after the unlock).
     if (a[4]) mutex_grant(k, t, a[4], a[5], a[6]);
-    if (g_mx_trace) fprintf(stderr, "[cv] wait p%d t%llu cv=%x sec=%u nsec=%u pre=%d\n", t.pid, (unsigned long long)k.thread().tid, a[0], sec, nsec, cv.pre);
+    if (g_mx_trace) fprintf(stderr, "[cv] wait p%d t%llu cv=%x L=%x U=%x sec=%u nsec=%u pre=%d qn=%zu\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[3], sec, nsec, cv.pre, cv.q.size());
     if (cv.pre > 0) { cv.pre--; return Ret::ok(0x100); }
     bool timed = sec || nsec;
     Clock::time_point d = timed ? Clock::now() + std::chrono::seconds(sec) + std::chrono::nanoseconds(nsec) : Clock::time_point::max();
-    cv.waiting++;
+    CvW w{a[1] & ~0xffu};
+    auto it = cv.q.begin();
+    while (it != cv.q.end() && !cv_lower(w.seq, (*it)->seq)) ++it;
+    cv.q.insert(it, &w);
     for (;;) {
-        if (cv.wakes > 0) { cv.wakes--; cv.waiting--; return Ret::ok(0x100); }
-        if (t.exiting || k.thread().kicked) { cv.waiting--; return Ret::fail(EINTR); }
-        if (timed && Clock::now() >= d) { cv.waiting--; return Ret::fail(ETIMEDOUT); }
-        k.ipc.cv.wait_key_until(lk, &cv, timed ? d : Clock::now() + std::chrono::seconds(30));
+        if (w.woken) return Ret::ok(0x100);
+        bool intr = t.exiting || k.thread().kicked, to = timed && Clock::now() >= d;
+        if (intr || to) {
+            cv.q.erase(std::remove(cv.q.begin(), cv.q.end(), &w), cv.q.end());
+            return Ret::fail(intr ? EINTR : ETIMEDOUT);
+        }
+        k.ipc.cv.wait_key_until(lk, &w, timed ? d : Clock::now() + std::chrono::seconds(30));
     }
 }
 
@@ -109,10 +133,18 @@ Ret sys_psynch_cvsignal(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
     std::lock_guard<std::mutex> g(k.ipc.mu);
     Cv& cv = g_cvs[{&t, a[0]}];
-    int pending = cv.waiting - cv.wakes;
-    if (g_mx_trace) fprintf(stderr, "[cv] signal p%d t%llu cv=%x lgen=%x ugen=%x waiting=%d wakes=%d pre=%d\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[3], cv.waiting, cv.wakes, cv.pre);
-    if (pending > 0) { cv.wakes++; k.ipc.cv.notify_key(&cv); }
-    else if (cv.pre < outstanding(a[1], a[3]) - cv.waiting) cv.pre++;
+    const uint32_t upto = a[1] & ~0xffu, sigseq = (a[3] & ~0xffu) + 0x100;
+    if (g_mx_trace) fprintf(stderr, "[cv] signal p%d t%llu cv=%x L=%x U=%x port=%x qn=%zu pre=%d\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[3], a[4], cv.q.size(), cv.pre);
+    CvW* older = nullptr;
+    for (CvW* w : cv.q) {   // sorted by seq
+        if (cv_lower(upto, w->seq)) break;
+        if (!cv_lower(w->seq, sigseq) && !a[4]) { cv_wake(k, cv, w); return Ret::ok(0); }
+        if (!older) older = w;
+    }
+    // A specific thread (pthread_cond_signal_thread_np) or only older waiters: xnu broadcasts.
+    if (older || (a[4] && !cv.q.empty())) { cv_wake_all(k, cv); return Ret::ok(0); }
+    // Nobody in the kernel yet: keep a credit for a waiter that bumped L but has not arrived.
+    if (cv.pre < outstanding(a[1], a[3])) cv.pre++;
     return Ret::ok(0);
 }
 
@@ -127,17 +159,17 @@ Ret sys_psynch_cvbroad(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
     std::lock_guard<std::mutex> g(k.ipc.mu);
     Cv& cv = g_cvs[{&t, a[0]}];
-    if (g_mx_trace) fprintf(stderr, "[cv] broad p%d t%llu cv=%x lgen=%x sgen=%x diff=%x ugen=%x waiting=%d wakes=%d pre=%d\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[2], a[3], a[4], cv.waiting, cv.wakes, cv.pre);
-    cv.wakes = cv.waiting;
-    int late = outstanding(a[1], a[4]) - cv.waiting - cv.pre;
+    if (g_mx_trace) fprintf(stderr, "[cv] broad p%d t%llu cv=%x lgen=%x sgen=%x diff=%x ugen=%x qn=%zu pre=%d\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[2], a[3], a[4], cv.q.size(), cv.pre);
+    const int queued = (int)cv.q.size();
+    cv_wake_all(k, cv);
+    int late = outstanding(a[1], a[4]) - queued - cv.pre;
     if (late > 0) {
-        if (outstanding(a[1], a[3]) - cv.waiting - cv.pre <= 0) {   // the old formula would have dropped it
+        if (outstanding(a[1], a[3]) - queued - cv.pre <= 0) {   // the old formula would have dropped it
             uint32_t n = g_cv_rescues.fetch_add(1, std::memory_order_relaxed);
             if (n < 20 || n % 1000 == 0) fprintf(stderr, "[cv] broad-rescue #%u p%d %s cv=%x lgen=%x ugen=%x late=%d\n", n + 1, t.pid, t.exe.c_str(), a[0], a[1], a[4], late);
         }
         cv.pre += late;
     }
-    k.ipc.cv.notify_key(&cv);
     return Ret::ok(0);
 }
 
@@ -275,7 +307,7 @@ void psynch_forget_task(Kernel& k, Task& t) {
             it = idle(it->second) ? m.erase(it) : std::next(it);
     };
     drop(g_mtxs, [](const Mtx& m) { return m.waiting == 0; });
-    drop(g_cvs, [](const Cv& c) { return c.waiting == 0; });
+    drop(g_cvs, [](const Cv& c) { return c.q.empty(); });
     drop(g_rws, [](const Rw& r) { return r.q.empty(); });
 }
 
