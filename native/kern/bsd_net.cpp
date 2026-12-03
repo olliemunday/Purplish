@@ -29,7 +29,9 @@ bool host_sockinfo(int hfd, uint64_t* so, uint64_t* conn);   // kern/host_sockin
 namespace {
 
 // Guest sockaddr -> host sockaddr (AF_UNIX: guest path -> path relative to the overlay root).
-bool sa_in(Kernel& k, uint32_t addr, uint32_t len, sockaddr_storage& out, socklen_t& olen, bool create) {
+// *err (if given) says why it failed: EINVAL, or ENOENT for a name that does not exist (see below).
+bool sa_in(Kernel& k, uint32_t addr, uint32_t len, sockaddr_storage& out, socklen_t& olen, bool create, int* err = nullptr) {
+    if (err) *err = EINVAL;
     // XNU takes up to SOCK_MAXADDRLEN (255); lockdown_connect passes 210 for an AF_UNIX path.
     if (!addr || len > 255) return false;
     if (len > sizeof out) len = sizeof out;
@@ -42,7 +44,16 @@ bool sa_in(Kernel& k, uint32_t addr, uint32_t len, sockaddr_storage& out, sockle
     memcpy(gp, u.sun_path, std::min<size_t>(len > 2 ? len - 2 : 0, 104));
     std::string h = create ? k.vfs.resolve_write(gp, k.task().cwd) : k.vfs.resolve(gp, k.task().cwd);
     if (!k.vfs.overlay.empty() && h.rfind(k.vfs.overlay + "/", 0) == 0) h = h.substr(k.vfs.overlay.size() + 1);
-    if (h.size() >= sizeof u.sun_path) { fprintf(stderr, "[net] AF_UNIX path too long: %s\n", h.c_str()); return false; }
+    if (h.size() >= sizeof u.sun_path) {
+        // A name not in the overlay resolves into the rootfs mount, whose host path can pass sun_path's 104
+        // bytes (a long mount point, the iPhone app's container). Nothing listens there (a read-only image
+        // has no sockets), so a missing one is ENOENT, as XNU says for a connect to a name with no socket
+        // (clients such as iOS 3 lockdown_connect retry on that, not on EINVAL).
+        struct stat st;
+        if (!create && stat(h.c_str(), &st) != 0) { if (err) *err = ENOENT; return false; }
+        fprintf(stderr, "[net] AF_UNIX path too long: %s\n", h.c_str());
+        return false;
+    }
     memset(u.sun_path, 0, sizeof u.sun_path);
     memcpy(u.sun_path, h.c_str(), h.size());
 #ifdef __APPLE__
@@ -151,7 +162,7 @@ Ret sys_connect(Kernel& k, const uint32_t* a) {
     if (s < 0) return Ret::fail(EBADF);
     sockaddr_storage sa;
     socklen_t l;
-    if (!sa_in(k, a[1], a[2], sa, l, false)) return Ret::fail(EINVAL);
+    if (int e; !sa_in(k, a[1], a[2], sa, l, false, &e)) return Ret::fail(e);
     if (Ret rr; net::connect_hook(k, a[0], &sa, l, rr)) return rr;   // PF_SYSTEM kernel controls (net/)
     net::rewrite_connect(&sa, l);
     int r = hostio::connect(s, (sockaddr*)&sa, l);
