@@ -178,7 +178,7 @@ struct DevicePickerPanel: View {
     private var note: String? {
         switch m.phase {
         case .installing, .priming: return m.startupFooter
-        default: return m.perfLog && !m.status.isEmpty && m.phase != .failed ? m.status : nil
+        default: return nil   // no log lines here: the panel stays clean
         }
     }
 
@@ -186,7 +186,7 @@ struct DevicePickerPanel: View {
         VStack(spacing: 0) {
             if m.devices.count > 1 { pager.padding(.bottom, 8) }
             Text(m.device.name).font(.title2.bold())
-            firmwarePicker.padding(.top, 2)
+            firmwarePicker.padding(.top, 6)
             if let e = m.startupError {
                 VStack(spacing: 3) {
                     Label(e.title, systemImage: "exclamationmark.triangle.fill").font(.subheadline.bold()).foregroundStyle(.red)
@@ -246,13 +246,18 @@ struct DevicePickerPanel: View {
                     }
                 }
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Text(subtitle)
-                    Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
+                    Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold))
                 }
-                .font(.subheadline).foregroundStyle(.secondary)
+                .font(.body.weight(.medium)).foregroundStyle(.primary.opacity(0.85))
+                .padding(.horizontal, 16).frame(minHeight: 36)
+                .background(Capsule().fill(.white.opacity(0.12)))
+                .contentShape(Capsule())
             }
+            .buttonStyle(.plain)
             .disabled(!m.canSwitchDevice)
+            .opacity(m.canSwitchDevice ? 1 : 0.5)
             .accessibilityLabel("Firmware, \(subtitle)")
         } else {
             Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
