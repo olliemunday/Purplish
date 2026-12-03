@@ -736,9 +736,12 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         if (d && d->ool.size() >= 8) { memcpy(&flags, d->ool.data(), 4); memcpy(&qlimit, d->ool.data() + 4, 4); }
         uint32_t name = 0;
         int32_t kr = d ? ipc.allocate(tt, RIGHT_RECEIVE, name, 0) : KERN_INVALID_ARGUMENT;
-        if (!kr && (flags & 0x2)) {
+        if (!kr) {   // xnu: ip_context = context (also the guard with CONTEXT_AS_GUARD); the receive trailer carries it
             int32_t k2;
-            if (Entry* e = translate_receive(tt, name, k2)) e->port->qlimit = qlimit;
+            if (Entry* e = translate_receive(tt, name, k2)) {
+                e->port->context = q.arg64(0);
+                if (flags & 0x2) e->port->qlimit = qlimit;
+            }
         }
         if (!kr && (flags & 0x10)) {
             Right s;
@@ -746,6 +749,8 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             if (!kr) kr = insert_at(*this, tt, name, std::move(s));
             if (kr) { ipc.drop_entry(tt, name); name = 0; }
         }
+        if (trace) fprintf(stderr, "[mig]   mach_port_construct(flags 0x%x, qlimit %u, ctx 0x%llx) = %d name 0x%x\n", flags, qlimit,
+                           (unsigned long long)q.arg64(0), kr, name);
         Reply r(m); r.ndr(); r.u32(kr); r.u32(kr ? 0 : name);
         rep = r.build();
         break;

@@ -207,7 +207,14 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
             ev.data = 0;
             if (kr == ipc::KERN_SUCCESS) ev.ext1 = t.mem->r32((uint32_t)kn.ext0 + 4);
             else if (kr == ipc::RCV_TOO_LARGE && (kn.fflags & kMachRcvLarge)) { ev.data = (int64_t)(uint32_t)rname; ev.ext1 = t.mem->r32((uint32_t)kn.ext0 + 4); }
-            if (k.trace) fprintf(stderr, "[kq] t%llu machport 0x%x direct receive -> 0x%x size %llu\n", (unsigned long long)k.thread().tid, rname, (uint32_t)kr, (unsigned long long)ev.ext1);
+            if (k.trace) {
+                uint32_t h[6] = {}, b = (uint32_t)kn.ext0;
+                t.mem->read(b, h, 24);
+                uint32_t tb = b + ((h[1] + 3) & ~3u), tr[15] = {};
+                if (kr == ipc::KERN_SUCCESS) t.mem->read(tb, tr, 60);
+                fprintf(stderr, "[kq] t%llu machport 0x%x direct receive -> 0x%x size %llu (bits 0x%x remote 0x%x local 0x%x id 0x%x; trailer type %u size %u seq %u ctx 0x%x%08x)\n",
+                        (unsigned long long)k.thread().tid, rname, (uint32_t)kr, (unsigned long long)ev.ext1, h[0], h[2], h[3], h[5], tr[0], tr[1], tr[2], tr[14], tr[13]);
+            }
         }
         out.push_back(ev);
         if (kn.flags & EV_ONESHOT) kn.enabled = false;
