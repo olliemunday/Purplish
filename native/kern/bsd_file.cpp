@@ -364,7 +364,9 @@ static bool flock_range(Kernel& k, HostFile& f, const struct stat& st, const gfl
     else { end = start - 1; start += fl.len; }
     return start >= 0 && end >= start - 1;
 }
-static Ret do_setlk(Kernel& k, HostFile& f, uint32_t arg, bool wait) {
+// wait_ms: 0 = F_SETLK; < 0 = F_SETLKW; > 0 = F_SETLKWTIMEOUT (ETIMEDOUT when it runs out, as xnu).
+static Ret do_setlk(Kernel& k, HostFile& f, uint32_t arg, int64_t wait_ms) {
+    const bool wait = wait_ms != 0;
     struct stat st;
     if (!is_vnode(f, &st)) return Ret::fail(EBADF);
     gflock fl;
@@ -381,7 +383,9 @@ static Ret do_setlk(Kernel& k, HostFile& f, uint32_t arg, bool wait) {
     for (int tries = 0;; tries++) {
         int r = reclock_set(ft, k.task().pid, (uint64_t)st.st_dev, (uint64_t)st.st_ino, fl.type, start, end);
         if (r == 0) return Ret::ok(0);
-        if (!wait || tries >= 5000) return Ret::fail(r);
+        if (!wait) return Ret::fail(r);
+        if (wait_ms > 0 && tries * 2 >= wait_ms) return Ret::fail(ETIMEDOUT);
+        if (wait_ms < 0 && tries >= 5000) return Ret::fail(r);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 #else
@@ -436,8 +440,15 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
     }
     case gabi::F_GETLK_: case 66 /* F_GETLKPID (CONFIG_EMBEDDED: same as F_GETLK) */:
         return do_getlk(k, *f, a[2]);
-    case gabi::F_SETLK_: return do_setlk(k, *f, a[2], false);
-    case gabi::F_SETLKW_: return do_setlk(k, *f, a[2], true);
+    case gabi::F_SETLK_: return do_setlk(k, *f, a[2], 0);
+    case gabi::F_SETLKW_: return do_setlk(k, *f, a[2], -1);
+    case 10: {   // F_SETLKWTIMEOUT (xnu-2423, iOS 7 SQLite): struct flocktimeout { flock; timespec (32-bit) }
+        int32_t ts[2] = {};
+        if (!k.mem().read(a[2] + sizeof(gflock), ts, sizeof ts)) return Ret::fail(EFAULT);
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return Ret::fail(EINVAL);
+        int64_t ms = (int64_t)ts[0] * 1000 + ts[1] / 1000000;
+        return do_setlk(k, *f, a[2], ms > 0 ? ms : 0);
+    }
     case 73: /* F_SETNOSIGPIPE */ case 74: /* F_GETNOSIGPIPE */ {
         struct stat st;
         bool sock = f->fd >= 0 && hostio::fstat(f->fd, &st) == 0 && S_ISSOCK(st.st_mode);
