@@ -404,6 +404,7 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         if let d = geometryNode(phone, "display")?.geometry?.firstMaterial {
             d.lightingModel = .constant
             d.diffuse.contents = PlatformColor.black
+            d.emission.contents = PlatformColor.black   // a lit-LCD emissive from the model would tint the screen
             d.diffuse.magnificationFilter = .linear
             d.diffuse.minificationFilter = .linear
             d.diffuse.mipFilter = .linear

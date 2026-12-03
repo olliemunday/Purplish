@@ -20,8 +20,8 @@ set(ROOTFS_TOOL "$ENV{HOME}/Developer/ios-device-rootfs/tools/rootfs_tool.c" CAC
 file(GLOB UI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/Sources/*.swift")
 # ui/boot.jpeg: the Apple logo the phone screen shows while iOS boots (PhoneView.bootImage).
 set(UI_BOOT_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot.jpeg")
-# 3d/iphone4/iphone4.usdz, 3d/iphone5/iphone5.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
-set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4/iphone4.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5/iphone5.usdz")
+# 3d/iphone4/iphone4.usdz, 3d/iphone5/iphone5.usdz, 3d/iphone3gs/iphone3gs.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
+set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4/iphone4.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5/iphone5.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3gs/iphone3gs.usdz")
 # native/ipsw: the app builds its iOS package from Apple's IPSW (main.mm ensure_rootfs). Resources it seeds the
 # overlay with: the guest OpenGLES override (gles-public build, native/gles/README.md; not in git, so a path) and
 # the iOS 6 GSCapabilities plist.

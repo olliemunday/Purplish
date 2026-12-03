@@ -15,6 +15,7 @@ cp "$HERE/Info.plist" "$APP/Info.plist"
 cp "$HERE/boot.jpeg" "$APP/boot.jpeg"
 cp "$HERE/../3d/iphone4/iphone4.usdz" "$APP/iphone4.usdz"   # 3D phones
 cp "$HERE/../3d/iphone5/iphone5.usdz" "$APP/iphone5.usdz"
+cp "$HERE/../3d/iphone3gs/iphone3gs.usdz" "$APP/iphone3gs.usdz"
 codesign --force --sign - "$APP"
 echo "built $APP"
 if [ "${1:-}" = run ]; then
