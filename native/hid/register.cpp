@@ -43,7 +43,7 @@ void registerUserClients(std::shared_ptr<Hid> h, bool sensors) {
     register_service(kButtonsClass, {kButtonsClass, "IOHIDEventService"}, props(0x0c, 0x01, "Buttons"));
     register_user_client(kTouchscreenClass, [h](const std::string&, uint32_t) { return makeTouchscreenClient(h); });
     register_user_client(kButtonsClass, [h](const std::string&, uint32_t) { return makeButtonsClient(h); });
-    if (sensors) {   // iOS 6 only (SENSORS-PLAN.md); events come from Hid::motion
+    if (sensors) {   // iOS 4+ (SENSORS-PLAN.md); events come from Hid::motion
         register_service(kAccelClass, {kAccelClass, "IOHIDEventService"}, props(0xff00, 3, "Accelerometer"));
         register_service(kGyroClass, {kGyroClass, "IOHIDEventService"}, props(0xff00, 9, "Gyro"));
         register_user_client(kAccelClass, [h](const std::string&, uint32_t) { return makeSensorClient(h, Sensor::Accel); });
