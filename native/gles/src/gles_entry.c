@@ -261,6 +261,24 @@ static int64_t gles_handle_call(CPUState *cpu, qc_gles_args_t *a)
     return r;
 }
 
+/* Swap-time writeback (lazy flush): the calling task's contexts write back their dirty surfaces at `base`.
+ * Only this task's contexts: another task's surface at the same address lives in other memory. */
+int gles_host_writeback_ctx(CPUState *cpu, uint32_t ctx, uint32_t base);
+void gles_host_set_lazy_flush(bool on);
+int gles_ios_writeback(struct CPUState *cpu, uint32_t base)
+{
+    int n = 0;
+    gles_mu_lock();
+    for (size_t i = 0; i < gles_owned_n; i++) {
+        if (gles_owned[i].group || gles_owned[i].owner != cpu->opaque) continue;
+        int r = gles_host_writeback_ctx(cpu, gles_owned[i].handle, base);
+        if (r > 0) n++;
+    }
+    pthread_mutex_unlock(&gles_mu);
+    return n;
+}
+void gles_ios_set_lazy_flush(bool on) { gles_host_set_lazy_flush(on); }
+
 int64_t qc_handle_gles(CPUState *cpu, qc_gles_args_t *a)
 {
     gles_mu_lock();

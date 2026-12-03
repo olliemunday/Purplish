@@ -463,6 +463,10 @@ int main(int argc, char** argv) {
         if (!g_gles) g_gles = new gles::Host(gc);
         else g_gles->reset();
         cpu::set_guest_service(&gles_service);
+        // iOS 7 lazy flush (gles_host.h): backboardd flushes the display surface 5-7 times a frame; written
+        // back once at the swap instead (gfx Config::sync_surface below). iOS 6 keeps the qualified path.
+        // PURPLISH_GL_LAZY=0 turns it off (A/B).
+        g_gles->set_lazy_flush(atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_LAZY") ?: "1", "0") != 0);
     }
 #endif
     fprintf(stderr, "ios-user: display %s, GL %s\n", headless ? "headless" : "window", gl ? "on (gles host)" : "off (software CA)");
@@ -526,6 +530,18 @@ int main(int argc, char** argv) {
         gfx::Config gc;
         gc.trace = trace || getenv("IOSUSER_GFX_TRACE");
         gc.v6 = profile::os().gfx_v6;
+#ifdef IOS_USER_GLES
+        if (gl && atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_LAZY") ?: "1", "0") != 0)
+            gc.sync_surface = [](uint32_t address) {   // on the swapping guest thread: its task's GL contexts
+                kern::Thread* th = kern::Kernel::current();
+                if (!g_gles || !th || !th->task || !th->task->mem) return;
+                gles::GuestMemory gm;
+                gm.opaque = th->task->mem;
+                gm.rw = gles_rw;
+                gm.translate = gles_translate;
+                g_gles->writeback(gm, address);
+            };
+#endif
         gc.width = pdev.screen_w;
         gc.height = pdev.screen_h;
         gc.present = [disp, &first_frame, &spinning](const uint32_t* px, uint32_t w, uint32_t) {

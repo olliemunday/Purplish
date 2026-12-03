@@ -12,6 +12,8 @@ struct CPUState;
 int64_t gles_ios_call(struct CPUState *cpu, const void *gles_args32);
 int64_t gles_ios_hello(uint32_t proto, uint64_t name_table);
 void gles_ios_set_assume_dirty(bool on);
+int gles_ios_writeback(struct CPUState *cpu, uint32_t base);   /* 1+ = surfaces written back */
+void gles_ios_set_lazy_flush(bool on);
 void gles_ios_mark_written(const void *host, size_t len);
 void gles_ios_reset(void);
 /* A guest task died: queue its address space (the CPUState.opaque of its calls); the next call deletes the native

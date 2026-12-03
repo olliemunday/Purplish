@@ -83,6 +83,8 @@ struct Config {
     uint32_t width = kScreenW, height = kScreenH;   // framebuffer size (device profile)
     bool trace = false;     // log every selector to stderr
     bool v6 = false;        // iOS 6 layouts: IOSurface client info block, 216-byte swap block
+    // Swap: write the guest address's GL-rendered pixels into memory first (GL lazy flush, iOS 7). Null = off.
+    std::function<void(uint32_t address)> sync_surface;
 };
 
 // State shared by every display client in the process (all tasks): the surface table, the screen.

@@ -156,6 +156,14 @@ bool Host::handle_call(const GuestMemory& mem, uint32_t guest_call) {
 
 void Host::mark_written(const void* host, size_t len) { gles_ios_mark_written(host, len); }
 void Host::set_assume_all_dirty(bool on) { gles_ios_set_assume_dirty(on); }
+void Host::set_lazy_flush(bool on) { gles_ios_set_lazy_flush(on); }
+int Host::writeback(const GuestMemory& mem, uint32_t base) {
+#ifdef GLES_HOST_EAGL2
+    GateCall gate;   // no GL while the app is not active
+#endif
+    CPUState cpu{mem.opaque, mem.rw, mem.translate};
+    return gles_ios_writeback(&cpu, base);
+}
 void Host::reset() { gles_ios_reset(); }
 void Host::drop_owner(void* opaque) { gles_ios_drop_owner(opaque); }
 void Host::dump_stats() { gles_ios_dump_stats(); }

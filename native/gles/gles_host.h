@@ -55,6 +55,13 @@ public:
     void mark_written(const void* host, size_t len);
     void set_assume_all_dirty(bool on);
 
+    // Lazy flush (iOS 7 profile): glFlush leaves rendered IOSurfaces dirty, and writeback() at the swap
+    // writes the swapped surface into guest memory once per frame. Off (default) = flush writes back.
+    void set_lazy_flush(bool on);
+    // The calling task's dirty surfaces at guest address `base` into guest memory (with that context
+    // current on this thread). Returns how many contexts wrote. Thread-safe like handle_call.
+    int writeback(const GuestMemory& mem, uint32_t base);
+
     // Drop every host context (guest reboot). Handles stay monotonic.
     void reset();
     // A guest task died: `opaque` is the GuestMemory::opaque its calls carried. The native contexts and

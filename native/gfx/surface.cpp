@@ -422,6 +422,21 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
         for (int L = 0; L < 3; L++) cur[L] = layers[L];
         bg = bgColor;
     }
+    if (cfg.sync_surface) {   // lazy GL flush: the swapped surfaces' last frame into memory, once
+        // Shared surfaces: every task's mapping (the hook acts only on the caller's own GL contexts).
+        uint32_t addr[12];
+        int na = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (int L = 0; L < 3; L++) {
+                auto p = cur[L].id ? find(cur[L].id) : nullptr;
+                if (!p) continue;
+                if (p->address && na < 12) addr[na++] = p->address;
+                for (auto& m : p->maps) if (m.second && na < 12) addr[na++] = m.second;
+            }
+        }
+        for (int i = 0; i < na; i++) cfg.sync_surface(addr[i]);
+    }
     if (scan_) {   // P1: pixels at the deferred scanout; compose_ms / present_ms then read ~0
         bool hostOnly = true;
         {
