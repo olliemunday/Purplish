@@ -243,12 +243,21 @@ static void unfix_profile(void) {
     g_profile_fixed = false;
 }
 static std::atomic<bool> g_switched{false};   // a device switch started this run: no start-up idle
-// iPhone 4 (first row of the OS) keeps "ios6-ipsw"; other boards get "ios6-ipsw-<board>" (PURPLISH_PROFILE ios6.1.3:n41ap).
+// "ios<major>-ipsw": iPhone 4 (first row of the OS) keeps "ios6-ipsw" / "ios7-ipsw"; other boards get "-<board>"
+// (PURPLISH_PROFILE ios6.1.3:n41ap -> ios6-ipsw-n41ap).
 static std::string pkg_suffix(void) {
-    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
-    return fw && fw != ipsw::known_firmware("ios6.1.3") ? std::string("-") + fw->board : "";
+    std::string p = profile_name();
+    const ipsw::Firmware* fw = ipsw::known_firmware(p);
+    return fw && fw != ipsw::known_firmware(p.substr(0, p.find(':'))) ? std::string("-") + fw->board : "";
 }
-static std::string ipsw_pkg_dir(void) { return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios6-ipsw" + pkg_suffix(); }
+static std::string os_major(void) {
+    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
+    return fw ? std::string(fw->version, strcspn(fw->version, ".")) : "6";
+}
+static bool is_ios6(void) { return os_major() == "6"; }
+static std::string ipsw_pkg_dir(void) {
+    return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios" + os_major() + "-ipsw" + pkg_suffix();
+}
 
 static std::atomic<bool> g_build_requested{false};
 static std::atomic<double> g_build_progress{0};
@@ -296,9 +305,10 @@ static bool build_ipsw_package(void) {
     NSBundle* b = NSBundle.mainBundle;
     if (std::string g = guest_resource(@"OpenGLES"); !g.empty()) po.gles_override = g;
     else LOG("warning: no guest OpenGLES override in the app (GL off in the guest)");
-    // GSCapabilities-<board>.plist (iPhone 5: n41ap) when bundled, else the iPhone 4 one.
+    // GSCapabilities-<board>.plist (iPhone 5: n41ap) when bundled, else the iPhone 4 one. iOS 6 data: iOS 7 boots without it.
     NSString* gsdev = [NSString stringWithFormat:@"GSCapabilities-%s", fw->board];
-    if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
+    if (!is_ios6()) {}
+    else if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
     // Stage weights for one progress bar: unzip (download / read) 75%, extract 23%, rest 2%.
     double t0 = now_s(), last_log = 0;
     po.progress = [&](const char* st, uint64_t d, uint64_t t) {
@@ -449,6 +459,8 @@ static void seed_app_compat(const std::string& ov) {
 }
 
 static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
+    // The guest helpers are built and tested against iOS 6 only: iOS 7 (bring-up) boots without them.
+    if (!is_ios6()) { LOG("iOS %s: app installs and app fixes are off (iOS 6 only for now)", os_major().c_str()); return false; }
     seed_app_compat(ov);
     std::string inst = guest_resource(@"appinstalld"), wrap = guest_resource(@"syslogd-wrap");
     if (inst.empty() || wrap.empty()) { LOG("no IPA installer in this build (apprt/ios/guest not built): app installs are off"); return false; }

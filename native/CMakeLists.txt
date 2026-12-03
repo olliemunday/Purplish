@@ -102,6 +102,13 @@ if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS_USER_HOST_APP)
     set_source_files_properties(main.cpp PROPERTIES COMPILE_DEFINITIONS "main=ios_user_main")
 endif()
 if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    # kern/host_sockinfo.cpp: proc_pidfdinfo is in iOS libSystem but its headers are macOS-only. Copies of them
+    # (and two headers they pull in) from the macOS SDK, for that one file.
+    execute_process(COMMAND xcrun --sdk macosx --show-sdk-path OUTPUT_VARIABLE _mac_sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
+    foreach(_h libproc.h sys/proc_info.h sys/kern_control.h net/route.h)
+        configure_file("${_mac_sdk}/usr/include/${_h}" "${CMAKE_BINARY_DIR}/procinfo/${_h}" COPYONLY)
+    endforeach()
+    set_source_files_properties(kern/host_sockinfo.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/procinfo")
     set(_ui_fw "-framework UIKit")
 else()
     set(_ui_fw "-framework AppKit")

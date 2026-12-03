@@ -18,10 +18,20 @@ enum DisplayMode: String, CaseIterable {
 struct DeviceDef: Identifiable, Hashable {
     let id: String          // board, e.g. n90ap
     let name: String
-    let os: String
+    let os: String          // default firmware (firmwares[0])
     let model: String       // Resources/<model>.usdz (3d/seal_and_export.py, 3d/iphone5_export.py)
-    let profile: String     // native/profile: ios-user --profile
+    let profile: String     // native/profile: ios-user --profile (default firmware)
     let spec: PhoneSpec     // sizes (ui/Sources/Phone.swift)
+    var extraFirmwares: [FirmwareDef] = []
+    /// Firmwares the device can run; the first is the default. Each has its own iOS package (main.mm ipsw_pkg_dir).
+    var firmwares: [FirmwareDef] { [FirmwareDef(os: os, profile: profile)] + extraFirmwares }
+}
+/// One iOS build for a device: its version and ios-user --profile. beta: bring-up, shown as such in the picker.
+struct FirmwareDef: Hashable {
+    let os: String
+    let profile: String
+    var beta = false
+    var title: String { "iOS \(os)" + (beta ? " (beta)" : "") }
 }
 enum Tab: Hashable { case devices, settings }
 
@@ -110,7 +120,7 @@ enum JailbreakState: Int { case failed = -1, none = 0, downloading = 1, pending 
 final class EmuModel: ObservableObject {
     let backend: EmulatorBackend
     var deviceName: String { device.name }
-    var osVersion: String { device.os }
+    var osVersion: String { firmware.os }
 
     @Published var phase: Phase = .starting
     @Published var status = ""
@@ -166,7 +176,8 @@ final class EmuModel: ObservableObject {
         return d.bool(forKey: "adaptiveScreen") ? .adaptive : d.bool(forKey: "phone3D") ? .free : .real   // older settings
     }
     let devices = [
-        DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4", profile: "ios6.1.3", spec: .iphone4),
+        DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4", profile: "ios6.1.3", spec: .iphone4,
+                  extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2", beta: true)]),
         DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5", profile: "ios6.1.3:n41ap", spec: .iphone5),
     ]
     /// The picked device. Switching works while iOS is not running (canSwitchDevice: before the first boot or powered
@@ -174,12 +185,29 @@ final class EmuModel: ObservableObject {
     @Published var deviceIndex = 0 {
         didSet {
             guard deviceIndex != oldValue else { return }
-            if !backend.setProfile(device.profile) { deviceIndex = oldValue; return }
+            let fw = firmwareIndex
+            firmwareIndex = min(EmuModel.savedFirmware(device.id), device.firmwares.count - 1)
+            if !backend.setProfile(profile) { deviceIndex = oldValue; firmwareIndex = fw; return }
             PhoneSpec.current = device.spec
-            writeEnv("PURPLISH_PROFILE", device.profile == devices[0].profile ? nil : device.profile)
+            saveProfile()
         }
     }
     var device: DeviceDef { devices[deviceIndex] }
+    /// The picked firmware of the picked device (index into device.firmwares), switched like the device (canSwitchDevice).
+    /// Remembered per device (UserDefaults) and, for the current one, in purplish.env (PURPLISH_PROFILE).
+    @Published private(set) var firmwareIndex = 0
+    var firmware: FirmwareDef { device.firmwares[min(firmwareIndex, device.firmwares.count - 1)] }
+    var profile: String { firmware.profile }
+    func selectFirmware(_ i: Int) {
+        guard i != firmwareIndex, i >= 0, i < device.firmwares.count, canSwitchDevice else { return }
+        let old = firmwareIndex
+        firmwareIndex = i
+        if !backend.setProfile(profile) { firmwareIndex = old; return }
+        UserDefaults.standard.set(i, forKey: "firmware." + device.id)
+        saveProfile()
+    }
+    private static func savedFirmware(_ id: String) -> Int { UserDefaults.standard.integer(forKey: "firmware." + id) }
+    private func saveProfile() { writeEnv("PURPLISH_PROFILE", profile == devices[0].profile ? nil : profile) }
     /// Picker swipe: next (+1) or previous (-1) device, wrapping.
     func switchDevice(by d: Int) {
         guard canSwitchDevice else { return }
@@ -237,8 +265,9 @@ final class EmuModel: ObservableObject {
         jitCacheMB = Int(env["PURPLISH_POOL_MB"] ?? "") ?? 0
         // The device the host boots: launch env (tests) wins over purplish.env, as in the host.
         let prof = ProcessInfo.processInfo.environment["PURPLISH_PROFILE"] ?? env["PURPLISH_PROFILE"] ?? devices[0].profile
-        if let i = devices.firstIndex(where: { $0.profile == prof }) {
+        if let i = devices.firstIndex(where: { $0.firmwares.contains { $0.profile == prof } }) {
             _deviceIndex = Published(initialValue: i)
+            _firmwareIndex = Published(initialValue: devices[i].firmwares.firstIndex { $0.profile == prof } ?? 0)
             PhoneSpec.current = devices[i].spec
         }
         applyUpscale()   // didSet does not run for the saved values

@@ -168,7 +168,7 @@ private struct JITWaitView: View {
 struct DevicePickerPanel: View {
     @EnvironmentObject var m: EmuModel
 
-    private var subtitle: String { "iOS \(m.device.os)" }
+    private var subtitle: String { m.firmware.title }
 
     /// Note under the name: only what the user needs to know before acting.
     private var note: String? {
@@ -182,7 +182,7 @@ struct DevicePickerPanel: View {
         VStack(spacing: 0) {
             if m.devices.count > 1 { pager.padding(.bottom, 8) }
             Text(m.device.name).font(.title2.bold())
-            Text(subtitle).font(.subheadline).foregroundStyle(.secondary).padding(.top, 2)
+            firmwarePicker.padding(.top, 2)
             if let e = m.startupError {
                 VStack(spacing: 3) {
                     Label(e.title, systemImage: "exclamationmark.triangle.fill").font(.subheadline.bold()).foregroundStyle(.red)
@@ -209,7 +209,7 @@ struct DevicePickerPanel: View {
     @ViewBuilder private var action: some View {
         switch m.phase {
         case .needRootfs:
-            Button { m.buildRootfs() } label: { wide("Restore iOS \(m.device.os)") }.primaryAction()
+            Button { m.buildRootfs() } label: { wide("Restore iOS \(m.osVersion)") }.primaryAction()
         case .installing, .priming:
             ProgressView(value: m.rootfsProgress).padding(.horizontal, 12)
         case .ready, .off:
@@ -225,6 +225,30 @@ struct DevicePickerPanel: View {
                 ProgressView().controlSize(.small)
                 Text("Starting…").font(.subheadline).foregroundStyle(.secondary)
             }
+        }
+    }
+
+    /// Firmware under the name: a menu when the device has more than one (switch while iOS is not running).
+    @ViewBuilder private var firmwarePicker: some View {
+        let fws = m.device.firmwares
+        if fws.count > 1 {
+            Menu {
+                ForEach(fws.indices, id: \.self) { i in
+                    Button { m.selectFirmware(i) } label: {
+                        if i == m.firmwareIndex { Label(fws[i].title, systemImage: "checkmark") } else { Text(fws[i].title) }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(subtitle)
+                    Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
+                }
+                .font(.subheadline).foregroundStyle(.secondary)
+            }
+            .disabled(!m.canSwitchDevice)
+            .accessibilityLabel("Firmware, \(subtitle)")
+        } else {
+            Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
         }
     }
 

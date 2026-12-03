@@ -157,7 +157,7 @@ extension EmuModel {
     var startupFooter: String? {
         switch phase {
         case .needRootfs:
-            return "Purplish builds iOS \(osVersion) from Apple's restore file. It downloads about 940 MB and needs 3 GB free. " + PlatformInfo.ipswHint
+            return "Purplish builds iOS \(osVersion) from Apple's restore file. It downloads about \(osVersion.hasPrefix("7") ? "1.2 GB" : "940 MB") and needs 3 GB free. " + PlatformInfo.ipswHint
         case .installing: return "Getting iOS \(osVersion). Keep Purplish open."
         case .priming: return "iOS is setting itself up, like a new iPhone. This takes about two minutes, once."
         case .ready: return "Tap \(deviceName) to turn it on or change its options."
