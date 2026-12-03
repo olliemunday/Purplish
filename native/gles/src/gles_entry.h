@@ -14,6 +14,9 @@ int64_t gles_ios_hello(uint32_t proto, uint64_t name_table);
 void gles_ios_set_assume_dirty(bool on);
 void gles_ios_mark_written(const void *host, size_t len);
 void gles_ios_reset(void);
+/* A guest task died: queue its address space (the CPUState.opaque of its calls); the next call deletes the native
+ * contexts and sharegroups it still owns. Any thread, takes no GL. */
+void gles_ios_drop_owner(void *owner);
 void gles_ios_dump_stats(void);
 void gles_ios_set_trace(bool on);
 #ifdef __cplusplus

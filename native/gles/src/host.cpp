@@ -157,6 +157,7 @@ bool Host::handle_call(const GuestMemory& mem, uint32_t guest_call) {
 void Host::mark_written(const void* host, size_t len) { gles_ios_mark_written(host, len); }
 void Host::set_assume_all_dirty(bool on) { gles_ios_set_assume_dirty(on); }
 void Host::reset() { gles_ios_reset(); }
+void Host::drop_owner(void* opaque) { gles_ios_drop_owner(opaque); }
 void Host::dump_stats() { gles_ios_dump_stats(); }
 
 }  // namespace gles

@@ -756,6 +756,9 @@ int main(int argc, char** argv) {
         }
         fprintf(stderr, "ios-user: iOS booting again (warm) at %.1f s\n", since_start());
     };
+#ifdef IOS_USER_GLES
+    if (g_gles) k.on_task_mem_gone = [](mem::GuestMem* m) { g_gles->drop_owner(m); };   // gles_service's opaque
+#endif
     k.on_reboot = [&, argv](int howto) {
         if (reboot_mode == RebootMode::Warm) {
             if (rebooting.exchange(true)) return;

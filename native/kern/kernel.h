@@ -164,6 +164,11 @@ public:
     // reboot(2) from launchd (pid 1) at the end of a system shutdown: main.cpp ends the run
     // (RB_HALT: "iOS powered off") or restarts it. Called on a guest thread; does not return.
     std::function<void(int howto)> on_reboot;
+    // A task's address space is going away (task_died, under ipc.mu): main.cpp tells the GL host to drop
+    // the native contexts that task made. Must not block or take ipc.mu.
+    std::function<void(mem::GuestMem*)> on_task_mem_gone;
+    // A task has exited (task_died, under ipc.mu, after its "[proc] ... exited" line). Must not block or take ipc.mu.
+    std::function<void(const Task&)> on_task_exit;
 
     // helpers
     std::string str(uint32_t a) { return mem().read_cstr(a); }

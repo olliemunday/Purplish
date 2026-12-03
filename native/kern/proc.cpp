@@ -1152,6 +1152,7 @@ void Kernel::task_died(Task& t) {
             if (th->task == &t) th->cpu.reset();
         t.spare_cpu.clear();
     }
+    if (t.own_mem && on_task_mem_gone) on_task_mem_gone(t.own_mem.get());   // GL contexts it never deleted (SIGKILL, crash)
     if (t.own_mem) { t.own_mem.reset(); t.mem = nullptr; }
     bool sig = (t.wait_status & 0x7f) != 0;
     fprintf(stderr, "[proc] pid %d (%s) %s %d t=%.3f\n", t.pid, t.exe.c_str(), sig ? "killed by signal" : "exited with", sig ? (t.wait_status & 0x7f) : ((t.wait_status >> 8) & 0xff), perf::t_s());
