@@ -113,6 +113,8 @@ inline uint8_t* hp_of(uintptr_t e) { return (uint8_t*)(e & ~F_MASK); }
 
 }  // namespace
 
+static void dump_host_vm(const char* why);
+
 // Host memory kept alive by Mapping records (munmap when the last record goes).
 struct GuestMem::Region {
     uint8_t* base = nullptr;
@@ -162,7 +164,7 @@ GuestMem::GuestMem() : prot_(kPages) {
     }();
     (void)tripwire;
     void* t = mmap(nullptr, (size_t)kPages * sizeof(uintptr_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (t == MAP_FAILED) { perror("mmap page table"); abort(); }
+    if (t == MAP_FAILED) { perror("mmap page table"); dump_host_vm("page table"); abort(); }
     pt_ = (uintptr_t*)t;
 }
 
@@ -390,6 +392,27 @@ uint8_t* GuestMem::page_ptr(uint32_t a, bool write) {
     return hp_of(e) + (a & kPageMask);
 }
 
+// First host mmap ENOMEM: prints the host address space (total, span, biggest regions, size by VM tag) once.
+static void dump_host_vm(const char* why) {
+    static std::atomic<bool> once{false};
+    if (once.exchange(true)) return;
+    vm_address_t a = 0; vm_size_t sz = 0;
+    uint64_t total = 0, hi = 0, nreg = 0, bytag[256] = {}, big_a[12] = {}, big_s[12] = {}; int big_t[12] = {};
+    for (;;) {
+        vm_region_extended_info_data_t info; mach_msg_type_number_t cnt = VM_REGION_EXTENDED_INFO_COUNT; mach_port_t obj;
+        if (vm_region_64(mach_task_self(), &a, &sz, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        total += sz; nreg++; hi = a + sz; bytag[info.user_tag & 255] += sz;
+        for (int i = 0; i < 12; i++) if (sz > big_s[i]) {
+            for (int j = 11; j > i; j--) { big_s[j] = big_s[j-1]; big_a[j] = big_a[j-1]; big_t[j] = big_t[j-1]; }
+            big_s[i] = sz; big_a[i] = a; big_t[i] = info.user_tag; break;
+        }
+        a += sz;
+    }
+    fprintf(stderr, "[mem] host VM at %s: %llu regions, %llu MB mapped, top 0x%llx\n", why, (unsigned long long)nreg, (unsigned long long)(total >> 20), (unsigned long long)hi);
+    for (int i = 0; i < 12 && big_s[i]; i++) fprintf(stderr, "[mem]   0x%llx %llu MB tag %d\n", (unsigned long long)big_a[i], (unsigned long long)(big_s[i] >> 20), big_t[i]);
+    for (int t = 0; t < 256; t++) if (bytag[t] >= (32ull << 20)) fprintf(stderr, "[mem]   tag %d: %llu MB\n", t, (unsigned long long)(bytag[t] >> 20));
+}
+
 bool GuestMem::map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int hostfd, int64_t off) {
     std::lock_guard<std::recursive_mutex> g(mu);
     uint64_t hp = host_page_;
@@ -401,7 +424,7 @@ bool GuestMem::map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int ho
         p = mmap(nullptr, hlen, PROT_READ, MAP_SHARED, hostfd, off);
         flags = F_NOWRITE;
     }
-    if (p == MAP_FAILED) { fprintf(stderr, "[mem] mmap MAP_SHARED %llu KB off 0x%llx: %s\n", (unsigned long long)(hlen >> 10), (unsigned long long)off, strerror(errno)); return false; }
+    if (p == MAP_FAILED) { fprintf(stderr, "[mem] mmap MAP_SHARED %llu KB off 0x%llx: %s\n", (unsigned long long)(hlen >> 10), (unsigned long long)off, strerror(errno)); if (errno == ENOMEM) dump_host_vm("MAP_SHARED"); return false; }
     auto r = std::make_shared<Region>();
     r->base = (uint8_t*)p; r->len = hlen; r->shared = !flags;
     install(addr, r, r->base, (uint32_t)hlen, prot, flags);
