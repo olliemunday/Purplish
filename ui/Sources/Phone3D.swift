@@ -235,10 +235,10 @@ struct DevicePickerPanel: View {
     }
 
     /// Which device is shown; swipe the phone sideways to switch (Phone3DController.onSwipe).
-    /// Firmware under the name: a menu when the device has more than one (switch while iOS is not running).
+    /// Firmware under the name: a menu pill, also for a single firmware (switch while iOS is not running).
     @ViewBuilder private var firmwarePicker: some View {
         let fws = m.device.firmwares
-        if fws.count > 1 {
+        do {   // the same pill with one firmware too (its menu then lists just that one)
             Menu {
                 ForEach(fws.indices, id: \.self) { i in
                     Button { m.selectFirmware(i) } label: {
@@ -267,8 +267,6 @@ struct DevicePickerPanel: View {
             .disabled(!m.canSwitchDevice)
             .opacity(m.canSwitchDevice ? 1 : 0.5)
             .accessibilityLabel("Firmware, \(subtitle)")
-        } else {
-            Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
         }
     }
 
