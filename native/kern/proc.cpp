@@ -1688,18 +1688,61 @@ Ret sys_proc_info(Kernel& k, const uint32_t* a) {
     case 2: return proc_pidinfo(k, pid, a[2], arg, buf, size);
     case 3: return proc_pidfdinfo(k, pid, a[2], (int)(uint32_t)arg, buf, size);
     case 5: return Ret::ok(0);  // SETCONTROL (e.g. vm resource owner): accept
+    case 7:     // TERMINATE: proc_terminate(), sudden termination
     case 8: {   // DIRTYCONTROL (iOS 6 launchd / proc_*_dirty): 1 TRACK, 2 SET, 3 GET
-        static std::map<int, std::pair<uint32_t, uint32_t>> dirty;   // pid -> (track flags, dirty)
-        Task* t = pid ? k.find_task(pid) : &k.task();
+        // xnu proc_terminate() / proc_dirtycontrol(), bsd/kern/proc_info.c. p_dirty bits (sys/proc.h):
+        // TRACK 1, ALLOW_IDLE_EXIT 2, DIRTY 4 (set by self), SHUTDOWN 8 (set by others), TERMINATED 0x10.
+        // launchd tracks EnableTransactions jobs; libvproc marks them dirty while a transaction is open.
+        // At shutdown launchd calls proc_terminate on each job: clean tracked jobs get SIGKILL, others
+        // SIGTERM. Without it launchd falls back to SIGTERM, which these daemons ignore, and waits its
+        // 20 s exit timeout before SIGKILL.
+        enum : uint32_t { TRACK = 1, IDLE = 2, DIRTY = 4, SHUT = 8, TERM = 0x10 };
+        // pid 0 is not "self" here: in xnu it names the kernel proc, which is never dirty-tracked, so
+        // a SET fails there too (launchd sends one SET for pid 0 at boot).
+        if (pid <= 0) return Ret::fail(call == 7 ? EINVAL : ESRCH);
+        Task* t = k.find_task(pid);
         if (!t || t->reaped) return Ret::fail(ESRCH);
-        auto& d = dirty[t->pid];
-        if (a[2] == 1) { d.first = a[3]; return Ret::ok(0); }
-        if (a[2] == 2) { d.second = a[3] ? 1 : 0; return Ret::ok(0); }
-        if (a[2] == 3) {
-            // PROC_DIRTY_TRACKED 1, ALLOWS_IDLE_EXIT 2, IS_DIRTY 4
-            uint32_t f = d.first ? (1u | ((d.first & 2) ? 2u : 0u) | (d.second ? 4u : 0u)) : 0u;
-            if (buf && size >= 4) k.mem().w32(buf, f);
+        Task& me = k.task();
+        auto kill_it = [&](int sig) {
+            if (t->zombie) return;
+            SigInfoRec ri; ri.pid = me.pid; ri.uid = me.uid;
+            fprintf(stderr, "[sig] %d: proc_%s(%d) -> signal %d\n", me.pid, call == 7 ? "terminate" : "set_dirty", pid, sig);
+            k.post_signal(*t, sig, &ri);
+        };
+        if (call == 7) {
+            t->p_dirty |= TERM;
+            int sig = (t->p_dirty & (TRACK | DIRTY | SHUT)) == TRACK ? 9 /* SIGKILL */ : 15 /* SIGTERM */;
+            kill_it(sig);
+            return Ret::ok((uint32_t)sig);
+        }
+        uint32_t pc = a[3];
+        bool self = t == &me;
+        if (a[2] == 1) {
+            if ((pc & (TRACK | IDLE)) == IDLE || (t->p_dirty & TERM)) return Ret::fail(EINVAL);
+            t->p_dirty |= pc & (TRACK | IDLE);   // cumulative
             return Ret::ok(0);
+        }
+        if (a[2] == 2) {
+            if (!(t->p_dirty & TRACK)) return Ret::fail(EINVAL);
+            if (pc && (t->p_dirty & TERM)) return Ret::fail(EBUSY);
+            uint32_t flag = self ? DIRTY : SHUT;
+            bool kill = false;
+            if (pc && !(t->p_dirty & flag)) t->p_dirty |= flag;
+            else if (!pc && (t->p_dirty & flag)) {
+                // xnu tests (!p_dirty & P_DIRTY), which is always false for a non-zero p_dirty: clearing
+                // SHUTDOWN never kills there. Kept as is.
+                if (flag == DIRTY && (t->p_dirty & TERM)) kill = true;
+                if (kill) t->p_dirty |= TERM;
+                t->p_dirty &= ~flag;
+            } else return Ret::fail(EALREADY);
+            if (kill) kill_it(9);
+            return Ret::ok(0);
+        }
+        if (a[2] == 3) {
+            // Flags are the return value (libproc proc_get_dirty: *flags = __proc_info(...)).
+            uint32_t f = 0;
+            if (t->p_dirty & TRACK) f = 1u | ((t->p_dirty & IDLE) ? 2u : 0u) | ((t->p_dirty & DIRTY) ? 4u : 0u);
+            return Ret::ok(f);
         }
         return Ret::fail(EINVAL);
     }

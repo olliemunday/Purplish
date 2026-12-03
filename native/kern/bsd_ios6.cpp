@@ -15,8 +15,27 @@ BsdFn g_open = nullptr, g_close = nullptr, g_csops = nullptr;
 Ret sys_ok(Kernel&, const uint32_t*) { return Ret::ok(0); }
 Ret sys_einval(Kernel&, const uint32_t*) { return Ret::fail(22); }
 
-// gettid(uid*, gid*): no per-thread identity, so ESRCH (xnu-2050 kern_prot.c).
-Ret sys_gettid(Kernel&, const uint32_t*) { return Ret::fail(3); }
+// settid(uid, gid) / gettid(uid*, gid*): per-thread override identity (xnu-2050 kern_prot.c), used by
+// pthread_setugid_np (fseventsd serves each client as that client's uid). Only recorded: file access
+// is not checked against credentials here. KAUTH_UID_NONE (-101) reverts; assuming twice or reverting
+// without an identity is EPERM. gettid without one is ESRCH.
+Ret sys_settid(Kernel& k, const uint32_t* a) {
+    Thread& th = k.thread();
+    if (a[0] == 0xffffff9bu) {
+        if (!th.assumed_id) return Ret::fail(EPERM);
+        th.assumed_id = false;
+        return Ret::ok(0);
+    }
+    if (th.assumed_id) return Ret::fail(EPERM);
+    th.assumed_id = true; th.tid_uid = a[0]; th.tid_gid = a[1];
+    return Ret::ok(0);
+}
+Ret sys_gettid(Kernel& k, const uint32_t* a) {
+    Thread& th = k.thread();
+    if (!th.assumed_id) return Ret::fail(ESRCH);
+    if (!k.mem().write(a[0], &th.tid_uid, 4) || !k.mem().write(a[1], &th.tid_gid, 4)) return Ret::fail(EFAULT);
+    return Ret::ok(0);
+}
 
 // One fake audit session; its port is a plain port the guest can hold and pass around.
 Ret audit_session_name(Kernel& k, uint32_t& name) {
@@ -171,6 +190,7 @@ void register_bsd_ios6(SyscallTable& t) {
     g_csops = t.bsd.at(169);
     t.bsd[170] = sys_csops_audittoken;
     t.bsd[216] = sys_open_dprotected;
+    t.bsd[285] = sys_settid;
     t.bsd[286] = sys_gettid;
     t.bsd[180] = sys_ok;         // kdebug_trace: CA/UIKit signposts every frame; no tracing here
     t.bsd_names[180] = "kdebug_trace";
@@ -185,6 +205,7 @@ void register_bsd_ios6(SyscallTable& t) {
     t.bsd[442] = sys_guarded_close;
     t.bsd_names[170] = "csops_audittoken";
     t.bsd_names[216] = "open_dprotected_np";
+    t.bsd_names[285] = "settid";
     t.bsd_names[286] = "gettid";
     t.bsd_names[322] = "iopolicysys";
     t.bsd_names[357] = "getaudit_addr";

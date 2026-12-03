@@ -132,6 +132,7 @@ struct Task {
     std::atomic<uint64_t> insns{0};          // IOSUSER_STATS: guest instructions run by this task
     bool zombie = false;                     // all threads gone, waiting for wait4 (under Ipc::mu)
     bool reaped = false;
+    uint32_t p_dirty = 0;                    // xnu proc p_dirty (P_DIRTY_* bits), proc_info DIRTYCONTROL / TERMINATE (under Ipc::mu)
     int exit_code = 0;
     int wait_status = 0;                     // wait4 status word
     uint32_t umask = 022;
@@ -182,6 +183,8 @@ struct Thread {
     pthread_t hthread{};                   // host thread (for interrupting blocked syscalls)
     std::atomic<bool> kicked{false};
     uint32_t sigmask = 0;
+    bool assumed_id = false;                 // settid: per-thread override identity (xnu UT_SETUID)
+    uint32_t tid_uid = 0, tid_gid = 0;       // that identity (gettid)
     uint32_t sigpend_thr = 0;                // signals aimed at this thread only (pthread_kill, faults)
     uint32_t alt_sp = 0, alt_size = 0, alt_flags = 4;   // sigaltstack (flags 4 = SS_DISABLE)
     int suspend_count = 0;                   // thread_suspend / thread_resume (under Ipc::mu)
