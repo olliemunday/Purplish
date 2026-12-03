@@ -63,7 +63,7 @@ static const Os kOses[] = {
      0x2be00000},
     // iOS 4.2.1 (xnu-1504), the first bring-up target; back in bring-up on branch ios-versions (untested).
     {"ios4.2.1", "8C148", "4.2.1", "10.4.0", 199506, "xnu-1504.58.28~3", &kern::ios4_table,
-     2, 1, 1, true, true, 108037ull * 8192, false, false},
+     2, 1, 1, true, true, 108037ull * 8192, false, false, 0x40000000, false, false, true},
 #if __has_include("legacy/oses.inc")   // local only, iOS 3, not working (legacy/README.md)
 #include "legacy/oses.inc"
 #endif
