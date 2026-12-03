@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -153,6 +154,14 @@ public:
     // across find_free + map. Reads/writes of guest data are not locked (guest threads race
     // like real threads would).
     mutable std::recursive_mutex mu;
+
+    // Executable mappings of the dyld shared cache (set once by loader::map_shared_cache). The cpu
+    // translates code there once for every task (cross-task JIT space), so a store into it makes
+    // this space's code differ from the shared translations (Substrate MSHookFunction): sc_private
+    // is then set (soft memory: write_fault), the task's Jits stop using the shared space, and fork
+    // children inherit it.
+    static inline std::atomic<uint32_t> sc_text_lo{0}, sc_text_hi{0};
+    std::atomic<bool> sc_private{false};
 
     // Debug: the last 128 unmaps (address, length, tag), so a guest fault on unmapped memory can
     // name who unmapped it. tag_hook (set by the kernel) returns the caller's tag

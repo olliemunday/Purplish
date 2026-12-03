@@ -15,6 +15,7 @@ struct Image {
     bool has_main = false;      // LC_MAIN (entry is main(), dyld calls it)
     std::string dylinker;       // LC_LOAD_DYLINKER path
     uint32_t end = 0;           // highest mapped address
+    uint32_t all_image_info = 0, all_image_info_size = 0;   // dyld's __DATA,__all_image_info (xnu note_all_image_info_section)
 };
 
 // Load a Mach-O file (host path) at its preferred address. Returns false + err on failure.

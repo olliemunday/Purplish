@@ -227,6 +227,7 @@ public:
         CodeMemoryWait wait;
         while (!stop_) {
             g_cur = this;
+            if (sc_on_.load(std::memory_order_relaxed) && mem_.sc_private.load(std::memory_order_relaxed)) drop_shared_code();
             HaltReason hr = jit_->Run();
             if (stop_) break;
             if (Has(hr, HaltReason::UserDefined1)) break;
@@ -249,7 +250,21 @@ public:
     uint32_t tls() const override { return jit_->Tpidrro(); }
     void invalidate(uint32_t a, uint32_t len) override { jit_->InvalidateCacheRange(a, len); }
     bool tracks_code_pages() const override { return true; }   // MemoryReadCode marks code_pages
-    void clear_cache() override { jit_->ClearCache(); jit_->ClearExclusiveState(); }
+    void clear_cache() override {
+        jit_->ClearCache(); jit_->ClearExclusiveState();
+        // exec in place: the new image has unpatched shared-cache code again (GuestMem::clear).
+        if (sc_space_ && !sc_on_ && !mem_.sc_private.load()) {
+            jit_->SetSharedCodeRange(sc_space_, g_sc_lo, g_sc_hi);
+            sc_on_ = true;
+        }
+    }
+    // The task's shared-cache code changed (GuestMem::sc_private): translate it privately from now on.
+    // Safe from other threads (the range lives in the task's space; ClearCache locks and halts).
+    void drop_shared_code() override {
+        if (!sc_on_.exchange(false)) return;
+        jit_->SetSharedCodeRange(sc_space_, 0, 0);
+        jit_->ClearCache();   // private blocks may link into shared-cache blocks
+    }
     void save(Context& c) const override {
         for (int i = 0; i < 16; i++) c.r[i] = jit_->Regs()[i];
         for (int i = 0; i < 64; i++) c.ext[i] = jit_->ExtRegs()[i];
@@ -278,7 +293,13 @@ public:
     }
     template <typename T>
     void wr(uint32_t a, T v) {
+        const bool was_sc = mem_.sc_private.load(std::memory_order_relaxed);
         if (!mem_.write(a, &v, sizeof(T))) fault(a, "write");
+        if (!was_sc && sc_on_.load(std::memory_order_relaxed) && mem_.sc_private.load(std::memory_order_relaxed))
+            fprintf(stderr, "[jit] shared-cache store at 0x%08x by pc=0x%08x lr=0x%08x\n", a, jit_->Regs()[15], jit_->Regs()[14]);
+        // A store just made this task's shared-cache code private: stop before running more of it
+        // (run() drops the shared space; Kernel::invalidate does it for the other threads).
+        if (sc_on_.load(std::memory_order_relaxed) && mem_.sc_private.load(std::memory_order_relaxed)) jit_->HaltExecution(HaltReason::CacheInvalidation);
     }
     void fault(uint32_t a, const char* kind) {
         if (stop_) return;  // already stopping: only report the first fault
@@ -462,6 +483,8 @@ private:
     std::shared_ptr<Cp15> cp15_;
     std::unique_ptr<A32::Jit> jit_;
     std::shared_ptr<TaskShared> task_;   // keeps the shared code cache alive
+    std::shared_ptr<A32::Jit::SharedSpace> sc_space_;   // cross-task shared-cache space, if used
+    std::atomic<bool> sc_on_{false};
 };
 
 struct TaskShared final : A32::UserCallbacks {
@@ -625,7 +648,11 @@ void DynarmicA32::setup(mem::GuestMem& m) {
             if (const char* e = getenv("IOSUSER_JIT_SC_RESERVE")) reserve = (size_t)atol(e);
             if (reserve) sc_jit->ReserveBlockTables(reserve);
         }
-        jit_->SetSharedCodeRange(sc_space, g_sc_lo, g_sc_hi);
+        sc_space_ = sc_space;
+        if (!m.sc_private.load()) {   // else: a fork child of a task that patched shared-cache code
+            jit_->SetSharedCodeRange(sc_space, g_sc_lo, g_sc_hi);
+            sc_on_ = true;
+        }
         if (getenv("IOSUSER_JIT_STATS")) { auto s = sc_jit->CodeStats(); fprintf(stderr, "[jit] new cpu; SC space %zu KB, %zu blocks\n", s.first >> 10, s.second); }
     }
 #endif

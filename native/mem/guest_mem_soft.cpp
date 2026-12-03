@@ -298,6 +298,7 @@ void GuestMem::fork_from(const GuestMem& parent) {
     std::lock_guard<std::recursive_mutex> g(mu);
     std::lock_guard<std::recursive_mutex> g2(parent.mu);
     clear();
+    sc_private.store(parent.sc_private.load());
     prot_ = parent.prot_;
     for (uint32_t i = 0; i < kPages; i++) {
         if (!(prot_[i] & Mapped)) continue;
@@ -318,6 +319,7 @@ void GuestMem::clear() {
         prot_[i] = 0;
     }
     maps_.clear();
+    sc_private.store(false);
 }
 
 bool GuestMem::write_fault(uint32_t a) {
@@ -329,6 +331,10 @@ bool GuestMem::write_fault(uint32_t a) {
     if (!e) return false;
     if (!(e & F_NOWRITE)) return true;
     pf.hit = true;
+    if (a >= sc_text_lo.load(std::memory_order_relaxed) && a < sc_text_hi.load(std::memory_order_relaxed) &&
+        !sc_private.exchange(true))
+        fprintf(stderr, "[jit] tag %llx: store into shared-cache code at 0x%08x: this task leaves the shared JIT space\n",
+                tag_hook ? (unsigned long long)tag_hook() : 0ull, a);
     uint8_t* src = hp_of(e);
     if ((e & F_POOL) && pool().refs(src) == 1) {   // last holder: just make it writable again
         st(slot, e & ~F_NOWRITE);

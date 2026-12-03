@@ -92,6 +92,8 @@ public:
     CodePages* code_pages = nullptr;
     // Drop every compiled block (exec into a fresh image over the same address space).
     virtual void clear_cache() = 0;
+    // Stop using the cross-task shared-cache code space (the task patched shared-cache code).
+    virtual void drop_shared_code() {}
 
     virtual void save(Context& c) const = 0;
     virtual void load(const Context& c) = 0;

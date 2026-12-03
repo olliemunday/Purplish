@@ -209,6 +209,7 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
     if (!loader::load_macho(m, vfs.resolve(guest), main_img, err)) return false;
     if (main_img.dylinker.empty()) { err = "static executables not supported"; return false; }
     if (!loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err)) { err = "dyld: " + err; return false; }
+    if (dyld_img.all_image_info) { dyld_info_addr = dyld_img.all_image_info; dyld_info_size = dyld_img.all_image_info_size; }
     {
         static std::mutex cmu;
         std::lock_guard<std::mutex> g(cmu);
@@ -222,6 +223,7 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
             if (b) cpu::set_shared_code_range(cache_lo, cache_hi);
             if (b) patch_swp(*cache_template, cache_lo, cache_hi);
             if (b && !getenv("IOSUSER_REAL_MIS")) patch_mis(*cache_template);
+            cache_template->sc_private = false;   // host patches: every task gets them (not a guest store)
         }
     }
     if (cache_lo) m.cow_copy_from(*cache_template, cache_lo, cache_hi - cache_lo);
@@ -498,6 +500,15 @@ void Kernel::invalidate(Task& t, uint32_t addr, uint32_t len, Inval src) {
     // the caller changed the memory before this check: cpu.h CodePages): nothing to drop, no halt.
     const bool apply = src == Inval::Exec || !filter || t.code_filter_off.load(std::memory_order_relaxed) || t.code_pages.any(addr, len);
     perf::jit_inval_request(len, (int)src, apply);   // one guest range (each Jit of the task then drops its blocks in it)
+    if (t.mem && t.mem->sc_private.load(std::memory_order_relaxed)) {
+        // The task stored into shared-cache code (Substrate hook): every Jit of it translates that
+        // code privately from now on (the cross-task space holds the unpatched code). Idempotent per Jit.
+        std::lock_guard<std::mutex> g(threads_mu);
+        for (auto& th : all_threads)
+            if (th->task == &t && th->cpu && !th->done) th->cpu->drop_shared_code();
+        for (auto& sp : t.spare_cpu)
+            if (sp.second) sp.second->drop_shared_code();
+    }
     if (!apply) return;
     // dynarmic's InvalidateCacheRange is safe from other threads (it locks and halts that Jit).
     std::lock_guard<std::mutex> g(threads_mu);
@@ -960,12 +971,11 @@ void Kernel::platform(uint32_t r3) {
     }
 }
 
-uint32_t Kernel::do_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int gfd, int64_t off, int& err) {
-    // gfd is a guest fd (-1 for anonymous).
+uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int gfd, int64_t off, int& err) {
+    // gfd is a guest fd of t (-1 for anonymous).
     const uint32_t MAP_SHARED_ = 1, MAP_FIXED_ = 0x10, MAP_ANON_ = 0x1000;
     err = 0;
     if (len == 0) { err = EINVAL; return 0; }
-    Task& t = task();
     mem::GuestMem& m = *t.mem;
     bool anon = (flags & MAP_ANON_) || gfd < 0;
     int fd = anon ? -1 : t.fds.host(gfd);

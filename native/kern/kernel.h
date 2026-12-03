@@ -66,6 +66,9 @@ public:
     // The shared cache is loaded once into this template and COW-remapped into each task.
     std::unique_ptr<mem::GuestMem> cache_template;
     uint32_t cache_lo = 0, cache_hi = 0;
+    // dyld's all_image_infos (load_image): dyld always loads at its preferred address, so one value for every task.
+    // task_info TASK_DYLD_INFO returns it (xnu task_set_dyld_info at exec); cynject finds dyld in its target with it.
+    std::atomic<uint32_t> dyld_info_addr{0}, dyld_info_size{0};
     // All threads of a task have left their Jits: release its resources, become a zombie,
     // notify the parent (SIGCHLD, EVFILT_PROC). Ipc::mu held.
     void task_died(Task& t);
@@ -152,7 +155,11 @@ public:
     // helpers
     std::string str(uint32_t a) { return mem().read_cstr(a); }
     void stop(int code) { exit_task(task(), code); }
-    uint32_t do_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int fd, int64_t off, int& err);
+    uint32_t do_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int fd, int64_t off, int& err) {
+        return do_mmap(task(), addr, len, prot, flags, fd, off, err);
+    }
+    // In task t's map (mach_vm_allocate / vm_map on another task: cynject into launchd).
+    uint32_t do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int fd, int64_t off, int& err);
     const char* mig_name(int id) const;
 
     // Kernel MIG server for task/thread/host/clock ports (kern/mach.cpp).
