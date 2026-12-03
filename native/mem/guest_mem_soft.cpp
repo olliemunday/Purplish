@@ -401,7 +401,7 @@ bool GuestMem::map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int ho
         p = mmap(nullptr, hlen, PROT_READ, MAP_SHARED, hostfd, off);
         flags = F_NOWRITE;
     }
-    if (p == MAP_FAILED) { perror("[mem] mmap MAP_SHARED"); return false; }
+    if (p == MAP_FAILED) { fprintf(stderr, "[mem] mmap MAP_SHARED %llu KB off 0x%llx: %s\n", (unsigned long long)(hlen >> 10), (unsigned long long)off, strerror(errno)); return false; }
     auto r = std::make_shared<Region>();
     r->base = (uint8_t*)p; r->len = hlen; r->shared = !flags;
     install(addr, r, r->base, (uint32_t)hlen, prot, flags);

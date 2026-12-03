@@ -1089,6 +1089,9 @@ uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, ui
     uint32_t alen = (len + mem::kPageMask) & ~mem::kPageMask;
     uint32_t where;
     bool shared = (flags & MAP_SHARED_) != 0;
+    if (alen >= (64u << 20))
+        fprintf(stderr, "[mm] pid %d %s: large mmap %u MB prot %u flags 0x%x fd %d off 0x%llx\n", t.pid, t.exe.c_str(), alen >> 20, prot, flags, gfd,
+                (unsigned long long)off);
     {
         std::lock_guard<std::recursive_mutex> g(m.mu);
         if (flags & MAP_FIXED_) {
@@ -1103,18 +1106,26 @@ uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, ui
         // MAP_SHARED: really shared host pages (across fork, and between tasks mapping the same file).
         bool done = false;
         if (shared) done = anon ? m.map_shared_anon(where, alen, (uint8_t)(prot & 7)) : m.map_shared_file(where, alen, (uint8_t)(prot & 7), fd, off);
-        if (shared && !done && trace) fprintf(stderr, "[mm] MAP_SHARED at 0x%x: no host-shared mapping (alignment or mmap failure), private copy\n", where);
+        if (shared && !done && (trace || alen >= (1u << 20))) fprintf(stderr, "[mm] pid %d %s: MAP_SHARED %u KB fd %d off 0x%llx at 0x%x: no host-shared mapping, private copy\n", t.pid, t.exe.c_str(), alen >> 10, gfd, (unsigned long long)off, where);
         if (done && stats::on && !anon) stats::fd_read(fd, off, alen, true);   // length only (upper bound)
         if (done) { invalidate(t, where, alen, Inval::Mmap); return where; }
         m.map(where, alen, (uint8_t)(prot & 7));
     }
     invalidate(t, where, alen, Inval::Mmap);
     if (!anon) {
-        mem::GuestSpan buf(m, where, len, false, true);
-        ssize_t n = hostio::pread(fd, buf.data(), len, off);
-        buf.done(n);
-        if (n < 0) { err = errno; m.unmap(where, alen); return 0; }
-        if (stats::on) stats::fd_read(fd, off, n);
+        // In 1 MB pieces: a GuestSpan of the whole length is a host buffer as big as the map (a failed big
+        // MAP_SHARED would throw bad_alloc here).
+        ssize_t total = 0;
+        for (uint32_t done_n = 0; done_n < len;) {
+            uint32_t c = std::min<uint32_t>(len - done_n, 1u << 20);
+            mem::GuestSpan buf(m, where + done_n, c, false, true);
+            ssize_t n = hostio::pread(fd, buf.data(), c, off + done_n);
+            buf.done(n);
+            if (n < 0) { err = errno; m.unmap(where, alen); return 0; }
+            total += n; done_n += c;
+            if ((uint32_t)n < c) break;   // EOF: the rest stays zero
+        }
+        if (stats::on) stats::fd_read(fd, off, total);
     }
     return where;
 }
