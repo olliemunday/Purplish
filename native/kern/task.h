@@ -26,6 +26,8 @@ namespace cpu { class ExclusiveMonitorHandle; }
 
 namespace kern {
 
+constexpr int32_t kInSysGles = 0x40000000;   // Thread::in_sys while in a guest GL call
+
 struct Thread;
 
 struct SigAction { uint32_t handler = 0, tramp = 0, mask = 0, flags = 0; };
@@ -130,6 +132,7 @@ struct Task {
     ExcHandler exc[14];                      // task_set_exception_ports, by exception type (EXC_TYPES_COUNT)
     ipc::PortRef registered[3];              // mach_ports_register / lookup
     uint32_t mmap_hint = 0x00100000;
+    std::atomic<int> fork_gate{0};           // soft memory: forks in progress; other threads park outside the Jit (Kernel::fork_quiesce)
     std::atomic<bool> exiting{false};
     std::atomic<uint64_t> insns{0};          // IOSUSER_STATS: guest instructions run by this task
     bool zombie = false;                     // all threads gone, waiting for wait4 (under Ipc::mu)
@@ -204,7 +207,8 @@ struct Thread {
     cpu::Context exec_ctx;
     std::atomic<bool> done{false};
     // Debug: the syscall this thread is in (0 = none), with its entry registers (dump_threads).
-    std::atomic<int32_t> in_sys{0};
+    std::atomic<bool> gated{false};          // parked at the fork gate (Kernel::fork_gate_wait)
+    std::atomic<int32_t> in_sys{0};      // kInSysGles: in a guest GL call (main.cpp gles_service)
     uint32_t sys_r[8] = {}, sys_pc = 0, sys_lr = 0, sys_r7 = 0;
     uint32_t qos_epoch = 0;                  // R5b: kern::qos::g_epoch this thread last checked (owner only)
     bool qos_raised = false;                 // R5b: this host thread is user-interactive (never lowered)

@@ -445,6 +445,23 @@ static int32_t insert_at(Kernel& k, Task& t, uint32_t name, Right r) {
     return KERN_SUCCESS;
 }
 
+#ifdef IOSUSER_SOFTMEM
+// share_range moves pool frames of `src` into a host region and frees them. A thread of src storing into
+// one of those frames right then (its page-table entry read just before) writes into a freed frame that
+// the pool may already have handed to someone else (a new thread's stack), and the store is lost:
+// Cydia hung in @synchronized behind a lock its worker had released, or crashed on a bad frame pointer,
+// while backboardd remapped its CoreAnimation memory (whole 16K host pages, neighbours included).
+// Park src's other threads first, as fork does. Called with ipc.mu held (kernel_mig).
+static uint8_t* share_range_quiesced(Kernel& k, Task& src, uint32_t addr, uint32_t len) {
+    std::unique_lock<std::mutex> lk(k.ipc.mu, std::adopt_lock);
+    k.fork_quiesce(src, true, lk);
+    uint8_t* p = src.mem ? src.mem->share_range(addr, len) : nullptr;
+    k.fork_quiesce(src, false, lk);
+    lk.release();
+    return p;
+}
+#endif
+
 void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target, Thread* target_thread) {
     Message& m = *mp;
     Req q(m);
@@ -1221,7 +1238,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             e->host = nullptr;
 #elif defined(IOSUSER_SOFTMEM)
             {   // soft-table memory: move the range into a host-contiguous shared region, then alias that
-                uint8_t* sp = tt.mem->share_range((uint32_t)hs, (uint32_t)e->hlen);
+                uint8_t* sp = share_range_quiesced(*this, tt, (uint32_t)hs, (uint32_t)e->hlen);
                 e->host = sp ? host_alias(sp, e->hlen) : nullptr;
             }
 #else
@@ -1285,7 +1302,12 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             uint32_t hs = saddr & ~(hp - 1), delta = saddr - hs;
             uint32_t hlen = (delta + size + hp - 1) & ~(hp - 1);
             uint32_t from = (flags & 1) ? 0x10000000 : ((taddr - delta) & ~(hp - 1));
+#ifdef IOSUSER_SOFTMEM
+            uint8_t* shp = share_range_quiesced(*this, *st, hs, hlen);
+            uint32_t a = shp ? tt.mem->map_shared(shp, hlen, 3, from) : 0;
+#else
             uint32_t a = tt.mem->map_shared_from(*st->mem, hs, hlen, 3, from);
+#endif
             if (a && !(flags & 1) && a + delta != taddr) { tt.mem->unmap_shared(a, hlen); a = 0; }
             where = a ? a + delta : 0;
             if (where) invalidate(tt, a, hlen, Inval::VmMap);

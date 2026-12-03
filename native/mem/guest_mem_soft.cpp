@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 
 namespace mem {
 
@@ -77,11 +78,25 @@ struct Pool {
         return p;
     }
     void ref(const uint8_t* p) { hdr(p)->ref[idx(p)].fetch_add(1, std::memory_order_relaxed); }
-    uint32_t refs(const uint8_t* p) { return hdr(p)->ref[idx(p)].load(std::memory_order_relaxed); }
+    uint32_t refs(const uint8_t* p) { return hdr(p)->ref[idx(p)].load(std::memory_order_acquire); }
+    // Debug (IOSUSER_POOL_QUARANTINE=N): freed frames are poisoned and reused only after N later frees,
+    // so a stale host pointer into a freed frame shows up as poison instead of corrupting the next owner.
+    size_t quarantine = getenv("IOSUSER_POOL_QUARANTINE") ? strtoul(getenv("IOSUSER_POOL_QUARANTINE"), nullptr, 0) : 0;
+    std::deque<uint8_t*> quar;
     void unref(uint8_t* p) {
         ChunkHdr* h = hdr(p);
         if (h->ref[idx(p)].fetch_sub(1, std::memory_order_acq_rel) != 1) return;
         std::lock_guard<std::mutex> g(mu);
+        if (quarantine) {
+            for (size_t o = 0; o < 4096; o += 4) *(uint32_t*)(p + o) = 0xe7f000f0u;   // udf
+            quar.push_back(p);
+            if (quar.size() <= quarantine) return;
+            p = quar.front();
+            quar.pop_front();
+            h = hdr(p);
+            for (size_t o = 0; o < 4096; o += 4)
+                if (*(uint32_t*)(p + o) != 0xe7f000f0u) { fprintf(stderr, "[mem] freed frame %p written at +0x%zx: %08x\n", p, o, *(uint32_t*)(p + o)); break; }
+        }
         freelist.push_back(p);
         size_t grp = idx(p) / fpg;
         if (++h->freecnt[grp] == fpg && grp != 0)   // whole host page free: give it back
@@ -104,6 +119,7 @@ struct GuestMem::Region {
     size_t len = 0;
     uint32_t gaddr = 0;      // guest address base maps at (linear: guest a -> base + (a - gaddr))
     bool shared = false;     // writable, shared with other mappers (not a private file map)
+    bool fork_copy = false;  // share_range: private memory another task maps; a fork child gets a copy
     ~Region() { if (base) munmap(base, len); }
 };
 
@@ -307,6 +323,22 @@ void GuestMem::fork_from(const GuestMem& parent) {
         st(&pt_[i], share_entry(&parent.pt_[i], e, false));   // MAP_SHARED pages stay shared
     }
     maps_ = parent.maps_;
+    // share_range regions are the parent's private memory (inherit copy) that another task maps
+    // (CA remap / memory entry): xnu gives the child a copy, not the parent's pages. Shared, the
+    // child's stores (atfork unlocks in libSystem) landed in the parent's mutexes.
+    for (auto& m : parent.maps_) {
+        if (!m.reg->fork_copy) continue;
+        for (uint32_t o = 0; o < m.len; o += kPageSize) {
+            uint32_t i = (m.addr + o) >> 12;
+            uintptr_t e = ld(&parent.pt_[i]);
+            if (!(prot_[i] & Mapped) || !e || (e & F_POOL)) continue;
+            uint8_t* f = pool().alloc();
+            memcpy(f, hp_of(e), kPageSize);
+            st(&pt_[i], (uintptr_t)f | F_POOL);
+        }
+        if (getenv("IOSUSER_THR_LOG")) fprintf(stderr, "[mem] fork: child copies share_range region [0x%x, +0x%x)\n", m.addr, m.len);
+        trim_maps(m.addr, m.len);
+    }
 }
 
 void GuestMem::clear() {
@@ -445,7 +477,7 @@ uint8_t* GuestMem::share_range(uint32_t addr, uint32_t len) {
     void* p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);   // zero-filled
     if (p == MAP_FAILED) return nullptr;
     auto r = std::make_shared<Region>();
-    r->base = (uint8_t*)p; r->len = len; r->shared = true; r->gaddr = addr;
+    r->base = (uint8_t*)p; r->len = len; r->shared = true; r->gaddr = addr; r->fork_copy = true;
     for (uint32_t o = 0; o < len; o += kPageSize) {
         uintptr_t e = ld(&pt_[(addr + o) >> 12]);
         if (e) memcpy(r->base + o, hp_of(e), kPageSize);
@@ -513,9 +545,12 @@ bool GuestMem::read(uint32_t a, void* dst, size_t n) const {
 bool GuestMem::write(uint32_t a, const void* src, size_t n) {
     for (size_t i = 0; i < n;) {
         uint32_t cur = a + (uint32_t)i;
+        size_t chunk = std::min<size_t>(n - i, kPageSize - (cur & kPageMask));
+        // Under mu: fork_from (also under mu) must not share this frame between page_ptr and the copy,
+        // or the bytes land in the frame the child now shares and the parent's later COW copy can miss them.
+        std::lock_guard<std::recursive_mutex> g(mu);
         uint8_t* p = page_ptr(cur, true);
         if (!p) return false;
-        size_t chunk = std::min<size_t>(n - i, kPageSize - (cur & kPageMask));
         memcpy(p, (const uint8_t*)src + i, chunk);
         i += chunk;
     }

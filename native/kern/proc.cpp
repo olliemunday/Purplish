@@ -119,7 +119,13 @@ Ret do_fork(Kernel& k, bool vfork) {
     Task& p = k.task();
     auto t0 = now_ns();
     auto m = std::make_unique<mem::GuestMem>();
+#ifdef IOSUSER_SOFTMEM
+    k.fork_quiesce(p, true);
     m->fork_from(*p.mem);
+    k.fork_quiesce(p, false);
+#else
+    m->fork_from(*p.mem);
+#endif
     cpu::Context ctx;
     k.cpu().save(ctx);
     ctx.cpsr &= ~(1u << 29);   // carry clear: success

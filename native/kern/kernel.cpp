@@ -381,7 +381,10 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
 
 void Kernel::run_current(Thread& th) {
     for (;;) {
+        // Also before run(): a thread created (or resumed) while fork_from shares pages must not store yet.
+        if (th.task->fork_gate.load()) fork_gate_wait(th);
         th.cpu->run();
+        if (th.task->fork_gate.load(std::memory_order_relaxed)) fork_gate_wait(th);
         if (th.task->exiting) break;
         if (th.fault_sig) { th.cpu->resume(); deliver_signals(th); continue; }
         if (th.exec_pending) {
@@ -463,6 +466,52 @@ void Kernel::suspend_point(Thread& th) {
 #else
     (void)th;
 #endif
+}
+
+void Kernel::fork_gate_wait(Thread& th) {
+    std::unique_lock<std::mutex> lk(ipc.mu);
+    Task& t = *th.task;
+    if (t.fork_gate.load() <= 0) return;
+    th.gated = true;
+    ipc.cv.notify_key(&th.gated);
+    while (t.fork_gate.load() > 0 && !t.exiting)
+        ipc.cv.wait_key_until(lk, &t.fork_gate, std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
+    th.gated = false;
+}
+
+void Kernel::fork_quiesce(Task& t, bool on) {
+    std::unique_lock<std::mutex> lk(ipc.mu);
+    fork_quiesce(t, on, lk);
+}
+
+void Kernel::fork_quiesce(Task& t, bool on, std::unique_lock<std::mutex>& lk) {
+    Thread* me = current();
+    if (!on) {
+        t.fork_gate--;
+        ipc.cv.notify_key(&t.fork_gate);
+        return;
+    }
+    t.fork_gate++;
+    for (Thread* th : t.threads)
+        if (th != me && th->cpu) th->cpu->halt();
+    // A thread in a syscall stays out of the Jit until fork_gate_wait at its end; others stop at a block end.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    for (;;) {
+        Thread* busy = nullptr;
+        for (Thread* th : t.threads)
+            if (th != me && !th->done && !th->gated.load() && th->cpu) {
+                int32_t is = th->in_sys.load();
+                if (is != 0 && is != kInSysGles) continue;   // syscall: copyouts lock mem->mu, gate at its end
+                busy = th; break;                             // Jit or GL call (holds host pointers): wait
+            }
+        if (!busy || t.exiting) return;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            fprintf(stderr, "[proc] fork %d: tid %llu did not park (forking anyway)\n", t.pid, (unsigned long long)busy->tid);
+            return;
+        }
+        busy->cpu->halt();
+        ipc.cv.wait_key_until(lk, &busy->gated, std::chrono::steady_clock::now() + std::chrono::milliseconds(5));
+    }
 }
 
 void Kernel::kick(Thread& th) {
@@ -817,7 +866,9 @@ void Kernel::on_svc(uint32_t imm) {
     cur.sys_r[7] = c.reg(8);
     cur.sys_pc = c.reg(15); cur.sys_lr = c.reg(14); cur.sys_r7 = c.reg(7);
     cur.in_sys = r12 ? r12 : 0x10000 + (int32_t)c.reg(0);
-    struct Clear { Thread& t; ~Clear() { t.in_sys = 0; } } clear{cur};
+    // in_sys = 0 BEFORE reading fork_gate (both seq_cst): fork_quiesce bumps fork_gate, then reads in_sys.
+    // Either it sees 0 (and waits for this thread to gate at the block end), or this thread sees the gate.
+    struct Clear { Kernel& k; Thread& t; ~Clear() { t.in_sys.store(0); if (t.task->fork_gate.load()) k.fork_gate_wait(t); } } clear{*this, cur};
     if (r12 < 0) {
         mach_trap(r12);
 #ifdef IOS_USER_COOPERATIVE

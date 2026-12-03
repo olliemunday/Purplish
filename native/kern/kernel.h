@@ -91,7 +91,14 @@ public:
     void hold_task(Task& t, uint8_t bit, bool on);
     Thread* thread_from_port(Task& t, uint32_t name);   // thread kobject behind a port name, or null
     void kick(Thread& th);                     // interrupt: leave the Jit / host syscall to look at signals
-    void suspend_point(Thread& th);            // block while thread_suspend'ed (native only)
+    void suspend_point(Thread& th);
+    // Soft memory fork: fork_from marks the parent's pages copy-on-write while its other threads may hold a
+    // page-table entry read just before (a Jit store, GuestMem::write): that store then lands in a frame the
+    // parent may leave on its next write fault, and is lost. fork_quiesce parks the other threads outside the
+    // Jit (or in a syscall) first, as xnu's fork runs with the map locked; fork_gate_wait is their park point.
+    void fork_quiesce(Task& t, bool on);
+    void fork_quiesce(Task& t, bool on, std::unique_lock<std::mutex>& lk);   // ipc.mu held via lk
+    void fork_gate_wait(Thread& th);            // block while thread_suspend'ed (native only)
     bool deliver_signals(Thread& th);          // at a syscall boundary or after a kick; true if a frame was built
     void sigreturn(uint32_t uctx);
     // Host fd of a guest fd in the current task (-1 if none).

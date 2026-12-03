@@ -145,7 +145,15 @@ static void gles_service(mem::GuestMem& m, uint32_t rt) {
     gm.opaque = &m;
     gm.rw = gles_rw;
     gm.translate = gles_translate;
+    // Debug: dump_task shows a thread here (or blocked on the app-inactive gate) as "gles" + its r7 chain.
+    kern::Thread* th = kern::Kernel::current();
+    bool mark = th && th->cpu && th->in_sys.load() == 0;
+    if (mark) {
+        th->sys_pc = th->cpu->reg(15); th->sys_lr = th->cpu->reg(14); th->sys_r7 = th->cpu->reg(7);
+        th->in_sys = kern::kInSysGles;
+    }
     g_gles->handle_call(gm, rt);
+    if (mark) th->in_sys = 0;
 }
 #endif
 
