@@ -33,6 +33,8 @@ extern "C" unsigned pthread_mach_thread_np(pthread_t);
 
 namespace kern {
 
+std::string open_write_path(Kernel& k, const std::string& g, const std::string& cwd, int flags);   // kern/bsd_file.cpp
+
 namespace {
 
 #ifdef IOS_USER_VFS_EXTERN
@@ -159,12 +161,25 @@ int check_exec(Kernel& k, Task& t, const std::string& path) {
     return 0;
 }
 
+// xnu exec_handle_sugid: a set-user-ID image runs with its owner as effective (and saved) uid. File
+// ownership is not tracked (chown is not stored), so the owner is taken to be root, which it is for the
+// setuid binaries on the device (login, su, passwd, cydo; on the stock rootfs only scselect).
+static void apply_setuid_image(Kernel& k, Task& t, const std::string& guest) {
+    if (k.vfs.is_setuid(k.vfs.resolve(guest))) {
+        t.euid = t.svuid = 0;
+        fprintf(stderr, "[proc] %d %s: set-user-ID root\n", t.pid, guest.c_str());
+    }
+}
+
 Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::string>& argv, const std::vector<std::string>& envp,
                   const char* how) {
     Task& t = k.task();
     Thread& me = k.thread();
     std::string guest = k.vfs.canonical(path, t.cwd);
-    if (int e = check_exec(k, t, path)) return Ret::fail(e);
+    if (int e = check_exec(k, t, path)) {
+        fprintf(stderr, "[proc] %d %s: %s %s -> %s\n", t.pid, t.exe.c_str(), how, guest.c_str(), strerror(e));
+        return Ret::fail(e);
+    }
     // Stop every other thread of the task.
     bool drained = false;
     {
@@ -237,6 +252,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         // code-signing flags start over.
         me.alt_sp = me.alt_size = 0; me.alt_flags = 4;
         t.execed = true;
+        apply_setuid_image(k, t, guest);
         t.sugid = t.euid != t.uid || t.egid != t.gid;
         t.csflags = 1;
         t.threadstart = t.wqthread = t.pthsize = 0;
@@ -301,7 +317,11 @@ int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t
             std::string gp = k.mem().read_cstr(act + 14, 1024);
             if ((int32_t)fd < 0 || fd >= maxfd) return EBADF;
             bool wr = (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+#ifdef IOS_USER_VFS_EXTERN
             std::string hp = wr ? k.vfs.resolve_write(gp, cwd) : k.vfs.resolve(gp, cwd);
+#else
+            std::string hp = wr ? open_write_path(k, gp, cwd, oflag) : k.vfs.resolve(gp, cwd);   // copy-up, as open() does
+#endif
             int hfd = open(hp.c_str(), oflag & ~O_CLOEXEC, (unsigned)(mode & ~umask & 07777));
             if (k.trace || hfd < 0) fprintf(stderr, "[proc] spawn file action open(%s, 0x%x) -> fd %u%s\n", gp.c_str(), oflag, fd, hfd < 0 ? " FAILED" : "");
             if (hfd < 0) return errno;
@@ -440,6 +460,7 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     }
     if (flags & kPS_SETPGROUP) c->pgid = pgroup ? pgroup : c->pid;
     if (flags & kPS_RESETIDS) { c->euid = c->uid; c->egid = c->gid; }
+    apply_setuid_image(k, *c, path);
     c->sugid = c->euid != c->uid || c->egid != c->gid;
     // Port actions: special ports from the parent's name space.
     if (ad[5]) {

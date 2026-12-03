@@ -48,6 +48,8 @@ struct HostFile {
     bool nosigpipe = false;     // fcntl F_SETNOSIGPIPE on a non-socket (stored per open file description)
     std::shared_ptr<void> psem; // POSIX named semaphore behind this fd (kern/bsd_extra.cpp); fd is -1
     std::shared_ptr<void> net;  // net/: emulated PF_ROUTE / PF_SYSTEM socket state (peer end), dropped with the file
+    std::shared_ptr<void> fsev; // /dev/fsevents clone (kern/bsd_file.cpp): owns the pipe write end, closed with the file
+    std::shared_ptr<struct PtyEnd> pty;   // pty master or slave (kern/pty.cpp)
     explicit HostFile(int f, bool k = false) : fd(f), keep(k) {}
     ~HostFile();
 };

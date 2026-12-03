@@ -60,6 +60,7 @@ ios_user_target(ios-user
     kern/bsd_kqueue.cpp
     kern/bsd_net.cpp
     kern/fd.cpp
+    kern/pty.cpp
     kern/proc.cpp
     kern/workq.cpp
     kern/qos.cpp

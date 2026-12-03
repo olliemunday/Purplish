@@ -327,6 +327,7 @@ int main(int argc, char** argv) {
     bool gl = false;
 #endif
     std::vector<std::string> env = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "USER=root", "SHELL=/bin/sh", "TERM=vt100"};
+    const size_t n_default_env = env.size();
     int i = 1;
     for (; i < argc; i++) {
         std::string a = argv[i];
@@ -532,6 +533,11 @@ int main(int argc, char** argv) {
     net::wifi::attach(k);   // net/: entitlement lookups by pid (AppleMobileFileIntegrity)
     cpu::Context ctx;
     std::string err, guest;
+    // xnu starts launchd with no environment (load_init_program); launchd then sets USER / HOME / SHELL
+    // per job from its UserName (job_postfork_become_user, no overwrite). Our shell-style defaults would
+    // reach every app as USER=root HOME=/var/root via SpringBoard, so MobileTerminal ran `login -fp root`.
+    if (exe.size() >= 13 && exe.compare(exe.size() - 13, 13, "/sbin/launchd") == 0)
+        env.erase(env.begin(), env.begin() + n_default_env);
     if (!k.load_image(m, exe, gargv, env, ctx, err, &guest)) { fprintf(stderr, "ios-user: %s: %s\n", exe.c_str(), err.c_str()); return 1; }
     // /sbin/launchd runs as pid 1 and owns the bootstrap namespace; anything else is a
     // standalone tool (pid 100) talking to the host-side bootstrap stand-in.

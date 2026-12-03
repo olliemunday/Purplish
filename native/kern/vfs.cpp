@@ -122,6 +122,42 @@ unsigned Vfs::guest_dev(const std::string& n) const {
     return root_dev;
 }
 
+// --- set-user-ID marks -------------------------------------------------------------------------------
+static const char* kSuidIndex = "/.ios-user-suid";
+
+void Vfs::note_mode(const std::string& h, int fd, uint32_t mode) const {
+    struct stat st;
+    if (overlay.empty() || (fd >= 0 ? fstat(fd, &st) : stat(h.c_str(), &st)) != 0 || !S_ISREG(st.st_mode)) return;
+    const bool want = mode & S_ISUID;
+    if (want && (st.st_mode & S_ISUID)) return;   // the host kept it
+    std::lock_guard<std::mutex> g(suid_mu);
+    if (!suid_loaded) {
+        std::ifstream f(overlay + kSuidIndex);
+        uint64_t ino;
+        while (f >> ino) suid.insert(ino);
+        suid_loaded = true;
+    }
+    const uint64_t ino = (uint64_t)st.st_ino;
+    if (want ? !suid.insert(ino).second : suid.erase(ino) == 0) return;
+    std::ofstream f(overlay + kSuidIndex, std::ios::trunc);
+    for (uint64_t i : suid) f << i << "\n";
+}
+
+bool Vfs::is_setuid(const std::string& h) const {
+    struct stat st;
+    if (stat(h.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (st.st_mode & S_ISUID) return true;
+    if (overlay.empty() || h.rfind(overlay, 0) != 0) return false;
+    std::lock_guard<std::mutex> g(suid_mu);
+    if (!suid_loaded) {
+        std::ifstream f(overlay + kSuidIndex);
+        uint64_t ino;
+        while (f >> ino) suid.insert(ino);
+        suid_loaded = true;
+    }
+    return suid.count((uint64_t)st.st_ino) != 0;
+}
+
 // --- whiteouts ---------------------------------------------------------------------------------------
 static const char* kWhIndex = "/.ios-user-wh";
 static const char* kVoid = "/.ios-user-void";   // never exists: host path of a deleted guest path
@@ -235,7 +271,9 @@ std::string Vfs::resolve_write(const std::string& g, const std::string& cwd, boo
     std::string n = canonical(g, cwd, follow_last);
     if (host_dev(n)) return host_dev_path(n);
     if (disk_dev(n) && !overlay.empty()) return overlay + n;
-    if (n.rfind("/dev/", 0) == 0) return root + n;
+    // Other /dev paths exist nowhere: creating one fails (ENOENT) and never touches the rootfs's /dev
+    // (in the apps the rootfs is a plain host dir, so root + n would create files in it).
+    if (n.rfind("/dev/", 0) == 0) return overlay.empty() ? root + n : overlay + kVoid + n;
     if (overlay.empty()) return root + n;  // will fail: rootfs is read-only
     std::string o = overlay + n;
     size_t slash = n.rfind('/');
