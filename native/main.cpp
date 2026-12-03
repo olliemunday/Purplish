@@ -38,6 +38,7 @@
 #include "net/net.h"
 #include "net/wifi.h"
 #include "kern/iokit/registry.h"
+#include "kern/iokit/user_client.h"
 #include "kern/kernel.h"
 #include "kern/seed.h"
 #include "kern/vfs.h"
@@ -456,13 +457,19 @@ int main(int argc, char** argv) {
     if (gl) {
         gles::Host::Config gc;
         gc.trace = getenv("IOS_USER_GLES_TRACE") != nullptr;
-        g_gles = new gles::Host(gc);  // never destroyed: guest threads may trap until _exit
+        // Never destroyed: guest threads may trap until _exit. One per process (a second aborts): a host app that
+        // switches devices runs this main again in the same process, so a later run reuses it, minus the old run's
+        // contexts (every task of that run has ended).
+        if (!g_gles) g_gles = new gles::Host(gc);
+        else g_gles->reset();
         cpu::set_guest_service(&gles_service);
     }
 #endif
     fprintf(stderr, "ios-user: display %s, GL %s\n", headless ? "headless" : "window", gl ? "on (gles host)" : "off (software CA)");
 
-    // Display, input and the IOKit user clients behind them.
+    // Display, input and the IOKit user clients behind them. A host app that switches devices calls this main again
+    // in the same process: start from an empty service list (this run's device only).
+    kern::iokit::clear_services();
     std::shared_ptr<hid::Hid> hidDev;
     {
         hid::Config hc;

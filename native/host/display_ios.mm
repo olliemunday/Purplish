@@ -17,6 +17,7 @@
 
 #include "display.h"
 #include "perf.h"
+#import "upscale.h"
 
 namespace host { class DisplayImpl; }
 
@@ -34,6 +35,7 @@ extern "C" void purplish_host_vsync(uint64_t ts_ns);   // gfx/clcd.cpp
 static bool g_hostVsync = false;
 
 static IUScreenView* g_view = nil;
+static PUUpscaler* g_up = nil;   // Metal upscaler over the view (nil: layer.contents path)
 extern "C" __attribute__((weak)) void purplish_on_first_frame(void);   // app hook (apprt/ios), optional
 
 extern "C" UIView* purplish_make_screen_view(void) {
@@ -42,6 +44,7 @@ extern "C" UIView* purplish_make_screen_view(void) {
         g_view.backgroundColor = UIColor.blackColor;
         g_view.layer.contentsGravity = kCAGravityResizeAspect;
         g_view.multipleTouchEnabled = YES;   // every finger goes to the guest (hid::kMaxFingers)
+        if ((g_up = [PUUpscaler make])) [g_view.layer addSublayer:g_up.layer];
     }
     return g_view;
 }
@@ -99,12 +102,17 @@ public:
             if (!g_view) return;
             uint32_t ser = 0;
             if (perf::on) { std::lock_guard<std::mutex> lk(mu); ser = frameSerial; }
-            CGImageRef img = makeImage();
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            g_view.layer.contents = (__bridge id)img;
-            [CATransaction commit];
-            CGImageRelease(img);
+            if (g_up) {
+                std::lock_guard<std::mutex> lk(mu);
+                if (![g_up draw:frame.data() width:w height:h]) return;
+            } else {
+                CGImageRef img = makeImage();
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                g_view.layer.contents = (__bridge id)img;
+                [CATransaction commit];
+                CGImageRelease(img);
+            }
             shown++;
             perf::shown(tq);
             if (perf::on) perf::pace_shown_slow(ser);
@@ -177,8 +185,13 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
     if (!headless) g_display = d.get();
     const char* hv = getenv("PURPLISH_HOSTVSYNC");
     g_hostVsync = !hv || atoi(hv) != 0;
+    // A host app that switches devices creates a new display in the same process (main.cpp runs again): the
+    // display link, motion and battery are set up once and always feed the current display (g_display).
+    static bool hooked = false;
+    const bool first = !headless && !hooked;
+    if (first) hooked = true;
     // 60 Hz locked: iOS 6 backboardd/CoreAnimation assume a 60 Hz panel (period in the vsync message).
-    if (!headless && (perf::on || g_hostVsync))
+    if (first && (perf::on || g_hostVsync))
         dispatch_async(dispatch_get_main_queue(), ^{
             static IUTicker* ticker = [IUTicker new];
             CADisplayLink* l = [CADisplayLink displayLinkWithTarget:ticker selector:@selector(tick:)];
@@ -189,8 +202,8 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
     // 100 Hz in the device frame (the app is portrait-only, so no axis remap); the guest's locationd does
     // its own fusion and calibration as it would with the real sensors. PURPLISH_MOTION=0 turns it off.
     const char* mv = getenv("PURPLISH_MOTION");
-    if (!headless && d->cb.motion && (!mv || atoi(mv) != 0)) {
-        auto motion = d->cb.motion;
+    if (first && d->cb.motion && (!mv || atoi(mv) != 0)) {
+        auto motion = [](const MotionSample& m) { if (g_display && g_display->cb.motion) g_display->cb.motion(m); };
         dispatch_async(dispatch_get_main_queue(), ^{
             static CMMotionManager* mm = [CMMotionManager new];
             static NSOperationQueue* q = [NSOperationQueue new];
@@ -219,8 +232,10 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
     }
     // Device battery -> guest IOPMPowerSource (status bar level and charging bolt). The Simulator
     // reports level -1 / unknown: then nothing is sent and the guest keeps its full, plugged-in battery.
-    if (!headless && d->cb.battery) {
-        auto battery = d->cb.battery;
+    if (first && d->cb.battery) {
+        auto battery = [](int pct, bool charging, bool external) {
+            if (g_display && g_display->cb.battery) g_display->cb.battery(pct, charging, external);
+        };
         dispatch_async(dispatch_get_main_queue(), ^{
             UIDevice* dev = UIDevice.currentDevice;
             dev.batteryMonitoringEnabled = YES;
@@ -258,6 +273,10 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
 @end
 
 @implementation IUScreenView
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (g_up) [g_up setSize:self.bounds.size scale:self.window ? self.window.screen.scale : UIScreen.mainScreen.scale];
+}
 - (void)touchesBegan:(NSSet<UITouch*>*)t withEvent:(UIEvent*)e {
     if (host::g_display) host::g_display->touches(t, host::TouchPhase::Began);
 }
@@ -283,4 +302,28 @@ extern "C" void purplish_frame_unlit(void) {   // warm reboot: the boot logo cov
 }
 extern "C" bool purplish_frame_lit(void) {   // a non-black frame has been presented (Bridge.swift: boot logo off)
     return host::g_display && host::g_display->lit.load(std::memory_order_relaxed);
+}
+// Latest frame as a CGImage (+1, caller releases), or NULL before a display exists. The 3D phone (ui/Sources/Phone3D.swift)
+// maps it onto the model's display.
+extern "C" CGImageRef purplish_copy_frame_image(void) {
+    return host::g_display ? host::g_display->makeImage() : nullptr;
+}
+// One-finger touch in screen pixels: phase 0 began, 1 moved, 2 ended (the 3D phone's display).
+extern "C" void purplish_touch(int phase, int x, int y) {
+    if (!host::g_display) return;
+    std::vector<host::TouchPoint> pts{{0, (host::TouchPhase)phase, x, y}};
+    if (host::g_display->cb.touches) host::g_display->cb.touches(pts);
+    else if (host::g_display->cb.touch) host::g_display->cb.touch((host::TouchPhase)phase, x, y);
+}
+// Multitouch from the 3D phone's display: every finger that changed in one UIKit event, as one HID frame
+// (DisplayCallbacks::touches). id = a stable value per finger (the UITouch pointer). Same layout as apprt/ios/Bridge.h.
+extern "C" {
+typedef struct { uint64_t id; int32_t phase, x, y; } PurplishTouch;   // phase 0 began, 1 moved, 2 ended
+}
+extern "C" void purplish_touches(const PurplishTouch* t, int n) {
+    if (!host::g_display || n <= 0) return;
+    std::vector<host::TouchPoint> pts;
+    for (int i = 0; i < n; i++) pts.push_back({t[i].id, (host::TouchPhase)t[i].phase, t[i].x, t[i].y});
+    if (host::g_display->cb.touches) host::g_display->cb.touches(pts);
+    else if (host::g_display->cb.touch) host::g_display->cb.touch(pts[0].phase, pts[0].x, pts[0].y);
 }

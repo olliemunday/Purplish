@@ -25,7 +25,10 @@ if (IOS_USER_DUAL_MAP)
 endif()
 
 # iOS: the emulator is a static library linked into the app in ios/ (entry point ios_user_main).
-if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+# IOS_USER_HOST_APP (macOS): the same for the Mac app (apprt/mac): static library, main renamed, the screen is an
+# NSView the app owns (host/display_macapp.mm) instead of the CLI's own window. OFF = the ios-user CLI, unchanged.
+option(IOS_USER_HOST_APP "macOS: build ios-user as a static library for the Mac app (apprt/mac)" OFF)
+if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS_USER_HOST_APP)
     function(ios_user_target name)
         add_library(${name} STATIC ${ARGN})
     endfunction()
@@ -77,7 +80,7 @@ ios_user_target(ios-user
     gfx/clcd.cpp
     gfx/coresurface.cpp
     gfx/register.cpp
-    $<IF:$<STREQUAL:${CMAKE_SYSTEM_NAME},iOS>,host/display_ios.mm,host/display.mm>
+    $<IF:$<STREQUAL:${CMAKE_SYSTEM_NAME},iOS>,host/display_ios.mm,$<IF:$<BOOL:${IOS_USER_HOST_APP}>,host/display_macapp.mm,host/display.mm>>
     host/perf.cpp
     hid/event.cpp
     hid/queue.cpp
@@ -92,14 +95,20 @@ ios_user_target(ios-user
 target_include_directories(ios-user PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(ios-user PRIVATE dynarmic)
 target_compile_options(ios-user PRIVATE -Wall -Wno-unused-parameter -Wno-unused-function)
-set_source_files_properties(host/display.mm host/display_ios.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+set_source_files_properties(host/display.mm host/display_ios.mm host/display_macapp.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS_USER_HOST_APP)
     set_source_files_properties(main.cpp PROPERTIES COMPILE_DEFINITIONS "main=ios_user_main")
 endif()
 if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(_ui_fw "-framework UIKit")
 else()
     set(_ui_fw "-framework AppKit")
+endif()
+# App builds: Metal screen upscaler (host/upscale.mm); the CLI window (display.mm) does without.
+if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS_USER_HOST_APP)
+    target_sources(ios-user PRIVATE host/upscale.mm)
+    set_source_files_properties(host/upscale.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(ios-user PRIVATE "-framework Metal")
 endif()
 target_link_libraries(ios-user PRIVATE ${_ui_fw} "-framework QuartzCore" "-framework ImageIO"
                       "-framework CoreGraphics" "-framework UniformTypeIdentifiers"

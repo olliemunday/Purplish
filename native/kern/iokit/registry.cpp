@@ -474,6 +474,8 @@ std::map<std::string, UserClientFactory>& factories() {
 }  // namespace
 
 void register_user_client(const std::string& service_class, UserClientFactory f) { factories()[service_class] = std::move(f); }
+void clear_services() { extra_services().clear(); }
+
 void register_service(const std::string& name, const std::vector<std::string>& classes, const std::string& props_xml) {
     extra_services().push_back({name, classes, props_xml});
 }
