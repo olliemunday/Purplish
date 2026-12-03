@@ -397,11 +397,12 @@ static void dump_host_vm(const char* why) {
     static std::atomic<bool> once{false};
     if (once.exchange(true)) return;
     vm_address_t a = 0; vm_size_t sz = 0;
-    uint64_t total = 0, hi = 0, nreg = 0, bytag[256] = {}, big_a[12] = {}, big_s[12] = {}; int big_t[12] = {};
+    uint64_t total = 0, hi = 0, nreg = 0, bytag[256] = {}, ntag[256] = {}, hist[8] = {}, big_a[12] = {}, big_s[12] = {}; int big_t[12] = {};
     for (;;) {
         vm_region_extended_info_data_t info; mach_msg_type_number_t cnt = VM_REGION_EXTENDED_INFO_COUNT; mach_port_t obj;
         if (vm_region_64(mach_task_self(), &a, &sz, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
-        total += sz; nreg++; hi = a + sz; bytag[info.user_tag & 255] += sz;
+        total += sz; nreg++; hi = a + sz; bytag[info.user_tag & 255] += sz; ntag[info.user_tag & 255]++;
+        { int b = 0; for (uint64_t lim = 16 << 10; b < 7 && sz > lim; lim <<= 2) b++; hist[b]++; }
         for (int i = 0; i < 12; i++) if (sz > big_s[i]) {
             for (int j = 11; j > i; j--) { big_s[j] = big_s[j-1]; big_a[j] = big_a[j-1]; big_t[j] = big_t[j-1]; }
             big_s[i] = sz; big_a[i] = a; big_t[i] = info.user_tag; break;
@@ -410,7 +411,8 @@ static void dump_host_vm(const char* why) {
     }
     fprintf(stderr, "[mem] host VM at %s: %llu regions, %llu MB mapped, top 0x%llx\n", why, (unsigned long long)nreg, (unsigned long long)(total >> 20), (unsigned long long)hi);
     for (int i = 0; i < 12 && big_s[i]; i++) fprintf(stderr, "[mem]   0x%llx %llu MB tag %d\n", (unsigned long long)big_a[i], (unsigned long long)(big_s[i] >> 20), big_t[i]);
-    for (int t = 0; t < 256; t++) if (bytag[t] >= (32ull << 20)) fprintf(stderr, "[mem]   tag %d: %llu MB\n", t, (unsigned long long)(bytag[t] >> 20));
+    for (int t = 0; t < 256; t++) if (bytag[t] >= (32ull << 20) || ntag[t] >= 500) fprintf(stderr, "[mem]   tag %d: %llu MB in %llu regions\n", t, (unsigned long long)(bytag[t] >> 20), (unsigned long long)ntag[t]);
+    fprintf(stderr, "[mem]   sizes <=16K %llu, <=64K %llu, <=256K %llu, <=1M %llu, <=4M %llu, <=16M %llu, <=64M %llu, more %llu\n", (unsigned long long)hist[0], (unsigned long long)hist[1], (unsigned long long)hist[2], (unsigned long long)hist[3], (unsigned long long)hist[4], (unsigned long long)hist[5], (unsigned long long)hist[6], (unsigned long long)hist[7]);
 }
 
 bool GuestMem::map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int hostfd, int64_t off) {

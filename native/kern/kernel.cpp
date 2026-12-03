@@ -382,7 +382,14 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
         });
         pthread_attr_t attr;
         pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, 8u << 20);
+        // 2 MB: host VA is tight on iOS (no extended-virtual-addressing) and iOS 7 runs ~500 guest threads;
+        // measured use is ~30 KB per thread, the biggest frame a 64 KB buffer.
+        static const size_t stack = [] {   // IOSUSER_THREAD_STACK_KB overrides (A/B, overflow hunts)
+            const char* e = getenv("IOSUSER_THREAD_STACK_KB");
+            size_t kb = e ? strtoul(e, nullptr, 0) : 0;
+            return kb >= 256 ? kb << 10 : (size_t)2 << 20;
+        }();
+        pthread_attr_setstacksize(&attr, stack);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         pthread_t pt;
         int rc = pthread_create(&pt, &attr, [](void* p) -> void* {
