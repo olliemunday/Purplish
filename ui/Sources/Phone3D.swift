@@ -246,10 +246,18 @@ struct DevicePickerPanel: View {
                     }
                 }
             } label: {
-                HStack(spacing: 6) {
-                    Text(subtitle)
-                    Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold))
+                // Every title laid out, only the current one shown: the pill is as wide as the longest and never
+                // resizes when the firmware changes (a Menu label that resizes lags behind its text).
+                ZStack {
+                    ForEach(fws.indices, id: \.self) { i in
+                        HStack(spacing: 6) {
+                            Text(fws[i].title)
+                            Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold))
+                        }
+                        .opacity(i == m.firmwareIndex ? 1 : 0)
+                    }
                 }
+                .transaction { $0.animation = nil }
                 .font(.body.weight(.medium)).foregroundStyle(.primary.opacity(0.85))
                 .padding(.horizontal, 16).frame(minHeight: 36)
                 .background(Capsule().fill(.white.opacity(0.12)))
