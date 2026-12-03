@@ -257,6 +257,11 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
     raw->port = ipc.new_port("thread", make_thread_kobject(*this, raw));
     raw->main = !start;
     t.threads.push_back(raw);
+    static const bool thr_log = getenv("IOSUSER_THR_LOG") != nullptr;
+    if (thr_log) {
+        Thread* cur = current();
+        fprintf(stderr, "[thr+] %d %s tid %llu by tid %llu\n", t.pid, t.exe.c_str(), (unsigned long long)raw->tid, cur ? (unsigned long long)cur->tid : 0ull);
+    }
     {
         std::lock_guard<std::mutex> g(threads_mu);
         all_threads.push_back(std::move(th));
@@ -411,6 +416,10 @@ void Kernel::thread_exit(Thread& th) {
 #endif
     th.done = true;
     Task& t = *th.task;
+    static const bool thr_log = getenv("IOSUSER_THR_LOG") != nullptr;
+    if (thr_log)
+        fprintf(stderr, "[thr-] %d %s tid %llu %s%s%s pc 0x%x lr 0x%x\n", t.pid, t.exe.c_str(), (unsigned long long)th.tid, t.exiting ? "task-exit " : "",
+                th.terminate ? "terminate " : "", th.wq ? "wq " : "", th.cpu ? th.cpu->reg(15) : 0, th.cpu ? th.cpu->reg(14) : 0);
     auto& v = t.threads;
     v.erase(std::remove(v.begin(), v.end(), &th), v.end());
     {
@@ -565,6 +574,20 @@ void Kernel::invalidate(Task& t, uint32_t addr, uint32_t len, Inval src) {
         if (th->task == &t && th->cpu && !th->done) th->cpu->invalidate(addr, len);
     for (auto& sp : t.spare_cpu)
         if (sp.second) sp.second->invalidate(addr, len);
+}
+
+void Kernel::check_stack_unmap(Task& t, uint32_t addr, uint32_t len, const char* via) {
+    if (!len) return;
+    const uint64_t e = (uint64_t)addr + len;
+    Thread* me = current();
+    std::lock_guard<std::mutex> g(threads_mu);
+    for (auto& th : all_threads) {
+        if (th->task != &t || th.get() == me || th->done || th->terminate || !th->stk_hi) continue;
+        if (addr >= th->stk_hi || e <= th->stk_lo) continue;
+        fprintf(stderr, "[stk] %d %s: tid %llu %s [0x%x, +0x%x) frees live stack [0x%x, 0x%x) of tid %llu (pc 0x%x lr 0x%x)\n", t.pid,
+                t.exe.c_str(), me ? (unsigned long long)me->tid : 0ull, via, addr, len, th->stk_lo, th->stk_hi, (unsigned long long)th->tid,
+                me && me->cpu ? me->cpu->reg(15) : 0, me && me->cpu ? me->cpu->reg(14) : 0);
+    }
 }
 
 bool Kernel::on_unmapped_read(uint32_t addr, int size, uint64_t& out) {
@@ -912,9 +935,13 @@ void Kernel::print_frames(Task& t, uint32_t fp) {
 void Kernel::dump_threads() {
     std::unique_lock<std::mutex> lk(ipc.mu, std::defer_lock);
     for (int i = 0; i < 50 && !lk.try_lock(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    for (auto& tp : tasks) {
-        Task& t = *tp;
-        if (t.zombie || !t.mem) continue;
+    for (auto& tp : tasks)
+        if (!tp->zombie && tp->mem) dump_task(*tp, lk.owns_lock());
+}
+
+// One task's threads: syscall + entry args, receive port for mach_msg waits (only with Ipc::mu held), r7 chain.
+void Kernel::dump_task(Task& t, bool ipc_locked) {
+    {
         fprintf(stderr, "[dump] pid %d %s (%zu threads)\n", t.pid, t.exe.c_str(), t.threads.size());
         if (const char* dm = getenv("IOSUSER_DUMP_MEM")) {   // "hexaddr:len,..." words of guest memory
             std::string spec(dm);
@@ -936,10 +963,10 @@ void Kernel::dump_threads() {
         for (Thread* th : t.threads) {
             int32_t n = th->in_sys.load();
             if (!n) { fprintf(stderr, "[dump]   t%llu running\n", (unsigned long long)th->tid); continue; }
-            const char* nm = n < 0 ? "mach" : name_of(table.bsd_names, n >= 0x10000 ? n - 0x10000 : n);
+            const char* nm = n == kInSysGles ? "gles" : n < 0 ? "mach" : name_of(table.bsd_names, n >= 0x10000 ? n - 0x10000 : n);
             fprintf(stderr, "[dump]   t%llu %s %d(0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x) pc=0x%08x lr=0x%08x", (unsigned long long)th->tid, nm, n,
                     th->sys_r[0], th->sys_r[1], th->sys_r[2], th->sys_r[3], th->sys_r[4], th->sys_r[5], th->sys_pc, th->sys_lr);
-            if (n == -31 && (th->sys_r[1] & 2) && lk.owns_lock()) {
+            if (n == -31 && (th->sys_r[1] & 2) && ipc_locked) {
                 uint32_t rn = th->sys_r[4];
                 ipc::Entry* e = t.space.find(rn);
                 if (e && e->port) fprintf(stderr, " rcv %s#%llu q=%zu%s", e->port->label.c_str(), (unsigned long long)e->port->serial, e->port->queue.size(),

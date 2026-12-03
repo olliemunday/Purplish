@@ -503,7 +503,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     }
     case 104801: {  // mach_vm_deallocate(u64 address, u64 size)
         uint32_t addr = q.arg(0), size = q.arg(2);
-        if (size) { tt.mem->unmap(addr, size); invalidate(tt, addr, size, Inval::VmDealloc); }
+        if (size) { check_stack_unmap(tt, addr, size, "vm_deallocate"); tt.mem->unmap(addr, size); invalidate(tt, addr, size, Inval::VmDealloc); }
         simple(0);
         break;
     }
@@ -1117,7 +1117,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 3802:    // vm_deallocate
     case 4801: {  // mach_vm_deallocate(address, size)
         uint32_t addr = q.arg(0), size = q.arg(1);
-        if (size) { tt.mem->unmap(addr, size); invalidate(tt, addr, size, Inval::VmDealloc); }
+        if (size) { check_stack_unmap(tt, addr, size, "vm_deallocate"); tt.mem->unmap(addr, size); invalidate(tt, addr, size, Inval::VmDealloc); }
         simple(0);
         break;
     }

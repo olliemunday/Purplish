@@ -202,6 +202,7 @@ struct Thread {
     bool wq = false;                         // workqueue thread
     uint32_t wq_self = 0, wq_stack = 0, wq_kport = 0;
     bool port_dies = false;                  // thread_terminate (Mach): destroy the thread port at exit (holders get dead names)
+    uint32_t stk_lo = 0, stk_hi = 0;         // kernel-allocated stack block [lo, hi) (bsdthread_create / workq)
     bool terminate = false;                  // leave the run loop for good (bsdthread_terminate, exec, wq retire)
     bool exec_pending = false;               // exec: reload regs from exec_ctx and run again
     cpu::Context exec_ctx;

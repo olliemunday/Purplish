@@ -126,6 +126,7 @@ public:
     // Called from the Jit of the current thread.
     void on_svc(uint32_t imm);
     void dump_threads();   // debug: every live thread's syscall + frame chain (stderr)
+    void dump_task(Task& t, bool ipc_locked);   // debug: same for one task
     void print_frames(Task& t, uint32_t fp);   // debug: r7 frame chain, images outside the shared cache located
     bool on_unmapped_read(uint32_t addr, int size, uint64_t& out);
 
@@ -140,6 +141,8 @@ public:
     // src: who asked ([perf] jit_inval_src; order = perf.cpp kInvalSrcName).
     enum class Inval : uint8_t { Mmap, Munmap, Mprotect, VmAlloc, VmDealloc, VmWrite, VmMap, OolDealloc, CacheFlush, Exec, Other, Count };
     void invalidate(Task& t, uint32_t addr, uint32_t len, Inval src = Inval::Other);
+    // Diagnostic: report an unmap that frees another live thread's kernel-allocated stack.
+    void check_stack_unmap(Task& t, uint32_t addr, uint32_t len, const char* via);
 
     Vfs& vfs;
     const SyscallTable& table;

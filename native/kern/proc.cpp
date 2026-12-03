@@ -1210,6 +1210,9 @@ void Kernel::stop_task(Task& t, int sig) {
     t.cont_unreported = false;
     hold_task(t, 1, true);
     fprintf(stderr, "[sig] pid %d (%s) stopped by signal %d\n", t.pid, t.exe.c_str(), sig);
+    // A stop sent by another task is usually a watchdog (backboardd "failed to resume in time", then
+    // ReportCrash) about to kill a hung app: log where each thread is waiting. CPUs are halted above.
+    if (Thread* cur = current(); t.mem && (!cur || cur->task != &t)) dump_task(t, true);
     Task* parent = find_task(t.ppid);
     if (parent && !parent->zombie && parent != &t && !(parent->sig[kSIGCHLD].flags & kSA_NOCLDSTOP)) {
         SigInfoRec ri;

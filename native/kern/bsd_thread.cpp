@@ -62,6 +62,8 @@ Ret sys_bsdthread_create(Kernel& k, const uint32_t* a) {
         c.set_reg(15, entry & ~1u);
         c.set_cpsr(0x10 | ((entry & 1) ? 0x20 : 0));
     });
+    if (getenv("IOSUSER_STK_TRACE")) fprintf(stderr, "[stk] %d create tid %llu flags 0x%x stack 0x%x size 0x%x pthread 0x%x\n", t.pid, (unsigned long long)nt->tid, flags, th_stack, stacksize, th_pthread);
+    if (!(flags & kStartCustom)) { nt->stk_lo = th_stack - stacksize - mem::kPageSize; nt->stk_hi = th_stack + ((t.pthsize + mem::kPageMask) & ~mem::kPageMask); }
     nt->port->srights++;
     *kport = k.ipc.insert(t, ipc::Right{nt->port, ipc::PORT_SEND});
     if (k.trace)
@@ -75,7 +77,7 @@ Ret sys_bsdthread_terminate(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
     // xnu order: free the stack first, then wake the joiner. The joiner may free or reuse the
     // memory around the stack as soon as the semaphore is signalled.
-    if (a[1]) t.mem->unmap(a[0], a[1]);
+    if (a[1]) { k.check_stack_unmap(t, a[0], a[1], "bsdthread_terminate"); t.mem->unmap(a[0], a[1]); }
     std::unique_lock<std::mutex> lk(k.ipc.mu);
     if (a[3]) {
         ipc::Entry* e = t.space.find(a[3]);
