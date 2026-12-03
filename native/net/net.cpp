@@ -18,6 +18,7 @@
 #include <cstring>
 #include <atomic>
 #include <mutex>
+#include <set>
 
 #include "kern/iokit/user_client.h"
 #include "kern/kernel.h"
@@ -149,17 +150,21 @@ void put_route(Buf& b, const Route& r, int type, int pid, int seq, bool with_ifp
 // The guest holds one end of a host AF_UNIX datagram socketpair; we hold the other (peer). Guest
 // writes are intercepted (write_hook) and answered by queueing on the peer, so the guest end is an
 // ordinary readable host fd for read/select/poll/kqueue.
-enum Kind { kRoute = 1, kSystem = 2, kBpf = 3, kStatus = 4 };
+enum Kind { kRoute = 1, kSystem = 2, kBpf = 3, kStatus = 4, kCtl = 5 };
 struct Emu {
     int kind;
     int peer;
     uint32_t kev[3] = {0, 0, 0};   // PF_SYSTEM: SIOCSKEVFILT {vendor, class, subclass}, 0 = any
+    bool connected = false;        // kCtl: connect() to a kernel control done
+    uint32_t watching = 0;         // kCtl nstat: providers added with ADD_ALL_SRCS (bit per provider id)
     ~Emu();
 };
 std::mutex g_kev_mu;
 std::vector<std::weak_ptr<Emu>> g_kev_socks;   // live PF_SYSTEM sockets (post_kev) and status devices (post_wifi_status)
 
 std::atomic<int> g_emulated{0};
+const char kNstatName[] = "com.apple.network.statistics";
+const uint32_t kNstatId = 0x10;   // ctl_id: any non-zero value, ids are handed out at ctl_register
 const uint8_t kRouterMac[6] = {0x00, 0x26, 0x08, 0x5a, 0x10, 0xfe};
 
 // /dev/bpf on en0: IPConfiguration's ARP client (MANUAL: conflict probe, router resolution). An ARP
@@ -191,6 +196,44 @@ void bpf_write(Emu* e, const uint8_t* p, size_t n) {
     memcpy(rec + 18, f, 42);
     (void)!send(e->peer, rec, 60, MSG_DONTWAIT);
 }   // live emulated sockets (write_hook fast path)
+
+// Kernel control "com.apple.network.statistics" (xnu bsd/net/ntstat.c), used by NetworkStatistics'
+// NStatManager (locationd, UserEventAgent). Without it NStatManagerCreate fails half way and
+// NStatManagerDestroy then dispatch_syncs on a NULL queue (locationd crashed at shutdown). No sources
+// are reported: ADD_ALL_SRCS for the route / tcp / udp providers succeeds with nothing to add, a
+// query of all sources answers SUCCESS, anything naming a source says ENOENT. Replies are queued on
+// the socket before send() returns, as ctl_enqueuedata does from nstat_control_send.
+void nstat_send(Emu* e, const uint8_t* p, size_t n) {
+    struct Hdr { uint64_t context; uint32_t type, pad; };
+    if (n < 8) return;   // xnu checks sizeof(hdr) (a pointer): drop, no reply
+    Hdr h{};
+    memcpy(&h, p, std::min(n, sizeof h));
+    int err = 0;
+    auto u32at = [&](size_t off, uint32_t& v) { if (n < off + 4) return false; memcpy(&v, p + off, 4); return true; };
+    uint32_t v = 0;
+    switch (h.type) {
+    case 1002:   // ADD_ALL_SRCS {hdr; u32 provider}
+        if (!u32at(16, v)) err = EINVAL;
+        else if (v < 1 || v > 3) err = ENOENT;
+        else if (e->watching & (1u << v)) err = EALREADY;
+        else e->watching |= 1u << v;
+        break;
+    case 1004:   // QUERY_SRC {hdr; u32 srcref}: NSTAT_SRC_REF_ALL answers SUCCESS
+        if (!u32at(16, v)) err = EINVAL;
+        else if (v != 0xffffffffu) err = ENOENT;
+        break;
+    case 1001: err = n < 20 ? EINVAL : ENOENT; break;      // ADD_SRC: no provider entry to look up
+    case 1003: case 1005: err = n < 20 ? EINVAL : ENOENT; break;   // REM_SRC, GET_SRC_DESC
+    default: err = EINVAL;
+    }
+    if (config().trace) fprintf(stderr, "[net] nstat request %u -> %d\n", h.type, err);
+    uint8_t out[20] = {};
+    size_t outn = 16;
+    memcpy(out, &h.context, 8);
+    if (err) { uint32_t t = 1; memcpy(out + 8, &t, 4); memcpy(out + 16, &err, 4); outn = 20; }   // nstat_msg_error
+    else if (h.type != 1002 && h.type != 1004) return;
+    (void)!send(e->peer, out, outn, MSG_DONTWAIT);
+}
 
 Emu::~Emu() {
     close(peer);
@@ -342,14 +385,19 @@ void setup(const std::string& overlay, const std::string& root, bool trace) {
         for (size_t p = 0; p <= s.size();) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); if (q > p) c.dns.push_back(s.substr(p, q - p)); p = q + 1; }
     }
     if (c.dns.empty()) c.dns = host_dns();
-    if (!overlay.empty()) seed_preferences(overlay);
-    if (!overlay.empty() && c.known_network) seed_known_network(overlay);
+    reseed(overlay);
     register_iokit();
     wifi::register_iokit();
     std::string d;
     for (auto& x : c.dns) d += (d.empty() ? "" : ",") + x;
     fprintf(stderr, "ios-user: networking on: en0 %s/%s via host sockets, router %s, dns %s, Wi-Fi \"%s\"\n",
             ip(c.addr).c_str(), ip(c.mask).c_str(), ip(c.router).c_str(), d.c_str(), c.ssid.c_str());
+}
+
+void reseed(const std::string& overlay) {
+    if (!config().enabled || overlay.empty()) return;
+    seed_preferences(overlay);
+    if (config().known_network) seed_known_network(overlay);
 }
 
 std::vector<uint8_t> route_sysctl(int af, int op, int arg) {
@@ -396,7 +444,7 @@ bool socket_hook(kern::Kernel& k, int domain, int type, int proto, kern::Ret& r)
     // only. configd's KernelEventMonitor CFReleases its store (without clearing it) when the event
     // socket fails, then prime() uses the freed store.
     if (domain != 17 /* PF_ROUTE */ && domain != 32 /* PF_SYSTEM */) return false;
-    if (domain == 32 && proto != 1 /* SYSPROTO_EVENT */) { r = kern::Ret::fail(EPROTONOSUPPORT); return true; }
+    if (domain == 32 && proto != 1 /* SYSPROTO_EVENT */ && proto != 2 /* SYSPROTO_CONTROL */) { r = kern::Ret::fail(EPROTONOSUPPORT); return true; }
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0) { r = kern::Ret::fail(errno); return true; }
     int big = 256 * 1024;
@@ -404,7 +452,7 @@ bool socket_hook(kern::Kernel& k, int domain, int type, int proto, kern::Ret& r)
     setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
     fcntl(sv[1], F_SETFD, FD_CLOEXEC);
     auto e = std::make_shared<Emu>();
-    e->kind = domain == 17 ? kRoute : kSystem;
+    e->kind = domain == 17 ? kRoute : proto == 2 ? kCtl : kSystem;
     e->peer = sv[1];
     g_emulated++;
     if (e->kind == kSystem) {
@@ -414,7 +462,7 @@ bool socket_hook(kern::Kernel& k, int domain, int type, int proto, kern::Ret& r)
     }
     int gfd = k.new_fd(sv[0]);
     if (auto f = k.task().fds.get(gfd)) f->net = e;
-    if (config().trace) fprintf(stderr, "[net] %d socket(%s) emulated = %d\n", k.task().pid, domain == 17 ? "PF_ROUTE" : "PF_SYSTEM", gfd);
+    if (config().trace) fprintf(stderr, "[net] %d socket(%s) emulated = %d\n", k.task().pid, domain == 17 ? "PF_ROUTE" : proto == 2 ? "PF_SYSTEM control" : "PF_SYSTEM", gfd);
     r = kern::Ret::ok(gfd);
     return true;
 }
@@ -456,6 +504,26 @@ bool ioctl_hook(kern::Kernel& k, kern::HostFile& f, uint32_t req, uint32_t arg, 
             k.mem().write(arg, z.data(), len);
         }
         if (config().trace) fprintf(stderr, "[net] %d bpf ioctl 0x%08x\n", k.task().pid, req);
+        r = kern::Ret::ok(0);
+        return true;
+    }
+    if (group == 'N' && f.net && ((Emu*)f.net.get())->kind == kCtl) {
+        // CTLIOCGINFO _IOWR('N', 3, struct ctl_info {u32 ctl_id; char ctl_name[96]}): name -> id.
+        if (req != 0xc0644e03 || !arg) { r = kern::Ret::fail(EINVAL); return true; }
+        char name[97] = {};
+        k.mem().read(arg + 4, name, 96);
+        if (strcmp(name, kNstatName) != 0) {
+            // Logged once per name. com.apple.netsrc (libsystem_info address sorting) is not in
+            // xnu-2050; clients fall back without it.
+            static std::mutex mu;
+            static std::set<std::string> seen;
+            bool first;
+            { std::lock_guard<std::mutex> g(mu); first = seen.insert(name).second; }
+            if (first || config().trace) fprintf(stderr, "[net] %d CTLIOCGINFO \"%s\": no such kernel control -> ENOENT\n", k.task().pid, name);
+            r = kern::Ret::fail(ENOENT);
+            return true;
+        }
+        k.mem().w32(arg, kNstatId);
         r = kern::Ret::ok(0);
         return true;
     }
@@ -577,6 +645,25 @@ void post_wifi_status(uint32_t type, const void* data, size_t n) {
     if (config().trace) fprintf(stderr, "[net] wifi status event %u -> %d devices\n", type, sent);
 }
 
+bool connect_hook(kern::Kernel& k, uint32_t gfd, const void* sa, unsigned len, kern::Ret& r) {
+    if (g_emulated.load(std::memory_order_relaxed) == 0) return false;
+    auto f = k.task().fds.get((int)gfd);
+    if (!f || !f->net || ((Emu*)f->net.get())->kind != kCtl) return false;
+    auto* e = (Emu*)f->net.get();
+    // sockaddr_ctl {u8 sc_len, sc_family; u16 ss_sysaddr (AF_SYS_CONTROL 2); u32 sc_id, sc_unit; ...}
+    // (xnu ctl_connect: unknown id ENOENT, already connected EISCONN).
+    const uint8_t* p = (const uint8_t*)sa;
+    uint32_t id = 0;
+    if (len < 12 || p[1] != 32) { r = kern::Ret::fail(EINVAL); return true; }
+    memcpy(&id, p + 4, 4);
+    if (e->connected) { r = kern::Ret::fail(EISCONN); return true; }
+    if (id != kNstatId) { r = kern::Ret::fail(ENOENT); return true; }
+    e->connected = true;
+    if (config().trace) fprintf(stderr, "[net] %d connect %s\n", k.task().pid, kNstatName);
+    r = kern::Ret::ok(0);
+    return true;
+}
+
 bool write_hook(kern::Kernel& k, uint32_t gfd, uint32_t buf, uint32_t len, kern::Ret& r) {
     if (g_emulated.load(std::memory_order_relaxed) == 0) return false;
     auto f = k.task().fds.get((int)gfd);
@@ -596,6 +683,11 @@ bool write_hook(kern::Kernel& k, uint32_t gfd, uint32_t buf, uint32_t len, kern:
         std::vector<uint8_t> pkt(len);
         k.mem().read(buf, pkt.data(), len);
         bpf_write(e, pkt.data(), len);
+    } else if (e->kind == kCtl) {
+        if (!e->connected) { r = kern::Ret::fail(ENOTCONN); return true; }
+        std::vector<uint8_t> req(len);
+        if (len) k.mem().read(buf, req.data(), len);
+        nstat_send(e, req.data(), len);
     }
     r = kern::Ret::ok(len);
     return true;

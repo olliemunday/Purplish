@@ -705,6 +705,7 @@ int main(int argc, char** argv) {
         if (!overlay.empty() && chdir(overlay.c_str()) < 0) perror("chdir overlay");
         vfs.reset_whiteouts();
         seed_overlay_dir();
+        net::reseed(overlay);   // Wi-Fi service: an erased overlay has none, and configd would write a DHCP one
         auto nm = std::make_unique<mem::GuestMem>();
         cpu::Context c2;
         std::string e2, g2;
