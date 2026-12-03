@@ -14,9 +14,9 @@ constexpr int kSpinnerStepMs = 1000 / kSpinnerSpokes;   // one turn a second, on
 // Draw step `step` of the wheel into a w x h 0xAARRGGBB frame (stride w), black background.
 inline void draw_spinner(uint32_t* px, int w, int h, int step) {
     std::fill(px, px + (size_t)w * h, 0xff000000u);
-    // Sized as UIActivityIndicatorViewStyleWhiteLarge (37 pt) in points; 320 pt wide screens.
+    // About 18 pt across in points (half UIActivityIndicatorViewStyleWhiteLarge); 320 pt wide screens.
     const float s = w / 320.0f;
-    const float r0 = 9.0f * s, r1 = 18.0f * s, hw = 2.2f * s;   // spoke from r0 to r1, half width hw (round caps)
+    const float r0 = 4.5f * s, r1 = 9.0f * s, hw = 1.1f * s;   // spoke from r0 to r1, half width hw (round caps)
     const float cx = w * 0.5f, cy = h * 0.5f;
     const int lead = ((step % kSpinnerSpokes) + kSpinnerSpokes) % kSpinnerSpokes;
     float sx[kSpinnerSpokes], sy[kSpinnerSpokes], alpha[kSpinnerSpokes];

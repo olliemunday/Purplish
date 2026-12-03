@@ -6,7 +6,7 @@ import AppKit
 import UIKit
 #endif
 
-// The 3D stage: the device as a 3D model (3d/<model>.usdz, built by 3d/seal_and_export.py) for the startup picker and
+// The 3D stage: the device as a 3D model (3d/<model>/<model>.usdz, exported from 3d/<model>/<model>.blend) for the startup picker and
 // for the running phone in Real Size and Free (Adaptive is the 2D PhoneView). At launch the model drops in, centred over
 // the picker panel; when iOS boots it glides to its place: Real Size rests it at the bottom at real size (where the
 // drawn phone sat, PhoneView.realLayout), Free floats it in the middle to turn and zoom.
@@ -104,7 +104,8 @@ struct Stage3DView: View {
 
     static let panelHeight: CGFloat = 165
     /// Panel sits low: it may reach a little into the home indicator area.
-    static func bottomGap(_ ins: EdgeInsets) -> CGFloat { PlatformInfo.isMac ? 12 : max(ins.bottom - 14, 10) }
+    /// Clear of the home indicator: a swipe up from the bottom edge must not start on the panel's button.
+    static func bottomGap(_ ins: EdgeInsets) -> CGFloat { PlatformInfo.isMac ? 12 : max(ins.bottom + 6, 10) }
 
     /// The model's body rect in full-screen points for each mode.
     static func target(_ mode: StageMode, safeWidth: CGFloat, W: CGFloat, H: CGFloat, ins: EdgeInsets,
@@ -167,6 +168,9 @@ private struct JITWaitView: View {
 /// power on, enable JIT, show the running phone). Options, Install App and Settings live in the cog (PickerCog).
 struct DevicePickerPanel: View {
     @EnvironmentObject var m: EmuModel
+    /// Bumped when the app leaves or comes back: rebuilds the button, so a press the system took over (swipe up from
+    /// the bottom edge to Home) does not stay highlighted.
+    @State private var pressReset = 0
 
     private var subtitle: String { m.firmware.title }
 
@@ -194,7 +198,9 @@ struct DevicePickerPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
             }
-            action.frame(minHeight: 50).padding(.top, 12)
+            action.id(pressReset).frame(minHeight: 50).padding(.top, 12)
+                .onReceive(NotificationCenter.default.publisher(for: PlatformInfo.willResignActive)) { _ in pressReset += 1 }
+                .onReceive(NotificationCenter.default.publisher(for: PlatformInfo.didBecomeActive)) { _ in pressReset += 1 }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
@@ -228,6 +234,7 @@ struct DevicePickerPanel: View {
         }
     }
 
+    /// Which device is shown; swipe the phone sideways to switch (Phone3DController.onSwipe).
     /// Firmware under the name: a menu when the device has more than one (switch while iOS is not running).
     @ViewBuilder private var firmwarePicker: some View {
         let fws = m.device.firmwares
@@ -252,7 +259,6 @@ struct DevicePickerPanel: View {
         }
     }
 
-    /// Which device is shown; swipe the phone sideways to switch (Phone3DController.onSwipe).
     private var pager: some View {
         HStack(spacing: 6) {
             ForEach(m.devices.indices, id: \.self) { i in
@@ -379,7 +385,7 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         for c in model.rootNode.childNodes { phone.addChildNode(c) }
 
         // Button travel, in model space (Z-up, front -Y): Home sinks into the face, Sleep/Wake into the top
-        // edge, volume into the left edge. ~0.3 mm (1 unit = 24 mm); the Home hole has a black surround (3d/seal_and_export.py).
+        // edge, volume into the left edge. ~0.3 mm (1 unit = 24 mm); the Home hole has a black surround (in 3d/iphone4/iphone4.blend).
         let travel: [(HWButton, String, SCNVector3)] = [
             (.home, "home_button", SCNVector3(0, 0.012, 0)),
             (.power, "lock_button", SCNVector3(0, 0, -0.015)),

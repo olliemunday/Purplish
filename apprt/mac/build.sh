@@ -24,6 +24,8 @@ ninja -C "$IPSWB" purplish_ipsw
 # 2. Host (Objective-C++).
 xcrun clang++ -std=c++20 -O2 -fobjc-arc -mmacosx-version-min=$MIN -I"$ROOT/native/ipsw" \
   -c "$HERE/host.mm" -o "$OBJ/host.o"
+xcrun clang++ -std=c++20 -O2 -mmacosx-version-min=$MIN -I"$ROOT/native/ipsw" \
+  -c "$ROOT/apprt/shared/ipa_server.cpp" -o "$OBJ/ipa_server.o"
 
 # 3. SwiftUI layer + link.
 GLES_LIB=()
@@ -33,7 +35,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target "arm64-apple-macos$MIN" \
   -import-objc-header "$HERE/Bridge.h" \
   "$ROOT"/ui/Sources/*.swift "$HERE/MacApp.swift" \
-  "$OBJ/host.o" "$CORE/libios-user.a" "${GLES_LIB[@]}" "$IPSWB/libpurplish_ipsw.a" \
+  "$OBJ/host.o" "$OBJ/ipa_server.o" "$CORE/libios-user.a" "${GLES_LIB[@]}" "$IPSWB/libpurplish_ipsw.a" \
   "$CORE/dynarmic/src/dynarmic/libdynarmic.a" "$CORE/dynarmic/externals/fmt/libfmt.a" \
   "$CORE/dynarmic/externals/mcl/src/libmcl.a" \
   -lc++ -lz -lbz2 \
@@ -46,8 +48,8 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -target "arm64-apple-macos$MI
 R="$APP/Contents/Resources"
 cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/ui/boot.jpeg" "$R/boot.jpeg"
-cp "$ROOT/3d/iphone4.usdz" "$R/iphone4.usdz"   # 3D phones (3d/seal_and_export.py, 3d/iphone5_export.py)
-cp "$ROOT/3d/iphone5.usdz" "$R/iphone5.usdz"
+cp "$ROOT/3d/iphone4/iphone4.usdz" "$R/iphone4.usdz"   # 3D phones (exported from 3d/<model>/<model>.blend)
+cp "$ROOT/3d/iphone5/iphone5.usdz" "$R/iphone5.usdz"
 cp "$ROOT/native/tools/ios6/GSCapabilities.plist" "$R/GSCapabilities.plist"
 cp "$ROOT/native/tools/ios6/GSCapabilities-n41ap.plist" "$R/GSCapabilities-n41ap.plist"
 if [ -f "$GLES_OVERRIDE" ]; then cp "$GLES_OVERRIDE" "$R/OpenGLES.guest"

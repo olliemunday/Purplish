@@ -1,0 +1,29 @@
+// Loopback HTTP server that lets iOS's own App Store pipeline install queued IPAs (shared by apprt/mac and apprt/ios).
+//
+// Guest sockets are host sockets, so the guest reaches this at 127.0.0.1. appinstalld (apprt/ios/guest) reads the
+// manifest from here, builds an SSDownload ("software" kind) from it and adds it to an SSDownloadQueue. Then
+// itunesstored downloads the IPA, SpringBoard shows the placeholder icon with its progress bar, and itunesstored
+// installs the app through installd. The IPA is served from the overlay's Media/Purplish/work/.
+//
+// Paths (<name> = the IPA's file name in work/, percent-encoded by the guest):
+//   GET /m/<name>   itms-services manifest (XML plist) made from the IPA's Info.plist
+//   GET /i/<name>   the IPA itself (Range supported; paced so SpringBoard's progress bar visibly moves)
+//   GET /c/<name>   the app icon (raw PNG from the IPA), the placeholder's display-image
+//   GET /bag.xml    a minimal unsigned URL bag for itunesstored (see ipa_server_seed_prefs)
+// Side files the guest reads, in work/: .<name>.info ("<bundle id>\t<bundle version>\t<title>\n", written when the
+// manifest is served) and .<name>.fetched (written when the IPA download starts).
+#pragma once
+#include <string>
+
+// Starts the server once (later calls only change the work dir). Returns "http://127.0.0.1:<port>", or "" if it
+// could not listen.
+std::string ipa_server_start(const std::string& work_dir);
+
+// Points itunesstored's bag URL override (InitiateSessionURL) at GET /bag.xml and sets UnsignedBags, in the overlay's
+// mobile preferences. `base` is this server's "http://127.0.0.1:<port>". Call before iOS boots.
+void ipa_server_seed_prefs(const std::string& overlay, const std::string& base);
+
+// Shadows SystemVersion.plist in the overlay with ReleaseType=Internal (copied from `rootfs`), so MobileGestalt reports
+// an internal build and itunesstored accepts the unsigned bag from ipa_server_seed_prefs. Device-independent. Call
+// before iOS boots.
+void ipa_server_seed_internal_build(const std::string& overlay, const std::string& rootfs);

@@ -35,6 +35,7 @@
 #include <thread>
 #include <vector>
 #include "ipsw.h"   // native/ipsw: IPSW -> package
+#include "../shared/ipa_server.h"
 
 int ios_user_main(int argc, char** argv);   // native/main.cpp (main renamed), C++ linkage
 extern "C" void purplish_button(int b, bool down);          // native/host/display_macapp.mm
@@ -113,12 +114,17 @@ static void unfix_profile(void) {
     g_profile_fixed = false;
 }
 static std::atomic<bool> g_switched{false};   // a device switch started this run: no start-up idle
-// iPhone 4 (first row of the OS) keeps "ios6-ipsw"; other boards get "ios6-ipsw-<board>" (PURPLISH_PROFILE ios6.1.3:n41ap).
+// "ios<major>-ipsw" for the OS's first row (iPhone 4): ios6-ipsw, ios7-ipsw; other boards add "-<board>" (as apprt/ios/main.mm).
 static std::string pkg_suffix(void) {
-    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
-    return fw && fw != ipsw::known_firmware("ios6.1.3") ? std::string("-") + fw->board : "";
+    std::string p = profile_name();
+    const ipsw::Firmware* fw = ipsw::known_firmware(p);
+    return fw && fw != ipsw::known_firmware(p.substr(0, p.find(':'))) ? std::string("-") + fw->board : "";
 }
-static std::string ipsw_pkg_dir(void) { return g_base + "/ios6-ipsw" + pkg_suffix(); }
+static std::string ipsw_pkg_dir(void) {
+    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
+    std::string major = fw ? std::string(fw->version, strcspn(fw->version, ".")) : "6";
+    return g_base + "/ios" + major + "-ipsw" + pkg_suffix();
+}
 // The package to boot and the dir that holds the phone's overlay and flags (the package itself for the IPSW build).
 static std::string boot_pkg_dir(void) { return dev_pkg() ? env_or("PURPLISH_PKG", "") : ipsw_pkg_dir(); }
 static std::string state_dir(void) { return dev_pkg() ? g_base + "/dev" : ipsw_pkg_dir(); }
@@ -205,6 +211,8 @@ static bool build_ipsw_package(void) {
 }
 
 // Make sure the package exists. Waits for purplish_rootfs_build(); a failed build goes back to waiting (retry).
+// A restore finished in this run: its first boot follows at once (no Power On click). Any other boot waits for it.
+static bool g_just_restored = false;
 static bool ensure_rootfs(void) {   // false: the device changed while waiting (check again)
     if (dev_pkg() || ipsw::package_ready(ipsw_pkg_dir())) return true;
     LOG("iOS %s is not on this Mac yet.", profile_name().c_str() + 3);
@@ -215,7 +223,7 @@ static bool ensure_rootfs(void) {   // false: the device changed while waiting (
         while (!g_build_requested && !g_profile_changed) usleep(100000);
         if (!g_build_requested) return false;
         g_ui_phase = UI_INSTALLING;
-        if (build_ipsw_package()) return true;
+        if (build_ipsw_package()) { g_just_restored = true; return true; }
     }
 }
 
@@ -314,6 +322,13 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     fs::create_directories(m + "/inbox", ec);
     unlink((m + "/appinstalld.pid").c_str());
     unlink((m + "/status").c_str());
+    // App Store-style installs (placeholder icon + progress): appinstalld reads the server's URL from here.
+    fs::create_directories(m + "/work", ec);
+    std::string url = ipa_server_start(m + "/work");
+    if (url.empty()) unlink((m + "/server").c_str());
+    else if (FILE* f = fopen((m + "/server").c_str(), "w")) { fprintf(f, "%s\n", url.c_str()); fclose(f); }
+    ipa_server_seed_prefs(ov, url);
+    ipa_server_seed_internal_build(ov, pkg + "/rootfs");
     return true;
 }
 
@@ -589,14 +604,17 @@ static void* emu_thread(void*) {
     bool prime;
     for (;;) {
         g_profile_changed = false;
+        g_just_restored = false;
         if (!ensure_rootfs()) continue;
         prime = needs_prime();
-        if (!prime && env_or("PURPLISH_SCRIPT", "").empty() && env_or("PURPLISH_AUTOSTART", "0") != "1") {
+        // Only a restore that just finished boots without the click (not an unprimed package or a queued erase).
+        if (!g_just_restored && env_or("PURPLISH_SCRIPT", "").empty() && env_or("PURPLISH_AUTOSTART", "0") != "1") {
             g_ui_phase = UI_READY;
             LOG("Ready: pick the device to start iOS");
             while (!g_start_picked && !g_profile_changed) usleep(50000);
         }
         if (fix_profile()) break;
+        g_start_picked = false;   // a click for the old device does not boot the new one
     }
     g_ui_phase = UI_BOOTING;
     std::string pkg, ovp;

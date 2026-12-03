@@ -26,6 +26,12 @@ Not every app works yet, but most do. Each update makes it more stable.
 
 ## Demos
 
+<p align="center">
+  <img src="demos/screen1.png" width="280" alt="Purplish screenshot 1">
+  &nbsp;&nbsp;
+  <img src="demos/screen2.png" width="280" alt="Purplish screenshot 2">
+</p>
+
 - [Demo 1](demos/demo1.mp4)
 - [OpenGL ES demo](demos/demo-gl.mp4)
 
@@ -47,8 +53,19 @@ which app is broken. Please include:
 - the app's name and version (the exact `.ipa` you used)
 - your Purplish version
 - your device model and iOS version
+- the Purplish log from the boot that went wrong
 
 With the exact versions we can test the same app and fix it.
+
+### Getting the log
+
+1. If Purplish crashed or closed, open it again. Do this right away: each
+   launch keeps only the last run's log.
+2. Tap the gear button (or **⋯ > Settings** while iOS is running).
+3. Tap **Share Log** and save or send the file, then attach it to the issue.
+
+The log holds this session and the run before it, so a crash is still in it
+after you reopen the app.
 
 <br>
 

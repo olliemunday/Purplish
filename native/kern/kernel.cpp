@@ -223,6 +223,7 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
             if (b) cpu::set_shared_code_range(cache_lo, cache_hi);
             if (b) patch_swp(*cache_template, cache_lo, cache_hi);
             if (b && !getenv("IOSUSER_REAL_MIS")) patch_mis(*cache_template);
+            cache_template->sc_private = false;   // host patches: every task gets them (not a guest store)
         }
     }
     if (cache_lo) m.cow_copy_from(*cache_template, cache_lo, cache_hi - cache_lo);
@@ -399,6 +400,8 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
 
 void Kernel::run_current(Thread& th) {
     for (;;) {
+        // Also before run(): a thread created (or resumed) while fork_from shares pages must not store yet.
+        if (th.task->fork_gate.load()) fork_gate_wait(th);
         th.cpu->run();
         if (th.task->fork_gate.load(std::memory_order_relaxed)) fork_gate_wait(th);
         if (th.task->exiting) break;
@@ -500,8 +503,12 @@ void Kernel::fork_gate_wait(Thread& th) {
 }
 
 void Kernel::fork_quiesce(Task& t, bool on) {
-    Thread* me = current();
     std::unique_lock<std::mutex> lk(ipc.mu);
+    fork_quiesce(t, on, lk);
+}
+
+void Kernel::fork_quiesce(Task& t, bool on, std::unique_lock<std::mutex>& lk) {
+    Thread* me = current();
     if (!on) {
         t.fork_gate--;
         ipc.cv.notify_key(&t.fork_gate);
@@ -565,6 +572,15 @@ void Kernel::invalidate(Task& t, uint32_t addr, uint32_t len, Inval src) {
     // the caller changed the memory before this check: cpu.h CodePages): nothing to drop, no halt.
     const bool apply = src == Inval::Exec || !filter || t.code_filter_off.load(std::memory_order_relaxed) || t.code_pages.any(addr, len);
     perf::jit_inval_request(len, (int)src, apply);   // one guest range (each Jit of the task then drops its blocks in it)
+    if (t.mem && t.mem->sc_private.load(std::memory_order_relaxed)) {
+        // The task stored into shared-cache code (Substrate hook): every Jit of it translates that
+        // code privately from now on (the cross-task space holds the unpatched code). Idempotent per Jit.
+        std::lock_guard<std::mutex> g(threads_mu);
+        for (auto& th : all_threads)
+            if (th->task == &t && th->cpu && !th->done) th->cpu->drop_shared_code();
+        for (auto& sp : t.spare_cpu)
+            if (sp.second) sp.second->drop_shared_code();
+    }
     if (!apply) return;
     // dynarmic's InvalidateCacheRange is safe from other threads (it locks and halts that Jit).
     std::lock_guard<std::mutex> g(threads_mu);

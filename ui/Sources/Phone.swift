@@ -45,7 +45,7 @@ struct PhoneSpec: Hashable {
                                    screenW: 49.31, screenH: 73.97, screenTop: 20.0, homeD: 10.7, homeY: 105.0,
                                    earY: 10.3, earW: 9.9, earH: 1.3, camDX: -10.1, camDY: 0, camD: 2.3, band: 0.75,
                                    screenPx: CGSize(width: 640, height: 960), bodyUnits: 4.8603, bodyMidY: -0.01725)
-    /// iPhone 5: Apple spec (body 58.6 x 123.8, 4" 640x1136); screen and Home measured on 3d/iphone5.usdz
+    /// iPhone 5: Apple spec (body 58.6 x 123.8, 4" 640x1136); screen and Home measured on 3d/iphone5/iphone5.usdz
     /// (1 unit = 23.70 mm): display 50.3 x 88.3 at 17.8 from the top, Home 11.2 at 114.7. Camera above the earpiece.
     static let iphone5 = PhoneSpec(bodyW: 58.6, bodyH: 123.8, corner: 9.0,
                                    screenW: 50.29, screenH: 88.31, screenTop: 17.83, homeD: 11.16, homeY: 114.73,
@@ -289,6 +289,7 @@ private struct EdgeButton: View {
             if d { Haptic.light() }
             press(d)
         }
+        .onDisappear { if down { press(false) } }   // view gone mid-press: release, never leave the key held
         .accessibilityAddTraits(.isButton)
     }
 }
@@ -399,6 +400,7 @@ struct HomeButton: View {
             if d { Haptic.light() }
             press(d)
         }
+        .onDisappear { if down { press(false) } }   // view gone mid-press: release, never leave the key held
         .accessibilityLabel("Home")
         .accessibilityAddTraits(.isButton)
     }

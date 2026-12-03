@@ -884,6 +884,23 @@ int main(int argc, char** argv) {
                 hidDev->motion(hid::Sensor::Accel, motionV[0], motionV[1], motionV[2]);
                 hidDev->motion(hid::Sensor::Gyro, motionV[3], motionV[4], motionV[5]);
             }
+            // Debug (IOSUSER_SCRIPT_LIVE=<file>): lines appended to that file ("cmd args", no time) run at once.
+            static const char* live = getenv("IOSUSER_SCRIPT_LIVE");
+            static std::streamoff live_off = 0;
+            if (live && intervalTick % 10 == 0) {
+                std::ifstream lf(live);
+                lf.seekg(live_off);
+                std::string line;
+                while (lf.good() && std::getline(lf, line)) {
+                    if (lf.eof()) break;   // partial last line: read it next time
+                    live_off = lf.tellg();
+                    std::istringstream ss(line);
+                    ScriptCmd c; c.t = 0;
+                    std::string w;
+                    while (ss >> w) c.w.push_back(w);
+                    if (!c.w.empty()) script.insert(script.begin() + next_cmd, c);
+                }
+            }
             while (next_cmd < script.size() && script[next_cmd].t <= t) {
                 auto& w = script[next_cmd++].w;
                 fprintf(stderr, "[glue] %.2f s script: %s%s%s\n", t, w[0].c_str(), w.size() > 1 ? " " : "", w.size() > 1 ? w[1].c_str() : "");

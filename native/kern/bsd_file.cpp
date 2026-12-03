@@ -866,6 +866,7 @@ Ret sys_unlink(Kernel& k, const uint32_t* a) {
     return Ret::ok(0);
 }
 Ret sys_rename(Kernel& k, const uint32_t* a) {
+    if (k.str(a[0]).empty() || k.str(a[1]).empty()) return Ret::fail(ENOENT);   // xnu namei: empty path
     std::string gf, hf = k.vfs.resolve(k.str(a[0]), k.task().cwd, false, &gf);
     std::string gt, ht0 = k.vfs.resolve(k.str(a[1]), k.task().cwd, false, &gt);
     struct stat sf, tst;

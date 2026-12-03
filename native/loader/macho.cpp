@@ -124,6 +124,14 @@ bool load_macho(mem::GuestMem& m, const std::string& path, Image& out, std::stri
     return true;
 }
 
+// Executable cache mappings: GuestMem::sc_text_lo/hi (one contiguous text range on iOS 6).
+static void note_sc_text(uint64_t addr, uint64_t sz, uint32_t initprot) {
+    if (!(initprot & 4) || !sz || addr + sz > 0xffffffffull) return;
+    uint32_t lo = mem::GuestMem::sc_text_lo.load(), hi = mem::GuestMem::sc_text_hi.load();
+    if (!hi || addr < lo) mem::GuestMem::sc_text_lo = (uint32_t)addr;
+    if (addr + sz > hi) mem::GuestMem::sc_text_hi = (uint32_t)(addr + sz);
+}
+
 uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string& err, uint32_t* hi) {
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "cannot open " + path; return 0; }
@@ -157,6 +165,7 @@ uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string
                 uint64_t addr, sz;
                 memcpy(&addr, e, 8); memcpy(&sz, e + 8, 8);
                 m.protect((uint32_t)addr, (uint32_t)sz, vmprot(le32(e + 28)));
+                note_sc_text(addr, sz, le32(e + 28));
                 if (addr + sz > top) top = (uint32_t)(addr + sz);
             }
             if (hi && top > *hi) *hi = top;
@@ -169,6 +178,7 @@ uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string
         uint64_t addr, sz, fo;
         memcpy(&addr, e, 8); memcpy(&sz, e + 8, 8); memcpy(&fo, e + 16, 8);
         uint32_t initprot = le32(e + 28);
+        note_sc_text(addr, sz, initprot);
         if (!m.map((uint32_t)addr, (uint32_t)sz, vmprot(initprot))) { err = "map cache failed"; close(fd); return 0; }
         mem::GuestSpan buf(m, (uint32_t)addr, sz, false, true);
         ssize_t got = pread(fd, buf.data(), sz, (off_t)fo);

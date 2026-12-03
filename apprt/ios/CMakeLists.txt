@@ -20,8 +20,8 @@ set(ROOTFS_TOOL "$ENV{HOME}/Developer/ios-device-rootfs/tools/rootfs_tool.c" CAC
 file(GLOB UI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/Sources/*.swift")
 # ui/boot.jpeg: the Apple logo the phone screen shows while iOS boots (PhoneView.bootImage).
 set(UI_BOOT_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot.jpeg")
-# 3d/iphone4.usdz, 3d/iphone5.usdz: the 3D phones (ui/Sources/Phone3D.swift; 3d/seal_and_export.py, 3d/iphone5_export.py).
-set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5.usdz")
+# 3d/iphone4/iphone4.usdz, 3d/iphone5/iphone5.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
+set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4/iphone4.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5/iphone5.usdz")
 # native/ipsw: the app builds its iOS package from Apple's IPSW (main.mm ensure_rootfs). Resources it seeds the
 # overlay with: the guest OpenGLES override (gles-public build, native/gles/README.md; not in git, so a path) and
 # the iOS 6 GSCapabilities plist.
@@ -64,7 +64,7 @@ else()
 endif()
 # App icon: Assets.xcassets (AppIcon, one 1024 PNG; actool makes the sizes). Source: art/make-icon.swift.
 set(APP_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/Assets.xcassets")
-add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" Bridge.swift ${UI_SOURCES} "${UI_BOOT_IMAGE}" ${UI_PHONE_MODEL}
+add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_server.cpp Bridge.swift ${UI_SOURCES} "${UI_BOOT_IMAGE}" ${UI_PHONE_MODEL}
     "${APP_ASSETS}" ${IPSW_SOURCES} ${PKG_RESOURCES})
 set_source_files_properties("${UI_BOOT_IMAGE}" ${UI_PHONE_MODEL} "${APP_ASSETS}" ${PKG_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 target_include_directories(Purplish PRIVATE "${IPSW_DIR}")

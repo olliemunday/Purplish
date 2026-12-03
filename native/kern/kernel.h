@@ -101,6 +101,7 @@ public:
     // parent may leave on its next write fault, and is lost. fork_quiesce parks the other threads outside the
     // Jit (or in a syscall) first, as xnu's fork runs with the map locked; fork_gate_wait is their park point.
     void fork_quiesce(Task& t, bool on);
+    void fork_quiesce(Task& t, bool on, std::unique_lock<std::mutex>& lk);   // ipc.mu held via lk
     void fork_gate_wait(Thread& th);            // block while thread_suspend'ed (native only)
     bool deliver_signals(Thread& th);          // at a syscall boundary or after a kick; true if a frame was built
     void sigreturn(uint32_t uctx);

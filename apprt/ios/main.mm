@@ -65,6 +65,7 @@
 #include <unistd.h>
 #include <vector>
 #include "ipsw.h"   // native/ipsw: IPSW -> package
+#include "../shared/ipa_server.h"   // apprt/shared: App Store-style IPA installs
 #ifdef PURPLISH_HAVE_GLES_SELFTEST
 #include "gles_selftest.h"
 #endif
@@ -243,8 +244,8 @@ static void unfix_profile(void) {
     g_profile_fixed = false;
 }
 static std::atomic<bool> g_switched{false};   // a device switch started this run: no start-up idle
-// "ios<major>-ipsw": iPhone 4 (first row of the OS) keeps "ios6-ipsw" / "ios7-ipsw"; other boards get "-<board>"
-// (PURPLISH_PROFILE ios6.1.3:n41ap -> ios6-ipsw-n41ap).
+// iPhone 4 (first row of the OS) keeps "ios6-ipsw"; other boards get "ios6-ipsw-<board>" (PURPLISH_PROFILE ios6.1.3:n41ap).
+// "ios<major>-ipsw" for the OS's first row (iPhone 4): ios6-ipsw, ios7-ipsw; other boards add "-<board>".
 static std::string pkg_suffix(void) {
     std::string p = profile_name();
     const ipsw::Firmware* fw = ipsw::known_firmware(p);
@@ -305,9 +306,9 @@ static bool build_ipsw_package(void) {
     NSBundle* b = NSBundle.mainBundle;
     if (std::string g = guest_resource(@"OpenGLES"); !g.empty()) po.gles_override = g;
     else LOG("warning: no guest OpenGLES override in the app (GL off in the guest)");
-    // GSCapabilities-<board>.plist (iPhone 5: n41ap) when bundled, else the iPhone 4 one. iOS 6 data: iOS 7 boots without it.
+    // GSCapabilities-<board>.plist (iPhone 5: n41ap) when bundled, else the iPhone 4 one.
     NSString* gsdev = [NSString stringWithFormat:@"GSCapabilities-%s", fw->board];
-    if (!is_ios6()) {}
+    if (!is_ios6()) {}   // iOS 6 data: iOS 7 boots without it
     else if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
     // Stage weights for one progress bar: unzip (download / read) 75%, extract 23%, rest 2%.
     double t0 = now_s(), last_log = 0;
@@ -352,6 +353,8 @@ static bool build_ipsw_package(void) {
 
 // Boot mode, after JIT (the pool is set up and the debugger detached): make sure the ipsw package exists.
 // Waits for purplish_rootfs_build(); a failed build goes back to waiting (retry).
+// A restore finished in this run: its first boot follows at once (no Power On tap). Any other boot waits for the tap.
+static bool g_just_restored = false;
 static bool ensure_rootfs(void) {   // false: the device changed while waiting (check again)
     if (!env_or("PURPLISH_ARGS", "").empty() || rootfs_pushed()) return true;
     if (ipsw::package_ready(ipsw_pkg_dir())) return true;
@@ -364,7 +367,7 @@ static bool ensure_rootfs(void) {   // false: the device changed while waiting (
         while (!g_build_requested && !g_profile_changed) usleep(100000);
         if (!g_build_requested) return false;
         g_ui_phase = UI_INSTALLING;   // at once, so the UI's poll does not flip back to the Download button
-        if (build_ipsw_package()) return true;
+        if (build_ipsw_package()) { g_just_restored = true; return true; }
     }
 }
 
@@ -481,6 +484,13 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     fs::create_directories(m + "/inbox", ec);
     unlink((m + "/appinstalld.pid").c_str());
     unlink((m + "/status").c_str());
+    // App Store-style installs (placeholder icon + progress): appinstalld reads the server's URL from here.
+    fs::create_directories(m + "/work", ec);
+    std::string url = ipa_server_start(m + "/work");
+    if (url.empty()) unlink((m + "/server").c_str());
+    else if (FILE* f = fopen((m + "/server").c_str(), "w")) { fprintf(f, "%s\n", url.c_str()); fclose(f); }
+    ipa_server_seed_prefs(ov, url);
+    ipa_server_seed_internal_build(ov, pkg + "/rootfs");
     return true;
 }
 
@@ -966,10 +976,12 @@ static void* boot_thread(void*) {
     bool prime;
     for (;;) {
         g_profile_changed = false;
+        g_just_restored = false;
         if (!ensure_rootfs()) continue;
-        // A new install goes straight on to its priming boot (part of installing; no pick needed).
+        // A restore that just finished goes straight on to its first boot (part of installing; no pick needed).
+        // Never otherwise: an unprimed package (another device) or a queued erase still waits for Power On.
         prime = ga.empty() && needs_prime();
-        if (ga.empty() && !prime && env_or("PURPLISH_SCRIPT", "").empty() && env_or("PURPLISH_AUTOSTART", "0") != "1") {
+        if (ga.empty() && !g_just_restored && env_or("PURPLISH_SCRIPT", "").empty() && env_or("PURPLISH_AUTOSTART", "0") != "1") {
             g_ui_phase = UI_READY;
             LOG("Ready: pick the device to start iOS");
             double w0 = now_s();
@@ -978,6 +990,7 @@ static void* boot_thread(void*) {
             if (g_start_picked) LOG("device picked after %.1f s", now_s() - w0);
         }
         if (fix_profile()) break;
+        g_start_picked = false;   // a tap for the old device does not boot the new one
     }
     g_ui_phase = UI_BOOTING;
     // Idle a little (footprint of the prepared pool alone), then run the guest.

@@ -19,7 +19,7 @@ struct DeviceDef: Identifiable, Hashable {
     let id: String          // board, e.g. n90ap
     let name: String
     let os: String          // default firmware (firmwares[0])
-    let model: String       // Resources/<model>.usdz (3d/seal_and_export.py, 3d/iphone5_export.py)
+    let model: String       // Resources/<model>.usdz (3d/<model>/<model>.usdz)
     let profile: String     // native/profile: ios-user --profile (default firmware)
     let spec: PhoneSpec     // sizes (ui/Sources/Phone.swift)
     var extraFirmwares: [FirmwareDef] = []
@@ -289,7 +289,7 @@ final class EmuModel: ObservableObject {
     private func tick() {
         let p = backend.poll()
         var ph = Phase(rawValue: p.phase) ?? .starting
-        if p.frames > 0 && ph != .failed && ph != .priming && ph != .off { ph = .running }
+        if p.frames > 0 && ph == .booting { ph = .running }   // only a boot in progress (no stale frames on the startup page)
         if ph == .off && phase != .off {   // powered off: back to the startup page; the next boot shows the phone again
             autoShown = false
             showSettings = false
@@ -338,7 +338,8 @@ final class EmuModel: ObservableObject {
         if js != jailbreak { jailbreak = js }
         if abs(jb.progress - jailbreakProgress) >= 0.01 || (jb.progress == 0) != (jailbreakProgress == 0) { jailbreakProgress = jb.progress }
         if jb.message != jailbreakError { jailbreakError = jb.message }
-        if ph == .running && !autoShown {
+        // iOS is on (booting or running): the phone is shown once per boot; after that Show iPhone brings it back.
+        if (ph == .booting || ph == .running) && !autoShown {
             autoShown = true
             withAnimation(.easeInOut(duration: 0.4)) { showPhone = true }
         }
