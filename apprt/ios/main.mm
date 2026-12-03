@@ -130,6 +130,13 @@ static void LOG(const char* fmt, ...) {
     std::lock_guard<std::mutex> lk(g_ui_mu);
     g_ui_status = buf;
 }
+// Log line for run.log only: housekeeping that must not replace the status shown in the app.
+static void LOG_QUIET(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void LOG_QUIET(const char* fmt, ...) {
+    char buf[512];
+    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+    fprintf(stderr, "[app %7.2f] %s\n", now_s() - g_t0, buf);
+}
 
 static void footprint_line(const char* tag) {
     double fp, av; footprint(&fp, &av);
@@ -1148,9 +1155,9 @@ static void* footprint_thread(void*) {
 // GL commands from a backgrounded app get it killed: gate the GL host on the scene state (a scene-based app gets
 // these instead of the app delegate's). Resign-active blocks new GL calls and drains the running ones (glFinish)
 // before the app can reach the background. Idempotent; the UIApplication notifications (AD) call it too.
-- (void)sceneWillResignActive:(UIScene*)s { gles_host_set_app_active(0); LOG("inactive: GL gated"); }
+- (void)sceneWillResignActive:(UIScene*)s { gles_host_set_app_active(0); LOG_QUIET("inactive: GL gated"); }
 - (void)sceneDidEnterBackground:(UIScene*)s { gles_host_set_app_active(0); }
-- (void)sceneDidBecomeActive:(UIScene*)s { gles_host_set_app_active(1); LOG("active: GL open"); }
+- (void)sceneDidBecomeActive:(UIScene*)s { gles_host_set_app_active(1); LOG_QUIET("active: GL open"); }
 #endif
 @end
 
