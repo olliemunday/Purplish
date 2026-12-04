@@ -569,8 +569,14 @@ int main(int argc, char** argv) {
     // XPC calls (boot 35 s slower, touch dead). An AppleBaseband entry with no working modem is enough:
     // ABM checks in, its user client calls fail, CommCenter stays up showing "Searching". The iPhone 4
     // runs CommCenterClassic (no ABM); iOS 6 left as it was.
-    if (profile::dev().abm_baseband && atoi(profile::os().version) >= 7)
+    // AppleIPAppender (HSIC packet data): CommCenter builds its RadioModule singleton only when
+    // ApplePDPHelperInterface::init finds it; without it the singleton is NULL and the first XPC call that
+    // needs it (datamigrator's PerformMigration on a fresh boot) calls through NULL, so CommCenter dies with
+    // the call in flight and the first-boot progress bar never finishes.
+    if (profile::dev().abm_baseband && atoi(profile::os().version) >= 7) {
         kern::iokit::register_service("AppleBaseband", {"AppleBaseband"}, "<dict></dict>");
+        kern::iokit::register_service("AppleIPAppender", {"AppleIPAppender"}, "<dict></dict>");
+    }
 
     mem::GuestMem m;
     kern::Vfs vfs;
