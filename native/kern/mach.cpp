@@ -634,6 +634,8 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         // xnu: a port may be in several sets. insert/extract add or drop one membership;
         // move_member leaves every set and joins `after` (0 = none).
         bool in = se && std::find(p->sets.begin(), p->sets.end(), se->pset.get()) != p->sets.end();
+        if (trace) fprintf(stderr, "[mig]   %s 0x%x (%s#%llu, in %zu sets) pset 0x%x%s\n", m.id == 3227 ? "extract" : m.id == 3226 ? "insert" : "move",
+                           q.arg(0), p->label.c_str(), (unsigned long long)p->serial, p->sets.size(), setn, in ? " (member)" : "");
         if (m.id == 3227) {
             if (!in) { simple(KERN_NOT_IN_SET); break; }
             port_set_leave(p, se->pset.get());
@@ -1605,9 +1607,57 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         simple(0);
         break;
     }
-    case 414: case 217:  // host_set_exception_ports, host_request_notification
+    case 414:  // host_set_exception_ports
         simple(0);
         break;
+    // One processor set (xnu: pset0). Its name port is the host port and its control port the host-priv
+    // port, so processor_set_tasks arrives here like any host call. iPhone OS 1 crashreporterd walks
+    // host_processor_sets -> host_processor_set_priv -> processor_set_tasks at start (to set every task's
+    // exception ports) and exits 2 on the first failure, every 10 s under launchd's KeepAlive.
+    case 419: {  // host_processor_sets -> processor_sets[] (OOL send rights to the set name ports)
+        std::vector<Right> v;
+        v.push_back(send_right(host_port));
+        Reply r(m); r.ool_ports(std::move(v), PORT_SEND); r.ndr(); r.u32(1);
+        rep = r.build();
+        break;
+    }
+    case 420: {  // host_processor_set_priv(set_name) -> set
+        if (Desc* d = q.desc(0)) ipc.release(d->right);
+        Reply r(m); r.port(send_right(host_priv_port)); rep = r.build();
+        break;
+    }
+    case 4005: {  // processor_set_tasks(set) -> task_list[] (OOL send rights): every live task
+        std::vector<Right> v;
+        for (auto& tp : tasks)
+            if (tp && !tp->zombie && tp->self) v.push_back(send_right(tp->self));
+        uint32_t cnt = (uint32_t)v.size();
+        Reply r(m); r.ool_ports(std::move(v), PORT_SEND); r.ndr(); r.u32(cnt);
+        rep = r.build();
+        break;
+    }
+    case 217: {  // host_request_notification(type, send-once port)
+        // XNU (osfmk/kern/host_notify.c) keeps the send-once right until the calendar changes. Dropping it here
+        // made the kernel send MACH_NOTIFY_SEND_ONCE at once, which a waiter (iPhone OS 1 configd's power plug-in)
+        // takes as the change, re-arms and asks again: a busy loop. The calendar never jumps here, so keep them.
+        uint32_t type = q.arg(0);
+        Desc* d = q.desc(0);
+        Right nr = d ? std::move(d->right) : Right{};
+        if (type != 0) { ipc.release(nr); simple(KERN_INVALID_ARGUMENT); break; }   // HOST_NOTIFY_CALENDAR_CHANGE only
+        static std::mutex hn_mu;
+        static std::vector<Right>* hn = new std::vector<Right>;   // never destroyed
+        {
+            std::lock_guard<std::mutex> g(hn_mu);
+            // XNU drops a request when its port dies (host_notify_port_destroy): prune those, so the list only
+            // holds live waiters (one per process that asked, as each re-asks only after a notification).
+            for (auto it = hn->begin(); it != hn->end();) {
+                if (!it->port || it->port->dead) { ipc.release(*it); it = hn->erase(it); }
+                else ++it;
+            }
+            hn->push_back(std::move(nr));
+        }
+        simple(0);
+        break;
+    }
     case 1000: {  // clock_get_time -> mach_timespec
         struct timeval tv;
         gettimeofday(&tv, nullptr);

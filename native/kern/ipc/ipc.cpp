@@ -414,7 +414,7 @@ int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, u
     int32_t rc = copyin(t, remote, bits & 0x1f, m->dest);
     if (rc != KERN_SUCCESS || !m->dest.port) {
         if (trace || rc != KERN_SUCCESS)
-            fprintf(stderr, "[ipc] send id %d: invalid dest 0x%x disp %u (kr %d)\n", m->id, remote, bits & 0x1f, rc);
+            fprintf(stderr, "[ipc] pid %d %s: send id %d: invalid dest 0x%x disp %u (kr %d)\n", t.pid, t.exe.c_str(), m->id, remote, bits & 0x1f, rc);
         release(m->dest);
         return SEND_INVALID_DEST;
     }

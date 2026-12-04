@@ -276,6 +276,24 @@ extern "C" int purplish_erase_ios(void) {
     return 0;
 }
 
+// Erase Device (UI): deletes the downloaded iOS package, so the device asks to download it again. Running: iOS powers
+// off first (the reboot hook wipes it). Off, ready or waiting: wiped now. Not while installing.
+static std::atomic<bool> g_wipe_rootfs{false};
+static void wipe_rootfs_now(void);
+extern "C" int purplish_erase_device(void) {
+    int ph = g_ui_phase.load();
+    if (dev_pkg()) return 0;
+    if (ph == UI_INSTALLING || ph == UI_PRIMING || ph == UI_NEED_ROOTFS) return 0;
+    if (ph == UI_BOOTING) {
+        g_wipe_rootfs = true;
+        if (ios_user_request_reboot(8)) { LOG("Erase Device: powering iOS off"); return 1; }
+        g_wipe_rootfs = false;
+        return 0;
+    }
+    wipe_rootfs_now();
+    return 0;
+}
+
 // ---- IPA installs (guest installd via apprt/ios/guest helpers, as on the iPhone) ----
 static std::mutex g_ipa_mu;
 static std::string g_overlay;
@@ -481,6 +499,7 @@ extern "C" int ios_user_reboot_hook(int howto) {
     if (halt) {
         g_start_picked = false;
         unfix_profile();   // off: the UI may pick another device
+        if (g_wipe_rootfs.exchange(false)) wipe_rootfs_now();   // Erase Device: the loop below restarts the run, asking for iOS again
         g_ui_phase = UI_OFF;
         // PURPLISH_AUTOSTART=1 (tests): the device is picked again after 5 s, as a click on it would.
         if (env_or("PURPLISH_AUTOSTART", "0") == "1") std::thread([] { sleep(5); g_start_picked = true; }).detach();
@@ -503,6 +522,14 @@ extern "C" int ios_user_reboot_hook(int howto) {
     }
     g_ui_phase = UI_BOOTING;
     return 1;
+}
+
+static void wipe_rootfs_now(void) {
+    std::lock_guard<std::mutex> elk(g_erase_mu);
+    { std::lock_guard<std::mutex> lk(g_ipa_mu); g_overlay.clear(); }
+    [[NSFileManager defaultManager] removeItemAtPath:[NSString stringWithUTF8String:ipsw_pkg_dir().c_str()] error:nil];
+    LOG("Erase Device: iOS %s deleted", profile_name().c_str());
+    g_profile_changed = true;
 }
 
 static void erase_overlay_now(void) {
@@ -629,7 +656,8 @@ static void* emu_thread(void*) {
     }
     std::vector<std::string> args = {"ios-user", "--root", pkg + "/rootfs", "--overlay", ovp, "--devicetree", pkg + "/DeviceTree.bin",
         "--profile", profile_name(), "--net", env_or("PURPLISH_NET", "on"),
-        "--gl", env_or("PURPLISH_GL", "on"), "--on-reboot", "warm"};
+        "--gl", env_or("PURPLISH_GL", [] { const ipsw::Firmware* fw = ipsw::known_firmware(profile_name()); return fw && (fw->version[0] == '1' || fw->version[0] == '2') && fw->version[1] == '.' ? "off" : "on"; }()),   // iPhone OS 1.x/2.x: no GL override
+        "--on-reboot", "warm"};
     if (std::string every = env_or("PURPLISH_PNG_EVERY", ""); !every.empty()) {
         std::string png = env_or("PURPLISH_PNG_DIR", (g_base + "/png").c_str());
         std::error_code ec;

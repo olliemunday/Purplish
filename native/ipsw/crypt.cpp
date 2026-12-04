@@ -1,4 +1,4 @@
-// encrcdsa (v2) block decryptor, IMG3 payload, hex helper.
+// encrcdsa (v2) and cdsaencr (v1, iPhone OS 1.x) block decryptor, IMG3 / 8900+IMG2 payload, hex helper.
 #include "ipsw.h"
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonHMAC.h>
@@ -45,12 +45,39 @@ struct EncDev : BlockDev {
 };
 }
 
+// v1 ("cdsaencr", iPhone OS 1.x): no header at the start; an 8-byte signature ends the file. The ciphertext starts
+// at 0 in 4096-byte chunks, each decrypted like v2 (AES-128-CBC, IV = HMAC-SHA1(hmac key, chunk number)[0:16]).
+// The trailer (key blobs, unused: the key is given) sits in the file's last chunk, past the data.
+static bool is_cdsaencr(BlockDev& src) {
+    uint8_t t[8];
+    return src.size() >= 4096 + 8 && src.read(src.size() - 8, t, 8) && memcmp(t, "cdsaencr", 8) == 0;
+}
+
 bool is_encrcdsa(BlockDev& src) {
     uint8_t h[8];
-    return src.read(0, h, 8) && memcmp(h, "encrcdsa", 8) == 0;
+    return (src.read(0, h, 8) && memcmp(h, "encrcdsa", 8) == 0) || is_cdsaencr(src);
 }
 
 DevPtr open_encrcdsa(DevPtr src, const uint8_t key36[36], std::string* err) {
+    if (is_cdsaencr(*src)) {
+        auto d = std::make_shared<EncDev>();
+        d->src = src;
+        d->bsize = 4096;
+        d->doff = 0;
+        // Whole chunks only (the trailer shares the last, partial chunk). The decrypted image is padded to 4096, so
+        // the UDIF koly (read at size - 512) may sit before the end of the last chunk: find it and cut the size there.
+        d->dsize = (src->size() - 8) / 4096 * 4096;
+        memcpy(d->aes, key36, 16);
+        memcpy(d->hmac, key36 + 16, 20);
+        if (d->dsize >= 4096) {
+            uint8_t last[4096];
+            uint64_t n = d->dsize / 4096 - 1;
+            if (d->block(n, last))
+                for (int o = 4096 - 512; o >= 0; o -= 512)
+                    if (memcmp(last + o, "koly", 4) == 0) { d->dsize = n * 4096 + o + 512; break; }
+        }
+        return d;
+    }
     uint8_t h[0x48];
     if (!src->read(0, h, sizeof h) || memcmp(h, "encrcdsa", 8) != 0) { setErr(err, "not encrcdsa"); return nullptr; }
     uint32_t ver = be32(h + 8);
@@ -93,6 +120,41 @@ bool img3_payload(const std::vector<uint8_t>& img, const std::vector<uint8_t>& k
     }
     setErr(err, "no DATA tag in IMG3");
     return false;
+}
+
+// 8900 container (iPhone OS 1.x / S5L8900 boot files): 0x800-byte header "8900" "1.0" format, payload at 0x800
+// (sizeOfData at 0x0c). Format 3 = AES-128-CBC with the S5L8900 "0x837" key and a zero IV; 4 = plain.
+// Inside: IMG2 ("2gmI"), 0x400-byte header, dataLen at 0x14, data at 0x400.
+bool img2_payload(const std::vector<uint8_t>& file, std::vector<uint8_t>* out, std::string* err) {
+    auto le32 = [](const uint8_t* p) { return (uint32_t)p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); };
+    std::vector<uint8_t> img2;
+    if (file.size() >= 0x800 && memcmp(file.data(), "8900", 4) == 0) {
+        uint8_t fmt = file[7];
+        uint32_t n = le32(&file[0x0c]);
+        if (0x800ull + n > file.size()) { setErr(err, "bad 8900 size"); return false; }
+        const uint8_t* d = &file[0x800];
+        if (fmt == 3) {
+            static const uint8_t k837[16] = {0x18, 0x84, 0x58, 0xA6, 0xD1, 0x50, 0x34, 0xDF,
+                                             0xE3, 0x86, 0xF2, 0x3B, 0x61, 0xD4, 0x37, 0x74};
+            uint8_t iv[16] = {};
+            size_t whole = n & ~(size_t)15;
+            img2.assign(whole, 0);
+            size_t moved = 0;
+            if (CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, k837, 16, iv, d, whole, img2.data(), whole, &moved) != kCCSuccess) {
+                setErr(err, "8900 decrypt failed"); return false;
+            }
+            img2.insert(img2.end(), d + whole, d + n);
+        } else if (fmt == 4) {
+            img2.assign(d, d + n);
+        } else { setErr(err, "unsupported 8900 format " + std::to_string(fmt)); return false; }
+    } else {
+        img2 = file;
+    }
+    if (img2.size() < 0x400 || memcmp(img2.data(), "2gmI", 4) != 0) { setErr(err, "not IMG2 (wrong 8900 key?)"); return false; }
+    uint32_t dlen = le32(&img2[0x14]);
+    if (0x400ull + dlen > img2.size()) { setErr(err, "bad IMG2 size"); return false; }
+    out->assign(img2.begin() + 0x400, img2.begin() + 0x400 + dlen);
+    return true;
 }
 
 bool parse_hex(const std::string& s, std::vector<uint8_t>* out) {

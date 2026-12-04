@@ -187,8 +187,129 @@ struct CoreSurfaceClient : UserClient {
         return r;
     }
 
+    // ---- iPhone OS 1.x CoreSurface (1A543a CoreSurface.framework, disassembled) ----
+    // 0 create(IOCFSerialize XML, IOCSBuffer* keys) -> u32 id; 6 create{w, h, fmt, pitch, allocSize, address} -> u32 id
+    // (the fast path when only those keys and IOCSBufferGlobal are set); 1 release(id); 4 lookup(id), nothing out;
+    // 2 lock{id, options} -> 424-byte info; 3 unlock(id, options); 5/8 YCbCr matrix set/get(id[, m]).
+    // Info (CoreSurfaceClientBuffer + 8): +0 base, +4 allocSize, +8 width, +0xc height, +0x10 bytesPerRow,
+    // +0x14 offset (base address = base + offset), +0x18 pixel format, +0x20 plane count, 24-byte plane records
+    // from +0x24 (+4 width, +8 height, +0x10 offset, +0x14 bytes per row).
+    static constexpr size_t kInfoSizeV1 = 424;
+    std::shared_ptr<Surface> newSurfaceV1(uint32_t w, uint32_t h, uint32_t fmt, uint32_t pitch, uint32_t alloc, uint32_t addr, bool global) {
+        auto s = std::make_shared<Surface>();
+        s->width = w; s->height = h; s->pixelFormat = fmt;
+        s->bytesPerElement = bpeForFormat(fmt);
+        s->bytesPerRow = pitch ? pitch : ((w * s->bytesPerElement + 31) & ~31u);
+        s->allocSize = alloc ? alloc : s->bytesPerRow * h;
+        if (!s->allocSize) s->allocSize = 0x1000;
+        if (addr) { s->address = addr; s->wrapped = true; }
+        s->global = global;
+        std::lock_guard<std::mutex> lk(g->mu);
+        s->id = g->nextId++;
+        g->surfaces[s->id] = s;
+        if (g->cfg.trace)
+            fprintf(stderr, "[gfx] CoreSurface(v1) create id=%u %ux%u fmt=%08x pitch=%u size=0x%x addr=%x\n", s->id, w, h, fmt,
+                    s->bytesPerRow, s->allocSize, addr);
+        return s;
+    }
+    int externalMethodV1(uint32_t sel, const uint64_t* sIn, uint32_t nIn, const void* stIn, size_t stInSize,
+                         uint64_t* sOut, uint32_t* nOut, void* stOut, size_t* stOutSize, size_t outCap) {
+        const uint8_t* in = (const uint8_t*)stIn;
+        auto idOut = [&](uint32_t id) {
+            if (!stOut || outCap < 4) return kIOReturnBadArgument;
+            memcpy(stOut, &id, 4);
+            *stOutSize = 4;
+            return kIOReturnSuccess;
+        };
+        switch (sel) {
+            case 0: {  // create(XML)
+                if (!stIn || !stInSize) return kIOReturnBadArgument;
+                std::string xml((const char*)stIn, strnlen((const char*)stIn, stInSize));
+                gDoc = &xml;
+                struct Reset { ~Reset() { gDoc = nullptr; } } reset;
+                auto d = parseDict(xml);
+                uint64_t w = 0, h = 0, f = 0, p = 0, a = 0, ad = 0, off = 0;
+                xmlInt(d, "IOCSBufferWidth", w); xmlInt(d, "IOCSBufferHeight", h); xmlInt(d, "IOCSBufferPixelFormat", f);
+                xmlInt(d, "IOCSBufferPitch", p); xmlInt(d, "IOCSBufferAllocSize", a); xmlInt(d, "IOCSBufferAddress", ad);
+                xmlInt(d, "IOCSBufferOffset", off);
+                if (g->cfg.trace) fprintf(stderr, "[gfx] CoreSurface(v1) create xml=%s\n", xml.c_str());
+                auto s = newSurfaceV1((uint32_t)w, (uint32_t)h, (uint32_t)f, (uint32_t)p, (uint32_t)a, (uint32_t)ad, xmlTrue(d, "IOCSBufferGlobal"));
+                s->offset = (uint32_t)off;
+                return idOut(s->id);
+            }
+            case 6: {  // create{w, h, fmt, pitch, allocSize, address}
+                if (stInSize < 24) return kIOReturnBadArgument;
+                auto s = newSurfaceV1(get32(in), get32(in + 4), get32(in + 8), get32(in + 12), get32(in + 16), get32(in + 20), true);
+                return idOut(s->id);
+            }
+            case 1: {  // release(id)
+                if (nIn < 1) return kIOReturnBadArgument;
+                std::lock_guard<std::mutex> lk(g->mu);
+                auto s = g->find((uint32_t)sIn[0]);
+                if (!s) return kIOReturnNotFound;
+                if (s->id != 1 && --s->refs == 0) g->surfaces.erase(s->id);
+                return kIOReturnSuccess;
+            }
+            case 4: {  // lookup(id): the client then locks it for the geometry
+                if (nIn < 1) return kIOReturnBadArgument;
+                std::lock_guard<std::mutex> lk(g->mu);
+                auto s = g->find((uint32_t)sIn[0]);
+                if (!s) return kIOReturnNotFound;
+                s->refs++;
+                return kIOReturnSuccess;
+            }
+            case 2: {  // lock{id, options} -> info
+                if (stInSize < 8) return kIOReturnBadArgument;
+                std::lock_guard<std::mutex> lk(g->mu);   // held as in the v3+ lock path (infoOut)
+                auto s = g->find(get32(in));
+                if (!s) return kIOReturnNotFound;
+                if (!stOut || outCap < kInfoSizeV1) return kIOReturnBadArgument;
+                if (!g->ensureMapped(*s, host)) return kIOReturnNoMemory;
+                uint32_t base = s->hasHost() ? (s->maps.count(host) ? s->maps[host] : 0) : s->address;
+                uint8_t info[kInfoSizeV1] = {};
+                auto put = [&](size_t o, uint32_t v) { memcpy(info + o, &v, 4); };
+                put(0x00, base);
+                put(0x04, s->allocSize);
+                put(0x08, s->width);
+                put(0x0c, s->height);
+                put(0x10, s->bytesPerRow);
+                put(0x14, s->offset);
+                put(0x18, s->pixelFormat);
+                put(0x1c, s->bytesPerElement);
+                put(0x20, 0);
+                memcpy(stOut, info, kInfoSizeV1);
+                *stOutSize = kInfoSizeV1;
+                if (g->cfg.trace) fprintf(stderr, "[gfx] CoreSurface(v1) lock id=%u base=0x%08x %ux%u\n", s->id, base, s->width, s->height);
+                return kIOReturnSuccess;
+            }
+            case 3: {  // unlock(id, options)
+                if (nIn < 1) return kIOReturnBadArgument;
+                std::lock_guard<std::mutex> lk(g->mu);
+                auto s = g->find((uint32_t)sIn[0]);
+                if (!s) return kIOReturnNotFound;
+                if (!(nIn >= 2 && (sIn[1] & 1))) s->seed++;
+                return kIOReturnSuccess;
+            }
+            case 5:   // SetYCbCrMatrix: accepted
+                return kIOReturnSuccess;
+            case 8:   // GetYCbCrMatrix -> 0
+                if (sOut && nOut) { sOut[0] = 0; *nOut = 1; }
+                return kIOReturnSuccess;
+            default:
+                fprintf(stderr, "[gfx] CoreSurface(v1) UNIMPLEMENTED selector %u (%u scalars, %zu bytes in, cap %zu)\n", sel, nIn, (size_t)stInSize, outCap);
+                return kIOReturnUnsupported;
+        }
+    }
+
     int externalMethod(uint32_t sel, const uint64_t* sIn, uint32_t nIn, const void* stIn, size_t stInSize,
                        uint64_t* sOut, uint32_t* nOut, void* stOut, size_t* stOutSize) override {
+        if (g->cfg.v1) {
+            size_t cap = stOutSize ? *stOutSize : 0;
+            if (nOut) *nOut = 0;
+            if (stOutSize) *stOutSize = 0;
+            if (g->cfg.trace) fprintf(stderr, "[gfx] CoreSurface(v1) sel %u nIn=%u st=%zu outcap=%zu\n", sel, nIn, stInSize, cap);
+            return externalMethodV1(sel, sIn, nIn, stIn, stInSize, sOut, nOut, stOut, stOutSize, cap);
+        }
         if (nOut) *nOut = 0;
         size_t outCap = stOutSize ? *stOutSize : 0;
         if (g->cfg.trace) fprintf(stderr, "[gfx] IOCoreSurfaceRoot sel %u nIn=%u st=%zu outcap=%zu\n", sel, nIn, stInSize, outCap);

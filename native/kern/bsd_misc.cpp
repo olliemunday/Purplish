@@ -41,6 +41,16 @@ Ret sys_mmap(Kernel& k, const uint32_t* a) {
     if (k.trace) fprintf(stderr, "[mm] mmap(0x%x, 0x%x, prot %u, flags 0x%x, fd %d, off 0x%llx) = 0x%x\n", a[0], a[1], a[2], a[3], (int)a[4], (long long)off, r);
     if (!err && (int)a[4] >= 0 && (a[2] & 4) && (!k.task().bkpt_pending.empty() || !k.task().bkpts.empty()))
         k.rearm_breakpoints(k.task(), r, r + a[1]);   // IOSUSER_BKPT in a plug-in mapped now
+    // No shared cache (iPhone OS 1.x): dyld maps libSystem from its file, so its SWP spin locks / unbarriered unlock
+    // get the same rewrite the cache template gets (Kernel::patch_swp), on this task's private copy of the text.
+    if (!err && (int)a[4] >= 0 && (a[2] & 4) && !k.shared_cache_base) {
+        FileRef f = k.task().fds.get((int)a[4]);
+        static const std::string lib = "/usr/lib/libSystem.B.dylib";
+        if (f && f->gpath.size() >= lib.size() && f->gpath.compare(f->gpath.size() - lib.size(), lib.size(), lib) == 0) {
+            k.patch_swp(k.mem(), r, r + a[1]);
+            k.invalidate(k.task(), r, a[1], Kernel::Inval::Mmap);
+        }
+    }
     return err ? Ret::fail(err) : Ret::ok(r);
 }
 Ret sys_munmap(Kernel& k, const uint32_t* a) {
@@ -105,6 +115,8 @@ Ret sys_shared_region_map_np(Kernel& k, const uint32_t* a) {
         uint64_t m[3];
         k.mem().read(a[2] + i * 32, m, 24);
         uint32_t ip = k.mem().r32(a[2] + i * 32 + 28);
+        if (k.trace) fprintf(stderr, "[mm]   map_np %u: addr 0x%llx size 0x%llx off 0x%llx init 0x%x\n", i, (unsigned long long)m[0],
+                             (unsigned long long)m[1], (unsigned long long)m[2], ip);
         k.mem().map((uint32_t)m[0], (uint32_t)m[1], (uint8_t)(ip & 7));
         mem::GuestSpan buf(k.mem(), (uint32_t)m[0], (size_t)m[1], false, true);
         ssize_t got = hostio::pread(k.hfd(a[0]), buf.data(), (size_t)m[1], (off_t)m[2]);
@@ -116,6 +128,80 @@ Ret sys_shared_region_map_np(Kernel& k, const uint32_t* a) {
     }
     return Ret::ok(0);
 }
+// iPhone OS 1.x (xnu-933, Tiger-style shared regions). shared_region_map_file_np(fd, count,
+// shared_file_mapping_np[] {u32 address, u32 size, u32 file_offset, u32 max_prot, u32 init_prot}, u64* slide_p):
+// dyld maps a split-seg dylib's segments at their preferred addresses in the shared region
+// (text 0x30000000-0x37ffffff, data 0x38000000-0x3fffffff). init_prot bit 0x10 (VM_PROT_ZF) is zero fill, 0x8
+// (VM_PROT_COW) copy on write. Every task has its own memory here, so a private copy is the same thing. A range
+// already in use fails (EINVAL, as map_shared_file's KERN_FAILURE) unless slide_p allows a slide; dyld then
+// privatizes (300) and retries.
+// iPhone OS 2.x (xnu-1228 embedded) dyld calls 295 (shared_region_map_np) with the same 20-byte records and three
+// arguments (r3 is whatever the caller left there, often the first address): no slide pointer, so an occupied range
+// fails and dyld loads that image privately.
+static Ret map_file_tiger(Kernel& k, const uint32_t* a, uint32_t slide_p) {
+    const uint32_t n = a[1];
+    if (n == 0 || n > 64) return Ret::fail(EINVAL);
+    struct M { uint32_t addr, size, off, prot; bool zf; };
+    std::vector<M> ms;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t m[5];   // 1.x: 32-bit fields, 20 bytes each
+        if (!k.mem().read(a[2] + i * 20, m, 20)) return Ret::fail(EFAULT);
+        if (k.trace) fprintf(stderr, "[mm]   map_file_np %u: addr 0x%x size 0x%x off 0x%x max %u init 0x%x\n", i, m[0], m[1], m[2], m[3], m[4]);
+        if ((m[0] & 0xfff) || (uint64_t)m[0] + m[1] > 0x100000000ull) return Ret::fail(EINVAL);
+        ms.push_back({m[0], (m[1] + 0xfffu) & ~0xfffu, m[2], m[4] & 7, (m[4] & 0x10) != 0});
+    }
+    auto fits = [&](uint32_t slide) {
+        for (const M& m : ms) {
+            uint64_t s = (uint64_t)m.addr + slide;
+            if (s + m.size > 0x100000000ull) return false;
+            for (uint64_t p = s; p < s + m.size; p += 0x1000) if (k.mem().is_mapped((uint32_t)p)) return false;
+        }
+        return true;
+    };
+    uint32_t slide = 0;
+    if (!fits(0)) {
+        if (!slide_p) return Ret::fail(EINVAL);
+        bool ok = false;   // the caller allows a slide: keep the layout, stay inside the shared region
+        for (slide = 0x100000; slide < 0x10000000; slide += 0x100000) {
+            bool in = true;
+            for (const M& m : ms) if ((uint64_t)m.addr + slide + m.size > 0x40000000ull) in = false;
+            if (!in) break;
+            if (fits(slide)) { ok = true; break; }
+        }
+        if (!ok) return Ret::fail(EINVAL);
+    }
+    int hfd = k.hfd(a[0]);
+    for (const M& m : ms) {
+        const uint32_t at = m.addr + slide;
+        k.mem().map(at, m.size, (uint8_t)(m.prot | 2));   // writable while filled
+        if (!m.zf && m.size) {
+            mem::GuestSpan buf(k.mem(), at, (size_t)m.size, false, true);
+            ssize_t got = hostio::pread(hfd, buf.data(), (size_t)m.size, (off_t)m.off);
+            buf.done(got);
+            if (got < 0) return Ret::fail(errno);
+            if (stats::on) stats::fd_read(hfd, (int64_t)m.off, (int64_t)m.size);
+        }
+        k.mem().protect(at, m.size, (uint8_t)m.prot);
+        if (m.prot & 4) {
+            FileRef f = k.task().fds.get((int)a[0]);
+            static const std::string lib = "/usr/lib/libSystem.B.dylib";   // same rewrite as sys_mmap
+            if (f && f->gpath.size() >= lib.size() && f->gpath.compare(f->gpath.size() - lib.size(), lib.size(), lib) == 0)
+                k.patch_swp(k.mem(), at, at + m.size);
+            static const std::string lk = "/LayerKit.framework/LayerKit";
+            if (f && f->gpath.size() >= lk.size() && f->gpath.compare(f->gpath.size() - lk.size(), lk.size(), lk) == 0)
+                k.patch_layerkit1(k.mem(), at, at + m.size);
+            if (!k.task().bkpt_pending.empty() || !k.task().bkpts.empty()) k.rearm_breakpoints(k.task(), at, at + m.size);
+        }
+        k.invalidate(k.task(), at, m.size, Kernel::Inval::Mmap);
+    }
+    if (k.trace) fprintf(stderr, "[mm] shared_region_map (tiger)(fd %d, %u mappings @0x%x) slide 0x%x\n", (int)a[0], n, ms[0].addr, slide);
+    if (slide_p) { uint64_t s = slide; k.mem().write(slide_p, &s, 8); }
+    return Ret::ok(0);
+}
+Ret sys_shared_region_map_file_np(Kernel& k, const uint32_t* a) { return map_file_tiger(k, a, a[3]); }
+Ret sys_shared_region_map_np_v2(Kernel& k, const uint32_t* a) { return map_file_tiger(k, a, 0); }
+// shared_region_make_private_np(rangeCount, ranges): the shared region is already private to each task.
+Ret sys_shared_region_make_private_np(Kernel&, const uint32_t*) { return Ret::ok(0); }
 
 // --- sysctl: the OID tree lives in kern/sysctl.cpp ---
 Ret put_out(Kernel& k, uint32_t oldp, uint32_t oldlenp, const void* data, uint32_t len) {
@@ -212,6 +298,16 @@ void register_bsd_misc(SyscallTable& t) {
     t.bsd[202] = sys_sysctl;
     t.bsd[294] = sys_shared_region_check_np;
     t.bsd[295] = sys_shared_region_map_np;
+}
+
+void register_bsd_misc_ios1(SyscallTable& t) {   // 299/300 are psynch rwlock calls from iOS 4 on
+    t.bsd[299] = sys_shared_region_map_file_np;
+    t.bsd[300] = sys_shared_region_make_private_np;
+    t.bsd_names[299] = "shared_region_map_file_np";
+    t.bsd_names[300] = "shared_region_make_private_np";
+}
+void register_bsd_misc_ios2(SyscallTable& t) {   // 295 with 1.x-style records; 294 stays (no shared cache: EINVAL)
+    t.bsd[295] = sys_shared_region_map_np_v2;
 }
 
 }  // namespace kern

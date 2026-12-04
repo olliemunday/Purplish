@@ -12,6 +12,7 @@
 #include <mutex>
 
 #include "hid.h"
+#include "profile/profile.h"
 
 namespace hid {
 namespace {
@@ -65,14 +66,14 @@ public:
         if (type != 0 || !host || !host->map_anywhere) return kIOReturnUnsupported;
         std::lock_guard<std::mutex> g(st_->m);
         if (!queue_) {
-            uint32_t a = host->map_anywhere(kQueueHeaderSize + kQueueDataSize);
+            uint32_t a = host->map_anywhere(kQueueHeaderSize + queueDataSize());
             if (!a) return kIOReturnNoMemory;
-            uint32_t hdr[3] = {kQueueDataSize, 0, 0};
+            uint32_t hdr[3] = {queueDataSize(), 0, 0};
             if (!host->write(a, hdr, sizeof hdr)) return kIOReturnNoMemory;
             queue_ = a;
         }
         *addr = queue_;
-        *size = kQueueHeaderSize + kQueueDataSize;
+        *size = kQueueHeaderSize + queueDataSize();
         if (st_->trace) fprintf(stderr, "[hid] %s queue at 0x%08x\n", name(), queue_);
         return kIOReturnSuccess;
     }
@@ -208,10 +209,22 @@ private:
     // multitouch driver does; a lifted finger is sent once with touch 0 and then leaves its slot. The hand
     // (parent) carries the OR of the finger masks and touch = any finger still down. iOS 6
     // _IOHIDEventCreateWithData (0x31d2329c) climbs to the hand for each depth-1 finger, so they are siblings.
+    // iOS 7 digitizer event mask bits the touch firmware sets for a touch that starts at the bezel:
+    // FromEdgeFlat 0x400, FromEdgeTip 0x800, FromCorner 0x1000. SpringBoard 7.1.2 (0x5d8a6) reads them
+    // from the hand's mask into the touch flags; _UIScreenEdgePanRecognizer's bottom edge (Control
+    // Center) needs FromEdgeFlat or FromEdgeTip, and without either fails as soon as the touch begins.
+    static constexpr uint32_t kFromEdgeFlat = 0x400;
+    const bool ios7_ = atoi(profile::os().version) >= 7;
+    static bool atEdge(float x, float y) {  // normalized 0..1
+        constexpr float m = 0.04f;
+        return x < m || y < m || x > 1 - m || y > 1 - m;
+    }
+
     void frame(const std::vector<Contact>& changes) {
         static constexpr uint32_t kIdentity[kMaxFingers] = {2, 3, 4, 5, 1};
         for (auto& s : slots_) s.mask = 0;
-        bool changed = false;
+        bool changed = false, moved = false;
+        float mdx = 0, mdy = 0;   // first moved finger's step (iPhone OS 1 translation child)
         for (auto& c : changes) {
             Slot* s = nullptr;
             for (auto& t : slots_)
@@ -220,7 +233,7 @@ private:
                 for (auto& t : slots_)
                     if (!t.active) { s = &t; break; }
                 if (!s) continue;  // more fingers than slots: ignore this one
-                *s = Slot{true, false, c.id, c.x, c.y, 3};
+                *s = Slot{true, false, c.id, c.x, c.y, 3, ios7_ && atEdge(c.x, c.y)};
                 changed = true;
                 continue;
             }
@@ -229,6 +242,7 @@ private:
                 s->x = c.x, s->y = c.y, s->mask = 3, s->lifting = true;
                 changed = true;
             } else if (s->x != c.x || s->y != c.y) {  // Moved, or Began for a finger already down
+                if (!moved) moved = true, mdx = c.x - s->x, mdy = c.y - s->y;
                 s->x = c.x, s->y = c.y, s->mask |= 4;
                 changed = true;
             }
@@ -248,11 +262,13 @@ private:
             f.eventMask = s.mask;
             fingers.push_back(f);
             parentMask |= s.mask;
+            if (s.edge) parentMask |= kFromEdgeFlat;
             anyDown |= !s.lifting;
         }
         // Parent x/y = first finger still down (encodeDigitizer uses fingers[0]).
         std::stable_partition(fingers.begin(), fingers.end(), [](const Finger& f) { return f.touching; });
-        broadcast(Kind::Touch, encodeDigitizer(cfg_.clock(), parentMask, anyDown, fingers, cfg_.v6));
+        if (!cfg_.touchPoints) mdx *= 320.0f, mdy *= 480.0f;   // normalized -> 1.x screen points
+        broadcast(Kind::Touch, encodeDigitizer(cfg_.clock(), parentMask, anyDown, fingers, cfg_.v6, moved && anyDown, mdx, mdy));
         for (auto& s : slots_)
             if (s.lifting) s = Slot{};
     }
@@ -262,6 +278,7 @@ private:
         uint64_t id = 0;
         float x = 0, y = 0;
         uint32_t mask = 0;
+        bool edge = false;  // began at the bezel (iOS 7 FromEdgeFlat)
     };
 
     Config cfg_;

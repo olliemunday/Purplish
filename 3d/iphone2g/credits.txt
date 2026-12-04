@@ -1,0 +1,1 @@
+"IPhone 1" (https://skfb.ly/pnDSq) by Sketcher is licensed under Creative Commons Attribution (http://creativecommons.org/licenses/by/4.0/).Adapted for Purplish: re-centred and scaled, parts renamed, volume rocker split, receiver grille baked to a texture, lens decimated (3d/iphone2g/scripts/build.py).

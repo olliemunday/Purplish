@@ -52,12 +52,25 @@ struct PhoneSpec: Hashable {
                                    earY: 9.4, earW: 9.9, earH: 1.3, camDX: 0, camDY: -4.0, camD: 2.3, band: 0.75,
                                    screenPx: CGSize(width: 640, height: 1136), bodyUnits: 5.2232, bodyMidY: 0)
     /// iPhone 3GS: Apple spec (body 62.1 x 115.5, 3.5" 320x480); screen and Home measured on 3d/iphone3gs/iphone3gs.usdz:
-    /// display 49.4 x 74.0 centred (20.75 from the top), Home 11.2 at 104.2, receiver 11.2 wide at 11.3. No front camera.
+    /// display 49.87 x 74.79 (320x480 at 163 ppi) centred (20.36 from the top), Home 11.2 at 104.2, receiver 11.2 wide at
+    /// 11.3. No front camera.
     static let iphone3gs = PhoneSpec(bodyW: 62.1, bodyH: 115.5, corner: 10.0,
-                                     screenW: 49.4, screenH: 74.0, screenTop: 20.75, homeD: 11.2, homeY: 104.2,
+                                     screenW: 49.87, screenH: 74.79, screenTop: 20.36, homeD: 11.2, homeY: 104.2,
                                      earY: 11.3, earW: 11.2, earH: 2.0, camDX: 0, camDY: 0, camD: 0, band: 0.75,
                                      screenPx: CGSize(width: 320, height: 480), bodyUnits: 4.8734, bodyMidY: 0)
+    /// iPhone 2G: Apple spec 115 x 61 x 11.6 (3.5" 320x480); all measured on 3d/iphone2g/iphone2g.usdz (1 unit = 23.70 mm,
+    /// body 60.0 wide): display 49.87 x 74.79 (320x480 at 163 ppi) at 19.7 from the top, Home 10.5 at 104.2, receiver 11.0 x 1.7
+    /// at 11.0. No front camera.
+    static let iphone2g = PhoneSpec(bodyW: 60.0, bodyH: 115.0, corner: 9.0,
+                                    screenW: 49.87, screenH: 74.79, screenTop: 19.69, homeD: 10.5, homeY: 104.2,
+                                    earY: 11.0, earW: 11.0, earH: 1.7, camDX: 0, camDY: 0, camD: 0, band: 0.75,
+                                    screenPx: CGSize(width: 320, height: 480), bodyUnits: 4.8523, bodyMidY: 0)
     static var current = PhoneSpec.iphone4
+    /// iOS 7+ firmware picked: the flat Apple logo (ui/boot7.png) and the thin iOS 7 restore bar. Set with the profile.
+    static var flatBoot = false
+    static func setFirmware(_ profile: String) {   // "ios7.1.2:n41ap" -> 7
+        flatBoot = (Int(profile.dropFirst(3).prefix { $0.isNumber }) ?? 0) >= 7
+    }
 }
 
 /// Points per millimetre on this display, from its pixel density (native pixels per point).
@@ -199,8 +212,9 @@ struct PhoneView: View {
         Group {
             switch m.phase {
             case .booting:
-                if let img = PhoneView.bootImage {
-                    // 640x960 logo; on a taller screen (iPhone 5) it sits in the middle, as on the device.
+                if let img = PhoneView.bootImage(flat: PhoneSpec.flatBoot) {
+                    // 640x960 logo; on a taller screen (iPhone 5) it sits in the middle, as on the device
+                    // (iOS 7 draws its logo 88 px lower on 1136 than on 960: the same picture, centred).
                     ZStack { Color.black; Image(platformImage: img).resizable().interpolation(.high).scaledToFit() }
                 } else { Color.black }
             case .failed:
@@ -215,7 +229,11 @@ struct PhoneView: View {
         .allowsHitTesting(false)
     }
 
-    static let bootImage: PlatformImage? = Bundle.main.path(forResource: "boot", ofType: "jpeg").flatMap(PlatformImage.init(contentsOfFile:))
+    /// boot.jpeg: the iOS 6-and-older logo. boot7.png: iOS 7's flat logo, cut from the frame iOS 7.1.2 draws itself
+    /// (logo at x 256-384, y 364-521 of 640x960), so nothing moves when iOS takes over the screen.
+    private static let bootOld: PlatformImage? = Bundle.main.path(forResource: "boot", ofType: "jpeg").flatMap(PlatformImage.init(contentsOfFile:))
+    private static let bootFlat: PlatformImage? = Bundle.main.path(forResource: "boot7", ofType: "png").flatMap(PlatformImage.init(contentsOfFile:))
+    static func bootImage(flat: Bool) -> PlatformImage? { flat ? bootFlat ?? bootOld : bootOld }
 }
 
 /// Black glass front inside the steel band.

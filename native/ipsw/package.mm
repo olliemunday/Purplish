@@ -64,6 +64,21 @@ static const Firmware kFirmware[] = {
      "9b3fd35bad7d5307d85ce4b38b8e56bd680ef5a72a8f3b615f8d4f16c14bdcf3c3b24c6c",
      "2427e2c9330e9fdbc1b48111fe5c0c1e48f3460774079ebe5db8d504463e38db",
      "10ec8038e1464807987c360d3cf84de8"},
+    // iPhone OS 1.0 on the iPhone 2G, bring-up (branch ios-versions). Rootfs key (694-5262-39.dmg, encrcdsa v1) from
+    // api.ipsw.me/v4/keys/ipsw/iPhone1,1/1A543a; the DeviceTree is an 8900-wrapped img2 (fixed 0x837 key, no per-build key).
+    // URL, size, SHA-1 (fb8bb3ee2e9a997affbb97868599f2995c78209c) from api.ipsw.me/v4/ipsw/iPhone1,1/1A543a.
+    {"ios1.0", "iPhone1,1", "1.0", "1A543a", "m68ap",
+     "https://secure-appldnld.apple.com/iPhone/061-3538.20070629.B7vXa/iPhone1,1_1.0_1A543a_Restore.ipsw",
+     "iPhone1,1_1.0_1A543a_Restore.ipsw", 95604348ull,
+     "28c909fc6d322fa18940f03279d70880e59a4507998347c70d5b8ca7ef090ecccc15e82d", "", ""},
+    // iPhone OS 2.0 on the iPhone 3G, bring-up (branch ios-versions). Keys from api.ipsw.me/v4/keys/ipsw/iPhone1,2/5A347
+    // (RootFS 018-3782-2.dmg; DeviceTree.n82ap.img3 AES-128); URL, size, SHA-1 (af9506ca0034e462674f9f59c5406f159eaf9fc1)
+    // from api.ipsw.me/v4/ipsw/iPhone1,2/5A347.
+    {"ios2.0", "iPhone1,2", "2.0", "5A347", "n82ap",
+     "https://secure-appldnld.apple.com/iPhone/061-4955.20080710.bgt53/iPhone1,2_2.0_5A347_Restore.ipsw",
+     "iPhone1,2_2.0_5A347_Restore.ipsw", 235957125ull,
+     "2cfca55aabb22fde7746e6a034f738b7795458be9902726002a8341995558990f41e3755",
+     "b166c4676bf65ffcaab58b5f0b78fe7d", "f801d9f5a539a4cff9a2346593cc0e94"},
 };
 
 // "<os>" = the OS's first row (iPhone 4); "<os>:<board>" = that board's row.

@@ -79,6 +79,7 @@ Purplish stands on the work of these projects:
 | [qemu-ios](https://github.com/devos50/qemu-ios) | OpenGL ES bridge (GPL-2) |
 | [PowerVR Native SDK](https://github.com/powervr-graphics/Native_SDK) | PVRTC texture decoder |
 | [XNU](https://github.com/apple-oss-distributions/xnu) | Kernel reference |
+| ["IPhone 1"](https://skfb.ly/pnDSq) by Sketcher, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | iPhone 2G 3D model (adapted) |
 | [Boost](https://www.boost.org) · [GLib](https://gitlab.gnome.org/GNOME/glib) · [zlib](https://zlib.net) · [bzip2](https://sourceware.org/bzip2/) | Support libraries |
 
 Made by Ollie Munday.

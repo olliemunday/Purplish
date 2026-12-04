@@ -41,11 +41,14 @@ struct Device {
     int64_t cpu_hz = 0;                        // hw.cpufrequency (0 = from hw_machine, kern/sysctl.cpp cpu_hz)
     const char* audio_class = "AppleCS42L61Audio";   // IOAudio2Device codec service (audio/)
     const char* vxd_class = "AppleVXD375";     // video decoder service, media/vxd.cpp (AppleVXD375 or AppleVXD390), or nullptr
-    const char* audio_extra = nullptr;         // more IOAudio2Devices, "Class:UID[:scope=id/id...]... ...": UID plus
+    const char* audio_extra = nullptr;         // more IOAudio2Devices, "Class:UID[:scope=id/id...]... ..." (';' between
+                                               // entries instead of ' ' when a UID has spaces): UID plus
                                                // DataSource selector lists per scope (N41 VirtualAudio looks up "Speaker"
                                                // (amp), "Voice", "Reference" by UID; see audio/audio.cpp), or nullptr
     uint32_t ncpu = 1;                         // CPU cores the guest sees (hw.ncpu, commpage, host_info; A6: 2). Guest
                                                // threads run in parallel on host threads either way.
+    const char* audio_uid = "Codec";          // device name / UID of the audio_class device (iPhone OS 1.x MeCCA
+                                               // looks up "WM8758 Output Device audio0"; later releases use "Codec")
     bool abm_baseband = false;                 // CommCenter uses AppleBasebandManager (iPhone 5): iOS 7+ gets an
                                                // AppleBaseband IOKit entry (main.cpp), or CommCenter asserts
 };
@@ -95,6 +98,8 @@ bool select(const std::string& spec, const std::string& root, const std::string&
 const Profile& current();
 inline const Os& os() { return *current().os; }
 inline const Device& dev() { return *current().dev; }
+// iPhone OS 1.x or 2.x: armv6, no dyld shared cache, the 1.x CoreSurface protocol (gfx v1), no GL override.
+inline bool pre3() { const char* v = os().version; return (v[0] == '1' || v[0] == '2') && v[1] == '.'; }
 uint32_t ncpu();                 // dev().ncpu, or PURPLISH_NCPU (1..8) to override for tests
 uint32_t physmem_mb();           // dev().physmem_mb, or PURPLISH_PHYSMEM_MB (128..4096) to override for tests
 void list(FILE* f);

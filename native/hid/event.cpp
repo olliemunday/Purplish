@@ -1,4 +1,5 @@
 // Serialized IOHIDEvent writer (format: CONTRACTS.md section 5).
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -9,7 +10,13 @@
 namespace hid {
 namespace {
 
-constexpr uint32_t kTypeKeyboard = 3, kTypeDigitizer = 11, kTypeAccel = 13, kTypeGyro = 20;
+constexpr uint32_t kTypeKeyboard = 3, kTypeTranslation = 4, kTypeGyro = 20;
+// iPhone OS 1.0 has one event type fewer below them (1A543a IOKit: IOHIDEventCreateDigitizerEvent type 10,
+// IOHIDEventCreateAccelerometerEvent type 12); SpringBoard reads fingers as type-10 children.
+// Evaluated on first use: the profile is chosen after static initialisation.
+bool ios1() { static const bool b = profile::os().version[0] == '1'; return b; }
+uint32_t typeDigitizer() { return ios1() ? 10 : 11; }
+uint32_t typeAccel() { return ios1() ? 12 : 13; }
 constexpr uint32_t kOptAbsolute = 0x1, kOptRange = 0x10000, kOptTouch = 0x20000;
 constexpr uint32_t kTransducerFinger = 0x22, kTransducerHand = 0x23;
 constexpr uint32_t kOrientationQuality = 2;
@@ -81,7 +88,7 @@ void digitizer(const Layout& L, std::vector<uint8_t>& out, uint64_t ts, uint8_t 
                uint32_t index, uint32_t identity, uint32_t mask, uint32_t childMask, bool touching, float x,
                float y) {
     uint32_t opts = kOptAbsolute | (touching ? kOptRange | kOptTouch : 0);
-    uint8_t* p = base(L, out, L.digitizer, kTypeDigitizer, ts, opts, depth);
+    uint8_t* p = base(L, out, L.digitizer, typeDigitizer(), ts, opts, depth);
     uint8_t* d = p + L.base;  // field offsets below are relative to the end of the base
     put32(d + 0x00, (uint32_t)fixed(x));
     put32(d + 0x04, (uint32_t)fixed(y));
@@ -105,17 +112,49 @@ void digitizer(const Layout& L, std::vector<uint8_t>& out, uint64_t ts, uint8_t 
 
 }  // namespace
 
+// iPhone OS 1.0 (1A543a IOKit _IOHIDEventCreateWithData 0x309ce98c) walks the events with the running byte
+// offset multiplied by 20 (`add r5, r3(off<<4), off, lsl #2`): event k is read at 20 * (sum of the sizes before
+// it) past the header, not at the sum. SpringBoard takes the fingers from the hand's children
+// (IOHIDEventGetChildren), so place each event where that walk looks for it.
+static void ios1_spread(const Layout& L, std::vector<uint8_t>& out) {
+    std::vector<uint8_t> ev(out.begin() + L.header, out.end());
+    out.resize(L.header);
+    size_t off = 0;   // unscaled running offset, as IOKit counts it
+    for (size_t p = 0; p + 4 <= ev.size();) {
+        uint32_t sz;
+        memcpy(&sz, &ev[p], 4);
+        if (!sz || p + sz > ev.size()) break;
+        size_t at = L.header + 20 * off;
+        if (out.size() < at + sz) out.resize(at + sz, 0);
+        memcpy(&out[at], &ev[p], sz);
+        off += sz;
+        p += sz;
+    }
+}
+
 std::vector<uint8_t> encodeDigitizer(uint64_t ts, uint32_t parentMask, bool parentTouch,
-                                     const std::vector<Finger>& fingers, bool v6) {
+                                     const std::vector<Finger>& fingers, bool v6, bool moved, float dx, float dy) {
     const Layout& L = layout(v6);
     std::vector<uint8_t> out;
-    header(L, out, ts, 1 + (uint32_t)fingers.size());
+    // 2.0 SpringBoard drops drags without it too; 5A347 IOKit has the same translation type (4) and a plain walk.
+    const bool translation = moved && profile::pre3() && !v6;
+    header(L, out, ts, 1 + (uint32_t)fingers.size() + (translation ? 1 : 0));
     uint32_t childMask = 0;
     for (auto& f : fingers) childMask |= f.eventMask;
     float px = fingers.empty() ? 0 : fingers[0].x, py = fingers.empty() ? 0 : fingers[0].y;
     digitizer(L, out, ts, 0, kTransducerHand, 0, 0, parentMask, childMask, parentTouch, px, py);
     for (auto& f : fingers)
         digitizer(L, out, ts, 1, kTransducerFinger, f.index, f.identity, f.eventMask, 0, f.touching, f.x, f.y);
+    if (translation) {
+        // 1A543a IOKit __IOHIDEventCreateAxisEvent (0x309cefa0): size 0x20, x/y/z IOFixed at data +0/+4/+8.
+        // SpringBoard truncates them to integers and needs one nonzero, so a move is at least one point.
+        auto pt = [](float v) { return v > 0 ? std::max(1.0f, v) : v < 0 ? std::min(-1.0f, v) : 0.0f; };
+        if (dx == 0 && dy == 0) dy = 1;
+        uint8_t* p = base(L, out, 0x20, kTypeTranslation, ts, 0, 1);
+        put32(p + L.base + 0x0, (uint32_t)fixed(pt(dx)));
+        put32(p + L.base + 0x4, (uint32_t)fixed(pt(dy)));
+    }
+    if (ios1() && !v6) ios1_spread(L, out);
     return out;
 }
 
@@ -138,7 +177,7 @@ std::vector<uint8_t> encodeMotion(uint64_t ts, Sensor s, float x, float y, float
     const Layout& L = layout(v6);
     std::vector<uint8_t> out;
     header(L, out, ts, 1);
-    uint8_t* p = base(L, out, L.motion, s == Sensor::Gyro ? kTypeGyro : kTypeAccel, ts, 0, 0);
+    uint8_t* p = base(L, out, L.motion, s == Sensor::Gyro ? kTypeGyro : typeAccel(), ts, 0, 0);
     uint8_t* d = p + L.base;
     put32(d + 0x0, (uint32_t)fixed(x));
     put32(d + 0x4, (uint32_t)fixed(y));
@@ -146,6 +185,11 @@ std::vector<uint8_t> encodeMotion(uint64_t ts, Sensor s, float x, float y, float
     put32(d + 0xc, 0);   // motion type
     put32(d + 0x10, 0);  // subtype
     return out;
+}
+
+uint32_t queueDataSize() {
+    static const uint32_t n = profile::os().version[0] == '1' ? 0x10000 : kQueueDataSize;
+    return n;
 }
 
 void buttonUsage(Button b, uint16_t* page, uint16_t* usage) {

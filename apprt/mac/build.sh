@@ -48,9 +48,12 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -target "arm64-apple-macos$MI
 R="$APP/Contents/Resources"
 cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/ui/boot.jpeg" "$R/boot.jpeg"
+cp "$ROOT/ui/boot7.png" "$R/boot7.png"
 cp "$ROOT/3d/iphone4/iphone4.usdz" "$R/iphone4.usdz"   # 3D phones (exported from 3d/<model>/<model>.blend)
 cp "$ROOT/3d/iphone5/iphone5.usdz" "$R/iphone5.usdz"
 cp "$ROOT/3d/iphone3gs/iphone3gs.usdz" "$R/iphone3gs.usdz"
+cp "$ROOT/3d/iphone3g/iphone3g.usdz" "$R/iphone3g.usdz"
+cp "$ROOT/3d/iphone2g/iphone2g.usdz" "$R/iphone2g.usdz"
 cp "$ROOT/native/tools/ios6/GSCapabilities.plist" "$R/GSCapabilities.plist"
 cp "$ROOT/native/tools/ios6/GSCapabilities-n41ap.plist" "$R/GSCapabilities-n41ap.plist"
 if [ -f "$GLES_OVERRIDE" ]; then cp "$GLES_OVERRIDE" "$R/OpenGLES.guest"

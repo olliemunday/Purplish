@@ -296,6 +296,17 @@ Node& build_tree() {
     rwstr(kn, 50, "corefile", "/cores/core.%P", 1023);
     rwint(kn, 51, "coredump", 0);
     rwint(kn, 52, "sugid_coredump", 0);
+    {
+        // KERN_SHREG_PRIVATIZABLE (xnu-933): 1 makes iPhone OS 1.x dyld map split-seg dylibs at their preferred
+        // shared-region address with shared_region_map_file_np (299); 0 sends every one through its private
+        // "outside" path, which walks sNextAltLoadAddress across the whole VA and runs out (WebKit). Only iOS 1.
+        Node& n = kn.add(54, "shreg_private", T_INT | F_RD | F_LOCKED, "I");
+        n.get = [](Ctx&, Out& o) {
+            if (profile::os().version[0] != '1') return ENOENT;
+            pack_i32(o, 1);
+            return 0;
+        };
+    }
     rwint(kn, 64, "speculative_reads_disabled", 0);
     lstr(kn, 65, "osversion", [] { return os_str("osversion"); });
     lint(kn, 66, "safeboot", [] { return (int64_t)0; });

@@ -80,6 +80,7 @@ protocol EmulatorBackend: AnyObject {
     func setProfile(_ p: String) -> Bool   // device picked (--profile, e.g. ios6.1.3:n41ap), before boot only; false = refused
     func buildRootfs()  // get iOS from Apple's IPSW (phase .needRootfs waits for it)
     func rootfsProgress() -> Double   // 0...1 while .installing
+    func eraseDevice() -> Bool   // deletes the downloaded iOS (phase goes .needRootfs); true = iOS was running and powers off first
     func eraseIOS() -> Bool   // fresh iOS install (Setup.app at the next start), never boots; true = iOS was running and powers off
     func installIPA(path: String) -> Bool   // queue an IPA for iOS (the file at path is moved)
     func installPoll() -> (waiting: Int, status: String)   // status: "<state>\t<percent>\t<file>\t<detail>" or ""
@@ -151,6 +152,13 @@ final class EmuModel: ObservableObject {
         _ = backend.eraseIOS()
         if wasUp { erased = true } else { eraseQueued = true }
     }
+    /// Erase Device: deletes the downloaded iOS. Running = it powers off first; the page then asks to download iOS again.
+    func eraseDevice() {
+        _ = backend.eraseDevice()
+        eraseQueued = false
+        erased = false
+        jailbreak = .none
+    }
     @Published var jailbreak = JailbreakState.none
     @Published var jailbreakProgress = 0.0
     @Published var jailbreakError = ""
@@ -175,15 +183,21 @@ final class EmuModel: ObservableObject {
         if let s = d.string(forKey: "displayMode"), let m = DisplayMode(rawValue: s) { return m }
         return d.bool(forKey: "adaptiveScreen") ? .adaptive : d.bool(forKey: "phone3D") ? .free : .real   // older settings
     }
+    /// Release order (picker left to right). The default device is `defaultProfile` (iPhone 4), not devices[0].
     let devices = [
+        // iPhone (2007, a.k.a. iPhone 2G): iOS 1.0 only (bring-up).
+        DeviceDef(id: "m68ap", name: "iPhone", os: "1.0", model: "iphone2g", profile: "ios1.0:m68ap", spec: .iphone2g),
+        // iPhone 3G: iOS 2.0 only (bring-up). Same shell as the 3GS: own model (3d/iphone3g, grey back print), 3GS sizes.
+        DeviceDef(id: "n82ap", name: "iPhone 3G", os: "2.0", model: "iphone3g", profile: "ios2.0:n82ap", spec: .iphone3gs),
+        // iPhone 3GS: iOS 3.1.3 only (bring-up).
+        DeviceDef(id: "n88ap", name: "iPhone 3GS", os: "3.1.3", model: "iphone3gs", profile: "ios3.1.3:n88ap", spec: .iphone3gs),
         DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4", profile: "ios6.1.3", spec: .iphone4,
                   extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2", beta: true),
                                    FirmwareDef(os: "4.2.1", profile: "ios4.2.1", beta: true)]),
         DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5", profile: "ios6.1.3:n41ap", spec: .iphone5,
                   extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2:n41ap", beta: true)]),
-        // iPhone 3GS: iOS 3.1.3 only (bring-up); shown with the iPhone 4 model until it has its own.
-        DeviceDef(id: "n88ap", name: "iPhone 3GS", os: "3.1.3", model: "iphone3gs", profile: "ios3.1.3:n88ap", spec: .iphone3gs),
     ]
+    let defaultProfile = "ios6.1.3"
     /// The picked device. Switching works while iOS is not running (canSwitchDevice: before the first boot or powered
     /// off; the host then starts a fresh run for it). The host checks that device's iOS package (phase .ready or .needRootfs). Saved in purplish.env (PURPLISH_PROFILE) for the next launch.
     @Published var deviceIndex = 0 {
@@ -193,6 +207,7 @@ final class EmuModel: ObservableObject {
             firmwareIndex = min(EmuModel.savedFirmware(device.id), device.firmwares.count - 1)
             if !backend.setProfile(profile) { deviceIndex = oldValue; firmwareIndex = fw; return }
             PhoneSpec.current = device.spec
+            PhoneSpec.setFirmware(profile)
             saveProfile()
         }
     }
@@ -207,11 +222,12 @@ final class EmuModel: ObservableObject {
         let old = firmwareIndex
         firmwareIndex = i
         if !backend.setProfile(profile) { firmwareIndex = old; return }
+        PhoneSpec.setFirmware(profile)
         UserDefaults.standard.set(i, forKey: "firmware." + device.id)
         saveProfile()
     }
     private static func savedFirmware(_ id: String) -> Int { UserDefaults.standard.integer(forKey: "firmware." + id) }
-    private func saveProfile() { writeEnv("PURPLISH_PROFILE", profile == devices[0].profile ? nil : profile) }
+    private func saveProfile() { writeEnv("PURPLISH_PROFILE", profile == defaultProfile ? nil : profile) }
     /// Picker swipe: next (+1) or previous (-1) device, wrapping.
     func switchDevice(by d: Int) {
         guard canSwitchDevice else { return }
@@ -268,11 +284,14 @@ final class EmuModel: ObservableObject {
         perfLog = (Int(env["PURPLISH_PERF"] ?? "0") ?? 0) != 0
         jitCacheMB = Int(env["PURPLISH_POOL_MB"] ?? "") ?? 0
         // The device the host boots: launch env (tests) wins over purplish.env, as in the host.
-        let prof = ProcessInfo.processInfo.environment["PURPLISH_PROFILE"] ?? env["PURPLISH_PROFILE"] ?? devices[0].profile
-        if let i = devices.firstIndex(where: { $0.firmwares.contains { $0.profile == prof } }) {
+        let prof = ProcessInfo.processInfo.environment["PURPLISH_PROFILE"] ?? env["PURPLISH_PROFILE"] ?? defaultProfile
+        let known = devices.contains { $0.firmwares.contains { $0.profile == prof } }
+        let want = known ? prof : defaultProfile   // unknown saved profile: the default device, not devices[0]
+        if let i = devices.firstIndex(where: { $0.firmwares.contains { $0.profile == want } }) {
             _deviceIndex = Published(initialValue: i)
-            _firmwareIndex = Published(initialValue: devices[i].firmwares.firstIndex { $0.profile == prof } ?? 0)
+            _firmwareIndex = Published(initialValue: devices[i].firmwares.firstIndex { $0.profile == want } ?? 0)
             PhoneSpec.current = devices[i].spec
+            PhoneSpec.setFirmware(want)
         }
         applyUpscale()   // didSet does not run for the saved values
         // The Pushed Package switch is gone: drop a saved PURPLISH_ROOTFS so the app boots the IPSW build again.

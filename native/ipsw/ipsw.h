@@ -43,7 +43,7 @@ private:
     bool data_off(const ZipEntry& e, uint64_t* off, std::string* err);
 };
 
-// ---- encrcdsa (the encrypted rootfs wrapper, hdiutil "encrcdsa" v2) ----
+// ---- encrcdsa (the encrypted rootfs wrapper, hdiutil "encrcdsa" v2, or v1 "cdsaencr" trailer on iPhone OS 1.x) ----
 // key36 = the public "VFDecrypt key": 16-byte AES key then 20-byte HMAC-SHA1 key.
 bool is_encrcdsa(BlockDev& src);
 DevPtr open_encrcdsa(DevPtr src, const uint8_t key36[36], std::string* err);
@@ -64,6 +64,9 @@ bool hfs_probe(BlockDev& dev, uint64_t base);
 // Decrypts the DATA payload of an IMG3 with AES-CBC (key 16/24/32 bytes, iv 16). Empty key = payload as stored.
 bool img3_payload(const std::vector<uint8_t>& img3, const std::vector<uint8_t>& key, const std::vector<uint8_t>& iv,
                   std::vector<uint8_t>* out, std::string* err);
+// ---- 8900 / IMG2 (iPhone OS 1.x) ----
+// The payload of a (possibly 8900-wrapped, possibly 0x837-encrypted) IMG2 file such as DeviceTree.m68ap.img2.
+bool img2_payload(const std::vector<uint8_t>& file, std::vector<uint8_t>* out, std::string* err);
 
 // ---- top level ----
 struct Keys {

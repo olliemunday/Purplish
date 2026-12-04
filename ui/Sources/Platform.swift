@@ -81,7 +81,7 @@ enum PlatformInfo {
 
 extension View {
     func phoneChrome(hidden: Bool) -> some View { statusBarHidden(hidden) }
-    func phoneScreenChrome() -> some View { persistentSystemOverlays(.hidden).defersSystemGestures(on: .bottom) }
+    func phoneScreenChrome() -> some View { persistentSystemOverlays(.hidden).defersSystemGestures(on: .vertical) }   // edge swipes reach iOS first (Control Center, Notification Center)
     func sheetFrame() -> some View { self }
 }
 #endif

@@ -188,9 +188,13 @@ extension EmuModel {
 struct DeviceOptionsSection: View {
     @EnvironmentObject var m: EmuModel
     @State private var confirmErase = false
+    @State private var confirmWipe = false
+    @State private var infoReset = false
+    @State private var infoErase = false
     @State private var confirmJB = false
 
     private var up: Bool { m.phase == .booting || m.phase == .running }
+    private var wipeBusy: Bool { m.phase == .installing || m.phase == .priming || m.phase == .needRootfs }
     private var erased: Bool { m.eraseQueued || m.erased }
     private var jbBusy: Bool { m.jailbreak == .downloading || m.jailbreak == .installing }
 
@@ -204,20 +208,29 @@ struct DeviceOptionsSection: View {
         case .done where !erased: return "Jailbroken. Cydia is on the Home screen."
         default:
             return erased ? "Erased. iOS \(m.osVersion) starts fresh, with Setup, when you start it."
-                          : "Erase starts iOS \(m.osVersion) fresh, like a new iPhone. Jailbreak installs Cydia."
+                          : "Reset starts iOS \(m.osVersion) fresh, like a new iPhone. Jailbreak installs Cydia."
         }
     }
 
     var body: some View {
         Section {
-            Button(role: .destructive) { confirmErase = true } label: {
+            Button(role: .destructive) { if !erased { confirmErase = true } } label: {
                 HStack {
-                    Label("Erase iPhone", systemImage: "trash")
+                    Label("Reset Device", systemImage: "arrow.counterclockwise").opacity(erased ? 0.4 : 1)
                     Spacer()
                     if erased { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                    Button { infoReset = true } label: { Image(systemName: "info.circle") }
+                        .buttonStyle(.borderless)
                 }
             }
-            .disabled(erased)
+            Button(role: .destructive) { if !wipeBusy { confirmWipe = true } } label: {
+                HStack {
+                    Label("Erase Device", systemImage: "trash").opacity(wipeBusy ? 0.4 : 1)
+                    Spacer()
+                    Button { infoErase = true } label: { Image(systemName: "info.circle") }
+                        .buttonStyle(.borderless)
+                }
+            }
             Button { confirmJB = true } label: {
                 HStack {
                     Label(m.jailbreak == .failed ? "Try Jailbreak Again" : "Jailbreak iPhone", systemImage: "lock.open")
@@ -232,8 +245,25 @@ struct DeviceOptionsSection: View {
         } footer: {
             Text(footer)
         }
-        .alert("Erase iPhone?", isPresented: $confirmErase) {
-            Button("Erase", role: .destructive) { m.eraseIOS() }
+        .alert("Reset Device", isPresented: $infoReset) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Deletes your settings, apps and data and starts iOS \(m.osVersion) fresh, like a new iPhone. iOS stays on this device.")
+        }
+        .alert("Erase Device", isPresented: $infoErase) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Deletes the downloaded iOS itself, so it can be downloaded again. Frees space or fixes a broken download.")
+        }
+        .alert("Erase Device?", isPresented: $confirmWipe) {
+            Button("Erase", role: .destructive) { m.eraseDevice() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(up ? "iOS \(m.osVersion) turns off, and it and all its settings and data are deleted. You can download iOS again afterwards."
+                    : "iOS \(m.osVersion) and all its settings and data are deleted. You can download iOS again afterwards.")
+        }
+        .alert("Reset Device?", isPresented: $confirmErase) {
+            Button("Reset", role: .destructive) { m.eraseIOS() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(up ? "iOS \(m.osVersion) turns off and all its settings and data are deleted."

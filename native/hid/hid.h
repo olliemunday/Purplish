@@ -32,6 +32,8 @@ enum class Button { Home, Power, VolumeUp, VolumeDown, Ringer };   // Ringer: th
 
 // ---- wire formats (event.cpp) -----------------------------------------------------------------
 constexpr uint32_t kQueueDataSize = 0x1000;  // IODataQueue data area; mapping = 12 + this = 0x100c
+// iPhone OS 1 touch entries are ~2 KB each (see encodeDigitizer), so its queue data area is 64 KB.
+uint32_t queueDataSize();
 constexpr uint32_t kQueueHeaderSize = 12;
 
 struct Finger {
@@ -44,8 +46,11 @@ struct Finger {
 // Serialized IOHIDEvent (IOHIDEventCreateWithData input): header + parent hand + finger children.
 // v6: the iOS 6 layout (16-byte header {u64 ts, u32 options, u32 count}; event base 0x20 with a depth
 // byte at +0x14 that nests children: hand depth 0, fingers depth 1; fields move +0xc).
+// iPhone OS 1 only (ignored elsewhere): with moved, a translation child (type 4) of (dx, dy) screen points.
+// SpringBoard 1.0 (0x3c7e8) drops a one-finger drag unless a translation child moved it (GS type 2 never sent).
 std::vector<uint8_t> encodeDigitizer(uint64_t timestamp, uint32_t parentMask, bool parentTouch,
-                                     const std::vector<Finger>& fingers, bool v6 = false);
+                                     const std::vector<Finger>& fingers, bool v6 = false, bool moved = false,
+                                     float dx = 0, float dy = 0);
 std::vector<uint8_t> encodeKeyboard(uint64_t timestamp, uint16_t usagePage, uint16_t usage, bool down,
                                     bool v6 = false);
 void buttonUsage(Button b, uint16_t* page, uint16_t* usage);

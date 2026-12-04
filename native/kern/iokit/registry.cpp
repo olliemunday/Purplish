@@ -16,6 +16,7 @@
 #include "kern/iokit/user_client.h"
 #include "kern/timerq.h"
 #include "host/perf.h"
+#include "gfx/gfx.h"
 
 namespace kern::iokit {
 
@@ -718,6 +719,20 @@ void Registry::load_device_tree(const std::string& path) {
     ps->set("AvgTimeToFull", Value::n(0xffff));
     pe->children.push_back(std::move(ps));
     apply_battery(false);   // host state, if the app already sent one (else full on external power)
+    // iPhone OS 1.x lockdownd sets the serial number on IOIpodUSBDevice and opens AppleUSBDeviceMux (usbmux) at
+    // start; with either missing it logs and exits 1, and SpringBoard waits on its localcomm socket forever.
+    if (profile::os().version[0] == '1') {
+        for (const char* cls : {"IOIpodUSBDevice", "AppleUSBDeviceMux"}) {
+            auto u = std::make_unique<Entry>();
+            u->parent = pe;
+            u->name = cls;
+            u->classes = chain({cls});
+            u->id = next_id_++;
+            u->props.kind = Value::Dict;
+            u->set("IOClass", Value::s(cls));
+            pe->children.push_back(std::move(u));
+        }
+    }
     // Module services (hid/: CMHIDTouchscreen, CMHIDButtons).
     for (auto& x : extra_services()) {
         auto e = std::make_unique<Entry>();
@@ -1019,7 +1034,13 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         std::string text = d ? std::string(d->ool.begin(), d->ool.end()) : "";
         fprintf(stderr, "[iokit] set_properties(%s, %s)\n", target ? target->name.c_str() : "?", text.c_str());
         if (ValueRef v = parse_xml(text.c_str()); v && target)
-            for (auto& [k, x] : v->dict) target->set(k, x);
+            for (auto& [k, x] : v->dict) {
+                target->set(k, x);
+                // iPhone OS 1.x SpringBoard -setBacklightFactor: (0x3b1ec, IOHIDEventSystemSetProperty): 0 = off.
+                if (k == "DisplayBrightnessFactor" && profile::os().version[0] == '1' && profile::os().version[1] == '.' &&
+                    target->name == "CMHIDTouchscreen" && x)
+                    gfx::display_dark.store(x->kind == Value::Number && x->num == 0, std::memory_order_relaxed);
+            }
         Reply r(m); r.ndr(); r.u32(0); r.u32(0);
         rep = r.build();
         break;

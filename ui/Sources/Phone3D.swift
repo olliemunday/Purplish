@@ -56,7 +56,7 @@ struct Stage3DView: View {
             let target = Stage3DView.target(mode, safeWidth: g.size.width, W: W, H: H, ins: ins)
             ZStack(alignment: .topLeading) {
                 Phone3DScene(phase: m.phase, backend: m.backend, mode: mode, target: target,
-                             size: CGSize(width: W, height: H), model: m.device.model, dropToken: dropToken,
+                             size: CGSize(width: W, height: H), model: m.device.model, device: m.device.id, dropToken: dropToken,
                              restore: restoring ? m.rootfsProgress : nil,
                              swipe: mode == .picker && m.canSwitchDevice ? { m.switchDevice(by: $0) } : nil,
                              neighbors: neighbors(safeWidth: g.size.width, W: W, H: H, ins: ins))
@@ -321,6 +321,8 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     /// Loaded models by name: switching back is instant, and carousel neighbours clone them.
     private var loaded: [String: (node: SCNNode, display: SCNMaterial?, keys: [HWButton: (node: SCNNode, rest: SCNVector3, down: SCNVector3)])] = [:]
     private(set) var modelName = ""
+    /// The device shown (DeviceDef.id). Swaps key on this, not the model (two devices may share one model).
+    var deviceID = ""
     var dropToken = 0
 
     // Placement (main thread).
@@ -419,11 +421,14 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
             d.diffuse.magnificationFilter = .linear
             d.diffuse.minificationFilter = .linear
             d.diffuse.mipFilter = .linear
+            // The screen image goes to the LCD shader's own texture (Phone3DController.show), not diffuse.
+            d.shaderModifiers = [.geometry: Phone3DController.lcdGeometry, .surface: Phone3DController.lcdSurface]
+            d.setValue(SCNMaterialProperty(contents: Phone3DController.blackImage(PhoneSpec.current.screenPx) as Any), forKey: "lcdTex")
             display = d
         }
         // Screen glass. The USD material comes in with transparent = 0 (from the glass's transmission), so it never
-        // draws; replace it. Same glass as the front panel (black, mirror-smooth) but additive: the live screen
-        // shows through and the glass adds the same studio reflections as the bezel, so it reads as one sheet.
+        // draws; replace it. Black, mirror-smooth and additive: the live screen shows through and the glass adds
+        // the studio reflections on top.
         if let g = geometryNode(phone, "screen_glass"), let geo = g.geometry {
             g.categoryBitMask = 2     // not hit-tested: clicks go through to the display
             g.renderingOrder = 10     // after the display it covers
@@ -434,8 +439,22 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
             m.roughness.contents = 0.0
             m.blendMode = .add
             m.writesToDepthBuffer = false
-            m.isDoubleSided = true
+            m.isDoubleSided = false   // the 3GS glass is a slab: both faces would add the reflection twice
             geo.materials = [m]
+        }
+        // Black front glass around the screen: one look on every model, matched to the 2G (black, no studio sheen).
+        // The 3GS/4/5 materials are glossy dielectrics that mirror the bright studio band and read grey. Lambert drops
+        // the specular; a 4/5 texture stays (it carries the camera and sensor details), a plain colour goes to black.
+        // Copied per node: the 5's material is shared with its body and home button.
+        let frontGlass: Set<String> = ["FrontGlass_Black", "FrontPanel", "LCD_Mask", "front_glass", "black_front_002", "front"]
+        phone.enumerateHierarchy { n, _ in
+            guard let name = n.name, frontGlass.contains(name), let geo = n.geometry else { return }
+            geo.materials = geo.materials.map { m in
+                let c = m.copy() as! SCNMaterial
+                c.lightingModel = .lambert
+                if c.diffuse.contents is PlatformColor { c.diffuse.contents = PlatformColor.black }
+                return c
+            }
         }
         return (phone, display, keys)
     }
@@ -657,6 +676,74 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
 
     // MARK: screen
 
+    /// Puts an image (or colour) on the display: the LCD shader's texture.
+    private func show(_ contents: Any) {
+        guard let display else { return }
+        let px = PhoneSpec.current.screenPx
+#if os(macOS)
+        display.setValue(NSValue(point: CGPoint(x: px.width, y: px.height)), forKey: "lcdPx")
+#else
+        display.setValue(NSValue(cgPoint: CGPoint(x: px.width, y: px.height)), forKey: "lcdPx")
+#endif
+        // Always an image: a colour here binds as a 1x1 texture, and the off screen showed one giant "pixel".
+        var c = contents
+        if !(c is CGImage) { c = Phone3DController.blackImage(px) as Any }
+        (display.value(forKey: "lcdTex") as? SCNMaterialProperty)?.contents = c
+    }
+    private static var black: CGImage?
+    private static func blackImage(_ px: CGSize) -> CGImage? {
+        if let b = black, b.width == Int(px.width), b.height == Int(px.height) { return b }
+        let ctx = CGContext(data: nil, width: Int(px.width), height: Int(px.height), bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        // Fill it: an untouched context's image can fail to upload as a texture on iOS (lcdTex unbound -> white).
+        ctx?.setFillColor(CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [0, 0, 0, 1])!)
+        ctx?.fill(CGRect(origin: .zero, size: px))
+        black = ctx?.makeImage()
+        return black
+    }
+
+    // LCD shader on the display: crisp pixels (box-filtered nearest), the panel's RGB vertical-stripe subpixels and the
+    // black matrix between pixel rows, box-filtered over each screen pixel. The rows fade in once an LCD pixel spans
+    // ~2 screen pixels (real size on a phone), the stripes once a subpixel does (zoomed in); smaller, the image is plain.
+    // Subpixel grid = the device's screen (lcdPx); pixel snapping = the texture's (the restore art is drawn at 640 wide).
+    static let lcdGeometry = """
+#pragma varyings
+float2 lcdUV;
+#pragma body
+out.lcdUV = _geometry.texcoords[0];
+"""
+    static let lcdSurface = """
+#pragma arguments
+texture2d<float, access::sample> lcdTex;
+float2 lcdPx;
+#pragma body
+constexpr sampler lcdSmp(coord::normalized, filter::linear, address::clamp_to_edge);
+float2 ts = max(float2(lcdTex.get_width(), lcdTex.get_height()), float2(1.0));
+float2 t = in.lcdUV * ts;
+float2 tw = max(fwidth(t), float2(1e-4));
+float2 q = floor(t) + 0.5 + clamp((fract(t) - 0.5) / tw, -0.5, 0.5);
+// Unbound lcdTex reads as SceneKit's tiny white placeholder: never a real frame (>= 320 px), so the screen stays off (black).
+float3 c = ts.x >= 64.0 ? lcdTex.sample(lcdSmp, q / ts).rgb : float3(0.0);
+float2 p = in.lcdUV * lcdPx;
+float2 w = max(fwidth(p), float2(1e-4));
+float x0 = p.x - w.x * 0.5, x1 = p.x + w.x * 0.5, y0 = p.y - w.y * 0.5, y1 = p.y + w.y * 0.5;
+const float gx = 0.03, gy = 0.08, L = 1.0 / 3.0 - 2.0 * gx;
+float3 m;
+for (int i = 0; i < 3; i++) {
+    float a = i / 3.0 + gx, b = a + L;
+    float c1 = floor(x1) * L + clamp(fract(x1), a, b) - a;
+    float c0 = floor(x0) * L + clamp(fract(x0), a, b) - a;
+    m[i] = min((c1 - c0) / (w.x * L), 1.5);
+}
+float r1 = floor(y1) * (1.0 - 2.0 * gy) + clamp(fract(y1), gy, 1.0 - gy) - gy;
+float r0 = floor(y0) * (1.0 - 2.0 * gy) + clamp(fract(y0), gy, 1.0 - gy) - gy;
+float mv = (r1 - r0) / (w.y * (1.0 - 2.0 * gy));
+// Fade in what the screen can show: the black-matrix rows once a pixel spans > ~2 screen pixels, the RGB stripes once a
+// subpixel does (finer, they only alias into moire).
+float ks = 1.0 - smoothstep(0.12, 0.22, w.x), kr = 1.0 - smoothstep(0.3, 0.55, w.y);
+_surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr)), 1.0);   // saturate: NaN -> 0, min(NaN, 1) = 1
+"""
+
     func setScreen(live: Bool, boot: Bool, restore: Double?) {
         lock.lock(); _live = live; _boot = boot; _restore = restore; lock.unlock()
     }
@@ -668,7 +755,7 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         if let p = restore {
             let q = (max(0, min(1, p)) * 400).rounded() / 400          // redraw in 0.25% steps
             if q != shownRestore, let img = Phone3DController.restoreImage(q) {
-                display.diffuse.contents = img
+                show(img)
                 shownRestore = q
                 shownBoot = nil
             }
@@ -677,10 +764,10 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         shownRestore = -1
         if live, let img = backend.frameImage() {
             frameW = img.width; frameH = img.height
-            display.diffuse.contents = img
+            show(img)
             shownBoot = nil
         } else if !live, shownBoot != boot {
-            display.diffuse.contents = boot ? Phone3DController.restoreImage(nil) ?? PlatformColor.black : PlatformColor.black
+            show(boot ? Phone3DController.restoreImage(nil) ?? PlatformColor.black : PlatformColor.black)
             shownBoot = boot
         }
     }
@@ -688,8 +775,12 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     /// The restore screen as iOS draws it: the Apple logo (boot image) and under it a rounded bar, an outline that
     /// fills from the left. 640 x 960; bar 352 x 26, its top 97 px under the logo (y = 580; measured on a real restore).
     /// Taller screens (iPhone 5, 640 x 1136): the same, centred. p nil = the boot logo alone.
-    private static let bootCG: CGImage? = PhoneView.bootImage.flatMap(cg)
+    /// iOS 7+ (PhoneSpec.flatBoot): the flat logo and iOS 7's bar, a 378 x 6 dark grey track at y 592 with a white
+    /// fill, round ends (measured on the frame iOS 7.1.2 draws itself: 1136 tall it sits 88 px lower, i.e. centred).
+    private static let bootCG: CGImage? = PhoneView.bootImage(flat: false).flatMap(cg)
+    private static let bootFlatCG: CGImage? = PhoneView.bootImage(flat: true).flatMap(cg)
     static func restoreImage(_ p: Double?) -> CGImage? {
+        let flat = PhoneSpec.flatBoot
         // Drawn at 640 wide (a 320x480 screen, iPhone 3GS, gets the same 640x960 picture, scaled down when shown).
         let px = PhoneSpec.current.screenPx
         let w = 640, h = max(960, Int(px.height * 640 / px.width)), dy = CGFloat(h - 960) / 2
@@ -697,8 +788,27 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
                                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         ctx.setFillColor(CGColor(gray: 0, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        if let b = bootCG { ctx.draw(b, in: CGRect(x: 0, y: dy, width: CGFloat(w), height: 960)) }
+        if let b = flat ? bootFlatCG ?? bootCG : bootCG { ctx.draw(b, in: CGRect(x: 0, y: dy, width: CGFloat(w), height: 960)) }
         guard let p else { return ctx.makeImage() }
+        if flat {
+            // CG is y-up: top 592 from the top is 960 - 592 - 6 from the bottom.
+            let bar = CGRect(x: 131, y: CGFloat(h) - dy - 592 - 6, width: 378, height: 6)
+            let round = CGPath(roundedRect: bar, cornerWidth: 3, cornerHeight: 3, transform: nil)
+            ctx.addPath(round)
+            // Device RGB values, as iOS writes them (a gray CGColor is colour-matched: 77 came out 96).
+            let rgb = ctx.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+            ctx.setFillColor(CGColor(colorSpace: rgb, components: [77.0 / 255, 77.0 / 255, 77.0 / 255, 1])!)
+            ctx.fillPath()
+            if p > 0 {
+                // The fill is a rounded bar of its own, never narrower than its height (iOS shows a dot at 0%+).
+                let fw = max(bar.height, bar.width * CGFloat(min(p, 1)))
+                ctx.addPath(CGPath(roundedRect: CGRect(x: bar.minX, y: bar.minY, width: fw, height: bar.height),
+                                   cornerWidth: 3, cornerHeight: 3, transform: nil))
+                ctx.setFillColor(CGColor(colorSpace: rgb, components: [1, 1, 1, 1])!)
+                ctx.fillPath()
+            }
+            return ctx.makeImage()
+        }
         // CG is y-up: the bar's top at 580 from the top is 960 - 580 - 26 from the bottom.
         let bar = CGRect(x: 144, y: CGFloat(h) - dy - 580 - 26, width: 352, height: 26)
         let grey = CGColor(gray: 0.71, alpha: 1)
@@ -754,7 +864,11 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         case "volume_up" where up: press(.volUp)
         case "volume_down" where up: press(.volDown)
         default:
-            if up, let b = nearKey(view, p) { press(b) }
+            if up, let t = edgeTouch(view, p, phase: 0, id: id, band: true) {
+                grab = .screen                      // just above/below the screen: an edge swipe (Control Center)
+                backend.touches([t])
+            }
+            else if up, let b = nearKey(view, p) { press(b) }
             else if taps == 2 && (mode == .free || mode == .restore) { reset(); grab = .none }
             else if mode == .picker && onSwipe != nil {
                 grab = .swipe; swipeX = q.x; swipeV = 0; lastT = CACurrentMediaTime()
@@ -783,6 +897,7 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         case .screen:
             if let h = view.hitTest(p, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue, .categoryBitMask: 1])
                 .first(where: { $0.node.name == "display" }) { touch(1, h, id: id) }
+            else if let t = edgeTouch(view, p, phase: 1, id: id, band: false) { backend.touches([t]) }
         default: break
         }
         last = q
@@ -803,11 +918,11 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
             let x = CGFloat(slide.position.x) + (CACurrentMediaTime() - lastT < 0.1 ? swipeV * 0.18 * unitsPerPoint : 0)
             let k = max(-1, min(1, Int((-x / max(pitchUnits, 0.001)).rounded())))
             if k != 0, let go = onSwipe, !neighbors.isEmpty {
-                let was = modelName
+                let was = deviceID
                 slideTo(-CGFloat(k) * pitchUnits) { [weak self] in
                     go(k)   // update() swaps the model in place, no visible change
-                    // Refused (or the same model): roll back.
-                    DispatchQueue.main.async { if let self, self.modelName == was { self.slideTo(0) { self.startIdle() } } }
+                    // Refused: roll back.
+                    DispatchQueue.main.async { if let self, self.deviceID == was { self.slideTo(0) { self.startIdle() } } }
                 }
             } else {
                 slideTo(0) { [weak self] in self?.startIdle() }
@@ -836,6 +951,8 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
             if let h = view.hitTest(f.p, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue, .categoryBitMask: 1])
                 .first(where: { $0.node.name == "display" }) {
                 out.append(screenTouch(f.phase, h, id: f.id))
+            } else if f.phase == 1, let t = edgeTouch(view, f.p, phase: 1, id: f.id, band: false) {
+                out.append(t)
             } else if f.phase == 2, let l = lastTouch[f.id] {
                 out.append(ScreenTouch(id: f.id, phase: 2, x: l.x, y: l.y))
             }
@@ -852,6 +969,41 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         let uv = h.textureCoordinates(withMappingChannel: 0)
         let x = max(0, min(frameW - 1, Int(uv.x * CGFloat(frameW))))
         let y = max(0, min(frameH - 1, Int(uv.y * CGFloat(frameH))))
+        lastTouch[id] = (x, y)
+        return ScreenTouch(id: id, phase: phase, x: x, y: y)
+    }
+
+    /// Edge swipes: iOS opens Control Center (bottom) and Notification Center (top) only for a touch that starts at the
+    /// screen's edge, which a finger can hardly hit on the glass. A touch that starts in a band just above or below
+    /// the display (band: true; 6% of the screen height, at most 32 pt, short of the home button) goes down at the
+    /// nearest edge pixel. While the display is held, a finger off it (band: false) keeps moving, clamped to the edge.
+    /// Mapped through the display's projected box: exact face-on (Real Size), close enough when turned.
+    private func edgeTouch(_ view: SCNView, _ p: CGPoint, phase: Int, id: UInt64, band: Bool) -> ScreenTouch? {
+        guard frameW > 0, frameH > 0, let ph = phone, let d = geometryNode(ph, "display") else { return nil }
+        let n = d.presentation
+        let (a, c) = n.boundingBox
+        var lo = CGPoint(x: CGFloat.infinity, y: .infinity), hi = CGPoint(x: -CGFloat.infinity, y: -.infinity)
+        for i in 0..<8 {
+            let l = SCNVector3(i & 1 == 0 ? a.x : c.x, i & 2 == 0 ? a.y : c.y, i & 4 == 0 ? a.z : c.z)
+            let s = view.projectPoint(n.convertPosition(l, to: nil))
+            lo.x = min(lo.x, CGFloat(s.x)); lo.y = min(lo.y, CGFloat(s.y))
+            hi.x = max(hi.x, CGFloat(s.x)); hi.y = max(hi.y, CGFloat(s.y))
+        }
+        let r = CGRect(x: lo.x, y: lo.y, width: hi.x - lo.x, height: hi.y - lo.y)
+        guard r.width > 1, r.height > 1 else { return nil }
+        if band {
+            let pad = min(32, r.height * 0.06)
+            let above = p.y < r.minY && p.y >= r.minY - pad, below = p.y > r.maxY && p.y <= r.maxY + pad
+            guard (above || below), p.x >= r.minX, p.x <= r.maxX else { return nil }
+        }
+        // Projected y grows downward on iOS like the touch point; macOS views are y-up, so flip there.
+#if os(macOS)
+        let fy = (r.maxY - p.y) / r.height
+#else
+        let fy = (p.y - r.minY) / r.height
+#endif
+        let x = max(0, min(frameW - 1, Int((p.x - r.minX) / r.width * CGFloat(frameW))))
+        let y = max(0, min(frameH - 1, Int(fy * CGFloat(frameH))))
         lastTouch[id] = (x, y)
         return ScreenTouch(id: id, phase: phase, x: x, y: y)
     }
@@ -874,7 +1026,8 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
             }
             let dx = max(lo.x - p.x, 0, p.x - hi.x), dy = max(lo.y - p.y, 0, p.y - hi.y)
             let d = (dx * dx + dy * dy).squareRoot()
-            if d <= Self.keyPad, d < (best?.d ?? .infinity) { best = (b, d) }
+            // The home button faces the user and is big enough to hit: only a little slop, or it eats the bezel.
+            if d <= (b == .home ? 3 : Self.keyPad), d < (best?.d ?? .infinity) { best = (b, d) }
         }
         return best?.b
     }
@@ -926,6 +1079,7 @@ struct Phone3DScene: NSViewRepresentable {
     let target: CGRect
     let size: CGSize
     let model: String
+    let device: String      // DeviceDef.id: two devices can share one model
     let dropToken: Int
     let restore: Double?
     let swipe: ((Int) -> Void)?
@@ -1004,6 +1158,7 @@ struct Phone3DScene: UIViewRepresentable {
     let target: CGRect
     let size: CGSize
     let model: String
+    let device: String      // DeviceDef.id: two devices can share one model
     let dropToken: Int
     let restore: Double?
     let swipe: ((Int) -> Void)?
@@ -1032,7 +1187,8 @@ private func configure(_ v: Phone3DSCNView, _ c: Phone3DController) {
 
 private func update(_ c: Phone3DController, _ s: Phone3DScene) {
     let fresh = c.modelName.isEmpty
-    let switched = !fresh && c.modelName != s.model   // another device picked in the pager
+    let switched = !fresh && c.deviceID != s.device   // another device picked in the pager (may share the model)
+    c.deviceID = s.device
     if switched {
         // The carousel brought the new device to the centre: swap it in, re-base the row and re-place the stage in
         // one transaction, so nothing on screen moves.

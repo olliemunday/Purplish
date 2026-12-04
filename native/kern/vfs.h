@@ -41,6 +41,13 @@ public:
     // startup, kern/seed.cpp), shown to the guest as block / char devices so the boot-time
     // `fsck -q` finds clean volumes. Returns the partition (1, 2) | 0x10 for raw, or 0.
     static int disk_dev(const std::string& canonical_path);
+    // iPhone OS 1.x: /dev/cu.bluetooth, the CSR chip's UART, as a host pty whose far end is drained and never
+    // answers (no chip). BlueTool's script commands then time out and it exits; with no device node at all it
+    // crashes in `csr -s` and BTServer reruns it forever. Call once at startup; true if the node is set up.
+    static bool start_bt_uart();
+    static bool is_bt_uart(const std::string& canonical_path);
+    // The host fd for an open of the UART's host path (a dup of the socketpair end), or -2 for any other path.
+    static int open_bt_uart(const std::string& host_path);
     // st_dev the guest sees: one id per fake mount (the data partition = /private/var, the
     // rootfs = everything else), whichever host volume (overlay or rootfs image) holds the file.
     // XNU code compares st_dev of a dir and its entries (launchctl's empty_dir) to find mounts.

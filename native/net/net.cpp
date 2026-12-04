@@ -632,10 +632,16 @@ void post_kev(uint32_t vendor, uint32_t cls, uint32_t subcls, uint32_t code, con
 }
 
 void post_wifi_status(uint32_t type, const void* data, size_t n) {
-    std::vector<uint8_t> m(8 + n, 0);
-    uint32_t h[2] = {type, (uint32_t)n};
-    memcpy(m.data(), h, 8);
-    if (n) memcpy(m.data() + 8, data, n);
+    std::vector<uint8_t> m;
+    if (config().status_bitmask) {   // 1.x Apple80211 _readStreamCallback reads 2 bytes: bit n-1 set = event n
+        uint16_t bits = type >= 1 && type <= 16 ? (uint16_t)(1u << (type - 1)) : 0;
+        m.assign((uint8_t*)&bits, (uint8_t*)&bits + 2);
+    } else {
+        m.assign(8 + n, 0);
+        uint32_t h[2] = {type, (uint32_t)n};
+        memcpy(m.data(), h, 8);
+        if (n) memcpy(m.data() + 8, data, n);
+    }
     std::lock_guard<std::mutex> g(g_kev_mu);
     int sent = 0;
     for (auto& w : g_kev_socks) {

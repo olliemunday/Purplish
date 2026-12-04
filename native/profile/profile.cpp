@@ -24,10 +24,28 @@ static const Device kDevices[] = {
      640, 1136, 1024, 1048576, "AppleD1972PMUPowerSource", 1440, nullptr,
      "armv7s", 11, 0x1e2d6381, 1300000000, "AppleCS42L65Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
-     "AppleCS42L65Audio:Reference:glob=ap2x", 2, true},
+     "AppleCS42L65Audio:Reference:glob=ap2x", 2, "Codec", true},
     // iPhone 3GS (iOS 3.1.3 bring-up, branch ios-versions), 16 GB black. 320x480, 256 MB, S5L8920 (Cortex-A8), PMU D1755.
     {"n88ap", "N88AP", "iPhone2,1", "N88AP", "N88DEV", "MC131", "B", "s5l8920x", "RELEASE_ARM_S5L8920X",
      320, 480, 256, 262144, "AppleD1755PMUPowerSource", 1219, "AppleM2CLCD"},
+    // iPhone 2G (iOS 1.0 bring-up, branch ios-versions), 8 GB. 320x480, 128 MB, S5L8900 (ARM1176JZF-S, ARMv6, 412 MHz),
+    // 1A543a DeviceTree: compatible M68AP, pmu,pcf50635, audio-control,wm8758 (Wolfson codec), clcd,s5l8900x, mbx,s5l8900x.
+    // The IOKit class names below follow those nodes but are not yet checked against the kernelcache (8900 + compressed).
+    {"m68ap", "M68AP", "iPhone1,1", "M68AP", "M68DEV", "MA712", "B", "s5l8900x", "RELEASE_ARM_S5L8900X",
+     320, 480, 128, 262144, "ApplePCF50635PMUPowerSource", 1400, "AppleH1CLCD",   // 1.0 SpringBoard matches AppleH1CLCD
+     // MeCCA (getMeCCAAudioHWDeviceExistsOnSystem) name-matches AppleBasebandOutput / AppleBasebandInput: without
+     // both it reads the non-baseband (iPod) routing tables, which lack the ringtone categories, and the
+     // speaker/receiver routes go through "Baseband Output" / "Baseband Input" CoreAudio devices.
+     "armv6", 6, 0x8ff620d8, 412000000, "AppleWM8758Audio", nullptr,
+     "AppleBasebandOutput:Baseband Output;AppleBasebandInput:Baseband Input", 1, "WM8758 Output Device audio0"},
+    // iPhone 3G (iPhone OS 2.0 bring-up, branch ios-versions), 8 GB black. Same S5L8900 SoC as the 2G (ARM1176JZF-S,
+    // ARMv6, 412 MHz), 128 MB, 320x480; adds 3G baseband and GPS. 5A347 DeviceTree: compatible N82AP, pmu,pcf50635,
+    // audio-control,wm8991 (AppleWM8991Audio in the kernelcache), clcd,s5l8900x (AppleH1CLCD), baseband,n82.
+    {"n82ap", "N82AP", "iPhone1,2", "N82AP", "N82DEV", "MB046", "B", "s5l8900x", "RELEASE_ARM_S5L8900X",
+     320, 480, 128, 262144, "ApplePCF50635PMUPowerSource", 1150, "AppleH1CLCD",
+     "armv6", 6, 0x8ff620d8, 412000000, "AppleWM8991Audio", nullptr,
+     // UID from Celestial.framework/N82/RouteNameToAudioDeviceUID.plist ("Default"; WM1817 = Apple's WM8991 part).
+     "AppleBasebandOutput:Baseband Output;AppleBasebandInput:Baseband Input", 1, "WM1817 Output Device audio0"},
 };
 
 // iOS 6.1.3 status bar % per CurrentCapacity (UIKit _UIDeviceBatteryDisplayLevel). Unplugged it is
@@ -68,6 +86,15 @@ static const Os kOses[] = {
     // threads come from Mach thread_create_running, not bsdthread_create; no libdispatch.
     {"ios3.1.3", "7E18", "3.1.3", "10.0.0d3", 199506, "xnu-1357.5.30~6", &kern::ios3_table,
      2, 1, 1, true, false, 0, true, true},
+    // iPhone OS 1.0 (build 1A543a, Darwin 9.0.0d1), bring-up on branch ios-versions (iPhone 2G). Boots to Home
+    // (no GL needed), stock apps run. Starts from the iOS 3 flags and the iOS 4 syscall numbering (kern/syscalls_ios4.cpp ios1_table). No dyld shared cache (it came with
+    // 3.1); armv6 binaries. The xnu string is a guess until a kernel from the IPSW is read.
+    {"ios1.0", "1A543a", "1.0", "9.0.0d1", 199506, "xnu-933.0.0.203~4", &kern::ios1_table,
+     0, 0, 0, true, false, 0, true, true, 0x40000000, false, false, true},
+    // iPhone OS 2.0 (build 5A347), bring-up on branch ios-versions (iPhone 3G). Starts from the 1.0 row: armv6, no dyld
+    // shared cache (it came with 3.0). Kernel string from the 5A347 kernelcache ("Darwin Kernel Version 9.3.1").
+    {"ios2.0", "5A347", "2.0", "9.3.1", 199506, "xnu-1228.6.76~45", &kern::ios2_table,
+     2, 1, 0, true, false, 0, true, true, 0x40000000, false, false, true},   // 2/1/0: libSystem SWP sites (patch_swp)
 };
 
 static Profile g_cur;
@@ -152,11 +179,14 @@ bool select(const std::string& spec, const std::string& root, const std::string&
         if (!d) {
             // No DeviceTree (or an unknown board): the device the OS row was first brought up on.
             const Device* d3gs = find_dev("n88ap");   // iOS 3 was brought up on the 3GS
-            d = !strcmp(o->build, "7E18") && d3gs ? d3gs : &kDevices[0];
+            const Device* d2g = find_dev("m68ap");   // iPhone OS 1.0 was brought up on the iPhone 2G
+            const Device* d3g = find_dev("n82ap");   // iPhone OS 2.0 was brought up on the iPhone 3G
+            d = !strcmp(o->build, "7E18") && d3gs ? d3gs : !strcmp(o->build, "1A543a") && d2g ? d2g
+                : !strcmp(o->build, "5A347") && d3g ? d3g : &kDevices[0];
             if (!compat.empty()) fprintf(stderr, "ios-user: DeviceTree \"%s\" has no device profile; using %s\n", compat.c_str(), d->id);
         }
     }
-    if (o->version[0] == '3' || o->version[0] == '4')
+    if (o->version[0] == '1' || o->version[0] == '2' || o->version[0] == '3' || o->version[0] == '4')
         fprintf(stderr, "ios-user: WARNING: profile %s is in bring-up and untested; iOS 6.1.3 is the supported target.\n", o->id);
     g_cur.os = o;
     g_cur.dev = d;

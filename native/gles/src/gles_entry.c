@@ -265,6 +265,7 @@ static int64_t gles_handle_call(CPUState *cpu, qc_gles_args_t *a)
  * Only this task's contexts: another task's surface at the same address lives in other memory. */
 int gles_host_writeback_ctx(CPUState *cpu, uint32_t ctx, uint32_t base);
 void gles_host_set_lazy_flush(bool on);
+void gles_host_set_framebuffer_fetch(bool on);
 int gles_ios_writeback(struct CPUState *cpu, uint32_t base)
 {
     int n = 0;
@@ -278,6 +279,7 @@ int gles_ios_writeback(struct CPUState *cpu, uint32_t base)
     return n;
 }
 void gles_ios_set_lazy_flush(bool on) { gles_host_set_lazy_flush(on); }
+void gles_ios_set_framebuffer_fetch(bool on) { gles_host_set_framebuffer_fetch(on); }
 
 int64_t qc_handle_gles(CPUState *cpu, qc_gles_args_t *a)
 {

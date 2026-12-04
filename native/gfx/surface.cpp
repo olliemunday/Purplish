@@ -47,6 +47,34 @@ Gfx::Gfx(Config c) : cfg(std::move(c)), screen(cfg.width * cfg.height, 0xff00000
     const char* e = getenv("PURPLISH_PACE");
     if (!e) e = getenv("IOSUSER_PACE");
     if (e ? atoi(e) != 0 : kPaceDefault) scan_ = std::make_unique<Scanout>(this);
+    if (cfg.v1)
+        v1scan_ = std::thread([this] {
+            pthread_setname_np("v1-scanout");
+            // The display controller scans the swapped layers out every refresh, so pixels the render
+            // server writes after SwapEnd still reach the screen. Before the first swap: the framebuffer (id 1).
+            Layer fb[3] = {};
+            fb[0].id = 1;
+            fb[0].src[2] = fb[0].dst[2] = (int32_t)cfg.width;
+            fb[0].src[3] = fb[0].dst[3] = (int32_t)cfg.height;
+            while (!v1stop_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                Layer cur[3];
+                uint32_t bg;
+                {
+                    std::lock_guard<std::mutex> lk(screenMu);
+                    for (int L = 0; L < 3; L++) cur[L] = layers[L];
+                    bg = bgColor;
+                }
+                if (!cur[0].id && !cur[1].id && !cur[2].id) { for (int L = 0; L < 3; L++) cur[L] = fb[L]; bg = 0xff000000u; }
+                bool backed = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    for (int L = 0; L < 3; L++)
+                        if (cur[L].id) { auto s = find(cur[L].id); if (s && s->hasHost()) backed = true; }
+                }
+                if (backed || display_dark.load(std::memory_order_relaxed)) composeLayers(cur, bg, false);
+            }
+        });
 #endif
 }
 
@@ -177,7 +205,10 @@ void Gfx::transferBegin(uint32_t) {}
 void Gfx::transferEnd(uint32_t) {}
 #endif
 
-Gfx::~Gfx() = default;
+Gfx::~Gfx() {
+    v1stop_ = true;
+    if (v1scan_.joinable()) v1scan_.join();
+}
 
 std::pair<uint64_t, uint64_t> Gfx::now() {
     if (cfg.clock) return cfg.clock();
@@ -453,8 +484,12 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
     composeLayers(cur, bg, true);
 }
 
+std::atomic<bool> display_dark{false};
+
 void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
     uint32_t paceMax = 0;   // [pace]: newest game frame among the composed layers
+    static const Layer kNone[3] = {};
+    if (display_dark.load(std::memory_order_relaxed)) cur = kNone, bg = 0xff000000u;
     std::vector<uint32_t> out(cfg.width * cfg.height, bg);
     std::vector<uint8_t> row;
     std::vector<uint32_t> conv;
@@ -534,6 +569,9 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
     if (timed) perf::swap_composed();
     if (perf::on) perf::pace_swap_slow(paceMax);
     std::lock_guard<std::mutex> lk(screenMu);
+    // The 1.x scanout thread composes every refresh: an unchanged frame is not presented again (on the
+    // iPhone host each present cost a main-queue copy and upload, 60 times a second while idle).
+    if (!timed && cfg.v1 && out == screen) return;
     screen.swap(out);
     frames++;
     if (cfg.present) cfg.present(screen.data(), cfg.width, cfg.height);

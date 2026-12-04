@@ -876,6 +876,10 @@ static GLESHost *gh_current = &gh_legacy;
 /* gles_host_set_lazy_flush: glFlush leaves rendered surfaces dirty (written back at the swap). Off = as qualified. */
 bool gles_host_lazy_flush;
 void gles_host_set_lazy_flush(bool on) { gles_host_lazy_flush = on; }
+/* gles_host_set_framebuffer_fetch: GLES_OP_CAPABILITIES reports framebuffer fetch (if the host can) on boards
+ * without the A6 features. iOS 7 CoreAnimation only renders backdrop layers (the live blur) with it. */
+static bool gles_host_fetch;
+void gles_host_set_framebuffer_fetch(bool on) { gles_host_fetch = on; }
 /* The A6's renderer features (s5l8950.c, gles_host_set_a6): framebuffer fetch reported to the shim, CoreAnimation
  * layers in native shared renderbuffers. Off, every other board renders as it was qualified. One flag for both
  * builds of this file: the ANGLE one (gles-host-angle.c) reads the CGL one's. */
@@ -8572,7 +8576,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
     case GLES_OP_CAPABILITIES:
         return gles_a6 ? gles_fetch_capabilities() | GLES_CAP_MAP_BUFFER | GLES_CAP_NATIVE_DISPATCH |
                                  GLES_CAP_FENCE_FINISH
-                       : 0;
+                       : gles_host_fetch ? gles_fetch_capabilities() : 0;
     case GLES_OP_BIND_SURFACE:      /* the ninth word, when a shim sends it, is the IOSurface ID */
         return argc == 8 || argc == 9 ? gles_bind_surface(cpu, a, argc == 9 ? a[8] : 0) : -1;
     case GLES_OP_SET_ERROR:

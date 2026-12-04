@@ -30,6 +30,7 @@ extern "C" unsigned pthread_mach_thread_np(pthread_t);
 #ifdef IOS_USER_VFS_EXTERN
 #include "kern/vfsops.h"
 #endif
+#include "profile/profile.h"
 
 namespace kern {
 
@@ -88,6 +89,7 @@ bool is_default_stop(int sig) { return sig == kSIGSTOP || sig == 18 || sig == 21
 bool is_core_signal(int sig) { return sig == 3 || sig == 4 || sig == 5 || sig == 6 || sig == 7 || sig == 8 || sig == 10 || sig == 11 || sig == 12; }
 // Session leader's pid; a parentless task is its own session.
 int eff_sid(const Task& t) { return t.sid ? t.sid : t.pid; }
+std::map<int, std::string>& session_logins();
 bool is_sess_leader(const Task& t) { return t.sid != 0 && t.sid == t.pid; }
 
 // exec semantics for signal handlers: caught signals go back to the default.
@@ -217,6 +219,14 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
     std::string err, exe;
     // Debug aid: IOSUSER_EXEC_ENV="<path substr>:VAR=val[,VAR=val][;...]" adds variables to matching execs.
     std::vector<std::string> env2 = envp;
+    // iPhone OS 2.x QuartzCore (CADisplayH1Server) draws with the MBX 2D unit unless CA_ENABLE_MBX2D says 0; the
+    // MBX (AppleMBXDevice) is not emulated, and with it missing MBX2D jumps to NULL in its first blit. Off, the
+    // display server takes CADisplayServer::render_update (software). A guest that sets the variable keeps its own.
+    if (profile::os().version[0] == '2' && profile::os().version[1] == '.') {
+        bool set = false;
+        for (auto& v : env2) set |= v.rfind("CA_ENABLE_MBX2D=", 0) == 0;
+        if (!set) env2.push_back("CA_ENABLE_MBX2D=0");
+    }
     if (const char* ee = getenv("IOSUSER_EXEC_ENV")) {
         std::string spec = ee;
         size_t p = 0;
@@ -468,6 +478,7 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     if (flags & kPS_RESETIDS) { c->euid = c->uid; c->egid = c->gid; }
     apply_setuid_image(k, *c, path);
     c->sugid = c->euid != c->uid || c->egid != c->gid;
+    k.arm_breakpoints(*c);   // IOSUSER_BKPT, as after execve
     // Port actions: special ports from the parent's name space.
     if (ad[5]) {
         uint32_t count = k.mem().r32(ad[5] + 4);
@@ -663,6 +674,10 @@ Ret sys_setsid(Kernel& k, const uint32_t*) {
     Task& t = k.task();
     // (A parentless root task, launchd, has a synthetic pgid == pid and no session yet: it may start one.)
     if (t.sid != 0 && (t.pgid == t.pid || pgrp_exists(k, t.pid))) return Ret::fail(EPERM);
+    // A new session starts with its parent session's login name (xnu enterpgrp copies s_login).
+    auto& logins = session_logins();
+    auto it = logins.find(eff_sid(t));
+    if (it != logins.end()) { std::string name = it->second; logins[t.pid] = name; } else logins.erase(t.pid);
     t.sid = t.pid;
     t.pgid = t.pid;
     return Ret::ok(t.pid);
@@ -943,8 +958,11 @@ Ret sys_getlogin(Kernel& k, const uint32_t* a) {
     std::vector<char> buf(n + 1, 0);
     {
         std::lock_guard<std::mutex> g(k.ipc.mu);
+        // No setlogin in this session: session 0's name, which bsd_init sets to "root" (getpwnam(getlogin())
+        // in 1.0 MeCCA crashed mediaserverd on an empty name).
         auto it = session_logins().find(eff_sid(k.task()));
-        if (it != session_logins().end()) memcpy(buf.data(), it->second.data(), std::min<size_t>(n, it->second.size()));
+        std::string name = it != session_logins().end() ? it->second : "root";
+        memcpy(buf.data(), name.data(), std::min<size_t>(n, name.size()));
     }
     if (n && !k.mem().write(a[0], buf.data(), n)) return Ret::fail(EFAULT);
     return Ret::ok(0);

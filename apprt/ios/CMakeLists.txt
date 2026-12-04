@@ -18,10 +18,10 @@ set(ROOTFS_TOOL "$ENV{HOME}/Developer/ios-device-rootfs/tools/rootfs_tool.c" CAC
 # SwiftUI layer: the shared ui/Sources views (ui/build.sh previews them in the Simulator) + Bridge.swift.
 # main.mm stays first: early_ctor must be the image's first static initializer (JIT pool wait).
 file(GLOB UI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/Sources/*.swift")
-# ui/boot.jpeg: the Apple logo the phone screen shows while iOS boots (PhoneView.bootImage).
-set(UI_BOOT_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot.jpeg")
-# 3d/iphone4/iphone4.usdz, 3d/iphone5/iphone5.usdz, 3d/iphone3gs/iphone3gs.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
-set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4/iphone4.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5/iphone5.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3gs/iphone3gs.usdz")
+# ui/boot.jpeg, ui/boot7.png: the Apple logo the phone screen shows while iOS boots (PhoneView.bootImage; boot7 = iOS 7 flat).
+set(UI_BOOT_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot.jpeg" "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot7.png")
+# 3d/iphone4/iphone4.usdz, 3d/iphone5/iphone5.usdz, 3d/iphone3gs/iphone3gs.usdz, 3d/iphone3g/iphone3g.usdz, 3d/iphone2g/iphone2g.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
+set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4/iphone4.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5/iphone5.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3gs/iphone3gs.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3g/iphone3g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone2g/iphone2g.usdz")
 # native/ipsw: the app builds its iOS package from Apple's IPSW (main.mm ensure_rootfs). Resources it seeds the
 # overlay with: the guest OpenGLES override (gles-public build, native/gles/README.md; not in git, so a path) and
 # the iOS 6 GSCapabilities plist.
@@ -64,9 +64,9 @@ else()
 endif()
 # App icon: Assets.xcassets (AppIcon, one 1024 PNG; actool makes the sizes). Source: art/make-icon.swift.
 set(APP_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/Assets.xcassets")
-add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_server.cpp Bridge.swift ${UI_SOURCES} "${UI_BOOT_IMAGE}" ${UI_PHONE_MODEL}
+add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_server.cpp Bridge.swift ${UI_SOURCES} ${UI_BOOT_IMAGE} ${UI_PHONE_MODEL}
     "${APP_ASSETS}" ${IPSW_SOURCES} ${PKG_RESOURCES})
-set_source_files_properties("${UI_BOOT_IMAGE}" ${UI_PHONE_MODEL} "${APP_ASSETS}" ${PKG_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+set_source_files_properties(${UI_BOOT_IMAGE} ${UI_PHONE_MODEL} "${APP_ASSETS}" ${PKG_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 target_include_directories(Purplish PRIVATE "${IPSW_DIR}")
 target_link_libraries(Purplish PRIVATE
     "${EMU_BUILD}/libios-user.a"

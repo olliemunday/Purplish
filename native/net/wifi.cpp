@@ -260,20 +260,23 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
         memcpy(r + 32, rates, sizeof rates);
         r[92] = (uint8_t)std::min<size_t>(ssid.size(), 32);
         memcpy(r + 93, ssid.data(), r[92]);
-        if (data && len >= 144 && config().known_network) {
-            // iOS 3 layout: same fields to 0x80 (age), then ie_len (u16) at 0x88 and the caller's IE
-            // buffer pointer at 0x8c (capacity in ie_len). Fill the IEs (SSID, rates, DS channel):
-            // the parser drops a result whose IE parsers fail on an empty buffer.
-            uint16_t cap = (uint16_t)k.mem().r32(data + 0x88);
-            uint32_t ie_ptr = k.mem().r32(data + 0x8c);
+        // iOS 3 layout: same fields to 0x80 (age), then ie_len (u16) at 0x88 and the caller's IE
+        // buffer pointer at 0x8c (capacity in ie_len). iPhone OS 1.x: the same 4 bytes earlier (ie_len
+        // 0x84, pointer 0x88, 140-byte record); its Apple80211Parse80211dIE fails on a NULL buffer.
+        const uint32_t ie_off = config().scan_ie_v1 ? 0x84 : 0x88;
+        if (data && len >= ie_off + 8 && config().known_network) {
+            // Fill the IEs (SSID, rates, DS channel): the parser drops a result whose IE parsers fail
+            // on an empty buffer.
+            uint16_t cap = (uint16_t)k.mem().r32(data + ie_off);
+            uint32_t ie_ptr = k.mem().r32(data + ie_off + 4);
             std::vector<uint8_t> ie = {0, r[92]};
             ie.insert(ie.end(), ssid.begin(), ssid.begin() + r[92]);
             for (uint8_t b : {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30, 0x6c, 3, 1, 6}) ie.push_back(b);
-            k.mem().write(data, r, 0x88);
+            k.mem().write(data, r, ie_off);
             if (ie_ptr && cap >= ie.size()) {
                 k.mem().write(ie_ptr, ie.data(), ie.size());
-                { uint16_t n = (uint16_t)ie.size(); k.mem().write(data + 0x88, &n, 2); }
-            } else { uint16_t z = 0; k.mem().write(data + 0x88, &z, 2); }
+                { uint16_t n = (uint16_t)ie.size(); k.mem().write(data + ie_off, &n, 2); }
+            } else { uint16_t z = 0; k.mem().write(data + ie_off, &z, 2); }
         } else if (data && len) {
             std::vector<uint8_t> buf(len, 0);
             memcpy(buf.data(), r, std::min<size_t>(len, sizeof r));

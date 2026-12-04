@@ -157,10 +157,104 @@ static void seed_no_telephony(const std::string& root, const std::string& overla
     CFRelease(pl);
 }
 
+// iPhone OS 1.x SpringBoard shows "Waiting for AT&T activation" until lockdown has SBLockdownEverRegisteredKey
+// (NULL domain, a CFBoolean SpringBoard sets on the first network registration). With no baseband that never
+// happens, so the data ark (key "-SBLockdownEverRegisteredKey") gets it, as on a phone that once registered.
+// Merged into an existing ark; lockdownd keeps keys it does not own when it rewrites the file.
+// A fixed device key pair (lockdownd's PKCS#1 PEM files). Without one, lockdownd's first boot makes its own and,
+// with no activation record, answers ActivationState "Unactivated": SpringBoard then clears EverRegistered and shows
+// "Activate iPhone". With keys present it answers from the ark's cache ("Activated"). The keys only serve iTunes
+// pairing, so every install sharing them costs nothing here.
+static const char kIos1DevicePrivateKey[] =
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "MIICWwIBAAKBgQC0+8tpM6lasL4vs96YldkFBCOtKbRvo9B+pMtx4A1cUdxUgp22\n"
+    "Xpt9DIJ0LsaZrqXpwj3/RR5L9BsI21HSvSaehRWGBqjLB9q84ArCXGaTBF2/HXH0\n"
+    "47JDhzEi7BjmGJBr3sSRsfCsipMPWfHOsxBTeU//rkrg51GliOcf1MWPTQIDAQAB\n"
+    "AoGAJ1dMojOurp4Y2Xm5+2UnZaW+s5eLN3FekwjziG9xuA27XUt/SPNLzWT4vpSk\n"
+    "ayfBvQySOXkm2s/XSJeUM8EWMaVQkKEizNOOIh5GBo4G26uIZ4N+CBuQcd7t1nCU\n"
+    "clHUSZ59ZUs2m+gwq1CNSZeJsh1I2ZPji3oLldX46VnTnYECQQDo/8toCCrZIgYa\n"
+    "jeyAC4SFYNpy/Vg8SVjNUOjvONPTE3nD2zztrZWUTeaubLWyLVWbYJO2mgNk2IiT\n"
+    "y74s6wvxAkEAxtl+pCwlJ19fibeL3Arztrq1g7hwD01cc4LCFbGe72/fnje4Tyvs\n"
+    "nEQpVLbV/yNwLJcjSKSxazNtgbn15QGFHQJAAtDUjHVMz0Lx//AnI4UAHPyGp00Y\n"
+    "e+IHCLQpnHp7VNmvZwaHPfgTDq/CUelOaNDTcAVCw7oowFc9j0uvCKvugQJAZeGF\n"
+    "m0Pq/VNGNd9OzzzlRZg/6+8RqyVt2tkB6++HiRH+tqfBzP6qSh46Nuc+mWxkytPd\n"
+    "BhkrtcsxrifDLsQqmQJAKe/3fom6jw/Lar1RwG/b2lDptB3sZEhPZnT9fSE13R5p\n"
+    "dELD2GRuyvDVVcm4Uym+sRzNIl5MlXZLy1/q1oDRZA==\n"
+    "-----END RSA PRIVATE KEY-----\n";
+static const char kIos1DevicePublicKey[] =
+    "-----BEGIN RSA PUBLIC KEY-----\n"
+    "MIGJAoGBALT7y2kzqVqwvi+z3piV2QUEI60ptG+j0H6ky3HgDVxR3FSCnbZem30M\n"
+    "gnQuxpmupenCPf9FHkv0GwjbUdK9Jp6FFYYGqMsH2rzgCsJcZpMEXb8dcfTjskOH\n"
+    "MSLsGOYYkGvexJGx8KyKkw9Z8c6zEFN5T/+uSuDnUaWI5x/UxY9NAgMBAAE=\n"
+    "-----END RSA PUBLIC KEY-----\n";
+
+static void seed_ios1_lockdown(const std::string& overlay) {
+    // iPhone OS 2.x / iOS 3.x SpringBoard (SBLockdownManager) reads the same key and, with no EverRegistered, shows
+    // "Waiting for activation" over Home until the phone registers on a network, which never happens here.
+    const char v = profile::os().version[0];
+    if ((v != '1' && v != '2' && v != '3') || profile::os().version[1] != '.') return;
+    std::string dir = overlay + "/private/var/root/Library/Lockdown", path = dir + "/data_ark.plist";
+    for (const char* d : {"/private", "/private/var", "/private/var/root", "/private/var/root/Library", "/private/var/root/Library/Lockdown"}) mkdir((overlay + d).c_str(), 0755);
+    if (v == '1') for (auto [name, pem] : {std::pair<const char*, const char*>{"/device_private_key.pem", kIos1DevicePrivateKey}, {"/device_public_key.pem", kIos1DevicePublicKey}}) {
+        std::string kp = dir + name;
+        struct stat st;
+        if (stat(kp.c_str(), &st) == 0) continue;   // a key lockdownd made on an earlier boot stays
+        if (FILE* o = fopen(kp.c_str(), "wb")) { fwrite(pem, 1, strlen(pem), o); fclose(o); }
+    }
+    CFMutableDictionaryRef ark = nullptr;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        std::string buf;
+        char tmp[16384];
+        for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
+        fclose(f);
+        CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
+        CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, nullptr, nullptr);
+        CFRelease(in);
+        if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) ark = (CFMutableDictionaryRef)pl;
+        else if (pl) CFRelease(pl);
+    }
+    const CFStringRef kAct = CFSTR("com.apple.mobile.lockdown_cache-ActivationState");
+    if (ark && CFDictionaryGetValue(ark, CFSTR("-SBLockdownEverRegisteredKey")) == kCFBooleanTrue) {
+        CFTypeRef a = CFDictionaryGetValue(ark, kAct);
+        if (a && CFEqual(a, CFSTR("Activated"))) { CFRelease(ark); return; }
+    }   // false (a first boot's SpringBoard writes it) is put right too
+    if (!ark) ark = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(ark, CFSTR("-SBLockdownEverRegisteredKey"), kCFBooleanTrue);
+    CFDictionarySetValue(ark, kAct, CFSTR("Activated"));
+    if (CFDataRef out = CFPropertyListCreateData(nullptr, ark, kCFPropertyListXMLFormat_v1_0, 0, nullptr)) {
+        for (const char* d : {"/private", "/private/var", "/private/var/root", "/private/var/root/Library"}) mkdir((overlay + d).c_str(), 0755);
+        mkdir(dir.c_str(), 0755);
+        if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+        CFRelease(out);
+    }
+    CFRelease(ark);
+}
+
 void seed_overlay(const std::string& root, const std::string& overlay) {
     if (overlay.empty()) return;
     seed_disks(overlay);
     seed_timezone(root, overlay);
+    // iPhone OS 1.x: launchctl binds launchd's job sockets itself and never creates parent directories; lockdownd's is
+    // /var/run/lockdown/localcomm (the rootfs's /private/var has no run/lockdown). Before binding, its boot cleanup
+    // remove()s every entry of /var/run, which keeps a directory that is not empty: on a phone the socket file left
+    // by the previous boot keeps lockdown/. Seed that state (an empty stale localcomm, which launchctl unlinks before
+    // bind); without it the check-in has no socket, lockdownd exits 1 and SpringBoard waits for it forever.
+    if (profile::os().version[0] == '1') {
+        mkdir((overlay + "/private").c_str(), 0755);
+        mkdir((overlay + "/private/var").c_str(), 0755);
+        mkdir((overlay + "/private/var/run").c_str(), 0775);
+        mkdir((overlay + "/private/var/run/lockdown").c_str(), 0755);
+        std::string stale = overlay + "/private/var/run/lockdown/localcomm";
+        struct stat st;
+        if (lstat(stale.c_str(), &st) != 0)
+            if (FILE* f = fopen(stale.c_str(), "w")) fclose(f);
+        // The media tree a restore leaves under root's home (1.x apps run as root). Without iTunes_Control the
+        // iPod app stays blank (no tab bar, no "No Content" page).
+        for (const char* d : {"/private/var/root", "/private/var/root/Media", "/private/var/root/Media/iTunes_Control",
+                              "/private/var/root/Media/iTunes_Control/iTunes", "/private/var/root/Media/iTunes_Control/Music"})
+            mkdir((overlay + d).c_str(), 0755);
+    }
+    seed_ios1_lockdown(overlay);
     seed_itdbprep(root, overlay);
     seed_no_telephony(root, overlay);
 }

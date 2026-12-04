@@ -408,6 +408,14 @@ int main(int argc, char** argv) {
         std::string sw = overlay + "/System/Library/Caches/com.apple.dyld/enable-dylibs-to-override-cache";
         std::string bin = overlay + "/System/Library/Frameworks/OpenGLES.framework/OpenGLES";
         struct stat st;
+        // iPhone OS 1.x has no shared cache: dyld takes the overlay's OpenGLES whatever the switch says, and
+        // that build needs ObjC 2 classes 1.x CoreFoundation lacks (SpringBoard dies in dyld). Never GL there:
+        // move an override (the app's IPSW package carries one) out of the way.
+        if (profile::pre3()) {   // 2.x: also no shared cache, armv6
+            if (gl) fprintf(stderr, "ios-user: iPhone OS %s runs without the GL override; GL off\n", profile::os().version);
+            gl = false;
+            if (stat(bin.c_str(), &st) == 0) rename(bin.c_str(), (bin + ".gl-off").c_str());
+        }
         if (gl && stat(bin.c_str(), &st) != 0) {
             fprintf(stderr, "ios-user: --gl on but %s is missing; GL off\n", bin.c_str());
             gl = false;
@@ -468,6 +476,9 @@ int main(int argc, char** argv) {
         // back once at the swap instead (gfx Config::sync_surface below). iOS 6 keeps the qualified path.
         // PURPLISH_GL_LAZY=0 turns it off (A/B).
         g_gles->set_lazy_flush(atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_LAZY") ?: "1", "0") != 0);
+        // iOS 7 framebuffer fetch (gles_host.h): CoreAnimation's backdrop blur needs it. iOS 6 keeps the
+        // qualified capability answer. PURPLISH_GL_FETCH=0 turns it off (A/B).
+        g_gles->set_framebuffer_fetch(atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_FETCH") ?: "1", "0") != 0);
     }
 #endif
     fprintf(stderr, "ios-user: display %s, GL %s\n", headless ? "headless" : "window", gl ? "on (gles host)" : "off (software CA)");
@@ -493,6 +504,13 @@ int main(int argc, char** argv) {
     // Audio (audio/): iOS 6 IOAudio2Device probe. Opt-in while it is a probe (IOSUSER_AUDIO=1).
     if (profile::os().audio_v6) audio::register_ios6();
     net::config().known_network = profile::os().wifi_known_network;
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') {
+        net::config().sc_prefs_dir = "/private/var/root/Library/Preferences/SystemConfiguration";
+        net::config().airport_join_mode = true;
+        net::config().scan_ie_v1 = true;
+        net::config().status_bitmask = true;
+        kern::Vfs::start_bt_uart();
+    }
     net::setup(overlay, root, trace);
     host::DisplayCallbacks dcb;
     dcb.touch = [hidDev](host::TouchPhase p, int x, int y) {
@@ -532,6 +550,7 @@ int main(int argc, char** argv) {
         gfx::Config gc;
         gc.trace = trace || getenv("IOSUSER_GFX_TRACE");
         gc.v6 = profile::os().gfx_v6;
+        gc.v1 = profile::pre3();   // 2.0 CoreSurface keeps the 1.x selectors (sel 6 create, 4-byte id out)
 #ifdef IOS_USER_GLES
         if (gl && atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_LAZY") ?: "1", "0") != 0)
             gc.sync_surface = [](uint32_t address) {   // on the swapping guest thread: its task's GL contexts

@@ -228,7 +228,16 @@ Ret sys_open(Kernel& k, const uint32_t* a) {
     bool wr = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
     bool nofollow = flags & O_NOFOLLOW;
     std::string h = wr ? open_write_path(k, g, k.task().cwd, flags) : k.vfs.resolve(g, k.task().cwd, !nofollow);
-    int fd = open(h.c_str(), flags & ~O_CLOEXEC, (mode_t)(a[2] & ~k.task().umask));
+    int fd = Vfs::open_bt_uart(h);
+    if (fd == -2) fd = open(h.c_str(), flags & ~O_CLOEXEC, (mode_t)(a[2] & ~k.task().umask));
+    else if (fd >= 0) fcntl(fd, F_SETFL, flags & O_NONBLOCK);   // dups share one description: set it per open
+    // /dev/console -> host /dev/stderr: reopening it O_RDWR fails when stderr is a write-only file (a log redirect);
+    // the guest console is ours to give, so hand out the host stderr itself (iPhone OS 1.0 launchd opens it O_RDWR).
+    // In the iOS app sandbox /dev/stderr does not open at all (ENOENT): same fallback, /dev/null as the last resort.
+    if (fd < 0 && (errno == EACCES || errno == ENOENT || errno == EPERM) && h == "/dev/stderr") {
+        fd = dup(STDERR_FILENO);
+        if (fd < 0) fd = open("/dev/null", O_RDWR);
+    }
     if (k.trace || fd < 0) fprintf(stderr, "[vfs] %d open %s -> %s = %d%s\n", k.task().pid, g.c_str(), h.c_str(), fd, fd < 0 ? strerror(errno) : "");
     if (fd < 0) return Ret::fail(errno);
     auto f = std::make_shared<HostFile>(fd);
@@ -551,7 +560,7 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
 }
 // A terminal for the guest: a host tty, or the guest's /dev/console and /dev/tty (host stderr / tty).
 static bool guest_tty(const HostFile& f) {
-    return f.fd >= 0 && (isatty(f.fd) || f.gpath == "/dev/console" || f.gpath == "/dev/tty");
+    return f.fd >= 0 && (isatty(f.fd) || f.gpath == "/dev/console" || f.gpath == "/dev/tty" || Vfs::is_bt_uart(f.gpath));
 }
 static void default_termios(gtermios& t) {
     memset(&t, 0, sizeof t);
@@ -663,6 +672,23 @@ Ret sys_ioctl(Kernel& k, const uint32_t* a) {
         int32_t n = 0;
         return k.mem().write(a[2], &n, 4) ? Ret::ok(0) : Ret::fail(EFAULT);
     }
+    }
+    // The serial-port ioctls of the 1.x Bluetooth UART (Vfs::start_bt_uart): drained at once, any speed.
+    if (Vfs::is_bt_uart(f->gpath)) switch (a[1]) {
+        case 0x2000745e:                                    // TIOCDRAIN (tcdrain)
+        case 0x80047410:                                    // TIOCFLUSH (tcflush)
+        case 0x2000740d: case 0x2000740e:                   // TIOCEXCL / TIOCNXCL
+        case 0x20007479: case 0x20007478:                   // TIOCSDTR / TIOCCDTR
+        case 0x8004746d: case 0x8004746c: case 0x8004746b:  // TIOCMSET / TIOCMBIS / TIOCMBIC
+            return Ret::ok(0);
+        case 0x80045402: {                                  // IOSSIOSPEED
+            uint32_t sp;
+            return k.mem().read(a[2], &sp, 4) ? Ret::ok(0) : Ret::fail(EFAULT);
+        }
+        case 0x4004746a: {                                  // TIOCMGET: DTR, RTS, CTS, DSR
+            uint32_t bits = 0x2 | 0x4 | 0x20 | 0x100;
+            return k.mem().write(a[2], &bits, 4) ? Ret::ok(0) : Ret::fail(EFAULT);
+        }
     }
     if (k.trace) fprintf(stderr, "[bsd] ioctl fd=%u req=0x%08x -> ENOTTY\n", a[0], a[1]);
     return Ret::fail(ENOTTY);
@@ -1444,7 +1470,75 @@ Ret sys_statfs64(Kernel& k, const uint32_t* a) {
     return Ret::ok(0);
 }
 
+// iPhone OS 1.x (xnu-933) libSystem has no statfs64 calls: statfs 157, fstatfs 158 and getfsstat 18 take the old
+// struct statfs (no 64-bit inodes; MFSNAMELEN 15, MNAMELEN 90), 272 bytes, all 32-bit fields.
+struct StatfsOld {
+    int16_t f_otype, f_oflags;
+    int32_t f_bsize, f_iosize, f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+    int32_t f_fsid[2];
+    uint32_t f_owner;
+    int16_t f_reserved1, f_type;
+    int32_t f_flags;
+    int32_t f_reserved2[2];
+    char f_fstypename[15], f_mntonname[90], f_mntfromname[90];
+    char f_reserved3;
+    int32_t f_reserved4[4];
+};
+static_assert(sizeof(StatfsOld) == 272);
+static void put_statfs_old(Kernel& k, uint32_t addr, const struct statfs& f) {
+    StatfsOld o{};
+    auto c = [](uint64_t v) { return (int32_t)std::min<uint64_t>(v, 0x7fffffff); };
+    o.f_bsize = c(f.f_bsize);
+    o.f_iosize = c(f.f_iosize);
+    o.f_blocks = c(f.f_blocks);
+    o.f_bfree = c(f.f_bfree);
+    o.f_bavail = c(f.f_bavail);
+    o.f_files = c(f.f_files);
+    o.f_ffree = c(f.f_ffree);
+    memcpy(o.f_fsid, &f.f_fsid, 8);
+    o.f_owner = f.f_owner;
+    o.f_type = (int16_t)f.f_type;
+    o.f_flags = (int32_t)f.f_flags;
+    strlcpy(o.f_fstypename, f.f_fstypename, sizeof o.f_fstypename);
+    strlcpy(o.f_mntonname, f.f_mntonname, sizeof o.f_mntonname);
+    strlcpy(o.f_mntfromname, f.f_mntfromname, sizeof o.f_mntfromname);
+    k.mem().write(addr, &o, sizeof o);
+}
+Ret sys_statfs_old(Kernel& k, const uint32_t* a) {
+    struct statfs f;
+    if (is_data_path(k.vfs.canonical(k.gpath(a[0]), "/"))) fake_data_statfs(k, f); else fake_root_statfs(k, f);
+    put_statfs_old(k, a[1], f);
+    return Ret::ok(0);
+}
+Ret sys_fstatfs_old(Kernel& k, const uint32_t* a) {
+    if (k.hfd(a[0]) < 0) return Ret::fail(EBADF);
+    auto file = k.task().fds.get((int)a[0]);
+    struct statfs f;
+    if (file && is_data_path(file->gpath)) fake_data_statfs(k, f); else fake_root_statfs(k, f);
+    put_statfs_old(k, a[1], f);
+    return Ret::ok(0);
+}
+Ret sys_getfsstat_old(Kernel& k, const uint32_t* a) {
+    if (!a[0]) return Ret::ok(2);
+    uint32_t n = std::min<uint32_t>(2, a[1] / sizeof(StatfsOld));
+    for (uint32_t i = 0; i < n; i++) {
+        struct statfs f;
+        if (i == 0) fake_root_statfs(k, f); else fake_data_statfs(k, f);
+        put_statfs_old(k, a[0] + i * sizeof(StatfsOld), f);
+    }
+    return Ret::ok(n);
+}
+
 }  // namespace
+
+void register_bsd_ios1(SyscallTable& t) {
+    t.bsd[18] = sys_getfsstat_old;
+    t.bsd[157] = sys_statfs_old;
+    t.bsd[158] = sys_fstatfs_old;
+    t.bsd_names[18] = "getfsstat";
+    t.bsd_names[157] = "statfs";
+    t.bsd_names[158] = "fstatfs";
+}
 
 // Host path for a guest open() that may write (open, posix_spawn file actions): always in the overlay.
 // A visible rootfs-only regular file is copied up first (O_TRUNC empties it anyway), so writes never

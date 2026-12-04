@@ -434,6 +434,24 @@ extern "C" int purplish_erase_ios(void) {
     return 0;
 }
 
+// Erase Device (UI): deletes the downloaded iOS package (rootfs + overlay), so the device asks to download it again.
+// Running: iOS is powered off first (the reboot hook wipes it). Off, ready or waiting: wiped now. Not while installing.
+static std::atomic<bool> g_wipe_rootfs{false};
+static void wipe_rootfs_now(void);
+extern "C" int purplish_erase_device(void) {
+    int ph = g_ui_phase.load();
+    if (rootfs_pushed() || !env_or("PURPLISH_ARGS", "").empty()) return 0;
+    if (ph == UI_INSTALLING || ph == UI_PRIMING || ph == UI_NEED_ROOTFS) return 0;
+    if (ph == UI_BOOTING) {
+        g_wipe_rootfs = true;
+        if (ios_user_request_reboot(8)) { LOG("Erase Device: powering iOS off"); return 1; }
+        g_wipe_rootfs = false;
+        return 0;
+    }
+    wipe_rootfs_now();
+    return 0;
+}
+
 // ---- IPA installs (apprt/ios/guest) ----
 // The guest installs them itself, with installd, like a real phone: the app seeds the overlay with
 // /usr/local/bin/appinstalld (inbox watcher) and wraps /usr/sbin/syslogd to start it at boot. IPAs picked in the UI
@@ -823,6 +841,7 @@ extern "C" int ios_user_reboot_hook(int howto) {
     if (halt) {
         g_start_picked = false;
         unfix_profile();   // off: the UI may pick another device
+        if (g_wipe_rootfs.exchange(false)) wipe_rootfs_now();   // Erase Device: the loop below restarts the run, asking for iOS again
         g_ui_phase = UI_OFF;
         for (;;) {
             while (!g_start_picked && !g_profile_changed) usleep(50000);
@@ -843,6 +862,15 @@ extern "C" int ios_user_reboot_hook(int howto) {
     }
     g_ui_phase = UI_BOOTING;
     return 1;
+}
+
+// iOS is down (off, ready, or never started): delete this device's package and make the pre-boot loops check again.
+static void wipe_rootfs_now(void) {
+    std::lock_guard<std::mutex> elk(g_erase_mu);
+    { std::lock_guard<std::mutex> lk(g_ipa_mu); g_overlay.clear(); }
+    remove_tree(ipsw_pkg_dir());
+    LOG("Erase Device: iOS %s deleted from this iPhone", profile_name().c_str());
+    g_profile_changed = true;
 }
 
 // Erase flag set, iOS down: fresh overlay from overlay-base (native/main.cpp re-seeds its host files and whiteouts
@@ -1064,7 +1092,8 @@ static void* boot_thread(void*) {
         }
         args = {"ios-user", "--root", pkg + "/rootfs", "--overlay", ovp, "--devicetree", pkg + "/DeviceTree.bin",
                 "--profile", profile_name(), "--net", env_or("PURPLISH_NET", "on"),
-                "--gl", env_or("PURPLISH_GL", "on"), "--on-reboot", "warm",
+                "--gl", env_or("PURPLISH_GL", os_major() == "1" || os_major() == "2" ? "off" : "on"),   // iPhone OS 1.x/2.x: no GL override (armv6, no shared cache)
+                "--on-reboot", "warm",
                 "--png-dir", g_docs + "/png", "--png-every", env_or("PURPLISH_PNG_EVERY", "10")};
         std::string script = env_or("PURPLISH_SCRIPT", "");
         if (!script.empty()) { args.push_back("--script"); args.push_back(g_docs + "/" + script); }

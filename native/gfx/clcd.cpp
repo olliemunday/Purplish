@@ -232,7 +232,9 @@ struct ClcdClient : UserClient {
             case 4:  // SwapBegin
                 return ret({++swapId});
             case 5:  // SwapEnd(swap block)
-                if (!stIn || stInSize < 140) return kIOReturnBadArgument;
+                // iPhone OS 1.x sends 128 bytes: the iOS 4 layout (ids +4, src +0x10, dst +0x40, mask +0x70,
+                // bg +0x78) without its last 12. Later releases send 140 or more.
+                if (!stIn || (stInSize < 140 && stInSize != 128)) return kIOReturnBadArgument;
                 if (g->cfg.trace && stInSize > 140) {
                     std::string h;
                     char b[16];

@@ -227,6 +227,16 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
         }
     }
     if (cache_lo) m.cow_copy_from(*cache_template, cache_lo, cache_hi - cache_lo);
+    // iPhone OS 1.0 (1A543a) lockdownd: activation needs an Apple-signed record, and the hw.model "DEV" short-cut
+    // (kern/sysctl.cpp) does not exist yet. With no record on disk its state function picks Unactivated (SpringBoard
+    // shows "Activate iPhone"). Point that one literal load at the neighbouring "Activated" literal instead:
+    // 0xa0a8 `ldreq r5, [pc, #0x33c]` (-> 0xa3ec Unactivated) becomes `ldreq r5, [pc, #0x344]` (-> 0xa3f4 Activated,
+    // the literal 0xa0e0 loads). Checked against the original words; IOSUSER_NO_HACTIVATE=1 turns it off.
+    if (profile::os().version[0] == '1' && guest == "/usr/libexec/lockdownd" && !getenv("IOSUSER_NO_HACTIVATE") &&
+        m.r32(0xa0a8) == 0x059f533cu && m.r32(0xa0e0) == 0xe59f530cu) {
+        m.w32(0xa0a8, 0x059f5344u);
+        if (trace) fprintf(stderr, "[kern] lockdownd 1A543a: no activation record -> Activated\n");
+    }
     const uint32_t stack_top = profile::os().usrstack, stack_size = 1 << 20;
     // apple[0] is the bare executable path as given to exec.
     uint32_t sp = loader::build_stack(m, stack_top, stack_size, main_img.mach_header, argv, envp, {path});
@@ -330,6 +340,13 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
                     task().exe.c_str(), what, pc, cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), cp->reg(14),
                     (unsigned long long)current()->tid);
             print_frames(task(), cp->reg(7));
+            // dyld (mapped just above the main stack, profile usrstack) halts with a trap (0xe7ffdefe) after copying its
+            // error text to r0: show it.
+            const uint32_t dyld_lo = profile::os().usrstack;
+            if (pc >= dyld_lo && pc < dyld_lo + 0x100000 && task().mem->is_mapped(pc) && task().mem->r32(pc) == 0xe7ffdefeu && task().mem->is_mapped(cp->reg(0))) {
+                std::string msg = task().mem->read_str(cp->reg(0), 512);
+                fprintf(stderr, "[dyld] %s\n", msg.c_str());
+            }
             uint32_t regs[6] = {cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), pc};
             task().mem->print_unmaps(stderr, regs, 6);
             task().wait_status = 11;   // SIGSEGV
@@ -658,6 +675,131 @@ void Kernel::patch_mis(mem::GuestMem& m) {
         return;
     }
 }
+// iPhone OS 1.0 (1A543a) LayerKit renders with the MBX 2D unit (mbx2DInitialize), which is not emulated: the
+// display then falls back to the software bitmap renderer (render_for_time: LKRenderBitmapRender into the
+// display buffer's CoreSurface), but the render-client request (__LKXRenderClient, what UIKit's
+// LKPurpleServerRenderContext asks SpringBoard for: an app's snapshot when it closes, drawn into the app's new
+// 320x460 surface for the zoom-out) has no fallback, so it drew nothing and the app went black as it closed.
+// Its MBX2D branch (0x30b07b00, dead without the unit) becomes the same software render:
+//   cs = LKDisplayBufferGetCSBuffer(buffer); lock(cs, 3); bm = LKRenderBitmapNew(1);
+//   LKRenderBitmapRender(bm, update, base(cs), bytesPerRow(cs), 32); LKRenderBitmapDestroy(bm); unlock(cs, 3)
+void Kernel::patch_layerkit1(mem::GuestMem& m, uint32_t lo, uint32_t hi) {
+    constexpr uint32_t kAt = 0x30b07b00, kDone = 0x30b07bd0;
+    if (kAt < lo || kAt + 28 * 4 > hi) return;
+    uint32_t chk[3] = {};
+    if (!m.read(kAt, &chk[0], 4) || !m.read(kAt + 0x28, &chk[1], 4) || !m.read(kAt + 0x68, &chk[2], 4)) return;
+    // ldr r8,[pc,#0x120]; bl _LKRenderMBX2DNew; bl _LKRenderMBX2DRenderBuffer (1A543a only)
+    if (chk[0] != 0xE59F8120u || chk[1] != 0xEB000A48u || chk[2] != 0xEB0017C5u) return;
+    auto bl = [](uint32_t pc, uint32_t to) { return 0xEB000000u | (((to - (pc + 8)) >> 2) & 0xFFFFFFu); };
+    auto b = [](uint32_t pc, uint32_t to, uint32_t cond) { return cond | 0x0A000000u | (((to - (pc + 8)) >> 2) & 0xFFFFFFu); };
+    const uint32_t GetCS = 0x30b00a48, Lock = 0x30b17880, Base = 0x30b17bf0, Bpr = 0x30b17c40, Unlock = 0x30b17970;
+    const uint32_t BmNew = 0x30ad4384, BmRender = 0x30ad53d8, BmDestroy = 0x30ad43a4;
+    uint32_t c[28];
+    uint32_t a = kAt;
+    int i = 0;
+    auto put = [&](uint32_t v) { c[i++] = v; a += 4; };
+    put(0xE59D000Cu);                    // ldr r0, [sp, #0xc]   (the LKDisplayBuffer)
+    put(bl(a, GetCS));
+    put(0xE2508000u);                    // subs r8, r0, #0
+    put(b(a, kDone, 0x00000000u));       // beq done
+    put(0xE3A01003u);                    // mov r1, #3
+    put(bl(a, Lock));
+    put(0xE1A00008u);                    // mov r0, r8
+    put(bl(a, Base));
+    put(0xE1A0A000u);                    // mov r10, r0
+    put(0xE1A00008u);                    // mov r0, r8
+    put(bl(a, Bpr));
+    put(0xE1A0B000u);                    // mov r11, r0
+    put(0xE3A00001u);                    // mov r0, #1
+    put(bl(a, BmNew));
+    put(0xE2504000u);                    // subs r4, r0, #0
+    const uint32_t unlockAt = kAt + 4 * 24;
+    put(b(a, unlockAt, 0x00000000u));    // beq unlock
+    put(0xE3A03020u);                    // mov r3, #32
+    put(0xE58D3000u);                    // str r3, [sp]
+    put(0xE1A01006u);                    // mov r1, r6   (the render update)
+    put(0xE1A0200Au);                    // mov r2, r10
+    put(0xE1A0300Bu);                    // mov r3, r11
+    put(bl(a, BmRender));
+    put(0xE1A00004u);                    // mov r0, r4
+    put(bl(a, BmDestroy));
+    put(0xE1A00008u);                    // unlock: mov r0, r8
+    put(0xE3A01003u);                    // mov r1, #3
+    put(bl(a, Unlock));
+    put(0xEA000000u | (((kDone - (a + 8)) >> 2) & 0xFFFFFFu));   // b done
+    for (int k = 0; k < 28; k++) m.w32(kAt + 4 * k, c[k]);
+
+    // The snapshot reaches SpringBoard's layer tree as CoreSurface contents (LKRenderSurface, object type 16:
+    // +4 width, +8 height, +0x10 surface id), which only the MBX2D / GL renderers draw: _bitmap_render_layer
+    // skips any contents that is not an image (type 3), so the closing app's zoom-out still showed black.
+    // Its type check (0x30ad4e74) calls a helper placed over _LKRenderMBX2DNew (dead code here: its callers
+    // need mbx2DInitialize): type 3 draws as before; type 16 becomes a type-3 BGRA image (format 2) in the
+    // render pass's heap whose pixels are the surface's own memory (lookup, lock, base, bytes per row).
+    constexpr uint32_t kHook = 0x30ad4e74, kSkip = 0x30ad532c, kHelp = 0x30b0a450;
+    uint32_t h[5] = {};
+    if (!m.read(kHook, h, 16) || !m.read(kHelp, &h[4], 4)) return;
+    // ldr r3,[r4]; and r3,r3,#0x1f0000; cmp r3,#0x30000; bne skip; (helper) ldr r3,[pc,#0x11c]
+    if (h[0] != 0xE5943000u || h[1] != 0xE203381Fu || h[2] != 0xE3530803u || h[3] != 0x1A000129u || h[4] != 0xE59F311Cu) return;
+    const uint32_t Lookup = 0x30b17c20, CFRel = 0x30b16500, HeapCalloc = 0x30b0f160;
+    uint32_t q[47];
+    a = kHelp;
+    i = 0;
+    auto pq = [&](uint32_t v) { q[i++] = v; a += 4; };
+    const uint32_t failAt = kHelp + 4 * 45;
+    pq(0xE5943000u);                     // ldr r3, [r4]
+    pq(0xE203381Fu);                     // and r3, r3, #0x1f0000
+    pq(0xE3530803u);                     // cmp r3, #0x30000   (image)
+    pq(0x03A00001u);                     // moveq r0, #1
+    pq(0x012FFF1Eu);                     // bxeq lr
+    pq(0xE3530601u);                     // cmp r3, #0x100000  (surface)
+    pq(0x13A00000u);                     // movne r0, #0
+    pq(0x112FFF1Eu);                     // bxne lr
+    pq(0xE92D4160u);                     // push {r5, r6, r8, lr}
+    pq(0xE5940010u);                     // ldr r0, [r4, #0x10]   surface id
+    pq(bl(a, Lookup));
+    pq(0xE2505000u);                     // subs r5, r0, #0
+    pq(b(a, failAt, 0));                 // beq fail
+    pq(0xE3A01003u);                     // mov r1, #3
+    pq(bl(a, Lock));
+    pq(0xE1A00005u);                     // mov r0, r5
+    pq(bl(a, Base));
+    pq(0xE1A06000u);                     // mov r6, r0
+    pq(0xE1A00005u);                     // mov r0, r5
+    pq(bl(a, Bpr));
+    pq(0xE1A08000u);                     // mov r8, r0
+    pq(0xE1A00005u);                     // mov r0, r5
+    pq(0xE3A01003u);                     // mov r1, #3
+    pq(bl(a, Unlock));
+    pq(0xE1A00005u);                     // mov r0, r5
+    pq(bl(a, CFRel));
+    pq(0xE3560000u);                     // cmp r6, #0
+    pq(b(a, failAt, 0));                 // beq fail
+    pq(0xE51701ACu);                     // ldr r0, [r7, #-0x1ac]   render state
+    pq(0xE5900004u);                     // ldr r0, [r0, #4]         its heap
+    pq(0xE3A01020u);                     // mov r1, #32
+    pq(bl(a, HeapCalloc));
+    pq(0xE3500000u);                     // cmp r0, #0
+    pq(b(a, failAt, 0));                 // beq fail
+    pq(0xE5943004u);                     // ldr r3, [r4, #4]   width
+    pq(0xE5803004u);                     // str r3, [r0, #4]
+    pq(0xE5943008u);                     // ldr r3, [r4, #8]   height
+    pq(0xE5803008u);                     // str r3, [r0, #8]
+    pq(0xE5806010u);                     // str r6, [r0, #0x10]  pixels
+    pq(0xE5808018u);                     // str r8, [r0, #0x18]  bytes per row
+    pq(0xE3A03823u);                     // mov r3, #0x230000   type 3, format 1
+    pq(0xE5803000u);                     // str r3, [r0]
+    pq(0xE1A04000u);                     // mov r4, r0
+    pq(0xE3A00001u);                     // mov r0, #1
+    pq(0xE8BD8160u);                     // pop {r5, r6, r8, pc}
+    pq(0xE3A00000u);                     // fail: mov r0, #0
+    pq(0xE8BD8160u);                     // pop {r5, r6, r8, pc}
+    for (int k = 0; k < 47; k++) m.w32(kHelp + 4 * k, q[k]);
+    m.w32(kHook, bl(kHook, kHelp));
+    m.w32(kHook + 4, 0xE3500000u);       // cmp r0, #0
+    m.w32(kHook + 8, b(kHook + 8, kSkip, 0));   // beq skip
+    m.w32(kHook + 12, 0xE1A00000u);      // nop
+    if (trace) fprintf(stderr, "[kern] LayerKit 1A543a: software render-client fallback, surface contents in the bitmap renderer\n");
+}
 void Kernel::patch_swp(mem::GuestMem& m, uint32_t lo, uint32_t hi) {
     int n = 0, u = 0, f = 0;
     static thread_local uint32_t win[(mem::kPageSize + 48) / 4];
@@ -696,11 +838,11 @@ void Kernel::patch_swp(mem::GuestMem& m, uint32_t lo, uint32_t hi) {
     }
     const auto& po = profile::os();   // expected counts per OS build (profile/)
     if (trace || n != po.swp_sites || u != po.spin_unlock_sites || f != po.membarrier_sites)
-        fprintf(stderr, "[kern] patched %d SWP spin-lock sites, %d spin-unlock, %d OSMemoryBarrier in the shared cache\n", n, u, f);
+        fprintf(stderr, "[kern] patched %d SWP spin-lock sites, %d spin-unlock, %d OSMemoryBarrier in 0x%x-0x%x\n", n, u, f, lo, hi);
 }
 
 // Debug: IOSUSER_BKPT="<exe substring>:<hex addr>[,<hex addr>...][;...]" arms one-shot breakpoints on
-// instructions (ARM, or Thumb with a 't' prefix) of a matching executable after exec. A hit logs r0-r3, sp, lr, then puts the
+// instructions (ARM, or Thumb with a 't' prefix) of a matching executable after execve or posix_spawn. A hit logs r0-r3, sp, lr, then puts the
 // original word back and re-runs it (each address reports once per process).
 // IOSUSER_BKPT_AFTER=<seconds>: arm at the task's first syscall after that much emulator uptime.
 constexpr uint32_t kSvcBkpt = 0x5e;
@@ -729,9 +871,11 @@ void Kernel::arm_breakpoints(Task& t) {
             q = c == std::string::npos ? addrs.size() : c + 1;
             // "t<addr>": Thumb one-shot; "p<addr>": Thumb tracepoint that stays armed (the instruction there must be a
             // 16-bit push, which the hit handler performs itself), so every call is logged.
-            bool persist = !tok.empty() && tok[0] == 'p';
-            bool thumb = !tok.empty() && (tok[0] == 't' || persist);
-            uint32_t a = (uint32_t)strtoul(tok.c_str() + (thumb ? 1 : 0), nullptr, 16);
+            // "a<addr>": ARM tracepoint that stays armed (the instruction there must be stmdb sp!, {...}).
+            bool armtp = !tok.empty() && tok[0] == 'a';
+            bool persist = !tok.empty() && (tok[0] == 'p' || armtp);
+            bool thumb = !tok.empty() && (tok[0] == 't' || tok[0] == 'p');
+            uint32_t a = (uint32_t)strtoul(tok.c_str() + ((thumb || armtp) ? 1 : 0), nullptr, 16);
             if (persist) t.tracepts.insert(a);
             if (a & (thumb ? 1 : 3)) { fprintf(stderr, "[bkpt] %d: 0x%08x misaligned\n", t.pid, a); continue; }
             if (!t.mem->is_mapped(a)) {   // e.g. a plug-in dlopen()ed later: armed when an executable file mapping covers it
@@ -795,6 +939,26 @@ void Kernel::on_svc(uint32_t imm) {
             break;
         }
         if (!at) {
+            uint32_t aa = pc - 4;
+            auto ia = std::find_if(t.bkpts.begin(), t.bkpts.end(), [&](auto& b) { return b.first == aa; });
+            if (ia != t.bkpts.end() && t.tracepts.count(aa) && (ia->second & 0xffff0000u) == 0xe92d0000u) {
+                // ARM tracepoint: log, then do the original stmdb sp!, {regs} and continue after it.
+                uint32_t ins = ia->second;
+                fprintf(stderr, "[tp] %d t%llu 0x%08x lr=%08x r0=%08x r1=%08x r2=%08x r3=%08x\n", t.pid,
+                        (unsigned long long)thread().tid, aa, c.reg(14), c.reg(0), c.reg(1), c.reg(2), c.reg(3));
+                if (getenv("IOSUSER_TP_DUMP") && mem().is_mapped(c.reg(0)) && mem().is_mapped(c.reg(0) + 95)) {   // 96 bytes at r0
+                    fprintf(stderr, "[tp]   [r0]:");
+                    for (int i = 0; i < 24; i++) fprintf(stderr, " %08x", mem().r32(c.reg(0) + 4 * (uint32_t)i));
+                    fprintf(stderr, "\n");
+                }
+                std::vector<uint32_t> regs;
+                for (int r = 0; r < 16; r++) if (ins & (1u << r)) regs.push_back(c.reg(r));
+                uint32_t sp = c.reg(13) - 4 * (uint32_t)regs.size();
+                for (size_t i = 0; i < regs.size(); i++) mem().w32(sp + 4 * (uint32_t)i, regs[i]);
+                c.set_reg(13, sp);
+                c.set_reg(15, aa + 4);
+                return;
+            }
             uint32_t a = pc - 2;
             auto it = std::find_if(t.bkpts.begin(), t.bkpts.end(), [&](auto& b) { return b.first == (a | 0x80000000u); });
             if (it != t.bkpts.end() && t.tracepts.count(a) && (it->second & 0xfe00u) == 0xb400u) {
@@ -845,9 +1009,13 @@ void Kernel::on_svc(uint32_t imm) {
         fprintf(stderr, "[bkpt] %d hit 0x%08x tid %llu r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x lr=%08x r4=%08x r5=%08x\n", t.pid, at,
                 (unsigned long long)thread().tid, c.reg(0), c.reg(1), c.reg(2), c.reg(3), c.reg(13), c.reg(14), c.reg(4), c.reg(5));
         print_frames(t, c.reg(7));   // r7 frame chain (lr, image offsets outside the cache)
-        if (getenv("IOSUSER_BKPT_DUMP") && mem().is_mapped(c.reg(0)) && mem().is_mapped(c.reg(0) + 95)) {
-            fprintf(stderr, "[bkpt]   [r0]:");   // IOSUSER_BKPT_DUMP: 96 bytes at r0
-            for (int i = 0; i < 24; i++) { uint32_t v; v = mem().r32(c.reg(0) + 4 * i); fprintf(stderr, " %08x", v); }
+        // IOSUSER_BKPT_DUMP: 96 bytes at r0, or at r<IOSUSER_BKPT_DUMP_REG> + IOSUSER_BKPT_DUMP_OFF (e.g. an ivar of self).
+        static const int dreg = getenv("IOSUSER_BKPT_DUMP_REG") ? atoi(getenv("IOSUSER_BKPT_DUMP_REG")) & 15 : 0;
+        static const uint32_t doff = getenv("IOSUSER_BKPT_DUMP_OFF") ? (uint32_t)strtoul(getenv("IOSUSER_BKPT_DUMP_OFF"), nullptr, 0) : 0;
+        const uint32_t dbase = c.reg(dreg) + doff;
+        if (getenv("IOSUSER_BKPT_DUMP") && mem().is_mapped(dbase) && mem().is_mapped(dbase + 95)) {
+            fprintf(stderr, "[bkpt]   [r%d+0x%x]:", dreg, doff);
+            for (int i = 0; i < 24; i++) { uint32_t v; v = mem().r32(dbase + 4 * i); fprintf(stderr, " %08x", v); }
             fprintf(stderr, "\n");
         }
         invalidate(t, at, 4);

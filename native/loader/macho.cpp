@@ -24,6 +24,7 @@ constexpr uint32_t FAT_MAGIC_BE = 0xcafebabe;
 constexpr uint32_t CPU_TYPE_ARM = 12;
 constexpr uint32_t CPU_SUBTYPE_ARM_V7 = 9;
 constexpr uint32_t LC_SEGMENT = 0x1;
+constexpr uint32_t LC_THREAD = 0x4;       // iPhone OS 1.x dyld (xnu load_threadstate takes both)
 constexpr uint32_t LC_UNIXTHREAD = 0x5;
 constexpr uint32_t LC_LOAD_DYLINKER = 0xe;
 constexpr uint32_t LC_MAIN = 0x80000028;
@@ -107,7 +108,7 @@ bool load_macho(mem::GuestMem& m, const std::string& path, Image& out, std::stri
                     if (!strncmp((const char*)sc, "__all_image_info", 16)) { out.all_image_info = le32(sc + 32); out.all_image_info_size = le32(sc + 36); }
                 }
             }
-        } else if (cmd == LC_UNIXTHREAD) {
+        } else if (cmd == LC_UNIXTHREAD || cmd == LC_THREAD) {
             // flavor, count, then ARM_THREAD_STATE: r0-r12, sp, lr, pc, cpsr
             out.entry = le32(lc + 16 + 15 * 4);
         } else if (cmd == LC_MAIN) {

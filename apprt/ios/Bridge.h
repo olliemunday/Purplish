@@ -17,6 +17,7 @@ int purplish_ui_poll(char* buf, size_t n);      // apprt/ios/main.mm: phase + la
 void purplish_open_jit_helper(void);            // apprt/ios/main.mm: stikdebug://enable-jit
 void purplish_rootfs_build(void);              // apprt/ios/main.mm: build the iOS package (phase 6 = waiting for this)
 double purplish_rootfs_progress(void);          // 0...1 while phase 7 (building) and phase 8 (first boot)
+int purplish_erase_device(void);                // deletes the downloaded iOS (asks to download it again); 1 = iOS powers off first
 int purplish_erase_ios(void);                   // apprt/ios/main.mm: fresh iOS overlay, never boots; 1 = iOS powers off now
 bool purplish_set_profile(const char* profile);  // apprt/ios/main.mm: device picked (ios6.1.3:n41ap), before boot only
 void purplish_start(void);                      // apprt/ios/main.mm: boot iOS (phase 5 = waiting for this)

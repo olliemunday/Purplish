@@ -105,11 +105,15 @@ float output_gain(uint32_t dev = g_play_dev) {
 }
 
 std::string streams_xml(uint32_t id, uint32_t flags);
+std::map<std::string, uint32_t> g_first_id;   // service class -> its first control ID (register_ios6)
 
 struct CodecClient : UserClient {
     std::string cls;
     CodecClient(std::string c, uint32_t t) : cls(std::move(c)) {
         if (g_trace) fprintf(stderr, "[audio] %s %p open type %u\n", cls.c_str(), (void*)this, t);
+        // iPhone OS 1.x starts I/O on "Baseband Output" without setting any of its controls first: gain follows
+        // that device, not the Wolfson MeCCA mutes. (Later releases keep the sel 2 rule below.)
+        if (profile::os().version[0] == '1' && profile::os().version[1] == '.' && g_first_id.count(cls)) dev = g_first_id[cls];
         if (host_enabled()) audio::host::open(kRate);
     }
     static bool host_enabled() {
@@ -160,6 +164,9 @@ struct CodecClient : UserClient {
             UserClientHost* h = host;
             bool run = sel == 0;
             std::thread([h, run] { h->set_property("is running", run ? "<true/>" : "<false/>"); }).detach();
+            // iPhone OS 1.x HAL caches "is running" (IOA2_Device::IsHWRunning, +0x108) and only changes it on
+            // 'goin' / 'halt' (HandleDeviceNotification); its IO thread spins until the device says it runs.
+            if (profile::os().version[0] == '1' && profile::os().version[1] == '.') notify({{0, fourcc(run ? "goin" : "halt"), 0, 0, 0}});
         } else if (sel == 5 && nin == 1) {
             // Request a stream format (VirtualAudio's 'sfmt'). Like the real driver, nothing changes
             // yet: the device announces a configuration change ('conf'), and the HAL stops I/O and
@@ -202,6 +209,12 @@ struct CodecClient : UserClient {
             for (auto& [id, flags] : todo)
                 host->set_property_held(id == kOutStream ? "output streams" : "input streams", streams_xml(id, flags));
             if (g_trace) fprintf(stderr, "[audio] sel 3: committed %zu stream format(s)\n", todo.size());
+        } else if (sel == 4 && nin == 0 && sin && sinN == 8) {
+            // Set the nominal sample rate (32.32 fixed point; the 1.x HAL sends it before starting I/O).
+            // The device runs at kRate only, which the HAL asks for.
+            uint64_t rate_fx;
+            memcpy(&rate_fx, sin, 8);
+            if (rate_fx >> 32 != kRate) return kern::iokit::kIOReturnUnsupported;
         } else if (sel == 6 && nin == 2) {
             // stream on/off: nothing to do, both rings always exist
         } else {
@@ -209,6 +222,11 @@ struct CodecClient : UserClient {
             for (uint32_t i = 0; i < nin; i++) fprintf(stderr, "%s0x%llx", i ? " " : "", (unsigned long long)in[i]);
             fprintf(stderr, "], struct %zu bytes, %u scalars / %zu bytes out wanted\n", sinN, want, *soutN);
             if (sin && sinN) fprintf(stderr, "[audio]   %.*s\n", (int)std::min<size_t>(sinN, 2000), (const char*)sin);
+            if (sin && sinN && sinN <= 64) {
+                fprintf(stderr, "[audio]   hex");
+                for (size_t i = 0; i < sinN; i++) fprintf(stderr, " %02x", ((const uint8_t*)sin)[i]);
+                fprintf(stderr, "\n");
+            }
             return kern::iokit::kIOReturnUnsupported;
         }
         if (g_trace && sel != 2) fprintf(stderr, "[audio] %p sel %u%s\n", (void*)this, sel, nin == 2 ? (" (" + std::to_string(in[0]) + ", " + std::to_string(in[1]) + ")").c_str() : "");
@@ -342,6 +360,15 @@ std::string device_props(const char* uid = "Codec", uint32_t first_id = kCodecDe
     controls += ctl(fourcc("levl"), fourcc("vlme"), fourcc("inpt"), 1, 75, range);
     // Play-through toggles VirtualAudio's codec code sets while routing (baseband <-> codec paths).
     for (const char* c : {"bb2w", "w2bb"}) controls += ctl(fourcc("togl"), fourcc(c), fourcc("ptru"), 0, 0, "");
+    // iPhone OS 1.x MeCCA (MeCCAAudioDevice_CoreAudio::getPlaythruPropertyIDForAudioRoute) enables each route
+    // with a 'ptru' toggle on the Wolfson / baseband devices, and reads 'jack' in both scopes, element 0.
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') {
+        for (const char* c : {"bhsc", "bhsp", "bhsr", "dhpp", "fm2r", "l2bb", "linr", "lioc", "mhpc", "micr", "mrcc", "mspc", "recp",
+                              "spkp", "ttyc", "whsc", "whsr"})
+            controls += ctl(fourcc("togl"), fourcc(c), fourcc("ptru"), 0, 0, "");
+        controls += ctl(fourcc("togl"), fourcc("jack"), fourcc("outp"), 0, 0, "") + ctl(fourcc("togl"), fourcc("jack"), fourcc("inpt"), 0, 0, "");
+        controls += ctl(fourcc("togl"), fourcc("solo"), fourcc("outp"), 1, 0, "");   // MeccaCoreAudioDevice::SetOutputMute (line out)
+    }
     // Toggles that answer one HAL property each ('property selectors', as on the host's codec).
     auto prop_toggle = [&](const char* cls, const char* scope, uint32_t elem) {
         return ctl(fourcc("togl"), fourcc(cls), fourcc(scope), elem, 0, kv("property selectors", "<array>" + num(fourcc(cls)) + "</array>"));
@@ -381,11 +408,13 @@ std::string device_props(const char* uid = "Codec", uint32_t first_id = kCodecDe
 }  // namespace
 
 void register_ios6() {
-    kern::iokit::register_service(profile::dev().audio_class, {profile::dev().audio_class, "IOAudio2Device"}, device_props());
+    kern::iokit::register_service(profile::dev().audio_class, {profile::dev().audio_class, "IOAudio2Device"}, device_props(profile::dev().audio_uid));
+    g_first_id[profile::dev().audio_class] = kCodecDev;
     if (const char* x = profile::dev().audio_extra) {   // "Class:UID[:scope=id/id...]... ..."
         uint32_t first_id = kExtraDev;
+        const char* sep = strchr(x, ';') ? ";" : " ";   // ';' between entries when a UID has spaces (1.x "Baseband Output")
         for (const char* p = x; *p;) {
-            const char* e = p + strcspn(p, " ");
+            const char* e = p + strcspn(p, sep);
             std::vector<std::string> f;   // Class, UID, then DataSource lists
             for (const char* q = p; q < e;) {
                 const char* c = std::find(q, e, ':');
@@ -404,6 +433,7 @@ void register_ios6() {
             const std::string& cls = f[0];
             const std::string& uid = f.size() > 1 ? f[1] : f[0];
             kern::iokit::register_service(cls, {cls, "IOAudio2Device"}, device_props(uid.c_str(), first_id, dsrc));
+            g_first_id[cls] = first_id;
             first_id += kDevIds;
             p = *e ? e + 1 : e;
         }

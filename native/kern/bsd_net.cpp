@@ -7,6 +7,7 @@
 // and errno); the guest's own address (en0, net/) is mapped to the host's on bind/connect and back
 // on getsockname. PF_ROUTE and PF_SYSTEM are emulated in net/.
 #include <poll.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -153,6 +154,18 @@ Ret sys_bind(Kernel& k, const uint32_t* a) {
     if (!sa_in(k, a[1], a[2], sa, l, true)) return Ret::fail(EINVAL);
     net::rewrite_bind(&sa, l);
     int r = hostio::bind(s, (sockaddr*)&sa, l);
+    // The guest's fixed ports share the host's port space: on an iPhone host, its own lockdownd holds
+    // 62078 (iPhone OS 1.x lockdownd exits when its bind fails), and on a Mac another emulator may. The
+    // guest owns its whole port space, so take any free port instead; nothing in the guest dials these.
+    if (r < 0 && errno == EADDRINUSE && (sa.ss_family == AF_INET || sa.ss_family == AF_INET6)) {
+        uint16_t* port = sa.ss_family == AF_INET ? &((sockaddr_in*)&sa)->sin_port : &((sockaddr_in6*)&sa)->sin6_port;
+        if (*port) {
+            unsigned want = ntohs(*port);
+            *port = 0;
+            r = hostio::bind(s, (sockaddr*)&sa, l);
+            fprintf(stderr, "[net] %d bind: port %u in use on the host; %s\n", k.task().pid, want, r == 0 ? "bound to a free port" : strerror(errno));
+        }
+    }
     if (k.trace || r < 0) fprintf(stderr, "[net] %d bind -> %d %s\n", k.task().pid, r, r < 0 ? strerror(errno) : "");
     return r < 0 ? Ret::fail(errno) : Ret::ok(0);
 }
@@ -492,8 +505,26 @@ Ret sys_select(Kernel& k, const uint32_t* a) {
         p.push_back({h, ev, 0});
         gfd.push_back(fd);
     }
-    int r = poll_guest(k, p, (int)tmo);
+    // Regular files and devices other than ttys are always ready under XNU select (seltrue). Darwin poll()
+    // answers POLLNVAL for them (/dev/urandom: OpenSSL's RAND_poll selects on it before reading, and got
+    // EBADF, so lockdownd's first-boot RSA key had no entropy), so they skip the host poll.
+    std::vector<char> always(p.size(), 0);
+    bool any_ready = false;
+    for (size_t i = 0; i < p.size(); i++) {
+        struct stat st;
+        if (fstat(p[i].fd, &st) == 0 && (S_ISREG(st.st_mode) || (S_ISCHR(st.st_mode) && !isatty(p[i].fd)))) {
+            always[i] = 1;
+            any_ready = true;
+        }
+    }
+    std::vector<pollfd> q;
+    std::vector<size_t> qi;
+    for (size_t i = 0; i < p.size(); i++) if (!always[i]) { q.push_back(p[i]); qi.push_back(i); }
+    int r = 0;
+    if (!q.empty() || !any_ready) r = poll_guest(k, q, any_ready ? 0 : (int)tmo);
     if (r < 0) return Ret::fail(-r);
+    for (size_t j = 0; j < q.size(); j++) p[qi[j]].revents = q[j].revents;
+    for (size_t i = 0; i < p.size(); i++) if (always[i]) p[i].revents = p[i].events & (POLLIN | POLLOUT);
     std::vector<uint32_t> out[3];
     for (int s = 0; s < 3; s++) out[s].assign(words, 0);
     int count = 0;

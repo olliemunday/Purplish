@@ -2,6 +2,8 @@
 // Contracts: gfx/CONTRACTS.md. Hook-up: gfx/README.md.
 #pragma once
 #include <atomic>
+#include <thread>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -16,6 +18,10 @@
 #endif
 
 namespace gfx {
+
+// iPhone OS 1.x backlight: SpringBoard sets DisplayBrightnessFactor 0 on its HID services when it turns the
+// screen off (the lock screen then ignores touches until Home wakes it). Composes black while set.
+extern std::atomic<bool> display_dark;
 
 using kern::iokit::UserClient;
 using kern::iokit::UserClientHost;
@@ -83,6 +89,7 @@ struct Config {
     uint32_t width = kScreenW, height = kScreenH;   // framebuffer size (device profile)
     bool trace = false;     // log every selector to stderr
     bool v6 = false;        // iOS 6 layouts: IOSurface client info block, 216-byte swap block
+    bool v1 = false;        // iPhone OS 1.x CoreSurface protocol (IOCSBuffer* keys, 424-byte lock info; coresurface.cpp)
     // Swap: write the guest address's GL-rendered pixels into memory first (GL lazy flush, iOS 7). Null = off.
     std::function<void(uint32_t address)> sync_surface;
 };
@@ -129,6 +136,9 @@ private:
     void composeLayers(const Layer* cur, uint32_t bg, bool timed);   // pixels of cur[0..2] -> screen -> present
     struct Scanout;                  // P1 deferred scanout thread (surface.cpp); null = compose inside SwapEnd
     std::unique_ptr<Scanout> scan_;
+    // iPhone OS 1.x: LayerKit draws straight into the framebuffer surface (id 1), never swaps; the LCD scans it.
+    std::thread v1scan_;
+    std::atomic<bool> v1stop_{false};
     std::map<UserClientHost*, std::pair<uint32_t, uint32_t>> statePages;  // host -> {page, next slot}
     uint32_t allocState(UserClientHost* host);
 };

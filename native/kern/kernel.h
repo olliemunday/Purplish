@@ -41,6 +41,8 @@ struct SyscallTable {
     std::map<int, const char*> mig_names;
 };
 const SyscallTable& ios4_table();   // xnu-1504 base table (ios6_table builds on it)
+const SyscallTable& ios1_table();   // ios4_table + xnu-933 deltas (kern/syscalls_ios4.cpp)
+const SyscallTable& ios2_table();   // ios1_table + xnu-1228 deltas (kern/syscalls_ios4.cpp)
 const SyscallTable& ios3_table();   // ios4_table + xnu-1357 deltas (kern/syscalls_ios4.cpp)
 const SyscallTable& ios6_table();   // ios4_table + xnu-2107 deltas (kern/syscalls_ios6.cpp)
 const SyscallTable& ios7_table();   // ios6_table + xnu-2423 deltas (kern/syscalls_ios7.cpp)
@@ -72,6 +74,7 @@ public:
     // notify the parent (SIGCHLD, EVFILT_PROC). Ipc::mu held.
     void task_died(Task& t);
     void patch_swp(mem::GuestMem& m, uint32_t lo, uint32_t hi);
+    void patch_layerkit1(mem::GuestMem& m, uint32_t lo, uint32_t hi);   // 1A543a LayerKit: software render-client fallback
     void patch_mis(mem::GuestMem& m);   // libmis signature check -> success (IOSUSER_REAL_MIS=1 keeps it)
     void arm_breakpoints(Task& t);   // debug: IOSUSER_BKPT (kernel.cpp)
     void arm_one(Task& t, uint32_t addr, bool thumb);
@@ -200,6 +203,9 @@ void register_bsd_net(SyscallTable& t);
 void register_bsd_workq(SyscallTable& t);
 void register_bsd_extra(SyscallTable& t);
 void register_bsd_ios6(SyscallTable& t);
+void register_bsd_ios1(SyscallTable& t);
+void register_bsd_misc_ios1(SyscallTable& t);   // Tiger-style shared_region_map_file_np 299 / make_private 300 (kern/bsd_misc.cpp)   // old 32-bit statfs family (kern/bsd_file.cpp)
+void register_bsd_misc_ios2(SyscallTable& t);   // 2.x shared_region_map_np 295 with 20-byte Tiger records (kern/bsd_misc.cpp)
 void register_bsd_psynch(SyscallTable& t);   // kern/bsd_ios6.cpp
 Ret sys_pid_suspend(Kernel& k, const uint32_t* a);   // kern/proc.cpp (ios4 430 / ios6 433)
 Ret sys_pid_resume(Kernel& k, const uint32_t* a);    // kern/proc.cpp (ios4 431 / ios6 434)
