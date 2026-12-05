@@ -366,6 +366,50 @@ int32_t Ipc::allocate(Task& t, uint32_t right, uint32_t& name, uint32_t want) {
 
 // --- messages ---
 
+// 64-bit task message layout <-> the 32-bit one kept in Message::data. Port descriptors are 12 bytes in both;
+// OOL (1), OOL ports (2) and volatile OOL (3) are {u32 address, u32 size, u8 dealloc, copy, pad, type} on arm32
+// and {u64 address, u8 dealloc, copy, pad, type, u32 size} on arm64. Addresses: window offset <-> va.
+bool msg64_to_32(std::vector<uint8_t>& d) {
+    if (d.size() < 28) return false;
+    uint32_t cnt; memcpy(&cnt, &d[24], 4);
+    std::vector<uint8_t> o(d.begin(), d.begin() + 28);
+    size_t off = 28;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (off + 12 > d.size()) return false;
+        uint8_t type = d[off + 11];
+        if (type == 0) { o.insert(o.end(), d.begin() + off, d.begin() + off + 12); off += 12; continue; }
+        if (off + 16 > d.size()) return false;
+        uint64_t a; uint32_t size;
+        memcpy(&a, &d[off], 8); memcpy(&size, &d[off + 12], 4);
+        uint32_t a32 = (uint32_t)a, w[3] = {a32, size, 0};
+        memcpy(&w[2], &d[off + 8], 4);
+        const uint8_t* b = (const uint8_t*)w;
+        o.insert(o.end(), b, b + 12);
+        off += 16;
+    }
+    o.insert(o.end(), d.begin() + off, d.end());
+    d.swap(o);
+    return true;
+}
+std::vector<uint8_t> msg32_to_64(const std::vector<uint8_t>& d) {
+    if (d.size() < 28) return d;
+    uint32_t cnt; memcpy(&cnt, &d[24], 4);
+    std::vector<uint8_t> o(d.begin(), d.begin() + 28);
+    size_t off = 28;
+    for (uint32_t i = 0; i < cnt && off + 12 <= d.size(); i++, off += 12) {
+        uint8_t type = d[off + 11];
+        if (type == 0) { o.insert(o.end(), d.begin() + off, d.begin() + off + 12); continue; }
+        uint32_t a32, size, flags;
+        memcpy(&a32, &d[off], 4); memcpy(&size, &d[off + 4], 4); memcpy(&flags, &d[off + 8], 4);
+        uint64_t a = a32 ? (1ull << 32) + a32 : 0;
+        uint8_t b[16];
+        memcpy(b, &a, 8); memcpy(b + 8, &flags, 4); memcpy(b + 12, &size, 4);
+        o.insert(o.end(), b, b + 16);
+    }
+    o.insert(o.end(), d.begin() + off, d.end());
+    return o;
+}
+
 int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, uint32_t timeout, std::unique_lock<std::mutex>* lk) {
     // ipc_kmsg_get
     if (send_size < 24 || (send_size & 3)) return SEND_MSG_TOO_SMALL;
@@ -373,6 +417,12 @@ int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, u
     auto m = std::make_unique<Message>();
     m->data.resize(send_size);
     if (!t.mem->read(addr, m->data.data(), send_size)) return SEND_INVALID_DATA;
+    if (t.mem->is64 && (m->u32(0) & kComplex)) {
+        // 64-bit sender (kern/abi64.h): OOL / OOL-ports descriptors are 16 bytes {u64 address, flags, size};
+        // store the message in the 32-bit layout {address, size, flags} every other path uses.
+        if (!msg64_to_32(m->data)) return SEND_MSG_TOO_SMALL;
+        send_size = (uint32_t)m->data.size();
+    }
     uint32_t bits = m->u32(0), remote = m->u32(8), local = m->u32(12);
     m->id = (int32_t)m->u32(20);
     // ipc_kmsg_copyin_header: only user bits, a send disposition for dest and reply (none if no reply port)
@@ -703,8 +753,15 @@ int32_t Ipc::copyout(Task& t, Message& m, uint32_t addr, uint32_t rcv_size, uint
     put32(m.data, 12, local_name);
     put32(m.data, 16, 0);
     put32(m.data, 20, (uint32_t)m.id);
-    if (!t.mem->write(addr, m.data.data(), m.data.size())) return (int32_t)kRcvInvalidData;
-    write_trailer(t, addr + (uint32_t)m.data.size(), m, from, option);
+    if (t.mem->is64 && (bits & kComplex)) {   // 64-bit receiver: 16-byte OOL descriptors (kern/abi64.h)
+        std::vector<uint8_t> w = msg32_to_64(m.data);
+        put32(w, 4, (uint32_t)w.size());
+        if (!t.mem->write(addr, w.data(), w.size())) return (int32_t)kRcvInvalidData;
+        write_trailer(t, addr + (uint32_t)w.size(), m, from, option);
+    } else {
+        if (!t.mem->write(addr, m.data.data(), m.data.size())) return (int32_t)kRcvInvalidData;
+        write_trailer(t, addr + (uint32_t)m.data.size(), m, from, option);
+    }
     (void)rcv_size;
     if (trace) fprintf(stderr, "[ipc] recv id %d size %zu on %s#%llu pid %d tid %llu from pid %d\n", m.id, m.data.size(), from->label.c_str(), (unsigned long long)from->serial,
                        t.pid, Kernel::current() ? (unsigned long long)Kernel::current()->tid : 0ull, m.sender_pid);

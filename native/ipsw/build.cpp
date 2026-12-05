@@ -86,15 +86,16 @@ BuildResult build_root(const BuildOptions& o) {
     if (!de) return fail("IPSW has no " + os_dmg);
     R.os_dmg = os_dmg;
 
-    // DeviceTree: img3 (iOS 2+), or 8900-wrapped img2 (iPhone OS 1.x)
+    // DeviceTree: img3 (iOS 2+), im4p (A7+), or 8900-wrapped img2 (iPhone OS 1.x)
     const ZipEntry* dt = nullptr;
-    bool dt_img2 = false;
+    bool dt_img2 = false, dt_im4p = false;
     for (auto& e : zip.entries()) {
         size_t s = e.name.rfind('/');
         std::string b = s == std::string::npos ? e.name : e.name.substr(s + 1);
         bool i3 = b.size() > 5 && b.compare(b.size() - 5, 5, ".img3") == 0, i2 = b.size() > 5 && b.compare(b.size() - 5, 5, ".img2") == 0;
-        if (starts(e.name, "Firmware/all_flash/") && starts(b, "DeviceTree.") && (i3 || i2) &&
-            (o.board.empty() || b.find(o.board) != std::string::npos)) { dt = &e; dt_img2 = i2; break; }
+        bool i4 = b.size() > 5 && b.compare(b.size() - 5, 5, ".im4p") == 0;
+        if (starts(e.name, "Firmware/all_flash/") && starts(b, "DeviceTree.") && (i3 || i2 || i4) &&
+            (o.board.empty() || b.find(o.board) != std::string::npos)) { dt = &e; dt_img2 = i2; dt_im4p = i4; break; }
     }
     if (!dt) return fail("no DeviceTree in the IPSW" + (o.board.empty() ? std::string() : " for board " + o.board));
     R.devicetree = dt->name;
@@ -103,7 +104,9 @@ BuildResult build_root(const BuildOptions& o) {
     {
         std::vector<uint8_t> img, pay;
         if (!zip.read_all(*dt, &img, &err) ||
-            !(dt_img2 ? img2_payload(img, &pay, &err) : img3_payload(img, o.keys.dt_key, o.keys.dt_iv, &pay, &err))) return fail(err);
+            !(dt_img2 ? img2_payload(img, &pay, &err)
+              : dt_im4p ? im4p_payload(img, o.keys.dt_key, o.keys.dt_iv, &pay, &err)
+                        : img3_payload(img, o.keys.dt_key, o.keys.dt_iv, &pay, &err))) return fail(err);
         std::string p = o.outdir + "/DeviceTree.bin";
         FILE* f = fopen(p.c_str(), "wb");
         if (!f || fwrite(pay.data(), 1, pay.size(), f) != pay.size()) { if (f) fclose(f); return fail("cannot write " + p); }

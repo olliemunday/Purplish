@@ -154,6 +154,9 @@ public:
     // across find_free + map. Reads/writes of guest data are not locked (guest threads race
     // like real threads would).
     mutable std::recursive_mutex mu;
+    // The image in this address space is arm64 (set by Kernel::load_image, copied by fork_from): its threads
+    // get A64 Jits and the 64-bit ABI; guest addresses are offset + 4 GB (kern/abi64.h).
+    bool is64 = false;
 
     // Executable mappings of the dyld shared cache (set once by loader::map_shared_cache). The cpu
     // translates code there once for every task (cross-task JIT space), so a store into it makes

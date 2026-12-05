@@ -5,6 +5,7 @@
 #include <memory>
 
 #include "kern/kernel.h"
+#include "kern/abi64.h"
 #include "kern/sync.h"
 
 namespace kern {
@@ -49,9 +50,21 @@ Ret sys_bsdthread_create(Kernel& k, const uint32_t* a) {
         th_pthread = th_stack;
     }
     uint32_t entry = t.threadstart;
+    const uint64_t arg64 = k.cpu().is64() ? k.cpu().xreg(1) : arg;   // 64-bit task: the whole func_arg (any value)
     auto kport = std::make_shared<uint32_t>(0);
     std::lock_guard<std::mutex> g(k.ipc.mu);
     Thread* nt = k.create_thread(t, true, [=](cpu::Cpu& c) {
+        if (c.is64()) {   // A64 thread_start(pthread, kport, func, arg, stacksize, flags) (kern/abi64.h)
+            c.set_xreg(0, abi64::va(th_pthread));
+            c.set_xreg(1, *kport);
+            c.set_xreg(2, abi64::va_or_null(func));
+            c.set_xreg(3, arg64);
+            c.set_xreg(4, stacksize);
+            c.set_xreg(5, flags);
+            c.set_xreg(31, abi64::va(th_stack));
+            c.set_xreg(32, abi64::va(entry));
+            return;
+        }
         c.set_reg(0, th_pthread);
         c.set_reg(1, *kport);
         c.set_reg(2, func);

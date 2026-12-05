@@ -1,0 +1,270 @@
+// arm64 guest threads (iPhone 5s, A7): dynarmic A64 JIT behind the cpu::Cpu interface (cpu/cpu.h).
+//
+// Guest addresses of a 64-bit task live in [4 GB, 8 GB) (kern/abi64.h): GuestMem offset = low 32 bits.
+// Anything outside the window (PAGEZERO, the 64-bit commpage) goes to on_unmapped_read64 or faults.
+// Memory goes through the callbacks for now (no page table / fastmem yet): correct first, fast later.
+#include "cpu/dynarmic_a32.h"
+
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <vector>
+
+#include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/interface/A64/config.h>
+#include <dynarmic/interface/exclusive_monitor.h>
+
+#include "mem/guest_mem.h"
+#include "kern/stats.h"
+
+namespace cpu {
+namespace {
+
+using namespace Dynarmic;
+
+constexpr uint64_t kWin = 1ull << 32;   // 64-bit task window base (kern/abi64.h kBias)
+
+// One monitor for every A64 Jit (64-bit tasks never share memory with an A32 Jit's monitor slots).
+constexpr size_t kProcs = 2048;
+ExclusiveMonitor& monitor64() { static ExclusiveMonitor m(kProcs); return m; }
+std::mutex g_mu;
+std::vector<bool> g_used(kProcs);
+size_t alloc_slot() {
+    std::lock_guard<std::mutex> g(g_mu);
+    for (size_t i = 0; i < kProcs; i++) if (!g_used[i]) { g_used[i] = true; return i; }
+    fprintf(stderr, "[cpu64] out of exclusive-monitor slots\n"); abort();
+}
+void free_slot(size_t i) { std::lock_guard<std::mutex> g(g_mu); g_used[i] = false; }
+
+inline bool in_win(uint64_t va) { return (va >> 32) == 1; }
+
+class DynarmicA64 final : public Cpu, public A64::UserCallbacks {
+public:
+    DynarmicA64(mem::GuestMem& m, bool trace) : mem_(m), trace_(trace), slot_(alloc_slot()) {
+        A64::UserConfig cfg;
+        cfg.callbacks = this;
+        cfg.processor_id = slot_;
+        cfg.global_monitor = &monitor64();
+        cfg.tpidrro_el0 = &tpidrro_;
+        cfg.tpidr_el0 = &tpidr_;
+        cfg.define_unpredictable_behaviour = true;
+        cfg.enable_cycle_counting = false;
+        cfg.wall_clock_cntpct = true;
+        cfg.cntfrq_el0 = 24000000;                    // A7 timebase: 24 MHz
+        cfg.dczid_el0 = 4;                            // dc zva block = 64 bytes
+        cfg.ctr_el0 = 0x8444c004;                     // 64-byte lines
+        cfg.code_cache_size = 64u << 20;
+        if (const char* e = getenv("IOSUSER_JIT64_CACHE_MB")) cfg.code_cache_size = (size_t)atol(e) << 20;
+        cfg.hook_hint_instructions = false;
+        jit_ = std::make_unique<A64::Jit>(cfg);
+    }
+    ~DynarmicA64() override { monitor64().ClearProcessor(slot_); free_slot(slot_); }
+
+    // --- Cpu ---
+    bool is64() const override { return true; }
+    void run() override {
+        while (!stop_) {
+            HaltReason hr = jit_->Run();
+            if (stop_) break;
+            if (Has(hr, HaltReason::UserDefined1)) break;
+        }
+    }
+    void halt() override { stop_ = true; jit_->HaltExecution(); }
+    void resume() override { stop_ = false; }
+
+    static int xmap(int i) {   // ARM32 register role -> A64 register (cpu.h)
+        switch (i) {
+        case 7: return 29;
+        case 8: return 7;
+        case 12: return 16;
+        case 13: return 31;
+        case 14: return 30;
+        case 15: return 32;
+        default: return i;
+        }
+    }
+    uint64_t xreg(int i) const override {
+        if (i == 31) return jit_->GetSP();
+        if (i == 32) return jit_->GetPC();
+        return jit_->GetRegister((size_t)i);
+    }
+    void set_xreg(int i, uint64_t v) override {
+        if (i == 31) jit_->SetSP(v);
+        else if (i == 32) jit_->SetPC(v);
+        else jit_->SetRegister((size_t)i, v);
+    }
+    uint32_t reg(int i) const override { return (uint32_t)xreg(xmap(i)); }
+    void set_reg(int i, uint32_t v) override {
+        int x = xmap(i);
+        // sp / lr / pc / fp hold addresses: put them back in the 64-bit window. Data registers zero-extend.
+        bool addr = x >= 29;
+        set_xreg(x, addr && v ? (kWin | v) : (uint64_t)v);
+    }
+    uint32_t cpsr() const override { return jit_->GetPstate() & 0xf0000000u; }   // NZCV sit where they do in CPSR
+    void set_cpsr(uint32_t v) override { jit_->SetPstate((jit_->GetPstate() & ~0xf0000000u) | (v & 0xf0000000u)); }
+    void set_tls(uint32_t v) override { tpidrro_ = v ? (kWin | v) : 0; }
+    uint32_t tls() const override { return (uint32_t)tpidrro_; }
+    void invalidate(uint32_t a, uint32_t len) override { jit_->InvalidateCacheRange(kWin | a, len); }
+    void clear_cache() override { jit_->ClearCache(); jit_->ClearExclusiveState(); }
+    void save(Context& c) const override {
+        c.is64 = true;
+        auto r = jit_->GetRegisters();
+        for (int i = 0; i < 31; i++) c.a64.x[i] = r[(size_t)i];
+        c.a64.sp = jit_->GetSP();
+        c.a64.pc = jit_->GetPC();
+        c.a64.pstate = jit_->GetPstate();
+        c.a64.fpcr = jit_->GetFpcr();
+        c.a64.fpsr = jit_->GetFpsr();
+        auto v = jit_->GetVectors();
+        for (int i = 0; i < 32; i++) { c.a64.v[2 * i] = v[(size_t)i][0]; c.a64.v[2 * i + 1] = v[(size_t)i][1]; }
+        c.a64.tpidrro = tpidrro_;
+    }
+    void load(const Context& c) override {
+        if (!c.is64) {   // a zeroed Context (thread reuse) or one built by ARM32-shaped code: map what it has
+            std::array<uint64_t, 31> r{};
+            for (int i = 0; i < 13; i++) r[(size_t)xmap(i)] = c.r[i];
+            if (c.r[14]) r[30] = kWin | c.r[14];
+            if (c.r[7]) r[29] = kWin | c.r[7];
+            jit_->SetRegisters(r);
+            jit_->SetSP(c.r[13] ? (kWin | c.r[13]) : 0);
+            jit_->SetPC(c.r[15] ? (kWin | c.r[15]) : 0);
+            jit_->SetPstate(c.cpsr & 0xf0000000u);
+            jit_->SetFpcr(0); jit_->SetFpsr(0);
+            jit_->SetVectors({});
+            tpidrro_ = c.tls ? (kWin | c.tls) : 0;
+            return;
+        }
+        std::array<uint64_t, 31> r{};
+        for (int i = 0; i < 31; i++) r[(size_t)i] = c.a64.x[i];
+        jit_->SetRegisters(r);
+        jit_->SetSP(c.a64.sp);
+        jit_->SetPC(c.a64.pc);
+        jit_->SetPstate(c.a64.pstate);
+        jit_->SetFpcr(c.a64.fpcr);
+        jit_->SetFpsr(c.a64.fpsr);
+        std::array<A64::Vector, 32> v{};
+        for (int i = 0; i < 32; i++) v[(size_t)i] = {c.a64.v[2 * i], c.a64.v[2 * i + 1]};
+        jit_->SetVectors(v);
+        tpidrro_ = c.a64.tpidrro;
+    }
+
+    // --- memory callbacks ---
+    template <typename T>
+    T rd(uint64_t va) {
+        T v{};
+        if (in_win(va) && mem_.read((uint32_t)va, &v, sizeof(T))) return v;
+        uint64_t o = 0;
+        if (on_unmapped_read64 && on_unmapped_read64(va, (int)sizeof(T), o)) return (T)o;
+        fault(va, "read");
+        return T{};
+    }
+    template <typename T>
+    void wr(uint64_t va, T v) {
+        if (!in_win(va) || !mem_.write((uint32_t)va, &v, sizeof(T))) fault(va, "write");
+    }
+    template <typename T>
+    bool cas(uint64_t va, T v, T expected) {
+        if (!in_win(va) || !mem_.is_mapped((uint32_t)va)) { fault(va, "exclusive write"); return false; }
+#ifdef IOSUSER_SOFTMEM
+        T* p = (T*)mem_.page_ptr((uint32_t)va, true);
+#else
+        T* p = (T*)mem_.ptr((uint32_t)va);
+#endif
+        return __atomic_compare_exchange_n(p, &expected, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+    void fault(uint64_t va, const char* kind) {
+        if (stop_) return;
+        fault_addr = (uint32_t)va;
+        fault_write = kind[0] != 'r';
+        fprintf(stderr, "[cpu64] bad %s at 0x%llx (pc=0x%llx lr=0x%llx)\n", kind, (unsigned long long)va,
+                (unsigned long long)jit_->GetPC(), (unsigned long long)jit_->GetRegister(30));
+        if (on_fault) on_fault((uint32_t)jit_->GetPC(), kind);
+    }
+
+    std::optional<uint32_t> MemoryReadCode(uint64_t va) override {
+        if (!in_win(va) || !mem_.is_mapped((uint32_t)va)) return std::nullopt;
+        uint32_t v = 0;
+        mem_.read((uint32_t)va, &v, 4);
+        return v;
+    }
+    uint8_t MemoryRead8(uint64_t a) override { return rd<uint8_t>(a); }
+    uint16_t MemoryRead16(uint64_t a) override { return rd<uint16_t>(a); }
+    uint32_t MemoryRead32(uint64_t a) override { return rd<uint32_t>(a); }
+    uint64_t MemoryRead64(uint64_t a) override { return rd<uint64_t>(a); }
+    A64::Vector MemoryRead128(uint64_t a) override { return {rd<uint64_t>(a), rd<uint64_t>(a + 8)}; }
+    void MemoryWrite8(uint64_t a, uint8_t v) override { wr(a, v); }
+    void MemoryWrite16(uint64_t a, uint16_t v) override { wr(a, v); }
+    void MemoryWrite32(uint64_t a, uint32_t v) override { wr(a, v); }
+    void MemoryWrite64(uint64_t a, uint64_t v) override { wr(a, v); }
+    void MemoryWrite128(uint64_t a, A64::Vector v) override { wr(a, v[0]); wr(a + 8, v[1]); }
+    bool MemoryWriteExclusive8(uint64_t a, uint8_t v, uint8_t e) override { return cas(a, v, e); }
+    bool MemoryWriteExclusive16(uint64_t a, uint16_t v, uint16_t e) override { return cas(a, v, e); }
+    bool MemoryWriteExclusive32(uint64_t a, uint32_t v, uint32_t e) override { return cas(a, v, e); }
+    bool MemoryWriteExclusive64(uint64_t a, uint64_t v, uint64_t e) override { return cas(a, v, e); }
+    bool MemoryWriteExclusive128(uint64_t a, A64::Vector v, A64::Vector e) override {
+        if (!in_win(a) || !mem_.is_mapped((uint32_t)a) || (a & 15)) { fault(a, "exclusive write"); return false; }
+        unsigned __int128* p = (unsigned __int128*)mem_.ptr((uint32_t)a);
+        unsigned __int128 want = ((unsigned __int128)e[1] << 64) | e[0], nv = ((unsigned __int128)v[1] << 64) | v[0];
+        return __atomic_compare_exchange_n(p, &want, nv, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+
+    void InterpreterFallback(uint64_t pc, size_t n) override {
+        uint32_t insn = 0;
+        if (in_win(pc)) mem_.read((uint32_t)pc, &insn, 4);
+        fprintf(stderr, "[cpu64] interpreter fallback pc=0x%llx n=%zu insn=%08x\n", (unsigned long long)pc, n, insn);
+        fault_addr = (uint32_t)pc;
+        if (on_fault) on_fault((uint32_t)pc, "interpreter fallback");
+    }
+    void CallSVC(uint32_t imm) override {
+        svc_count++;
+        if (stats::on) stats::svc.fetch_add(1, std::memory_order_relaxed);
+        if (on_svc) on_svc(imm);
+    }
+    void ExceptionRaised(uint64_t pc, A64::Exception e) override {
+        switch (e) {
+        case A64::Exception::Yield:
+        case A64::Exception::SendEvent:
+        case A64::Exception::SendEventLocal:
+        case A64::Exception::WaitForEvent:
+        case A64::Exception::WaitForInterrupt:
+            jit_->SetPC(pc + 4);
+            return;
+        default:
+            break;
+        }
+        uint32_t insn = 0;
+        if (in_win(pc)) mem_.read((uint32_t)pc, &insn, 4);
+        fprintf(stderr, "[cpu64] exception %d at pc=0x%llx insn=%08x lr=0x%llx\n", (int)e, (unsigned long long)pc, insn,
+                (unsigned long long)jit_->GetRegister(30));
+        fault_addr = (uint32_t)pc;
+        if (on_fault) on_fault((uint32_t)pc, "exception");
+    }
+    void AddTicks(uint64_t) override {}
+    uint64_t GetTicksRemaining() override { return ~0ull; }
+    uint64_t GetCNTPCT() override { return 0; }   // wall_clock_cntpct: dynarmic reads the host counter
+
+private:
+    mem::GuestMem& mem_;
+    bool trace_;
+    size_t slot_;
+    uint64_t tpidrro_ = 0, tpidr_ = 0;
+    std::atomic<bool> stop_{false};
+    std::unique_ptr<A64::Jit> jit_;
+};
+
+}  // namespace
+
+std::unique_ptr<Cpu> make_dynarmic_a64(mem::GuestMem& mem, bool trace, std::shared_ptr<ExclusiveMonitorHandle>, size_t) {
+    try {
+        return std::make_unique<DynarmicA64>(mem, trace);
+    } catch (const std::bad_alloc&) {
+        fprintf(stderr, "[jit64] no code memory for a new thread\n");
+        return nullptr;
+    }
+}
+
+}  // namespace cpu

@@ -23,8 +23,9 @@ struct DeviceDef: Identifiable, Hashable {
     let profile: String     // native/profile: ios-user --profile (default firmware)
     let spec: PhoneSpec     // sizes (ui/Sources/Phone.swift)
     var extraFirmwares: [FirmwareDef] = []
+    var beta = false        // the default firmware is in bring-up too (shown as beta)
     /// Firmwares the device can run; the first is the default. Each has its own iOS package (main.mm ipsw_pkg_dir).
-    var firmwares: [FirmwareDef] { [FirmwareDef(os: os, profile: profile)] + extraFirmwares }
+    var firmwares: [FirmwareDef] { [FirmwareDef(os: os, profile: profile, beta: beta)] + extraFirmwares }
 }
 /// One iOS build for a device: its version and ios-user --profile. beta: bring-up, shown as such in the picker.
 struct FirmwareDef: Hashable {
@@ -196,6 +197,8 @@ final class EmuModel: ObservableObject {
                                    FirmwareDef(os: "4.2.1", profile: "ios4.2.1", beta: true)]),
         DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5", profile: "ios6.1.3:n41ap", spec: .iphone5,
                   extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2:n41ap", beta: true)]),
+        // iPhone 5s: iOS 7.1.2 only (A7 / arm64 bring-up). No 5s 3D model yet: the iPhone 5 one, same sizes.
+        DeviceDef(id: "n51ap", name: "iPhone 5s", os: "7.1.2", model: "iphone5", profile: "ios7.1.2:n51ap", spec: .iphone5, beta: true),
     ]
     let defaultProfile = "ios6.1.3"
     /// The picked device. Switching works while iOS is not running (canSwitchDevice: before the first boot or powered

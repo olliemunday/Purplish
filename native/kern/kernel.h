@@ -64,9 +64,14 @@ public:
     // Returns false + err. On success ctx holds the entry registers.
     bool load_image(mem::GuestMem& m, const std::string& guest_path, const std::vector<std::string>& argv,
                     const std::vector<std::string>& envp, cpu::Context& ctx, std::string& err, std::string* exe_out = nullptr);
+    void wire_cpu(Thread* raw, cpu::Cpu* c);
+    bool load_image64(mem::GuestMem& m, const std::string& guest, const std::string& path, const std::vector<std::string>& argv,
+                      const std::vector<std::string>& envp, cpu::Context& ctx, std::string& err, std::string* exe_out);
     // The shared cache is loaded once into this template and COW-remapped into each task.
     std::unique_ptr<mem::GuestMem> cache_template;
     uint32_t cache_lo = 0, cache_hi = 0;
+    std::unique_ptr<mem::GuestMem> cache_template64;   // dyld_shared_cache_arm64 (64-bit device), window offsets
+    uint32_t cache_lo64 = 0, cache_hi64 = 0;
     // dyld's all_image_infos (load_image): dyld always loads at its preferred address, so one value for every task.
     // task_info TASK_DYLD_INFO returns it (xnu task_set_dyld_info at exec); cynject finds dyld in its target with it.
     std::atomic<uint32_t> dyld_info_addr{0}, dyld_info_size{0};

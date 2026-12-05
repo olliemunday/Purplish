@@ -62,6 +62,9 @@ bool hfs_probe(BlockDev& dev, uint64_t base);
 
 // ---- IMG3 ----
 // Decrypts the DATA payload of an IMG3 with AES-CBC (key 16/24/32 bytes, iv 16). Empty key = payload as stored.
+// IMG4 (.im4p, A7+) payload, decrypted with key/iv when given.
+bool im4p_payload(const std::vector<uint8_t>& im4p, const std::vector<uint8_t>& key, const std::vector<uint8_t>& iv,
+                  std::vector<uint8_t>* out, std::string* err);
 bool img3_payload(const std::vector<uint8_t>& img3, const std::vector<uint8_t>& key, const std::vector<uint8_t>& iv,
                   std::vector<uint8_t>* out, std::string* err);
 // ---- 8900 / IMG2 (iPhone OS 1.x) ----

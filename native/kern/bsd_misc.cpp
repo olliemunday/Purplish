@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "kern/kernel.h"
+#include "kern/abi64.h"
 #include "profile/profile.h"
 #include "net/net.h"
 #include "net/wifi.h"
@@ -105,6 +106,11 @@ Ret sys_csops(Kernel& k, const uint32_t* a) {
     }
 }
 Ret sys_shared_region_check_np(Kernel& k, const uint32_t* a) {
+    if (k.mem().is64) {   // 64-bit task: the arm64 cache, as a 64-bit address
+        if (!k.cache_lo64) return Ret::fail(EINVAL);
+        uint64_t b = abi64::va(k.cache_lo64);
+        return k.mem().write(a[0], &b, 8) ? Ret::ok(0) : Ret::fail(EFAULT);
+    }
     if (!k.shared_cache_base) return Ret::fail(EINVAL);
     uint64_t b = k.shared_cache_base;
     return k.mem().write(a[0], &b, 8) ? Ret::ok(0) : Ret::fail(EFAULT);

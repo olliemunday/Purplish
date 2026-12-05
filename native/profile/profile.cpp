@@ -46,6 +46,14 @@ static const Device kDevices[] = {
      "armv6", 6, 0x8ff620d8, 412000000, "AppleWM8991Audio", nullptr,
      // UID from Celestial.framework/N82/RouteNameToAudioDeviceUID.plist ("Default"; WM1817 = Apple's WM8991 part).
      "AppleBasebandOutput:Baseband Output;AppleBasebandInput:Baseband Input", 1, "WM1817 Output Device audio0"},
+    // iPhone 5s (GSM), 16 GB space grey (A7 bring-up, branch ios-versions). 640x1136, 1 GB, S5L8960X (Cyclone, arm64,
+    // 2 cores, 1.3 GHz). The system is arm64-only on this device (launchd, SpringBoard, daemons); 32-bit apps use the
+    // armv7s cache. PMU, codec and video decoder class names are the iPhone 5 ones until read from an n51 kernelcache.
+    {"n51ap", "N51AP", "iPhone6,1", "N51AP", "N51DEV", "ME305", "B", "s5l8960x", "RELEASE_ARM64_S5L8960X",
+     640, 1136, 1024, 1048576, "AppleD1972PMUPowerSource", 1560, nullptr,
+     "arm64", 0, 0x37a09642, 1300000000, "AppleCS42L65Audio", "AppleVXD390",
+     "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
+     "AppleCS42L65Audio:Reference:glob=ap2x", 2, "Codec", true, true},
 };
 
 // iOS 6.1.3 status bar % per CurrentCapacity (UIKit _UIDeviceBatteryDisplayLevel). Unplugged it is

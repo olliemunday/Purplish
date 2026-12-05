@@ -46,6 +46,15 @@ static const Firmware kFirmware[] = {
      "8c30eed8dd8eadf2176503e7572dfb2e224cde1a23a592fc2494809c31a06c8b2e072738",
      "8beb5689ce60d11ead1a186555b356396cb78074dc202c22a99dc778d5985bfe",
      "30b5c905dd1418a0ee860b81fb311672"},
+    // iOS 7.1.2 on the iPhone 5s (GSM), A7 arm64 bring-up. Keys "Sochi_11D257_(iPhone6,1)" from
+    // api.ipsw.me/v4/keys/ipsw/iPhone6,1/11D257 (DeviceTree is IMG4 .im4p); URL, size, SHA-1
+    // (d4b2280d210ec61c14a8c82ddde50d8da3b40e31) from api.ipsw.me/v4/ipsw/iPhone6,1/11D257.
+    {"ios7.1.2", "iPhone6,1", "7.1.2", "11D257", "n51ap",
+     "https://secure-appldnld.apple.com/iOS7.1/031-4821.20140627.ZhtJx/iPhone6,1_7.1.2_11D257_Restore.ipsw",
+     "iPhone6,1_7.1.2_11D257_Restore.ipsw", 1541699106ull,
+     "ff95d392a307dfd6bb4f6d9ad4ef5db2ab50e015cee5366b5195090a1b4f4c84a86f30f5",
+     "83f82bb816d59b13451b1fbc21332b730f5138e40148f8815767f1f92b0f16cb",
+     "4955c27b46e5eaf7e7b3829da15fefcf"},
     // iOS 4.2.1 on the iPhone 4, bring-up (branch ios-versions). Keys "Jasper_8C148_(iPhone3,1)" from
     // api.ipsw.me/v4/keys/ipsw/iPhone3,1/8C148; URL, size, SHA-1 (b8b485c111fc25515487dbada0f2e630b66ccdb1)
     // from api.ipsw.me/v4/ipsw/iPhone3,1/8C148.

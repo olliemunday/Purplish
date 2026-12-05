@@ -1,5 +1,7 @@
 #include "profile/profile.h"
 #include "kern/kernel.h"
+#include "kern/abi64.h"
+#include "kern/host_time.h"
 #include <thread>
 #include <chrono>
 
@@ -206,6 +208,10 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
                         const std::vector<std::string>& envp, cpu::Context& ctx, std::string& err, std::string* exe_out) {
     loader::Image main_img, dyld_img;
     std::string guest = vfs.canonical(path, current() ? task().cwd : "/");
+    // 64-bit device: an image with an arm64 slice runs as a 64-bit task (A64 Jit, kern/abi64.h).
+    const bool want64 = profile::dev().arm64 && !getenv("PURPLISH_FORCE32") && loader::has_arm64_slice(vfs.resolve(guest));
+    if (want64) return load_image64(m, guest, path, argv, envp, ctx, err, exe_out);
+    m.is64 = false;
     if (!loader::load_macho(m, vfs.resolve(guest), main_img, err)) return false;
     if (main_img.dylinker.empty()) { err = "static executables not supported"; return false; }
     if (!loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err)) { err = "dyld: " + err; return false; }
@@ -216,7 +222,9 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
         if (!cache_template) {
             cache_template = std::make_unique<mem::GuestMem>();
             std::string e2;
-            uint32_t b = loader::map_shared_cache(*cache_template, vfs.resolve(std::string("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_") + profile::dev().cache_arch), e2, &cache_hi);
+            // 64-bit device: 32-bit processes use the armv7s cache next to the arm64 one.
+            const char* arch = profile::dev().arm64 ? "armv7s" : profile::dev().cache_arch;
+            uint32_t b = loader::map_shared_cache(*cache_template, vfs.resolve(std::string("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_") + arch), e2, &cache_hi);
             if (!b) fprintf(stderr, "ios-user: shared cache not mapped (%s); dyld will load dylibs itself\n", e2.c_str());
             cache_lo = b;
             shared_cache_base = b;
@@ -250,6 +258,100 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
         fprintf(stderr, "[load] %s mh=0x%08x entry=0x%08x dyld entry=0x%08x cache=0x%08x sp=0x%08x\n", guest.c_str(), main_img.mach_header,
                 main_img.entry, dyld_img.entry, cache_lo, sp);
     return true;
+}
+
+// arm64 image (64-bit device). Window offsets throughout (kern/abi64.h): main executable slid off offset 0,
+// dyld at its preferred 0x120000000, the arm64 cache at 0x180000000, stack under 0x16fe00000 (xnu USRSTACK64).
+bool Kernel::load_image64(mem::GuestMem& m, const std::string& guest, const std::string& path, const std::vector<std::string>& argv,
+                          const std::vector<std::string>& envp, cpu::Context& ctx, std::string& err, std::string* exe_out) {
+    loader::Image main_img, dyld_img;
+    m.is64 = true;
+    if (!loader::load_macho(m, vfs.resolve(guest), main_img, err, true, abi64::kMainSlide)) return false;
+    if (!main_img.is64) { err = "arm64 slice expected"; return false; }
+    if (main_img.dylinker.empty()) { err = "static executables not supported"; return false; }
+    if (!loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err, true)) { err = "dyld: " + err; return false; }
+    if (!dyld_img.is64) { err = "dyld: no arm64 slice"; return false; }
+    {
+        static std::mutex cmu;
+        std::lock_guard<std::mutex> g(cmu);
+        if (!cache_template64) {
+            cache_template64 = std::make_unique<mem::GuestMem>();
+            std::string e2;
+            uint32_t b = loader::map_shared_cache(*cache_template64, vfs.resolve("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"), e2, &cache_hi64);
+            if (!b) fprintf(stderr, "ios-user: arm64 shared cache not mapped (%s); dyld will load dylibs itself\n", e2.c_str());
+            cache_lo64 = b;
+            cache_template64->sc_private = false;
+        }
+    }
+    if (cache_lo64) m.cow_copy_from(*cache_template64, cache_lo64, cache_hi64 - cache_lo64);
+    const uint32_t stack_top = abi64::kUsrStack, stack_size = 1 << 20;
+    uint32_t sp = loader::build_stack64(m, stack_top, stack_size, main_img.mach_header, argv, envp, {path});
+    sysctl_record_args(&m, path, argv, envp);
+    ctx = cpu::Context{};
+    ctx.is64 = true;
+    ctx.a64.sp = abi64::va(sp);
+    ctx.a64.pc = abi64::va(dyld_img.entry);
+    ctx.r[13] = sp; ctx.r[15] = dyld_img.entry;   // the uint32_t view (callers that log or test r[15])
+    if (exe_out) *exe_out = guest;
+    if (trace)
+        fprintf(stderr, "[load64] %s mh=0x%llx entry=0x%llx dyld entry=0x%llx cache=0x%llx sp=0x%llx\n", guest.c_str(),
+                (unsigned long long)abi64::va(main_img.mach_header), (unsigned long long)abi64::va(main_img.entry),
+                (unsigned long long)abi64::va(dyld_img.entry), (unsigned long long)abi64::va(cache_lo64), (unsigned long long)abi64::va(sp));
+    return true;
+}
+
+// Kernel hooks of a thread's Jit: syscalls, code pages, unmapped reads, faults (create_thread, exec across ABIs).
+void Kernel::wire_cpu(Thread* raw, cpu::Cpu* c) {
+    c->on_svc = [this](uint32_t imm) { on_svc(imm); };
+    if (c->tracks_code_pages()) c->code_pages = &raw->task->code_pages;   // before it can translate anything
+    else raw->task->code_filter_off.store(true);
+    c->insn_sink = stats::on ? &raw->task->insns : nullptr;
+    c->on_unmapped_read = [this](uint32_t a, int s, uint64_t& o) { return on_unmapped_read(a, s, o); };
+    if (c->is64()) c->on_unmapped_read64 = [this](uint64_t a, int s, uint64_t& o) { return abi64::unmapped_read(*this, a, s, o); };
+    cpu::Cpu* cp = c;
+    c->on_fault = [this, cp](uint32_t pc, const char* what) {
+        // A guest handler for the fault's signal gets it (xnu: exception_triage -> ux_exception ->
+        // threadsignal): SIGSEGV for an unmapped address, SIGBUS for a protection failure, SIGILL
+        // for an undefined instruction. The Jit halts and run_current builds the frame; the saved
+        // pc is where the Jit stopped, not necessarily the faulting instruction.
+        {
+            Thread* th = current();
+            bool data = strcmp(what, "exception") != 0 && strcmp(what, "interpreter fallback") != 0;
+            int fsig = !data ? 4 /*SIGILL*/ : task().mem->is_mapped(cp->fault_addr) ? 10 /*SIGBUS*/ : 11 /*SIGSEGV*/;
+            std::lock_guard<std::mutex> g(ipc.mu);
+            const SigAction& sa = task().sig[fsig];
+            if (th && !th->fault_sig && sa.handler > 1 && !(th->sigmask & (1u << (fsig - 1))) && !task().exiting) {
+                SigInfoRec r;
+                r.pid = 0; r.uid = 0;
+                r.addr = data ? cp->fault_addr : pc;
+                if (fsig == 11) { r.code = 1; r.exc = 1; r.fsr = 5 | (cp->fault_write ? 0x800 : 0); }       // SEGV_MAPERR, EXC_BAD_ACCESS
+                else if (fsig == 10) { r.code = 2; r.exc = 1; r.fsr = 0xd | (cp->fault_write ? 0x800 : 0); }  // BUS_ADRERR
+                else { r.code = 1; r.exc = 2; r.fsr = 0; }                                                     // ILL_ILLOPC, EXC_BAD_INSTRUCTION
+                th->fault_sig = fsig;
+                th->fault = r;
+                task().siginfo[fsig] = r;
+                th->sigpend_thr |= 1u << (fsig - 1);
+                th->kicked = true;
+                cp->halt();
+                return;
+            }
+        }
+        fprintf(stderr, "ios-user: [%d %s] guest fault (%s) at pc=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x lr=%08x tid=%llu\n", task().pid,
+                task().exe.c_str(), what, pc, cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), cp->reg(14),
+                (unsigned long long)current()->tid);
+        print_frames(task(), cp->reg(7));
+        // dyld (mapped just above the main stack, profile usrstack) halts with a trap (0xe7ffdefe) after copying its
+        // error text to r0: show it.
+        const uint32_t dyld_lo = profile::os().usrstack;
+        if (pc >= dyld_lo && pc < dyld_lo + 0x100000 && task().mem->is_mapped(pc) && task().mem->r32(pc) == 0xe7ffdefeu && task().mem->is_mapped(cp->reg(0))) {
+            std::string msg = task().mem->read_str(cp->reg(0), 512);
+            fprintf(stderr, "[dyld] %s\n", msg.c_str());
+        }
+        uint32_t regs[6] = {cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), pc};
+        task().mem->print_unmaps(stderr, regs, 6);
+        task().wait_status = 11;   // SIGSEGV
+        exit_task(task(), 139, false);
+    };
 }
 
 Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)> init) {
@@ -288,13 +390,18 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
             // owns the slot, and task_died cannot clear the pool while this thread is listed.
             std::lock_guard<std::mutex> g(threads_mu);
             auto& sp = raw->task->spare_cpu;
-            if (raw->slot < sp.size() && sp[raw->slot].second && sp[raw->slot].first == raw->task->mem) {
+            if (raw->slot < sp.size() && sp[raw->slot].second && sp[raw->slot].first == raw->task->mem &&
+                sp[raw->slot].second->is64() == raw->task->mem->is64) {
                 c = sp[raw->slot].second.get();
                 c->load(cpu::Context{});
                 c->resume();
             }
         }
-        if (!c) { fresh = cpu::make_dynarmic_a32(*raw->task->mem, trace, raw->task->monitor, raw->slot); c = fresh.get(); }
+        if (!c) {
+            fresh = raw->task->mem->is64 ? cpu::make_dynarmic_a64(*raw->task->mem, trace, raw->task->monitor, raw->slot)
+                                         : cpu::make_dynarmic_a32(*raw->task->mem, trace, raw->task->monitor, raw->slot);
+            c = fresh.get();
+        }
         if (!c) {
             // No JIT code memory for this thread (pool exhausted by running code): kill only its task, as
             // an out-of-memory kill would, instead of the emulator. The thread then exits without running.
@@ -303,55 +410,7 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
             exit_task(*raw->task, 137, false);
             return false;
         }
-        c->on_svc = [this](uint32_t imm) { on_svc(imm); };
-        if (c->tracks_code_pages()) c->code_pages = &raw->task->code_pages;   // before it can translate anything
-        else raw->task->code_filter_off.store(true);
-        c->insn_sink = stats::on ? &raw->task->insns : nullptr;
-        c->on_unmapped_read = [this](uint32_t a, int s, uint64_t& o) { return on_unmapped_read(a, s, o); };
-        cpu::Cpu* cp = c;
-        c->on_fault = [this, cp](uint32_t pc, const char* what) {
-            // A guest handler for the fault's signal gets it (xnu: exception_triage -> ux_exception ->
-            // threadsignal): SIGSEGV for an unmapped address, SIGBUS for a protection failure, SIGILL
-            // for an undefined instruction. The Jit halts and run_current builds the frame; the saved
-            // pc is where the Jit stopped, not necessarily the faulting instruction.
-            {
-                Thread* th = current();
-                bool data = strcmp(what, "exception") != 0 && strcmp(what, "interpreter fallback") != 0;
-                int fsig = !data ? 4 /*SIGILL*/ : task().mem->is_mapped(cp->fault_addr) ? 10 /*SIGBUS*/ : 11 /*SIGSEGV*/;
-                std::lock_guard<std::mutex> g(ipc.mu);
-                const SigAction& sa = task().sig[fsig];
-                if (th && !th->fault_sig && sa.handler > 1 && !(th->sigmask & (1u << (fsig - 1))) && !task().exiting) {
-                    SigInfoRec r;
-                    r.pid = 0; r.uid = 0;
-                    r.addr = data ? cp->fault_addr : pc;
-                    if (fsig == 11) { r.code = 1; r.exc = 1; r.fsr = 5 | (cp->fault_write ? 0x800 : 0); }       // SEGV_MAPERR, EXC_BAD_ACCESS
-                    else if (fsig == 10) { r.code = 2; r.exc = 1; r.fsr = 0xd | (cp->fault_write ? 0x800 : 0); }  // BUS_ADRERR
-                    else { r.code = 1; r.exc = 2; r.fsr = 0; }                                                     // ILL_ILLOPC, EXC_BAD_INSTRUCTION
-                    th->fault_sig = fsig;
-                    th->fault = r;
-                    task().siginfo[fsig] = r;
-                    th->sigpend_thr |= 1u << (fsig - 1);
-                    th->kicked = true;
-                    cp->halt();
-                    return;
-                }
-            }
-            fprintf(stderr, "ios-user: [%d %s] guest fault (%s) at pc=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x lr=%08x tid=%llu\n", task().pid,
-                    task().exe.c_str(), what, pc, cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), cp->reg(14),
-                    (unsigned long long)current()->tid);
-            print_frames(task(), cp->reg(7));
-            // dyld (mapped just above the main stack, profile usrstack) halts with a trap (0xe7ffdefe) after copying its
-            // error text to r0: show it.
-            const uint32_t dyld_lo = profile::os().usrstack;
-            if (pc >= dyld_lo && pc < dyld_lo + 0x100000 && task().mem->is_mapped(pc) && task().mem->r32(pc) == 0xe7ffdefeu && task().mem->is_mapped(cp->reg(0))) {
-                std::string msg = task().mem->read_str(cp->reg(0), 512);
-                fprintf(stderr, "[dyld] %s\n", msg.c_str());
-            }
-            uint32_t regs[6] = {cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), pc};
-            task().mem->print_unmaps(stderr, regs, 6);
-            task().wait_status = 11;   // SIGSEGV
-            exit_task(task(), 139, false);
-        };
+        wire_cpu(raw, c);
         for (int r = 0; r < 16; r++) c->set_reg(r, 0);
         init(*c);
         std::lock_guard<std::mutex> g(ipc.mu);
@@ -432,6 +491,15 @@ void Kernel::run_current(Thread& th) {
         if (th.fault_sig) { th.cpu->resume(); deliver_signals(th); continue; }
         if (th.exec_pending) {
             th.exec_pending = false;
+            if (th.cpu->is64() != th.task->mem->is64) {   // exec across ABIs (64-bit device): a Jit of the new kind
+                std::unique_ptr<cpu::Cpu> nc = th.task->mem->is64 ? cpu::make_dynarmic_a64(*th.task->mem, trace, th.task->monitor, th.slot)
+                                                                  : cpu::make_dynarmic_a32(*th.task->mem, trace, th.task->monitor, th.slot);
+                if (!nc) { exit_task(*th.task, 137, false); break; }
+                wire_cpu(&th, nc.get());
+                std::lock_guard<std::mutex> g(ipc.mu);
+                std::lock_guard<std::mutex> g2(threads_mu);
+                th.cpu = std::move(nc);
+            }
             th.cpu->clear_cache();
             th.cpu->load(th.exec_ctx);
             th.cpu->resume();
@@ -1082,6 +1150,7 @@ void Kernel::on_svc(uint32_t imm) {
     // Either it sees 0 (and waits for this thread to gate at the block end), or this thread sees the gate.
     struct Clear { Kernel& k; Thread& t; ~Clear() { t.in_sys.store(0); if (t.task->fork_gate.load()) k.fork_gate_wait(t); } } clear{*this, cur};
     if (r12 < 0) {
+        if (c.is64() && r12 == -3) { c.set_xreg(0, mach_absolute_time()); return; }   // one 64-bit register, not r0:r1
         mach_trap(r12);
 #ifdef IOS_USER_COOPERATIVE
         if (ipc.cv.parked()) return;   // restarting: no signals on a rewound svc
@@ -1091,6 +1160,16 @@ void Kernel::on_svc(uint32_t imm) {
         return;
     }
     uint32_t a[8];
+    if (c.is64()) {   // x16 = number (0: indirect, number in x0), args x0..x7 (kern/abi64.h)
+        uint64_t x[9] = {};
+        for (int i = 0; i < 8; i++) x[i] = c.xreg(i);
+        int num = r12;
+        const uint64_t* args = x;
+        if (r12 == 0) { num = (int)x[0]; args = x + 1; }
+        abi64::bsd_args(num, args, a);
+        bsd(num, a);
+        return;
+    }
     if (r12 == 0) {  // indirect: number in r0, args shifted by one register
         uint32_t num = c.reg(0);
         a[0] = c.reg(1); a[1] = c.reg(2); a[2] = c.reg(3); a[3] = c.reg(4);
@@ -1224,8 +1303,21 @@ void Kernel::bsd(int num, const uint32_t* a) {
             c.set_reg(0, (uint32_t)r.err);
             c.set_carry(true);
         } else {
-            c.set_reg(0, (uint32_t)r.val);
-            if (r.wide) c.set_reg(1, (uint32_t)((uint64_t)r.val >> 32));
+            if (c.is64()) {
+                // One 64-bit register: wide results whole, addresses back into the window, the rest zero-extended
+                // (the high half of a 32-bit value is not looked at by the libsystem stubs, but keep it clean).
+                uint64_t v = r.wide ? (uint64_t)r.val : (uint64_t)(uint32_t)r.val;
+                if (!r.wide && abi64::bsd_returns_addr(num) && (uint32_t)r.val) v = abi64::va((uint32_t)r.val);
+                if (r.wide && abi64::bsd_returns_pair(num)) {   // r0:r1 pair (fork, pipe, gettimeofday): x0, x1
+                    c.set_xreg(0, (uint32_t)v);
+                    c.set_xreg(1, (uint32_t)(v >> 32));
+                } else {
+                    c.set_xreg(0, v);
+                }
+            } else {
+                c.set_reg(0, (uint32_t)r.val);
+                if (r.wide) c.set_reg(1, (uint32_t)((uint64_t)r.val >> 32));
+            }
             c.set_carry(false);
         }
     }

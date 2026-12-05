@@ -18,6 +18,7 @@ extern "C" int thread_switch(unsigned int thread_name, int option, unsigned int 
 #include "kern/ipc/mig.h"
 #include "kern/qos.h"
 #include "kern/kernel.h"
+#include "kern/abi64.h"
 #include "profile/profile.h"
 #include "kern/sync.h"
 #include "kern/host_vm.h"
@@ -498,7 +499,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         else if (!(flags & 1) && addr == 0) err = 1;
         else if (!(flags & 1) && !(flags & 0x4000)) where = map_fixed_if_free(*this, tt, addr, size, err);
         else where = do_mmap(tt, addr, size, 3, (flags & 1) ? 0x1002 : 0x1012, -1, 0, err);
-        Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); r.u64(where);
+        Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); r.u64(abi64::out(*tt.mem, where));
         rep = r.build();
         if (trace) fprintf(stderr, "[mig]   mach_vm_allocate64(0x%x, 0x%x, flags %u) = 0x%x\n", addr, size, flags, where);
         break;
@@ -510,12 +511,12 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         break;
     }
     case 104802:  // mach_vm_protect(u64 address, u64 size, set_maximum, new_protection)
-        simple(vm_protect_range(tt, q.arg64(0), q.arg64(2), q.arg(4) != 0, q.arg(5)));
+        simple(vm_protect_range(tt, abi64::win(q.arg64(0)), q.arg64(2), q.arg(4) != 0, q.arg(5)));
         break;
     case 104803:    // mach_vm_inherit(u64 address, u64 size, new_inheritance)
     case 104809:    // mach_vm_msync(u64 address, u64 size, sync_flags)
     case 104810: {  // mach_vm_behavior_set(u64 address, u64 size, new_behavior)
-        uint64_t a = q.arg64(0), sz = q.arg64(2);
+        uint64_t a = abi64::win(q.arg64(0)), sz = q.arg64(2);
         uint32_t v = q.arg(4);
         if (a + sz < a || (mid == 104803 && v > 3) || (mid == 104810 && v > 6) ||
             (mid == 104809 && (v & 0x11) == 0x11)) { simple(KERN_INVALID_ARGUMENT); break; }   // inherit > LAST_VALID, behavior > CAN_REUSE, ASYNC|SYNC
@@ -526,7 +527,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 104806: {  // mach_vm_write(u64 address, data OOL, dataCnt) into the target task
         Desc* d = q.desc(0);
         const bool w = mid == 104806;
-        uint64_t a = w ? q.arg64(0) : q.arg(0);
+        uint64_t a = w ? abi64::win(q.arg64(0)) : q.arg(0);
         uint32_t cnt = w ? q.arg(2) : q.arg(1);
         if (!d || d->ool.size() < cnt) { simple(KERN_INVALID_ARGUMENT); break; }
         bool ok = a + cnt <= 0x100000000ull && tt.mem->write((uint32_t)a, d->ool.data(), cnt);
@@ -1210,7 +1211,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4807:      // mach_vm_copy(source, size, dest) within the target task
     case 104807: {  // iOS 6: u64 source, size, dest
         const bool w = mid == 104807;
-        uint64_t src = w ? q.arg64(0) : q.arg(0), size = w ? q.arg64(2) : q.arg(1), dst = w ? q.arg64(4) : q.arg(2);
+        uint64_t src = w ? abi64::win(q.arg64(0)) : q.arg(0), size = w ? q.arg64(2) : q.arg(1), dst = w ? abi64::win(q.arg64(4)) : q.arg(2);
         if (size > (64u << 20) || src + size > 0x100000000ull || dst + size > 0x100000000ull) { simple(KERN_INVALID_ADDRESS); break; }
         std::vector<uint8_t> buf(size);
         bool ok = tt.mem->read((uint32_t)src, buf.data(), size) && tt.mem->write((uint32_t)dst, buf.data(), size);
@@ -1222,7 +1223,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4808:      // mach_vm_read_overwrite(address, size, data) -> outsize: target task -> sender
     case 104808: {  // iOS 6: u64 address, size, data -> u64 outsize
         const bool w = mid == 104808;
-        uint64_t src = w ? q.arg64(0) : q.arg(0), size = w ? q.arg64(2) : q.arg(1), dst = w ? q.arg64(4) : q.arg(2);
+        uint64_t src = w ? abi64::win(q.arg64(0)) : q.arg(0), size = w ? q.arg64(2) : q.arg(1), dst = w ? abi64::win(q.arg64(4)) : q.arg(2);
         if (size > (64u << 20) || src + size > 0x100000000ull || dst + size > 0x100000000ull) { simple(KERN_INVALID_ADDRESS); break; }
         std::vector<uint8_t> buf(size);
         bool ok = tt.mem->read((uint32_t)src, buf.data(), size) && sender.mem->write((uint32_t)dst, buf.data(), size);
@@ -1236,7 +1237,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4804:      // mach_vm_read(address, size) -> OOL data, dataCnt: target task -> sender
     case 104804: {  // iOS 6: u64 address, size
         const bool w = mid == 104804;
-        uint64_t src = w ? q.arg64(0) : q.arg(0), size = w ? q.arg64(2) : q.arg(1);
+        uint64_t src = w ? abi64::win(q.arg64(0)) : q.arg(0), size = w ? q.arg64(2) : q.arg(1);
         if (size > (64u << 20) || src + size > 0x100000000ull) { simple(KERN_INVALID_ADDRESS); break; }
         std::vector<uint8_t> buf(size);
         if (!tt.mem->read((uint32_t)src, buf.data(), size)) { simple(KERN_INVALID_ADDRESS); break; }
@@ -1249,7 +1250,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4816:      // iOS 4 mach_vm_region (32-bit layout)
     case 104816: {  // iOS 6 mach_vm_region(inout u64 address, flavor, infoCnt) -> u64 address, u64 size, info[], object_name
         const bool w = mid == 104816;
-        uint64_t addr = w ? q.arg64(0) : q.arg(0);
+        uint64_t addr = w ? abi64::win(q.arg64(0)) : q.arg(0);
         uint32_t flavor = q.arg(w ? 2 : 1), cnt = q.arg(w ? 3 : 2);
         if (mid != 3800 && flavor == 10) flavor = 9;   // xnu legacy conversion
         std::lock_guard<std::recursive_mutex> g(tt.mem->mu);
@@ -1259,7 +1260,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         uint32_t n = region_info(flavor, cnt, rg, info);
         if (!n) { simple(KERN_INVALID_ARGUMENT); break; }
         Reply r(m); r.port(Right{}); r.ndr();
-        if (w) { r.u64(rg.start); r.u64(rg.end - rg.start); } else { r.u32((uint32_t)rg.start); r.u32((uint32_t)(rg.end - rg.start)); }
+        if (w) { r.u64(abi64::out(*tt.mem, rg.start)); r.u64(rg.end - rg.start); } else { r.u32((uint32_t)rg.start); r.u32((uint32_t)(rg.end - rg.start)); }
         r.u32(n);
         for (uint32_t i = 0; i < n; i++) r.u32(info[i]);
         rep = r.build();
@@ -1270,7 +1271,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 3822:      // vm_region_recurse_64
     case 104815: {  // iOS 6 mach_vm_region_recurse(inout u64 address, inout depth, infoCnt) -> u64 address, u64 size, depth, info[]
         const bool w = mid == 104815;
-        uint64_t addr = w ? q.arg64(0) : q.arg(0);
+        uint64_t addr = w ? abi64::win(q.arg64(0)) : q.arg(0);
         uint32_t cnt = q.arg(w ? 3 : 2);
         int kind = mid == 3821 ? 0 : 1;   // 15-word / 16-word info, or the 12-word short form
         if (cnt < (kind == 0 ? 15u : 12u)) { simple(KERN_INVALID_ARGUMENT); break; }
@@ -1281,7 +1282,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         uint32_t info[16];
         uint32_t n = submap_info(kind, rg, info);
         Reply r(m); r.ndr(); r.u32(0);
-        if (w) { r.u64(rg.start); r.u64(rg.end - rg.start); } else { r.u32((uint32_t)rg.start); r.u32((uint32_t)(rg.end - rg.start)); }
+        if (w) { r.u64(abi64::out(*tt.mem, rg.start)); r.u64(rg.end - rg.start); } else { r.u32((uint32_t)rg.start); r.u32((uint32_t)(rg.end - rg.start)); }
         r.u32(0); r.u32(n);   // nesting depth reached (no submaps), info count
         for (uint32_t i = 0; i < n; i++) r.u32(info[i]);
         rep = r.build();
@@ -1401,7 +1402,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
 #endif
         }
         if (!where) { simple(KERN_NO_SPACE); break; }
-        Reply r(m); r.ndr(); r.u32(0); if (w64) r.u64(where); else r.u32(where); r.u32(3); r.u32(7);
+        Reply r(m); r.ndr(); r.u32(0); if (w64) r.u64(abi64::out(*tt.mem, where)); else r.u32(where); r.u32(3); r.u32(7);
         rep = r.build();
         if (trace) fprintf(stderr, "[mig]   vm_remap(src pid %d 0x%x, 0x%x, copy %u, flags 0x%x) = 0x%x\n", st->pid, saddr, size, copy, flags, where);
         break;
@@ -1448,7 +1449,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
                 uint32_t where = a ? a + (delta - skip) : 0;
                 if (a && !(flags & 1) && where != addr) { tt.mem->unmap_shared(a, len); where = 0; }
                 if (where) invalidate(tt, a, len, Inval::VmMap);
-                Reply r(m); r.ndr(); r.u32(where ? 0 : KERN_NO_SPACE); if (w64) r.u64(where); else r.u32(where);
+                Reply r(m); r.ndr(); r.u32(where ? 0 : KERN_NO_SPACE); if (w64) r.u64(abi64::out(*tt.mem, where)); else r.u32(where);
                 rep = r.build();
                 if (trace) fprintf(stderr, "[mig]   vm_map(entry +0x%llx, 0x%x, flags 0x%x) = 0x%x\n", (unsigned long long)off, size, flags, where);
                 break;
@@ -1472,7 +1473,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             where = do_mmap(tt, addr, size, 3, 0x1012, -1, 0, err);
         }
         if (!err && where && copy_src) { tt.mem->write(where, copy_src, size); invalidate(tt, where, size, Inval::VmMap); }
-        Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); if (w64) r.u64(where); else r.u32(where);
+        Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); if (w64) r.u64(abi64::out(*tt.mem, where)); else r.u32(where);
         rep = r.build();
         if (trace) fprintf(stderr, "[mig]   vm_map(0x%x, 0x%x, mask 0x%x, flags 0x%x) = 0x%x\n", addr, size, mask, flags, where);
         break;
@@ -1481,7 +1482,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4818:      // mach_vm_purgable_control(address, control, inout state)
     case 104818: {  // iOS 6: u64 address
         const bool w = mid == 104818;
-        uint64_t addr = w ? q.arg64(0) : q.arg(0);
+        uint64_t addr = w ? abi64::win(q.arg64(0)) : q.arg(0);
         uint32_t control = q.arg(w ? 2 : 1);
         if (control > 1) { simple(KERN_INVALID_ARGUMENT); break; }   // SET_STATE / GET_STATE
         if (!range_mapped(tt, addr, 1)) { simple(KERN_INVALID_ADDRESS); break; }

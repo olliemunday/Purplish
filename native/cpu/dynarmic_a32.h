@@ -14,6 +14,8 @@ std::shared_ptr<ExclusiveMonitorHandle> make_exclusive_monitor(size_t slots);
 // 32-bit ARM (ARMv7: ARM + Thumb-2 + VFPv3/NEON) through dynarmic's A32 JIT with fastmem.
 // Construct it on the host thread that will run it (Apple Silicon JIT write protection is per thread).
 std::unique_ptr<Cpu> make_dynarmic_a32(mem::GuestMem& mem, bool trace, std::shared_ptr<ExclusiveMonitorHandle> monitor, size_t slot);
+// arm64 guest threads (cpu/dynarmic_a64.cpp). Same monitor slots as the A32 Jits of the task.
+std::unique_ptr<Cpu> make_dynarmic_a64(mem::GuestMem& mem, bool trace, std::shared_ptr<ExclusiveMonitorHandle> monitor, size_t slot);
 
 // Guest service trap `mcr p15, 3, Rt, c15, c15, 0` (qemu-ios GL device; Rt = guest address of the
 // call struct). Runs synchronously on the trapping guest thread with that thread's address space.

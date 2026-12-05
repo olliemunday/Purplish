@@ -237,6 +237,7 @@ void GuestMem::fork_from(const GuestMem& parent) {
     std::lock_guard<std::recursive_mutex> g(mu);
     std::lock_guard<std::recursive_mutex> g2(parent.mu);
     prot_ = parent.prot_;
+    is64 = parent.is64;
     rebuild_pt();
     // Whole reservation in one COW remap; untouched PROT_NONE areas come along as they are.
     remap(base_, parent.base_, kSpace, true);

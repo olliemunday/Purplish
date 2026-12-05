@@ -13,6 +13,7 @@
 #include <memory>
 
 #include "kern/kernel.h"
+#include "kern/abi64.h"
 
 namespace kern {
 namespace {
@@ -44,6 +45,17 @@ bool pop_item(Task& t, uint32_t& item, int* prio = nullptr) {
 }
 
 void enter_item(cpu::Cpu& c, const Thread& th, uint32_t entry, uint32_t item, uint32_t reuse, int prio = 0) {
+    if (c.is64()) {   // A64 _pthread_wqthread(self, kport, stackaddr, item, flags) (kern/abi64.h)
+        c.set_xreg(0, abi64::va(th.wq_self));
+        c.set_xreg(1, th.wq_kport);
+        c.set_xreg(2, abi64::va_or_null(th.wq_stack));
+        c.set_xreg(3, abi64::va_or_null(item));
+        c.set_xreg(4, item == 0 ? (kFlagNewSpi | (uint32_t)prio | (reuse ? kFlagReuse : 0)) : reuse);
+        c.set_xreg(31, abi64::va(th.wq_self));
+        c.set_xreg(30, 0);
+        c.set_xreg(32, abi64::va(entry));
+        return;
+    }
     c.set_reg(0, th.wq_self);
     c.set_reg(1, th.wq_kport);
     c.set_reg(2, th.wq_stack);

@@ -7,9 +7,9 @@ if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# dynarmic from external-sources (A32 frontend only for now; A64 later for arm64 iOS).
+# dynarmic from external-sources: A32 (armv6/armv7 guests) and A64 (arm64 guests, iPhone 5s).
 set(DYNARMIC_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../external-sources/dynarmic" CACHE PATH "dynarmic tree")
-set(DYNARMIC_FRONTENDS "A32" CACHE STRING "" FORCE)
+set(DYNARMIC_FRONTENDS "A32;A64" CACHE STRING "" FORCE)
 set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_USE_PRECOMPILED_HEADERS OFF CACHE BOOL "" FORCE)
@@ -42,11 +42,13 @@ ios_user_target(ios-user
     main.cpp
     profile/profile.cpp
     cpu/dynarmic_a32.cpp
+    cpu/dynarmic_a64.cpp
     $<$<BOOL:${IOS_USER_DUAL_MAP}>:cpu/dual_map.cpp>
     $<$<NOT:$<BOOL:${IOS_USER_SOFTMEM}>>:mem/guest_mem.cpp>
     $<$<BOOL:${IOS_USER_SOFTMEM}>:mem/guest_mem_soft.cpp>
     loader/macho.cpp
     kern/kernel.cpp
+    kern/abi64.cpp
     kern/syscalls_ios4.cpp
     kern/syscalls_ios6.cpp
     kern/syscalls_ios7.cpp

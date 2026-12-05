@@ -316,6 +316,7 @@ void GuestMem::fork_from(const GuestMem& parent) {
     std::lock_guard<std::recursive_mutex> g(mu);
     std::lock_guard<std::recursive_mutex> g2(parent.mu);
     clear();
+    is64 = parent.is64;
     sc_private.store(parent.sc_private.load());
     prot_ = parent.prot_;
     for (uint32_t i = 0; i < kPages; i++) {

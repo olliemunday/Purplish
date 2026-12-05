@@ -51,6 +51,8 @@ struct Device {
                                                // looks up "WM8758 Output Device audio0"; later releases use "Codec")
     bool abm_baseband = false;                 // CommCenter uses AppleBasebandManager (iPhone 5): iOS 7+ gets an
                                                // AppleBaseband IOKit entry (main.cpp), or CommCenter asserts
+    bool arm64 = false;                        // 64-bit device (A7+): launchd and the system run arm64 (A64 JIT,
+                                               // 64-bit ABI, kern/abi64.cpp); 32-bit apps still use the A32 path
 };
 
 struct Os {

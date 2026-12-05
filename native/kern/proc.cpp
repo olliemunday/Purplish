@@ -75,8 +75,11 @@ uint64_t now_ns() {
 std::vector<std::string> read_strv(Kernel& k, uint32_t a) {
     std::vector<std::string> v;
     if (!a) return v;
+    const bool w = k.mem().is64;   // 64-bit task: 8-byte pointers (window addresses, low half = offset)
     for (int i = 0; i < 4096; i++) {
-        uint32_t p = k.mem().r32(a + 4 * i);
+        uint32_t p = 0;
+        if (w) { uint64_t q = 0; k.mem().read(a + 8 * (uint32_t)i, &q, 8); if (!q) break; p = (uint32_t)q; }
+        else p = k.mem().r32(a + 4 * i);
         if (!p) break;
         v.push_back(k.mem().read_cstr(p, 65536));
     }
@@ -132,6 +135,7 @@ Ret do_fork(Kernel& k, bool vfork) {
     k.cpu().save(ctx);
     ctx.cpsr &= ~(1u << 29);   // carry clear: success
     ctx.r[1] = 1;              // libSystem's fork stub: r1 != 0 in the child
+    if (ctx.is64) { ctx.a64.pstate &= ~(1u << 29); ctx.a64.x[1] = 1; }   // A64: same in x1
     std::unique_lock<std::mutex> lk(k.ipc.mu);
     Task* c = k.create_task(m.get(), p.exe, &p);
     inherit_state(*c, p);
@@ -144,6 +148,7 @@ Ret do_fork(Kernel& k, bool vfork) {
     c->pthsize = p.pthsize;
     c->mmap_hint = p.mmap_hint;
     ctx.r[0] = (uint32_t)c->pid;
+    if (ctx.is64) ctx.a64.x[0] = (uint32_t)c->pid;
     uint32_t mask = k.thread().sigmask;
     Thread* nt = k.create_thread(*c, true, [ctx](cpu::Cpu& cc) { cc.load(ctx); });
     nt->sigmask = mask;
@@ -165,7 +170,7 @@ int check_exec(Kernel& k, Task& t, const std::string& path) {
     int fd = open(host.c_str(), O_RDONLY);
     uint32_t magic = 0;
     if (fd >= 0) { pread(fd, &magic, 4, 0); close(fd); }
-    if (magic != 0xfeedface && magic != 0xbebafeca) return ENOEXEC;
+    if (magic != 0xfeedface && magic != 0xbebafeca && !(magic == 0xfeedfacf && profile::dev().arm64)) return ENOEXEC;
     return 0;
 }
 
@@ -389,7 +394,11 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     std::string path = k.str(a[1]);
     std::vector<std::string> argv = read_strv(k, a[3]), envp = read_strv(k, a[4]);
     uint32_t ad[6] = {};
-    if (a[2]) k.mem().read(a[2], ad, sizeof ad);
+    if (a[2] && k.mem().is64) {   // _posix_spawn_args_desc: size_t / pointer fields, 8 bytes each
+        uint64_t ad64[6] = {};
+        k.mem().read(a[2], ad64, sizeof ad64);
+        for (int i = 0; i < 6; i++) ad[i] = (uint32_t)ad64[i];
+    } else if (a[2]) k.mem().read(a[2], ad, sizeof ad);
     uint16_t flags = 0;
     uint32_t sigdef = 0, sigmask = k.thread().sigmask;
     int32_t pgroup = 0;

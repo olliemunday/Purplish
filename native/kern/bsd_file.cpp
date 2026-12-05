@@ -1,3 +1,4 @@
+#include <cstddef>
 // BSD file syscalls. Guest fds are host fds (pass-through); paths go through the Vfs.
 // Struct layouts are translated by hand: ILP32 armv7 with 4-byte aligned 64-bit fields.
 #include <dirent.h>
@@ -82,7 +83,43 @@ void fill_common(T& g, const struct stat& s) {
     g.size = s.st_size; g.blocks = s.st_blocks; g.blksize = s.st_blksize; g.flags = IOS_USER_ST_FLAGS(s); g.gen = 0;
 }
 
+// arm64 layouts (natural alignment, 16-byte timespec): struct stat64 144 bytes, struct stat (32-bit ino) 120 bytes.
+struct gts64 { int64_t sec, nsec; };
+struct gstat64_a64 {
+    int32_t dev; uint16_t mode, nlink; uint64_t ino; uint32_t uid, gid; int32_t rdev;
+    gts64 at, mt, ct, bt;
+    int64_t size, blocks; int32_t blksize; uint32_t flags, gen; int32_t lspare; int64_t qspare[2];
+};
+struct gstat_a64 {
+    int32_t dev; uint32_t ino; uint16_t mode, nlink; uint32_t uid, gid; int32_t rdev;
+    gts64 at, mt, ct;
+    int64_t size, blocks; int32_t blksize; uint32_t flags, gen; int32_t lspare; int64_t qspare[2];
+};
+static_assert(sizeof(gstat64_a64) == 144 && offsetof(gstat64_a64, at) == 32 && offsetof(gstat64_a64, size) == 96);
+static_assert(sizeof(gstat_a64) == 120 && offsetof(gstat_a64, at) == 24);
+
+template <typename T>
+static void fill_a64(T& g, const struct stat& s) {
+    g.dev = (int32_t)s.st_dev; g.mode = s.st_mode; g.nlink = (uint16_t)s.st_nlink;
+    g.uid = s.st_uid == getuid() ? 0 : s.st_uid; g.gid = s.st_uid == getuid() ? 0 : s.st_gid; g.rdev = (int32_t)s.st_rdev;
+    g.at = {s.st_atimespec.tv_sec, s.st_atimespec.tv_nsec};
+    g.mt = {s.st_mtimespec.tv_sec, s.st_mtimespec.tv_nsec};
+    g.ct = {s.st_ctimespec.tv_sec, s.st_ctimespec.tv_nsec};
+    g.size = s.st_size; g.blocks = s.st_blocks; g.blksize = s.st_blksize; g.flags = IOS_USER_ST_FLAGS(s); g.gen = 0;
+}
+
 Ret put_stat(Kernel& k, uint32_t buf, const struct stat& s, bool is64) {
+    if (k.mem().is64) {   // 64-bit task (kern/abi64.h)
+        if (is64) {
+            gstat64_a64 g{}; fill_a64(g, s); g.ino = s.st_ino;
+            g.bt = {s.st_birthtimespec.tv_sec, s.st_birthtimespec.tv_nsec};
+            if (!k.mem().write(buf, &g, sizeof g)) return Ret::fail(EFAULT);
+        } else {
+            gstat_a64 g{}; fill_a64(g, s); g.ino = (uint32_t)s.st_ino;
+            if (!k.mem().write(buf, &g, sizeof g)) return Ret::fail(EFAULT);
+        }
+        return Ret::ok(0);
+    }
     if (is64) {
         gstat64 g{}; fill_common(g, s); g.ino = s.st_ino;
         g.bt = {(int32_t)s.st_birthtimespec.tv_sec, (int32_t)s.st_birthtimespec.tv_nsec};
