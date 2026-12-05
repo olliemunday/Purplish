@@ -455,9 +455,33 @@ struct StubClient : UserClient {
 // AppleKeyStore with no passcode and no content protection keys: every call succeeds with zero
 // outputs, except selector 17 (MKBGetDeviceLockState) = 3 (kMobileKeyBagDisabled: no passcode).
 struct KeyStoreClient : UserClient {
-    int externalMethod(uint32_t sel, const uint64_t*, uint32_t nin, const void*, size_t sin, uint64_t* out, uint32_t* nout, void*,
-                       size_t* sout) override {
+    int externalMethod(uint32_t sel, const uint64_t* in, uint32_t nin, const void* sin_p, size_t sin, uint64_t* out, uint32_t* nout,
+                       void* sout_p, size_t* sout) override {
         for (uint32_t i = 0; i < *nout; i++) out[i] = 0;
+        // aks_wrap_key (10: in keybag, class; struct key -> out actual class; struct wrapped) and aks_unwrap_key (11: in
+        // keybag, class; struct wrapped -> struct key). iOS 8 securityd stores the class wrap returns in every keychain
+        // item (v3 blob) and maps it to the item's protection on read: class 0 and an empty wrapped key made securityd
+        // crash (SecAccessControlCopyData(NULL)) on every boot after the first. No device keys here: the "wrap" is the
+        // RFC 3394 IV (8 bytes, the real wrap's overhead) then the key, and unwrap strips it.
+        if (profile::ios8plus() && (sel == 10 || sel == 11) && nin >= 2) {
+            static const uint8_t iv[8] = {0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6};
+            const uint8_t* src = (const uint8_t*)sin_p;
+            uint8_t* dst = (uint8_t*)sout_p;
+            if (sel == 10) {
+                if (sin + 8 > *sout) return gfx::kIOReturnNoSpace;
+                memcpy(dst, iv, 8);
+                memcpy(dst + 8, src, sin);
+                *sout = sin + 8;
+                if (*nout >= 1) out[0] = in[1];   // the class asked for
+            } else {
+                if (sin < 8 || memcmp(src, iv, 8) != 0) return kIOReturnBadArgument;   // not ours (e.g. empty, old items)
+                if (sin - 8 > *sout) return gfx::kIOReturnNoSpace;
+                memcpy(dst, src + 8, sin - 8);
+                *sout = sin - 8;
+                *nout = 0;
+            }
+            return kIOReturnSuccess;
+        }
         if (sel == 17 && *nout >= 1) out[0] = 3;
         // aks_get_lock_state (selector 7): bit 2 = unlocked since boot. iOS 8 MKBDeviceUnlockedSinceBoot reads it;
         // 0 makes datamigrator launch PreBoard (the passcode-at-boot app) and wait for it forever.
