@@ -242,6 +242,7 @@ void Kernel::mach_trap(int num) {
     }
     if (num == -3) {  // mach_absolute_time -> r0:r1
         uint64_t t = mach_absolute_time();
+        if (c.is64()) { c.set_xreg(0, t); return; }   // A64: the whole u64 in x0
         c.set_reg(0, (uint32_t)t);
         c.set_reg(1, (uint32_t)(t >> 32));
         return;
@@ -364,7 +365,7 @@ void Kernel::mach_trap(int num) {
         break;
     }
     case -90: {  // mach_wait_until_trap(u64 deadline, in mach absolute time)
-        uint64_t dl = (uint64_t)r0 | ((uint64_t)c.reg(1) << 32), now = mach_absolute_time();
+        uint64_t dl = c.is64() ? c.xreg(0) : ((uint64_t)r0 | ((uint64_t)c.reg(1) << 32)), now = mach_absolute_time();
         if (dl <= now) break;
         kern::HostTimebase tb;
         mach_timebase_info(&tb);
@@ -391,7 +392,7 @@ void Kernel::mach_trap(int num) {
     }
     case -91: ret = (int32_t)timers->create(t); break;                                                    // mk_timer_create
     case -92: ret = ipc.mod_refs(t, r0, RIGHT_RECEIVE, -1); break;                                          // mk_timer_destroy
-    case -93: ret = timers->arm(t, r0, (uint64_t)c.reg(1) | ((uint64_t)c.reg(2) << 32)); break;             // mk_timer_arm(name, u64)
+    case -93: ret = timers->arm(t, r0, c.is64() ? c.xreg(1) : ((uint64_t)c.reg(1) | ((uint64_t)c.reg(2) << 32))); break;   // mk_timer_arm(name, u64; A64: in x1)
     case -94: ret = timers->cancel(t, r0, c.reg(1)); break;                                                 // mk_timer_cancel(name, *u64)
     case -10: case -12: case -14: case -16: case -17: case -18: case -19: case -20: case -21: case -22: case -23:
     case -15: case -24: case -25: case -41: case -42:
