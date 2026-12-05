@@ -242,7 +242,11 @@ public:
     bool MemoryWriteExclusive64(uint64_t a, uint64_t v, uint64_t e) override { return cas(a, v, e); }
     bool MemoryWriteExclusive128(uint64_t a, A64::Vector v, A64::Vector e) override {
         if (!in_win(a) || !mem_.is_mapped((uint32_t)a) || (a & 15)) { fault(a, "exclusive write"); return false; }
+#ifdef IOSUSER_SOFTMEM
+        unsigned __int128* p = (unsigned __int128*)mem_.page_ptr((uint32_t)a, true);   // 16-aligned: within one page
+#else
         unsigned __int128* p = (unsigned __int128*)mem_.ptr((uint32_t)a);
+#endif
         unsigned __int128 want = ((unsigned __int128)e[1] << 64) | e[0], nv = ((unsigned __int128)v[1] << 64) | v[0];
         return __atomic_compare_exchange_n(p, &want, nv, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     }
