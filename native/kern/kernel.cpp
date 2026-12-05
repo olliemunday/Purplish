@@ -353,7 +353,8 @@ void Kernel::wire_cpu(Thread* raw, cpu::Cpu* c) {
         fprintf(stderr, "ios-user: [%d %s] guest fault (%s) at pc=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x lr=%08x tid=%llu\n", task().pid,
                 task().exe.c_str(), what, pc, cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), cp->reg(14),
                 (unsigned long long)current()->tid);
-        print_frames(task(), cp->reg(7));
+        if (cp->is64()) print_frames64(task(), cp->xreg(29), cp->xreg(30));
+        else print_frames(task(), cp->reg(7));
         // dyld (mapped just above the main stack, profile usrstack) halts with a trap (0xe7ffdefe) after copying its
         // error text to r0: show it.
         const uint32_t dyld_lo = profile::os().usrstack;
@@ -1208,6 +1209,18 @@ void Kernel::print_frames(Task& t, uint32_t fp) {
                 if (t.mem->is_mapped(a) && t.mem->r32(a) == 0xfeedfaceu) { base = a; break; }
         if (base) fprintf(stderr, " 0x%08x(img 0x%x+0x%x)", lr, base, lr - base);
         else fprintf(stderr, " 0x%08x", lr);
+        if (next <= fp) break;
+        fp = next;
+    }
+    fprintf(stderr, "\n");
+}
+
+// arm64: x29 frame chain {fp, lr}; addresses are 64-bit window addresses (low half = offset).
+void Kernel::print_frames64(Task& t, uint64_t fp, uint64_t lr0) {
+    fprintf(stderr, "[frames64] 0x%llx", (unsigned long long)lr0);
+    for (int i = 0; i < 32 && fp && !(fp & 7) && t.mem && t.mem->is_mapped((uint32_t)fp); i++) {
+        uint64_t next = t.mem->r64((uint32_t)fp), lr = t.mem->r64((uint32_t)fp + 8);
+        fprintf(stderr, " 0x%llx", (unsigned long long)lr);
         if (next <= fp) break;
         fp = next;
     }

@@ -19,6 +19,53 @@ Ret sys_einval(Kernel&, const uint32_t*) { return Ret::fail(22); }
 // pthread_setugid_np (fseventsd serves each client as that client's uid). Only recorded: file access
 // is not checked against credentials here. KAUTH_UID_NONE (-101) reverts; assuming twice or reverting
 // without an identity is EPERM. gettid without one is ESRCH.
+// ledger(cmd, arg1, arg2, arg3) (xnu bsd/kern/sys_generic.c). The layouts are the same for 32- and 64-bit
+// tasks (int64 fields, int counts). Was sys_ok: callers (DuetLST) then read an unwritten entry count from their
+// stack, malloc'd that many 96-byte records and strncmp'd past the buffer. Entry names are the xnu-2423 task
+// ledger; balances are zero (nothing is accounted here).
+static const char* const kLedgers[][3] = {
+    {"cpu_time", "sched", "ns"}, {"tkm_private", "physmem", "bytes"}, {"tkm_shared", "physmem", "bytes"},
+    {"phys_mem", "physmem", "bytes"}, {"wired_mem", "physmem", "bytes"}, {"iokit_mem", "physmem", "bytes"},
+    {"phys_footprint", "physmem", "bytes"}, {"phys_compressed", "physmem", "bytes"},
+    {"platform_idle_wakeups", "power", "count"}, {"interrupt_wakeups", "power", "count"},
+};
+static Ret sys_ledger(Kernel& k, const uint32_t* a) {
+    constexpr int kN = sizeof kLedgers / sizeof kLedgers[0];
+    int32_t len = 0;
+    uint32_t cmd = a[0];
+    if (cmd == 1 && !k.mem().read(a[3], &len, 4)) return Ret::fail(EFAULT);   // LEDGER_ENTRY_INFO
+    if (cmd == 2 && !k.mem().read(a[2], &len, 4)) return Ret::fail(EFAULT);   // LEDGER_TEMPLATE_INFO
+    if (len < 0) return Ret::fail(EINVAL);
+    if (cmd == 0 || cmd == 1) {
+        std::lock_guard<std::mutex> g(k.ipc.mu);
+        if (!k.find_task((int)a[1])) return Ret::fail(ESRCH);
+    }
+    if (len > kN) len = kN;
+    switch (cmd) {
+    case 0: {   // LEDGER_INFO: {char li_name[32]; int64 li_id; int64 li_entries}
+        uint8_t info[48] = {};
+        strcpy((char*)info, "Per-task ledger");
+        int64_t id = a[1], n = kN;
+        memcpy(info + 32, &id, 8);
+        memcpy(info + 40, &n, 8);
+        return k.mem().write(a[2], info, sizeof info) ? Ret::ok(0) : Ret::fail(EFAULT);
+    }
+    case 1: {   // LEDGER_ENTRY_INFO: len x 48-byte ledger_entry_info {balance, credit, debit, limit, refill_period, last_refill}
+        std::vector<uint8_t> buf((size_t)len * 48, 0);
+        for (int i = 0; i < len; i++) { uint64_t lim = ~0ull >> 1; memcpy(&buf[i * 48 + 24], &lim, 8); }   // LEDGER_LIMIT_INFINITY
+        if (len && !k.mem().write(a[2], buf.data(), buf.size())) return Ret::fail(EFAULT);
+        return k.mem().write(a[3], &len, 4) ? Ret::ok(0) : Ret::fail(EFAULT);
+    }
+    case 2: {   // LEDGER_TEMPLATE_INFO: len x {name[32], group[32], units[32]} at arg1
+        std::vector<uint8_t> buf((size_t)len * 96, 0);
+        for (int i = 0; i < len; i++)
+            for (int j = 0; j < 3; j++) strncpy((char*)&buf[i * 96 + j * 32], kLedgers[i][j], 31);
+        if (len && !k.mem().write(a[1], buf.data(), buf.size())) return Ret::fail(EFAULT);
+        return k.mem().write(a[2], &len, 4) ? Ret::ok(0) : Ret::fail(EFAULT);
+    }
+    default: return Ret::fail(EINVAL);
+    }
+}
 Ret sys_settid(Kernel& k, const uint32_t* a) {
     Thread& th = k.thread();
     if (a[0] == 0xffffff9bu) {
@@ -197,7 +244,7 @@ void register_bsd_ios6(SyscallTable& t) {
     t.bsd[322] = sys_ok;         // iopolicysys
     t.bsd[323] = sys_ok;         // process_policy
     t.bsd[357] = sys_getaudit_addr;
-    t.bsd[373] = sys_ok;         // ledger (LEDGER_INFO and friends: nothing to report)
+    t.bsd[373] = sys_ledger;
     t.bsd[428] = sys_audit_session_self;
     t.bsd[432] = sys_audit_session_port;
     t.bsd[440] = sys_ok;         // memorystatus_control

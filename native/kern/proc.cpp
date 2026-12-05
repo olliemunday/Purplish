@@ -1270,7 +1270,8 @@ static void terminate_by_signal(Kernel& k, Task& t, int sig) {
         // Self-inflicted (abort, assert): print the frame chain (r7 = frame pointer on iOS).
         cpu::Cpu& c = *cur->cpu;
         fprintf(stderr, "[sig]   pc=0x%08x lr=0x%08x sp=0x%08x r0=0x%x r1=0x%x\n", c.reg(15), c.reg(14), c.reg(13), c.reg(0), c.reg(1));
-        k.print_frames(t, c.reg(7));
+        if (c.is64()) k.print_frames64(t, c.xreg(29), c.xreg(30));
+        else k.print_frames(t, c.reg(7));
     }
     t.wait_status = sig | (is_core_signal(sig) ? 0x80 /* WCOREFLAG */ : 0);
     k.exit_task_locked(t, 128 + sig, false);

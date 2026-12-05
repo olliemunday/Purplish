@@ -226,7 +226,7 @@ static uint64_t prune_rootfs(const std::string& T) {
 // the GL override, the iOS 6 GSCapabilities shm file, Caches/Snapshots (restore creates it). No primed state and no
 // Setup skip: the app keeps the overlay across launches (main.mm), so first-boot work happens once.
 // enable-dylibs-to-override-cache is left to ios-user --gl on|off; fake disks etc. to kern/seed.cpp.
-static bool make_overlay(const PackageOptions& o, const std::string& ov, std::string* err) {
+static bool make_overlay(const PackageOptions& o, const std::string& ov, const std::string& rootfs, std::string* err) {
     if (!mkdirs(ov + "/private/etc", err)) return false;
     if (!o.gles_override.empty()) {
         std::string d = ov + "/System/Library/Frameworks/OpenGLES.framework";
@@ -254,6 +254,22 @@ static bool make_overlay(const PackageOptions& o, const std::string& ov, std::st
         }
     }
     if (!mkdirs(ov + "/private/var/mobile/Library/Caches/Snapshots", err)) return false;
+    // No Bluetooth controller is emulated (BTServer finds no serial port and exits; MobileGestalt "bluetooth" is false).
+    // iOS 7.0.x wirelessproxd still calls -[CBCentralManager stopScan] on every screen on/off, and 7.0's CoreBluetooth
+    // then sends on its never-made XPC connection (sig 11, relaunched each time). Disabled through launchd's own
+    // overrides database, as "launchctl unload -w" does. 7.1's CoreBluetooth checks first, so only 7.0.x.
+    @autoreleasepool {
+        NSString* sv = [NSString stringWithFormat:@"%s/System/Library/CoreServices/SystemVersion.plist", rootfs.c_str()];
+        NSString* build = [NSDictionary dictionaryWithContentsOfFile:sv][@"ProductBuildVersion"];
+        if ([build hasPrefix:@"11A"] || [build hasPrefix:@"11B"]) {
+            static const char kOverrides[] =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                "<plist version=\"1.0\"><dict><key>com.apple.wirelessproxd</key><dict><key>Disabled</key><true/></dict></dict></plist>\n";
+            std::string d = ov + "/private/var/db/launchd.db/com.apple.launchd";
+            if (!mkdirs(d, err) || !write_file(d + "/overrides.plist", kOverrides, sizeof kOverrides - 1, err)) return false;
+        }
+    }
     return true;
 }
 
@@ -284,7 +300,7 @@ PackageResult build_package(const PackageOptions& o) {
     }
     if (o.progress && !o.progress("overlay", 0, 1)) { remove_tree(tmp); return fail("cancelled"); }
     R.pruned = prune_rootfs(tmp + "/rootfs");
-    if (!make_overlay(o, tmp + "/overlay-base", &err)) { remove_tree(tmp); return fail(err); }
+    if (!make_overlay(o, tmp + "/overlay-base", tmp + "/rootfs", &err)) { remove_tree(tmp); return fail(err); }
 
     std::string stamp = std::string(kVersionLine) + "ipsw\t" + o.ipsw + "\nboard\t" + o.board + "\n";
     if (!write_file(tmp + "/" + kStamp, stamp.data(), stamp.size(), &err)) { remove_tree(tmp); return fail(err); }

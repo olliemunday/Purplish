@@ -139,7 +139,8 @@ public:
     void on_svc(uint32_t imm);
     void dump_threads();   // debug: every live thread's syscall + frame chain (stderr)
     void dump_task(Task& t, bool ipc_locked);   // debug: same for one task
-    void print_frames(Task& t, uint32_t fp);   // debug: r7 frame chain, images outside the shared cache located
+    void print_frames(Task& t, uint32_t fp);
+    void print_frames64(Task& t, uint64_t fp, uint64_t lr);   // debug: r7 frame chain, images outside the shared cache located
     bool on_unmapped_read(uint32_t addr, int size, uint64_t& out);
 
     // Current guest thread (thread_local).

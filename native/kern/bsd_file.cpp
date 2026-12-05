@@ -263,6 +263,7 @@ static bool fsevents_ioctl(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, R
     return true;
 }
 
+static bool in_overlay(Kernel& k, const std::string& h);
 Ret sys_open(Kernel& k, const uint32_t* a) {
     std::string g = k.gpath(a[0]);
     int flags = (int)a[1];
@@ -275,6 +276,20 @@ Ret sys_open(Kernel& k, const uint32_t* a) {
     int fd = Vfs::open_bt_uart(h);
     if (fd == -2) fd = open(h.c_str(), flags & ~O_CLOEXEC, (mode_t)(a[2] & ~k.task().umask));
     else if (fd >= 0) fcntl(fd, F_SETFL, flags & O_NONBLOCK);   // dups share one description: set it per open
+    // Root ignores mode bits (xnu vnode_authorize: suser passes DAC). The host user does not: open with the owner
+    // bits added, then put the mode back. backupd (root) creates /tmp/RestoreFromBackupLock with open(O_CREAT) and no
+    // mode, so the file gets stack junk (e.g. 0140); every later backupd then died on "Permission denied".
+    if (fd < 0 && errno == EACCES && k.task().euid == 0) {
+        struct stat st;
+        if (stat(h.c_str(), &st) == 0 && st.st_uid == getuid() && !S_ISDIR(st.st_mode) && in_overlay(k, h)) {
+            mode_t m = st.st_mode & 07777;
+            chmod(h.c_str(), m | 0600);
+            fd = open(h.c_str(), flags & ~O_CLOEXEC, (mode_t)(a[2] & ~k.task().umask));
+            int e = errno;
+            chmod(h.c_str(), m);
+            errno = e;
+        }
+    }
     // /dev/console -> host /dev/stderr: reopening it O_RDWR fails when stderr is a write-only file (a log redirect);
     // the guest console is ours to give, so hand out the host stderr itself (iPhone OS 1.0 launchd opens it O_RDWR).
     // In the iOS app sandbox /dev/stderr does not open at all (ENOENT): same fallback, /dev/null as the last resort.
