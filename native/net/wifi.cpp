@@ -5,6 +5,7 @@
 // apple80211req (ILP32): {char ifname[16]; int type; int val; uint32 len; void* data} = 32 bytes.
 // GET results go to `data` (up to len, len updated) and/or `val`. Struct layouts are the
 // version-prefixed apple80211_*_data records of IO80211Family (all fields 32-bit).
+#include "profile/profile.h"
 #include "net/wifi.h"
 
 #include <atomic>
@@ -59,20 +60,25 @@ std::vector<uint8_t> entitlements_of(const std::string& host_path) {
     uint8_t h[32];
     long base = 0;
     if (!rd(0, h, 8)) { fclose(f); return none; }
-    if (be32(h) == 0xcafebabe) {   // fat: the armv7 slice (else the first ARM one)
+    // A 64-bit device runs the arm64 slice when there is one (Kernel::load_image), so its entitlements apply.
+    static const bool want64 = profile::dev().arm64 && !getenv("PURPLISH_FORCE32");
+    if (be32(h) == 0xcafebabe) {   // fat: the armv7 slice (else the first ARM one); arm64 on a 64-bit device
         uint32_t n = be32(h + 4);
-        long pick = -1;
+        long pick = -1, pick64 = -1;
         for (uint32_t i = 0; i < n && i < 16; i++) {
             uint8_t fa[20];
             if (!rd(8 + 20 * i, fa, 20)) break;
             if (be32(fa) == 12 && (pick < 0 || be32(fa + 4) == 9)) pick = be32(fa + 8);
+            if (be32(fa) == 0x0100000c && pick64 < 0) pick64 = be32(fa + 8);
         }
+        if (want64 && pick64 >= 0) pick = pick64;
         if (pick < 0) { fclose(f); return none; }
         base = pick;
     }
     uint32_t mh[7];
-    if (!rd(base, mh, 28) || mh[0] != 0xfeedface) { fclose(f); return none; }
-    long off = base + 28;
+    if (!rd(base, mh, 28) || (mh[0] != 0xfeedface && mh[0] != 0xfeedfacf)) { fclose(f); return none; }
+    long hsz = mh[0] == 0xfeedfacf ? 32 : 28;   // mach_header_64 has a reserved word
+    long off = base + hsz;
     for (uint32_t i = 0; i < mh[4]; i++) {
         uint32_t lc[4];
         if (!rd(off, lc, 16)) break;
