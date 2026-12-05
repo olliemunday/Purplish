@@ -39,6 +39,10 @@ void iov_at(const mem::GuestMem& m, uint32_t iov, uint32_t i, uint32_t& base, ui
 // i64 sec at +0, frac at +8 (timespec: long tv_nsec, timeval: int tv_usec + pad; both read as the low 32 bits).
 bool read_tvs(const mem::GuestMem& m, uint32_t addr, int32_t* out, int n);
 bool write_tvs(mem::GuestMem& m, uint32_t addr, const int32_t* in, int n);
+// A guest size_t (sysctl oldlenp): 4 bytes for a 32-bit task, 8 for LP64 (the upper half must be
+// written: callers leave stack junk there). Reads clamp to 32 bits.
+uint32_t rd_size(const mem::GuestMem& m, uint32_t addr);
+void wr_size(mem::GuestMem& m, uint32_t addr, uint32_t v);
 // struct rusage from its ILP32 form (2 timevals + 14 longs = 18 words). LP64: 2 x 16 + 14 x 8 = 144 bytes.
 bool write_rusage(mem::GuestMem& m, uint32_t addr, const uint32_t r[18]);
 

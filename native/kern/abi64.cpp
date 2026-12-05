@@ -24,6 +24,17 @@ void iov_at(const mem::GuestMem& m, uint32_t iov, uint32_t i, uint32_t& base, ui
     else { base = m.r32(iov + 8 * i); len = m.r32(iov + 8 * i + 4); }
 }
 
+uint32_t rd_size(const mem::GuestMem& m, uint32_t addr) {
+    if (!m.is64) return m.r32(addr);
+    uint64_t v = 0;
+    m.read(addr, &v, 8);
+    return v > 0xffffffffull ? 0xffffffffu : (uint32_t)v;
+}
+void wr_size(mem::GuestMem& m, uint32_t addr, uint32_t v) {
+    if (!m.is64) { m.w32(addr, v); return; }
+    uint64_t x = v;
+    m.write(addr, &x, 8);
+}
 bool read_tvs(const mem::GuestMem& m, uint32_t addr, int32_t* out, int n) {
     if (!m.is64) return m.read(addr, out, 8 * n);
     for (int i = 0; i < n; i++) {

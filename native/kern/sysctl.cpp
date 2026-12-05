@@ -10,6 +10,7 @@
 // Introspection ({0,2} next, {0,3} name2oid, {0,4} oidfmt, {0,5} name) is in sysctl_dispatch().
 // Unknown mibs and names log one `[sysctl] UNKNOWN` line per distinct mib and return ENOENT.
 // Writes: EPERM unless the node has F_WR and a `set` (all callers are root).
+#include "abi64.h"
 #include <sys/time.h>
 
 #include <algorithm>
@@ -484,16 +485,16 @@ void log_unknown(const std::string& key, const char* fmt, const std::string& det
 // Copies out like put_out used to (ENOMEM tells the caller the needed length), but a short buffer still receives the head.
 Ret emit(Kernel& k, uint32_t oldp, uint32_t oldlenp, const uint8_t* data, size_t len) {
     if (!oldlenp) return Ret::ok(0);
-    uint32_t cap = k.mem().r32(oldlenp);
+    uint32_t cap = abi64::rd_size(k.mem(), oldlenp);
     if (oldp) {
         if (cap < len) {
             if (cap) k.mem().write(oldp, data, cap);
-            k.mem().w32(oldlenp, (uint32_t)len);
+            abi64::wr_size(k.mem(), oldlenp, (uint32_t)len);
             return Ret::fail(ENOMEM);
         }
         k.mem().write(oldp, data, (uint32_t)len);
     }
-    k.mem().w32(oldlenp, (uint32_t)len);
+    abi64::wr_size(k.mem(), oldlenp, (uint32_t)len);
     return Ret::ok(0);
 }
 
@@ -632,7 +633,7 @@ Ret sysctl_dispatch(Kernel& k, const uint32_t* a) {
     Out o;
     int e = cur->get ? cur->get(c, o) : ENOENT;
     if (e) return Ret::fail(e);
-    if (cur->dual && o.size() == 8 && oldp && oldlenp && k.mem().r32(oldlenp) == 4) o.resize(4);   // int-sized caller
+    if (cur->dual && o.size() == 8 && oldp && oldlenp && abi64::rd_size(k.mem(), oldlenp) == 4) o.resize(4);   // int-sized caller
     Ret r = (oldp || oldlenp) ? emit(k, oldp, oldlenp, o.data(), o.size()) : Ret::ok(0);
     if (r.err) return r;
     if (newp) {

@@ -1353,7 +1353,10 @@ uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, ui
     bool anon = (flags & MAP_ANON_) || gfd < 0;
     int fd = anon ? -1 : t.fds.host(gfd);
     if (!anon && fd < 0) { err = EBADF; return 0; }
-    uint32_t alen = (len + mem::kPageMask) & ~mem::kPageMask;
+    // A 64-bit task's pages are 16K (vm_page_size): lengths round to 16K too (zero past EOF), as libmalloc and
+    // dyld expect. 32-bit: 4K.
+    const uint32_t pmask = m.is64 ? 0x3fffu : mem::kPageMask;
+    uint32_t alen = (uint32_t)(((uint64_t)len + pmask) & ~(uint64_t)pmask);
     uint32_t where;
     bool shared = (flags & MAP_SHARED_) != 0;
     if (alen >= (64u << 20))

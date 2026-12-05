@@ -1,4 +1,5 @@
 // BSD process / memory / misc syscalls.
+#include "abi64.h"
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -212,12 +213,12 @@ Ret sys_shared_region_make_private_np(Kernel&, const uint32_t*) { return Ret::ok
 // --- sysctl: the OID tree lives in kern/sysctl.cpp ---
 Ret put_out(Kernel& k, uint32_t oldp, uint32_t oldlenp, const void* data, uint32_t len) {
     if (!oldlenp) return Ret::ok(0);
-    uint32_t cap = k.mem().r32(oldlenp);
+    uint32_t cap = abi64::rd_size(k.mem(), oldlenp);
     if (oldp) {
-        if (cap < len) { k.mem().w32(oldlenp, len); return Ret::fail(ENOMEM); }
+        if (cap < len) { abi64::wr_size(k.mem(), oldlenp, len); return Ret::fail(ENOMEM); }
         k.mem().write(oldp, data, len);
     }
-    k.mem().w32(oldlenp, len);
+    abi64::wr_size(k.mem(), oldlenp, len);
     return Ret::ok(0);
 }
 

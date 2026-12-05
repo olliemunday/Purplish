@@ -1474,28 +1474,35 @@ bool kern_proc_sysctl(Kernel& k, const int* mib, uint32_t namelen, std::vector<u
         if (op == 3 && t.pgid != mib[3]) continue;                       // KERN_PROC_SESSION (sid == pgid here)
         if (op == 5 && (int)t.euid != mib[3]) continue;                  // KERN_PROC_UID
         if (op == 6 && (int)t.uid != mib[3]) continue;                   // KERN_PROC_RUID
-        uint8_t b[492] = {};
+        // 64-bit tasks get the LP64 layout (648 bytes: extern_proc 296 + eproc 352; offsets from
+        // the macOS SDK, which shares the struct). The armv7 one stays as it was.
+        const bool lp = k.mem().is64;
+        uint8_t b[648] = {};
+        const size_t bsz = lp ? 648 : 492;
         auto put = [&](int off, uint32_t v) { memcpy(b + off, &v, 4); };
         uint64_t st = task_start_unix_us(t);
-        put(0, (uint32_t)(st / 1000000)); put(4, (uint32_t)(st % 1000000));   // p_starttime
-        put(16, 0x00004004 | (t.sugid ? 0x100u : 0u));                        // p_flag: P_EXEC | P_CONTROLT-free (| P_SUGID)
-        b[20] = t.zombie ? 5 : t.stopped ? 4 : 2;                             // p_stat: SZOMB / SSTOP / SRUN
-        put(24, t.pid); put(28, t.ppid);
-        b[160] = 31; b[161] = 31; b[162] = (uint8_t)(int8_t)t.nice;           // p_priority, p_usrpri, p_nice
+        if (lp) { uint64_t sec = st / 1000000; memcpy(b, &sec, 8); put(8, (uint32_t)(st % 1000000)); }
+        else { put(0, (uint32_t)(st / 1000000)); put(4, (uint32_t)(st % 1000000)); }   // p_starttime
+        const int pf = lp ? 32 : 16, pc = lp ? 240 : 160, px = lp ? 280 : 188;
+        put(pf, 0x00004004 | (t.sugid ? 0x100u : 0u));                        // p_flag: P_EXEC | P_CONTROLT-free (| P_SUGID)
+        b[pf + 4] = t.zombie ? 5 : t.stopped ? 4 : 2;                         // p_stat: SZOMB / SSTOP / SRUN
+        put(pf + 8, t.pid); put(pf + 12, t.ppid);                             // p_pid, p_oppid
+        b[pc] = 31; b[pc + 1] = 31; b[pc + 2] = (uint8_t)(int8_t)t.nice;      // p_priority, p_usrpri, p_nice
         std::string comm = t.exe.substr(t.exe.rfind('/') + 1);
-        memcpy(b + 163, comm.c_str(), std::min<size_t>(comm.size(), 16));     // p_comm[17]
-        put(188, (uint16_t)((t.wait_status >> 8) & 0xff));                    // p_xstat
-        const int e = 196;                                                    // eproc
-        put(e + 80, t.uid); put(e + 84, t.svuid); put(e + 88, t.gid); put(e + 92, t.svgid);   // pcred p_ruid/svuid/rgid/svgid
-        put(e + 96, 1);
-        put(e + 104, 1); put(e + 108, t.euid);                                              // ucred: version, uid
+        memcpy(b + pc + 3, comm.c_str(), std::min<size_t>(comm.size(), 16));  // p_comm[17]
+        put(px, (uint16_t)((t.wait_status >> 8) & 0xff));                     // p_xstat
+        const int e = lp ? 296 : 196;                                         // eproc
+        const int pr = lp ? 96 : 80, uc = lp ? 120 : 104, ep = lp ? 264 : 220;
+        put(e + pr, t.uid); put(e + pr + 4, t.svuid); put(e + pr + 8, t.gid); put(e + pr + 12, t.svgid);   // pcred p_ruid/svuid/rgid/svgid
+        put(e + pr + 16, 1);
+        put(e + uc, 1); put(e + uc + 4, t.euid);                                            // ucred: version, uid
         {   // ngroups (short) and groups[16]: the same list getgroups returns
             size_t ng = std::min<size_t>(t.groups.size(), 16);
-            b[e + 112] = (uint8_t)ng;
-            for (size_t gi = 0; gi < ng; gi++) put(e + 116 + 4 * (int)gi, t.groups[gi]);
+            b[e + uc + 8] = (uint8_t)ng;
+            for (size_t gi = 0; gi < ng; gi++) put(e + uc + 12 + 4 * (int)gi, t.groups[gi]);
         }
-        put(e + 220, t.ppid); put(e + 224, t.pgid); put(e + 232, 0xffffffffu); put(e + 236, 0); // e_ppid, e_pgid, e_tdev NODEV, e_tpgid
-        out.insert(out.end(), b, b + sizeof b);
+        put(e + ep, t.ppid); put(e + ep + 4, t.pgid); put(e + ep + 12, 0xffffffffu); put(e + ep + 16, 0); // e_ppid, e_pgid, e_tdev NODEV, e_tpgid
+        out.insert(out.end(), b, b + bsz);
         if (op == 1) break;
     }
     return true;

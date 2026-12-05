@@ -61,7 +61,7 @@ std::vector<uint8_t> entitlements_of(const std::string& host_path) {
     long base = 0;
     if (!rd(0, h, 8)) { fclose(f); return none; }
     // A 64-bit device runs the arm64 slice when there is one (Kernel::load_image), so its entitlements apply.
-    static const bool want64 = profile::dev().arm64 && !getenv("PURPLISH_FORCE32");
+    const bool want64 = profile::dev().arm64 && !getenv("PURPLISH_FORCE32");   // per call: the app may boot several devices
     if (be32(h) == 0xcafebabe) {   // fat: the armv7 slice (else the first ARM one); arm64 on a 64-bit device
         uint32_t n = be32(h + 4);
         long pick = -1, pick64 = -1;
