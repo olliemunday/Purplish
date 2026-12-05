@@ -57,18 +57,20 @@ struct ClcdClient : UserClient {
     }
 
     // One vsync message body (after mach_msg_header_t; msgh_id 53). See CONTRACTS.md "Vsync notification".
-    // Returns the body size: 68 (32-bit client) or 100 (64-bit: OSNotificationHeader64 with io_user_reference_t
-    // refs[8], then result and three packed u64 args; xnu IOUserClient::_sendAsyncResult64 msg64).
+    // Returns the body size: 68 (32-bit client) or 124 (64-bit: OSNotificationHeader64 with io_user_reference_t
+    // refs[8], then result and six u64 args; xnu IOUserClient::_sendAsyncResult64 msg64, pack(4)).
+    // The six args are the 32-bit message's halves, one per io_user_reference_t: the arm64 IOMobileFramebuffer
+    // callout (7.1.2, 0x18773a868) rebuilds each value as args[2k] | args[2k+1] << 32.
     static size_t buildVsync(uint8_t* b, uint64_t cb, uint64_t refcon, uint64_t count, uint64_t ts, uint64_t period) {
         if (cb >> 32) {   // a 64-bit task's callbacks are window addresses (kern/abi64.h)
-            memset(b, 0, 100);
-            uint32_t hdr[2] = {0x1c, 150};   // content size: result + 3 u64 args; kIOAsyncCompletionNotificationType
+            memset(b, 0, 124);
+            uint32_t hdr[2] = {0x34, 150};   // content size: result + 6 u64 args; kIOAsyncCompletionNotificationType
             memcpy(b, hdr, 8);
             memcpy(b + 8 + 8, &cb, 8);       // reference[1]: callout
             memcpy(b + 8 + 16, &refcon, 8);  // reference[2]: refcon
-            uint64_t args[3] = {count, ts, period};
-            memcpy(b + 76, args, 24);        // result (0) at 72
-            return 100;
+            uint64_t args[6] = {(uint32_t)count, count >> 32, (uint32_t)ts, ts >> 32, (uint32_t)period, period >> 32};
+            memcpy(b + 76, args, 48);        // result (0) at 72
+            return 124;
         }
         uint32_t w[17] = {};
         w[0] = 0x1c;   // content size: result + 6 args
@@ -121,7 +123,7 @@ struct ClcdClient : UserClient {
                     uint64_t lt = (uint64_t)((double)late * (double)tps / 1e9);
                     ts = ts > lt ? ts - lt : 0;
                 }
-                uint8_t body[100];
+                uint8_t body[124];
                 size_t bn = buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / g->cfg.vsyncHz));
                 send(0, 53 /* kOSNotificationMessageID */, body, bn);
             }
@@ -216,7 +218,7 @@ struct ClcdClient : UserClient {
                 ts = ts > lt ? ts - lt : 0;
             }
             if (perf::on) perf::vsync_stamp(v.get(), who, (uint64_t)((double)ts * 1e9 / (double)tps), late);
-            uint8_t body[100];
+            uint8_t body[124];
             size_t bn = buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / g->cfg.vsyncHz));
             if (send) send(0, 53 /* kOSNotificationMessageID */, body, bn);
             lk.lock();
