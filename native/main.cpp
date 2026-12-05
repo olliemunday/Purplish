@@ -792,8 +792,11 @@ int main(int argc, char** argv) {
         if (left > 0) std::this_thread::sleep_for(std::chrono::duration<double>(left));
     };
     // backboardd exit(0) only happens when it hands off to launchd for a shutdown or restart (a crash is a signal).
-    k.on_task_exit = [&](const kern::Task& t) {
-        if (t.wait_status == 0 && t.exe.size() >= 11 && t.exe.compare(t.exe.size() - 11, 11, "/backboardd") == 0) start_spinner();
+    // iOS 8 launchd ends backboardd with SIGTERM during "system shutdown" instead (a crash is SIGABRT / SIGSEGV etc.).
+    const bool bb_term_is_shutdown = profile::ios8plus();
+    k.on_task_exit = [&, bb_term_is_shutdown](const kern::Task& t) {
+        bool down = t.wait_status == 0 || (bb_term_is_shutdown && t.wait_status == 15 /* SIGTERM */);
+        if (down && t.exe.size() >= 11 && t.exe.compare(t.exe.size() - 11, 11, "/backboardd") == 0) start_spinner();
     };
     std::atomic<kern::Task*> root_task{task};
     std::atomic<bool> rebooting{false};

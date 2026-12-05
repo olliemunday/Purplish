@@ -117,6 +117,14 @@ const SyscallTable& ios8_table() {
             }
         };
         s.bsd_names[458] = "coalition";
+        // system_override(uint64_t timeout, uint64_t flags) (xnu-2782 kern_overrides.c): launchd lifts I/O and CPU
+        // throttling for the shutdown and asserts on failure (an ENOSYS here crashed pid 1 before the spinner).
+        // Neither throttle is modeled: valid flags (IO_THROTTLE 1 | CPU_THROTTLE 2, not 0) succeed.
+        s.bsd[454] = [](Kernel&, const uint32_t* a) {
+            uint32_t flags = a[1];
+            return flags == 0 || (flags & ~3u) ? Ret::fail(EINVAL) : Ret::ok(0);
+        };
+        s.bsd_names[454] = "system_override";
         struct { int n; BsdFn f; const char* name; } at[] = {
             {463, sys_openat, "openat"}, {464, sys_openat_nocancel, "openat_nocancel"}, {465, sys_renameat, "renameat"},
             {466, sys_faccessat, "faccessat"}, {467, sys_fchmodat, "fchmodat"}, {468, sys_fchownat, "fchownat"},

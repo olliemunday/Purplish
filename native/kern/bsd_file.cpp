@@ -619,9 +619,12 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
     case 64: {
         struct stat st;
         if (!is_vnode(*f, &st)) return Ret::fail(EBADF);
-        if ((hostio::fcntl(f->fd, F_GETFL) & O_ACCMODE) == O_RDONLY) return Ret::fail(EBADF);   // write access
+        // xnu checks write permission on the vnode (vnode_authorize WRITE_DATA), not the fd's open mode. A directory
+        // fd is always O_RDONLY: iOS 8 installd / containermanagerd set class 4 on new dirs (else no app containers).
+        if (!S_ISDIR(st.st_mode) && (hostio::fcntl(f->fd, F_GETFL) & O_ACCMODE) == O_RDONLY) return Ret::fail(EBADF);
         uint32_t cls = a[2];
-        if (cls < 1 || cls > 4) return Ret::fail(EINVAL);   // PROTECTION_CLASS_A..D
+        // PROTECTION_CLASS_A..D; directories may also be DIR_NONE (0) (xnu cp_is_valid_class)
+        if (cls < (S_ISDIR(st.st_mode) ? 0u : 1u) || cls > 4) return Ret::fail(EINVAL);
         std::lock_guard<std::mutex> g(prot_mu);
         prot_class[{st.st_dev, st.st_ino}] = int(cls);
         return Ret::ok(0);
@@ -839,6 +842,18 @@ static bool list_dir(Kernel& k, HostFile& f) {
             if (seen.insert(e->d_name).second) f.ents.push_back({e->d_name, e->d_type, e->d_ino});
         }
         closedir(d);
+    }
+    // iOS volumes are HFS+: entries come back in catalog key order (case-insensitive name order), not the host's
+    // APFS hash order. iOS 8 datamigrator runs DataClassMigrators in directory order ("00LaunchServicesMigrator",
+    // "0AppMigrator" sort first by design); in hash order MobileSlideShow ran before Accounts and deadlocked on
+    // accountsd, which holds clients until Accounts.migrator posts ACMigrationDidFinish.
+    if (profile::ios8plus() && f.gpath != "/dev") {
+        auto dot = [](const std::string& n) { return n == "." || n == ".."; };
+        auto it = std::stable_partition(f.ents.begin(), f.ents.end(), [&](const auto& e) { return dot(e.name); });
+        std::sort(it, f.ents.end(), [](const auto& x, const auto& y) {
+            int c = strcasecmp(x.name.c_str(), y.name.c_str());
+            return c ? c < 0 : x.name < y.name;
+        });
     }
     if (f.gpath == "/dev")   // ptmx and the live ttysNNN (ttyname walks /dev for the slave's st_rdev)
         for (auto& n : pty::dev_names())
