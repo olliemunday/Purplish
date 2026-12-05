@@ -635,8 +635,11 @@ Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint3
     // Activation shim: lockdownd's dealwith_activation short-circuits to "Activated" on dev
     // boards (hw.model ending in "DEV", not K48). Activation records need Apple's signature,
     // so lockdownd alone sees the profile's dev_model (N90DEV); it reads hw.model nowhere else. IOSUSER_NO_HACTIVATE=1: off.
+    // iOS 8 moved dealwith_activation into mobactivationd, which reads hw.model itself: same shim for it.
     static const bool hact = !getenv("IOSUSER_NO_HACTIVATE");
-    if (hact && namelen == 2 && mib[0] == 6 && mib[1] == 2 && !newp && k.task().exe == "/usr/libexec/lockdownd") {
+    if (hact && namelen == 2 && mib[0] == 6 && mib[1] == 2 && !newp &&
+        (k.task().exe == "/usr/libexec/lockdownd" ||
+         k.task().exe == "/System/Library/PrivateFrameworks/MobileActivation.framework/Support/mobactivationd")) {
         const char* dm = profile::dev().dev_model;
         return emit(k, oldp, oldlenp, (const uint8_t*)dm, strlen(dm) + 1);
     }
