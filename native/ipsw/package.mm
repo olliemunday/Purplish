@@ -55,6 +55,15 @@ static const Firmware kFirmware[] = {
      "ff95d392a307dfd6bb4f6d9ad4ef5db2ab50e015cee5366b5195090a1b4f4c84a86f30f5",
      "83f82bb816d59b13451b1fbc21332b730f5138e40148f8815767f1f92b0f16cb",
      "4955c27b46e5eaf7e7b3829da15fefcf"},
+    // iOS 7.0.1 on the iPhone 5s (11A470a; the 5s shipped with 7.0, Apple's first 5s restore image is 7.0.1). Keys
+    // "Innsbruck_11A470a_(iPhone6,1)" from api.ipsw.me/v4/keys/ipsw/iPhone6,1/11A470a; URL, size, SHA-1
+    // (df7c1790291470e1a734f16adc122c3b1dc993f2) from api.ipsw.me/v4/device/iPhone6,1.
+    {"ios7.0.1", "iPhone6,1", "7.0.1", "11A470a", "n51ap",
+     "https://secure-appldnld.apple.com/iOS7/031-0290.20130914.khyTp/iPhone6,1_7.0.1_11A470a_Restore.ipsw",
+     "iPhone6,1_7.0.1_11A470a_Restore.ipsw", 1489997303ull,
+     "7d68225f85c5be2ac566860d0e181fbce3f373366d50fcf77a4b9ef7693fac676d3703e5",
+     "c59a43d6ad9eb4389b11094d88b1255ee09e84bf99f5f0a40f59724eecbe3752",
+     "e751f67e587827078385f9062d916915"},
     // iOS 4.2.1 on the iPhone 4, bring-up (branch ios-versions). Keys "Jasper_8C148_(iPhone3,1)" from
     // api.ipsw.me/v4/keys/ipsw/iPhone3,1/8C148; URL, size, SHA-1 (b8b485c111fc25515487dbada0f2e630b66ccdb1)
     // from api.ipsw.me/v4/ipsw/iPhone3,1/8C148.
@@ -97,6 +106,16 @@ const Firmware* known_firmware(const std::string& profile) {
     for (auto& f : kFirmware)
         if (os == f.profile && (board.empty() || strcasecmp(board.c_str(), f.board) == 0)) return &f;
     return nullptr;
+}
+
+std::string package_os_tag(const Firmware* fw) {
+    if (!fw) return "6";
+    const std::string major(fw->version, strcspn(fw->version, "."));
+    for (auto& f : kFirmware) {
+        if (&f == fw) break;
+        if (strcmp(f.board, fw->board) == 0 && std::string(f.version, strcspn(f.version, ".")) == major) return fw->version;
+    }
+    return major;
 }
 
 static const char* kStamp = ".purplish-package";

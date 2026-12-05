@@ -87,6 +87,11 @@ static const Os kOses[] = {
     {"ios7.1.2", "11D257", "7.1.2", "14.0.0", 199506, "xnu-2423.10.71~1", &kern::ios7_table,
      0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
      0x2be00000},
+    // iOS 7.0.1 (xnu-2423.1), iPhone 5s only (no public 7.0 restore image for it: the 5s shipped with 7.0).
+    // Same kernel generation as 7.1.2: same table and flags.
+    {"ios7.0.1", "11A470a", "7.0.1", "14.0.0", 199506, "xnu-2423.1.74~2", &kern::ios7_table,
+     0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
+     0x2be00000},
     // iOS 4.2.1 (xnu-1504), the first bring-up target; back in bring-up on branch ios-versions (untested).
     {"ios4.2.1", "8C148", "4.2.1", "10.4.0", 199506, "xnu-1504.58.28~3", &kern::ios4_table,
      2, 1, 1, true, true, 108037ull * 8192, false, false, 0x40000000, false, false, true},

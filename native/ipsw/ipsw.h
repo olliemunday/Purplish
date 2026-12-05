@@ -102,6 +102,9 @@ struct Firmware {
     uint64_t size;
     const char *rootfs_key, *dt_key, *dt_iv;   // hex
 };
+// Package dir tag: the major ("6", "7") for the first firmware of a major on a board, the full version ("7.0.1")
+// for a later one, so two firmwares of one major on one board do not share a package.
+std::string package_os_tag(const Firmware* fw);
 const Firmware* known_firmware(const std::string& profile);   // "ios6.1.3" (iPhone 4) or "ios6.1.3:n41ap"; nullptr if unknown
 struct PackageOptions {
     std::string ipsw, pkgdir, board;   // ipsw: local path or URL

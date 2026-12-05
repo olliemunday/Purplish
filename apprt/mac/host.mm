@@ -122,8 +122,7 @@ static std::string pkg_suffix(void) {
 }
 static std::string ipsw_pkg_dir(void) {
     const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
-    std::string major = fw ? std::string(fw->version, strcspn(fw->version, ".")) : "6";
-    return g_base + "/ios" + major + "-ipsw" + pkg_suffix();
+    return g_base + "/ios" + ipsw::package_os_tag(fw) + "-ipsw" + pkg_suffix();
 }
 // The package to boot and the dir that holds the phone's overlay and flags (the package itself for the IPSW build).
 static std::string boot_pkg_dir(void) { return dev_pkg() ? env_or("PURPLISH_PKG", "") : ipsw_pkg_dir(); }

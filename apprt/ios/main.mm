@@ -264,7 +264,7 @@ static std::string os_major(void) {
 }
 static bool is_ios6(void) { return os_major() == "6"; }
 static std::string ipsw_pkg_dir(void) {
-    return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios" + os_major() + "-ipsw" + pkg_suffix();
+    return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios" + ipsw::package_os_tag(ipsw::known_firmware(profile_name())) + "-ipsw" + pkg_suffix();
 }
 
 static std::atomic<bool> g_build_requested{false};

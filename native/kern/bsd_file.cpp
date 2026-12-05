@@ -1248,7 +1248,11 @@ struct AttrPacker {
     void put(const void* p, size_t n) { const uint8_t* b = (const uint8_t*)p; fixed.insert(fixed.end(), b, b + n); }
     void u32(uint32_t v) { put(&v, 4); }
     void u64(uint64_t v) { put(&v, 8); }
-    void ts(const struct timespec& t) { int32_t v[2] = {(int32_t)t.tv_sec, (int32_t)t.tv_nsec}; put(v, 8); }
+    bool lp64 = false;   // 64-bit task: times are user64_timespec {i64 sec, i64 nsec} (xnu attr_pack_time)
+    void ts(const struct timespec& t) {
+        if (lp64) { int64_t v[2] = {(int64_t)t.tv_sec, (int64_t)t.tv_nsec}; put(v, 16); }
+        else { int32_t v[2] = {(int32_t)t.tv_sec, (int32_t)t.tv_nsec}; put(v, 8); }
+    }
     void zero(size_t n) { fixed.insert(fixed.end(), n, 0); }
     // attrreference: offset is from the reference itself; fixed up in finish() once the fixed size is known.
     std::vector<std::pair<size_t, size_t>> refs;   // (fixed offset of ref, var offset)
@@ -1270,6 +1274,7 @@ Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, ui
     if (isdir) file = 0; else dir = 0;   // xnu: file attrs only for files, dir attrs only for dirs
     if (vol && !(vol & 0x80000000)) return Ret::fail(EINVAL);   // ATTR_VOL_INFO required
     AttrPacker p;
+    p.lp64 = k.mem().is64;
     auto host_uid = [&](uint32_t u) { return u == getuid() ? 0u : u; };
     std::string name = gpath == "/" || gpath.empty() ? "/" : gpath.substr(gpath.find_last_of('/') + 1);
     if (cmn & 0x80000000) { uint32_t r[5] = {cmn & 0x7fffffff, vol, dir, file, 0}; p.put(r, 20); }   // ATTR_CMN_RETURNED_ATTRS
@@ -1295,7 +1300,7 @@ Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, ui
     if (cmn & 0x400) p.ts(s.st_mtimespec);                           // MODTIME
     if (cmn & 0x800) p.ts(s.st_ctimespec);                           // CHGTIME
     if (cmn & 0x1000) p.ts(s.st_atimespec);                          // ACCTIME
-    if (cmn & 0x2000) p.zero(8);                                     // BKUPTIME
+    if (cmn & 0x2000) p.zero(p.lp64 ? 16 : 8);                       // BKUPTIME
     if (cmn & 0x4000) p.zero(32);                                    // FNDRINFO
     if (cmn & 0x8000) p.u32(host_uid(s.st_uid));                     // OWNERID
     if (cmn & 0x10000) p.u32(s.st_uid == getuid() ? 0 : s.st_gid);   // GRPID
