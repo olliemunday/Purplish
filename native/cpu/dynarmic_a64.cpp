@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <unordered_map>
 #include <vector>
 
 #include <dynarmic/interface/A64/a64.h>
@@ -73,12 +74,43 @@ public:
 #endif
         if (const char* e = getenv("IOSUSER_JIT64_CACHE_MB")) cfg.code_cache_size = (size_t)atol(e) << 20;
         cfg.hook_hint_instructions = false;
+        // Inline page table (IOSUSER_PT64=0: callbacks only). The task's 32-bit-indexed table (1M x 4K pages) serves the
+        // window: the low 32 bits of a va are its offset, so the table is mirrored (silently_mirror_page_table) and
+        // page_table_address_space_bits = 32. [0, GuestMem::kLow64) is never mapped in a 64-bit task, so NULL-page and
+        // commpage (0xffffff80001fc000) accesses find a null entry and reach the callbacks with the full va.
+        // The table is read from the Jit state on entry (A64JitState::page_table): shared code spaces stay task-agnostic.
+        static const bool use_pt = [] { const char* e = getenv("IOSUSER_PT64"); return !e || atoi(e) != 0; }();
+#ifdef IOSUSER_SOFTMEM
+        // Soft-table memory only: flat memory's entries are base() + offset, which a 4 GB-biased va cannot use.
+        if (use_pt) {
+            cfg.page_table = (void**)m.page_table();
+            cfg.page_table_address_space_bits = 32;
+            cfg.silently_mirror_page_table = true;
+            cfg.absolute_offset_page_table = false;
+            cfg.page_table_pointer_mask_bits = 12;
+            cfg.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
+            cfg.only_detect_misalignment_via_page_table_on_page_boundary = true;
+        }
+#else
+        (void)use_pt;
+#endif
         jit_ = std::make_unique<A64::Jit>(cfg);
 #ifdef OAKNUT_DUAL_MAP
         if (A64::Jit* sc = shared_jit(cfg); sc && !m.sc_private.load()) jit_->SetSharedCodeRange(*sc, g_sc64_lo, g_sc64_hi);
+        base_cfg_ = cfg;
+        bind_task_space(false);
 #endif
     }
     static A64::Jit* shared_jit(const A64::UserConfig& base);
+    static std::shared_ptr<A64::Jit> task_jit(mem::GuestMem& m, const A64::UserConfig& base, bool fresh);
+    // Threads of one task share one code space (dual-map JIT only; IOSUSER_JIT_TASK64=0: one space per thread).
+    // fresh: exec replaced the image, so start a new space (the old one holds the previous image's code).
+    void bind_task_space(bool fresh) {
+        static const bool on = [] { const char* e = getenv("IOSUSER_JIT_TASK64"); return !e || atoi(e) != 0; }();
+        if (!on) return;
+        task_owner_ = task_jit(mem_, base_cfg_, fresh);
+        jit_->SetTaskSpace(task_owner_.get());
+    }
     static size_t cur_slot() { return t_cur64 ? t_cur64->slot_ : 0; }
     ~DynarmicA64() override { monitor64().ClearProcessor(slot_); free_slot(slot_); }
 
@@ -165,7 +197,13 @@ public:
     void set_tls(uint32_t v) override { tpidrro_ = v ? (kWin | v) : 0; }
     uint32_t tls() const override { return (uint32_t)tpidrro_; }
     void invalidate(uint32_t a, uint32_t len) override { jit_->InvalidateCacheRange(kWin | a, len); }
-    void clear_cache() override { jit_->ClearCache(); jit_->ClearExclusiveState(); }
+    void clear_cache() override {
+        jit_->ClearCache();
+        jit_->ClearExclusiveState();
+#ifdef OAKNUT_DUAL_MAP
+        if (task_owner_) bind_task_space(true);
+#endif
+    }
     void save(Context& c) const override {
         c.is64 = true;
         auto r = jit_->GetRegisters();
@@ -359,7 +397,9 @@ private:
     int64_t cmw_since_ = 0;
     const char* pending_fault_ = nullptr;
     uint64_t sample_tid_ = 0;
+    std::shared_ptr<A64::Jit> task_owner_;   // the task's code space (declared before jit_: outlives it)
     std::unique_ptr<A64::Jit> jit_;
+    A64::UserConfig base_cfg_{};
 };
 
 // Callbacks of the shared code space: its trampolines are thread-agnostic, so route to this thread's Jit.
@@ -407,6 +447,28 @@ A64::Jit* DynarmicA64::shared_jit(const A64::UserConfig& base) {
         fprintf(stderr, "[jit64] shared code space for 0x%llx-0x%llx\n", (unsigned long long)g_sc64_lo, (unsigned long long)g_sc64_hi);
     }
     return jit.get();
+}
+
+std::shared_ptr<A64::Jit> DynarmicA64::task_jit(mem::GuestMem& m, const A64::UserConfig& base, bool fresh) {
+    static std::mutex mu;
+    static std::unordered_map<mem::GuestMem*, std::weak_ptr<A64::Jit>> tasks;
+    static Router64 router;
+    std::lock_guard<std::mutex> g(mu);
+    for (auto it = tasks.begin(); it != tasks.end();) it = it->second.expired() ? tasks.erase(it) : std::next(it);
+    if (!fresh) {
+        auto it = tasks.find(&m);
+        if (it != tasks.end())
+            if (auto j = it->second.lock()) return j;
+    }
+    A64::UserConfig c = base;
+    c.callbacks = &router;
+    c.processor_id_fn = &DynarmicA64::cur_slot;
+    c.tpidr_el0 = nullptr;
+    c.tpidrro_el0 = nullptr;
+    c.code_cache_size = 256u << 10;
+    auto j = std::make_shared<A64::Jit>(c);
+    tasks[&m] = j;
+    return j;
 }
 
 }  // namespace

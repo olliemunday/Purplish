@@ -157,6 +157,9 @@ public:
     // The image in this address space is arm64 (set by Kernel::load_image, copied by fork_from): its threads
     // get A64 Jits and the 64-bit ABI; guest addresses are offset + 4 GB (kern/abi64.h).
     bool is64 = false;
+    // Lowest window offset given out to a 64-bit task: [0, kLow64) stays unmapped, so the A64 Jit's 32-bit-indexed
+    // page table sends NULL-page and commpage (0xffffff80001fc000 -> offset 0x1fc000) accesses to the callbacks.
+    static constexpr uint32_t kLow64 = 0x00400000;
 
     // Executable mappings of the dyld shared cache (set once by loader::map_shared_cache). The cpu
     // translates code there once for every task (cross-task JIT space), so a store into it makes

@@ -322,6 +322,7 @@ void GuestMem::unmap_shared(uint32_t addr, uint32_t size) { unmap(addr, size); }
 
 uint32_t GuestMem::find_free_aligned(uint32_t len, uint32_t from) const {
     std::lock_guard<std::recursive_mutex> g(mu);
+    if (is64 && from < kLow64) from = kLow64;
     uint64_t hp = host_page_;
     len = (uint32_t)(((uint64_t)len + hp - 1) & ~(hp - 1));
     uint64_t a = ((uint64_t)from + hp - 1) & ~(hp - 1);
@@ -346,6 +347,7 @@ bool GuestMem::range_free(uint32_t addr, uint32_t len) const {
 
 uint32_t GuestMem::find_free(uint32_t len, uint32_t from) const {
     std::lock_guard<std::recursive_mutex> g(mu);
+    if (is64 && from < kLow64) from = kLow64;
     // A 64-bit task's VM granule is 16K (arm64 iOS vm_page_size): addresses 16K-aligned, as libmalloc expects.
     const uint64_t gm = is64 ? 0x3fff : kPageMask;
     len = (uint32_t)(((uint64_t)len + gm) & ~gm);
