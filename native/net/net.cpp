@@ -1,5 +1,6 @@
 // Guest networking glue (see net.h). Guest layouts are xnu-1504 armv7 (ILP32), little endian.
 #include "net/net.h"
+#include "kern/abi64.h"
 
 #include <fcntl.h>
 #include <arpa/inet.h>
@@ -591,10 +592,12 @@ bool ioctl_hook(kern::Kernel& k, kern::HostFile& f, uint32_t req, uint32_t arg, 
     case 0xc0206933: { int32_t m = (int32_t)i->mtu; reply(&m, 4); break; }                  // SIOCGIFMTU
     case 0xc0206935: { int32_t m = 0; reply(&m, 4); break; }                               // SIOCGIFPHYS
     case 0xc0206944: { int32_t m[3] = {(int32_t)i->mtu, 72, (int32_t)i->mtu}; reply(m, 12); break; }  // SIOCGIFDEVMTU
-    case 0xc0286938: {                                                                     // SIOCGIFMEDIA (ifmediareq)
+    case 0xc0286938:                                                                       // SIOCGIFMEDIA (ifmediareq)
+    case 0xc02c6938: {   // SIOCGIFMEDIA64 (LP64 ifmediareq: 44 bytes, ulist is a u64 at 36). Unhandled, 64-bit
+                         // wifid read no active media and never brought en0 up: Wi-Fi Off, MobileGestalt waits.
         if (!i->has_mac) { r = kern::Ret::fail(EINVAL); break; }
         int32_t cur = 0x80 /* IFM_IEEE80211 | IFM_AUTO */;
-        uint32_t ulist = rd32(k, arg + 36), cnt = rd32(k, arg + 32);
+        uint32_t ulist = req == 0xc02c6938 ? (uint32_t)kern::abi64::win(k.mem().r64(arg + 36)) : rd32(k, arg + 36), cnt = rd32(k, arg + 32);
         int32_t m[5] = {cur, 0, 3 /* IFM_AVALID | IFM_ACTIVE */, cur, 1};
         k.mem().write(arg + 16, m, 20);
         if (ulist && (int32_t)cnt > 0) k.mem().w32(ulist, (uint32_t)cur);

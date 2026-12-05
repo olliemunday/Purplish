@@ -887,7 +887,10 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
             if (plane != "IODeviceTree" || !c->dt_name.empty()) v.push_back(c.get());
         return v;
     };
-    if (k_.trace) fprintf(stderr, "[iokit] id %d %s on %s\n", m.id, k_.mig_name(m.id), target ? target->name.c_str() : it ? "iterator" : conn ? "connect" : "main");
+    // Debug: IOSUSER_IOKIT_PID=<pid> traces every IOKit MIG call of that task (as --trace does for all).
+    static const int trace_pid = [] { const char* e = getenv("IOSUSER_IOKIT_PID"); return e ? atoi(e) : -1; }();
+    if (k_.trace || k_.task().pid == trace_pid)
+        fprintf(stderr, "[iokit] %d id %d %s on %s\n", k_.task().pid, m.id, k_.mig_name(m.id), target ? target->name.c_str() : it ? "iterator" : conn ? "connect" : "main");
     perf::set_call_key(perf::kKeyMig | ((uint32_t)m.id & 0xffffffu));   // the mach_msg in progress is this routine
 
     switch (m.id) {

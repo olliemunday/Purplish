@@ -3,10 +3,13 @@
 // adopts the current association instead of scanning.
 //
 // apple80211req (ILP32): {char ifname[16]; int type; int val; uint32 len; void* data} = 32 bytes.
+// LP64 (64-bit wifid, iPhone 5s): data is a u64 at 32 (40 bytes); apple80211_scan_result's ie_data
+// pointer moves from 0x8c to 0x90 (u64).
 // GET results go to `data` (up to len, len updated) and/or `val`. Struct layouts are the
 // version-prefixed apple80211_*_data records of IO80211Family (all fields 32-bit).
 #include "profile/profile.h"
 #include "net/wifi.h"
+#include "kern/abi64.h"
 
 #include <atomic>
 #include <cerrno>
@@ -182,7 +185,9 @@ void register_amfi() {
 
 kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) {
     int32_t type = (int32_t)k.mem().r32(a + 16), val = (int32_t)k.mem().r32(a + 20);
-    uint32_t len = k.mem().r32(a + 24), data = k.mem().r32(a + 28);
+    const bool lp64 = k.mem().is64;
+    uint32_t len = k.mem().r32(a + 24);
+    uint32_t data = lp64 ? (uint32_t)kern::abi64::win(k.mem().r64(a + 32)) : k.mem().r32(a + 28);
     if (strncmp(ifname, "en0", 16) != 0) return kern::Ret::fail(ENXIO);
     const std::string& ssid = config().ssid;
     if (!get) {   // SET: power, scan, associate, ... all accepted
@@ -270,11 +275,12 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
         // buffer pointer at 0x8c (capacity in ie_len). iPhone OS 1.x: the same 4 bytes earlier (ie_len
         // 0x84, pointer 0x88, 140-byte record); its Apple80211Parse80211dIE fails on a NULL buffer.
         const uint32_t ie_off = config().scan_ie_v1 ? 0x84 : 0x88;
-        if (data && len >= ie_off + 8 && config().known_network) {
+        const uint32_t ptr_off = lp64 ? (ie_off + 8) & ~7u : ie_off + 4;
+        if (data && len >= ptr_off + (lp64 ? 8 : 4) && config().known_network) {
             // Fill the IEs (SSID, rates, DS channel): the parser drops a result whose IE parsers fail
             // on an empty buffer.
             uint16_t cap = (uint16_t)k.mem().r32(data + ie_off);
-            uint32_t ie_ptr = k.mem().r32(data + ie_off + 4);
+            uint32_t ie_ptr = lp64 ? (uint32_t)kern::abi64::win(k.mem().r64(data + ptr_off)) : k.mem().r32(data + ie_off + 4);
             std::vector<uint8_t> ie = {0, r[92]};
             ie.insert(ie.end(), ssid.begin(), ssid.begin() + r[92]);
             for (uint8_t b : {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30, 0x6c, 3, 1, 6}) ie.push_back(b);

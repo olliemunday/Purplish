@@ -128,6 +128,7 @@ public:
     bool read(uint32_t a, void* dst, size_t n) const;
     bool write(uint32_t a, const void* src, size_t n);
     uint32_t r32(uint32_t a) const { uint32_t v = 0; read(a, &v, 4); return v; }
+    uint64_t r64(uint32_t a) const { uint64_t v = 0; read(a, &v, 8); return v; }
     void w32(uint32_t a, uint32_t v) { write(a, &v, 4); }
     std::string read_cstr(uint32_t a, size_t max = 4096) const;
     // n bytes as a string (unmapped bytes read as zero).
