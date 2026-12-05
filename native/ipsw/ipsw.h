@@ -104,6 +104,8 @@ struct Firmware {
 };
 // Package dir tag: the major ("6", "7") for the first firmware of a major on a board, the full version ("7.0.1")
 // for a later one, so two firmwares of one major on one board do not share a package.
+// iOS 7.0.x: launchd overrides (wirelessproxd off) in overlay `ov`; no-op for other builds. Safe to repeat.
+bool launchd_overrides(const std::string& rootfs, const std::string& ov, std::string* err);
 std::string package_os_tag(const Firmware* fw);
 const Firmware* known_firmware(const std::string& profile);   // "ios6.1.3" (iPhone 4) or "ios6.1.3:n41ap"; nullptr if unknown
 struct PackageOptions {

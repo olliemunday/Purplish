@@ -226,6 +226,26 @@ static uint64_t prune_rootfs(const std::string& T) {
 // the GL override, the iOS 6 GSCapabilities shm file, Caches/Snapshots (restore creates it). No primed state and no
 // Setup skip: the app keeps the overlay across launches (main.mm), so first-boot work happens once.
 // enable-dylibs-to-override-cache is left to ios-user --gl on|off; fake disks etc. to kern/seed.cpp.
+// No Bluetooth controller is emulated (BTServer finds no serial port and exits; MobileGestalt "bluetooth" is false).
+// iOS 7.0.x wirelessproxd still calls -[CBCentralManager stopScan] on every screen on/off, and 7.0's CoreBluetooth
+// then sends on its never-made XPC connection (sig 11, relaunched each time). Disabled through launchd's own
+// overrides database, as "launchctl unload -w" does; other entries are kept. 7.1's CoreBluetooth checks first, so
+// only 7.0.x. Run at package build and on every boot (overlays made before this existed).
+bool launchd_overrides(const std::string& rootfs, const std::string& ov, std::string* err) {
+    @autoreleasepool {
+        NSString* sv = [NSString stringWithFormat:@"%s/System/Library/CoreServices/SystemVersion.plist", rootfs.c_str()];
+        NSString* build = [NSDictionary dictionaryWithContentsOfFile:sv][@"ProductBuildVersion"];
+        if (!([build hasPrefix:@"11A"] || [build hasPrefix:@"11B"])) return true;
+        std::string d = ov + "/private/var/db/launchd.db/com.apple.launchd";
+        NSString* f = [NSString stringWithUTF8String:(d + "/overrides.plist").c_str()];
+        NSMutableDictionary* o = [NSMutableDictionary dictionaryWithContentsOfFile:f] ?: [NSMutableDictionary dictionary];
+        if (o[@"com.apple.wirelessproxd"]) return true;
+        o[@"com.apple.wirelessproxd"] = @{@"Disabled": @YES};
+        if (!mkdirs(d, err)) return false;
+        if (![o writeToFile:f atomically:YES]) { if (err) *err = "cannot write " + d + "/overrides.plist"; return false; }
+        return true;
+    }
+}
 static bool make_overlay(const PackageOptions& o, const std::string& ov, const std::string& rootfs, std::string* err) {
     if (!mkdirs(ov + "/private/etc", err)) return false;
     if (!o.gles_override.empty()) {
@@ -254,22 +274,7 @@ static bool make_overlay(const PackageOptions& o, const std::string& ov, const s
         }
     }
     if (!mkdirs(ov + "/private/var/mobile/Library/Caches/Snapshots", err)) return false;
-    // No Bluetooth controller is emulated (BTServer finds no serial port and exits; MobileGestalt "bluetooth" is false).
-    // iOS 7.0.x wirelessproxd still calls -[CBCentralManager stopScan] on every screen on/off, and 7.0's CoreBluetooth
-    // then sends on its never-made XPC connection (sig 11, relaunched each time). Disabled through launchd's own
-    // overrides database, as "launchctl unload -w" does. 7.1's CoreBluetooth checks first, so only 7.0.x.
-    @autoreleasepool {
-        NSString* sv = [NSString stringWithFormat:@"%s/System/Library/CoreServices/SystemVersion.plist", rootfs.c_str()];
-        NSString* build = [NSDictionary dictionaryWithContentsOfFile:sv][@"ProductBuildVersion"];
-        if ([build hasPrefix:@"11A"] || [build hasPrefix:@"11B"]) {
-            static const char kOverrides[] =
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-                "<plist version=\"1.0\"><dict><key>com.apple.wirelessproxd</key><dict><key>Disabled</key><true/></dict></dict></plist>\n";
-            std::string d = ov + "/private/var/db/launchd.db/com.apple.launchd";
-            if (!mkdirs(d, err) || !write_file(d + "/overrides.plist", kOverrides, sizeof kOverrides - 1, err)) return false;
-        }
-    }
+    if (!launchd_overrides(rootfs, ov, err)) return false;
     return true;
 }
 

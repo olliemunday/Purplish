@@ -676,6 +676,8 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
                 std::filesystem::create_directories(std::filesystem::path(bin).parent_path(), ec);
                 if (std::filesystem::copy_file(src, bin, ec)) LOG("overlay: GL override restored");
             }
+            std::string oerr;
+            if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
             return true;
         }
         unlink(primed_stamp().c_str());
@@ -684,6 +686,8 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
             return false;
         }
         LOG("new iPhone overlay in %.1f s (first boot: Setup.app)", now_s() - t);
+        std::string oerr;   // packages built before launchd_overrides existed
+        if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
         return true;
     }
     ovp = pkg + "/ov-run";

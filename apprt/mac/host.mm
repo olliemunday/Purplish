@@ -451,7 +451,12 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
         unlink(erase_flag().c_str());
         LOG("erased: fresh iOS install");
     }
-    if ([fm fileExistsAtPath:ov]) { clean_overlay(ovp); return true; }
+    std::string oerr;   // iOS 7.0.x launchd overrides, also for overlays/packages made before they existed
+    if ([fm fileExistsAtPath:ov]) {
+        clean_overlay(ovp);
+        if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
+        return true;
+    }
     unlink(primed_stamp().c_str());
     double t = now_s();
     NSError* err = nil;
@@ -462,6 +467,7 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
         return false;
     }
     LOG("new iPhone overlay in %.1f s (first boot: Setup.app)", now_s() - t);
+    if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
     return true;
 }
 
