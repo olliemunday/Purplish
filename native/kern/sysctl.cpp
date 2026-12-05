@@ -347,7 +347,8 @@ Node& build_tree() {
         Out o; pack(o, b, sizeof b); return o;
     });
     lint(vm, 300, "shared_region_version", [] { return (int64_t)3; });   // xnu-1357; iOS 3 dyld asks (ours); iOS 4+ dyld never does
-    lint(vm, 0x101, "pagesize", [] { return (int64_t)4096; });
+    { Node& n = lint(vm, 0x101, "pagesize", [] { return (int64_t)4096; });
+      n.get = [](Ctx& c, Out& o) { pack_i32(o, c.k.mem().is64 ? 16384 : 4096); return 0; }; }
     lint(vm, 0x102, "page_free_count", [] { return (int64_t)(profile::physmem_mb() * 256 / 10); });   // ~10% of pages
     lint(vm, 0x103, "page_speculative_count", [] { return (int64_t)0; });
     lint(vm, 0x104, "page_purgeable_count", [] { return (int64_t)0; });
@@ -439,7 +440,8 @@ Node& build_tree() {
     lint(hw, 106, "logicalcpu_max", [] { return (int64_t)profile::ncpu(); });
     lint(hw, 107, "physicalcpu_max", [] { return (int64_t)profile::ncpu(); });
     lint(hw, 108, "activecpu", [] { return (int64_t)profile::ncpu(); });
-    lquad(hw, 109, "pagesize", [] { return (int64_t)4096; }, true);
+    { Node& n = lquad(hw, 109, "pagesize", [] { return (int64_t)4096; }, true);
+      n.get = [](Ctx& c, Out& o) { pack_i64(o, c.k.mem().is64 ? 16384 : 4096); return 0; }; }
     lquad(hw, 110, "busfrequency", [] { return (int64_t)100000000; });
     lquad(hw, 111, "busfrequency_min", [] { return (int64_t)100000000; });
     lquad(hw, 112, "busfrequency_max", [] { return (int64_t)100000000; });

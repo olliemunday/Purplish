@@ -1,4 +1,5 @@
 #include "profile/profile.h"
+#include "kern/abi64.h"
 #include "kern/iokit/registry.h"
 
 #include <algorithm>
@@ -1065,6 +1066,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         c->client = f ? f(target->classes[0], type) : std::make_unique<StubClient>(target->classes[0]);
         mem::GuestMem* gm = sender.mem;
         Task* st = &sender;
+        c->host.is64 = gm->is64;
         c->host.read = [gm](uint32_t a, void* d, size_t n) { return gm->read(a, d, n); };
         c->host.write = [gm](uint32_t a, const void* s, size_t n) { return gm->write(a, s, n); };
         c->host.map_anywhere = [gm, st](uint32_t size) {
@@ -1217,7 +1219,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         int kr = conn->client->mapMemory(type, &addr, &size);
         if (kr) { simple(kr); break; }
         Reply r(m); r.ndr(); r.u32(0);
-        if (m.id == 2819) { r.u32(addr); r.u32(size); } else { r.u64(addr); r.u64(size); }
+        if (m.id == 2819) { r.u32(addr); r.u32(size); } else { r.u64(abi64::out(*sender.mem, addr)); r.u64(size); }   // va for a 64-bit task
         rep = r.build();
         break;
     }

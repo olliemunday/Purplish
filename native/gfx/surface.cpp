@@ -27,6 +27,8 @@
 namespace gfx {
 
 static inline void put32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
+// A guest address in an 8-byte (mach_vm_address_t) slot: va for a 64-bit client (offset + 4 GB, kern/abi64.h).
+static inline void put_addr(uint8_t* p, uint32_t a, bool is64) { uint64_t v = is64 && a ? (1ull << 32) + a : a; memcpy(p, &v, 8); }
 static inline uint32_t get32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 [[maybe_unused]] static constexpr bool kPaceDefault = true;   // P1 deferred scanout; PURPLISH_PACE=0 composes inside SwapEnd
 
@@ -306,8 +308,9 @@ void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
     }
     if (cfg.v6) {
         // iOS 6 IOSurface client reply (client object = reply + 8; getters disassembled from the 10B329 cache).
-        put32(o + 0x00, addr);
-        put32(o + 0x08, state);
+        const bool c64 = host && host->is64;
+        put_addr(o + 0x00, addr, c64);
+        put_addr(o + 0x08, state, c64);
         put32(o + 0x10, s.id);
         put32(o + 0x14, s.allocSize);
         put32(o + 0x18, s.width);
@@ -327,7 +330,7 @@ void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
         for (uint32_t i = 0; i < np; i++) {
             const auto& p = s.planes[i];
             uint8_t* r = o + 0x48 + 40 * i;
-            put32(r + 0x00, state);
+            put_addr(r + 0x00, state, c64);
             put32(r + 0x08, p.width);
             put32(r + 0x0c, p.height);
             put32(r + 0x14, p.offset);

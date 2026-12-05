@@ -40,8 +40,9 @@ Ret sys_bsdthread_create(Kernel& k, const uint32_t* a) {
         stacksize = stack;   // xnu passes user_stack as the stack size in custom mode too
     } else {
         stacksize = stack;
-        uint32_t pth = (t.pthsize + mem::kPageMask) & ~mem::kPageMask;
-        uint32_t guard = mem::kPageSize;
+        const uint32_t pg = t.mem->is64 ? 0x4000 : mem::kPageSize;   // vm_map_page_size: 16K for a 64-bit task
+        uint32_t pth = (t.pthsize + pg - 1) & ~(pg - 1);
+        uint32_t guard = pg;
         int err;
         uint32_t base = k.do_mmap(0, guard + stacksize + pth, 3, 0x1002, -1, 0, err);
         if (err) return Ret::fail(ENOMEM);

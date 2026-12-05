@@ -1566,7 +1566,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         rep = r.build();
         break;
     }
-    case 202: { Reply r(m); r.ndr(); r.u32(0); r.u32(mem::kPageSize); rep = r.build(); break; }   // host_page_size
+    case 202: { Reply r(m); r.ndr(); r.u32(0); r.u32(tt.mem->is64 ? 0x4000 : mem::kPageSize); rep = r.build(); break; }   // host_page_size (16K: 64-bit task)
     case 204: {  // host_processor_info(flavor) -> processor_count, info[] (OOL), infoCnt: one record per CPU
         uint32_t flavor = q.arg(0);
         const uint32_t nc = profile::ncpu();
