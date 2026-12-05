@@ -1105,11 +1105,42 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         // ARM_THREAD_STATE (1): r0-r12, sp, lr, pc, cpsr (17); ARM_VFP_STATE (2): s0-s63, fpscr
         // (65); ARM_EXCEPTION_STATE (3): exception, fsr, far (3, zero); others zero.
         uint32_t flavor = q.arg(0), cnt = q.arg(1);
-        uint32_t st[65] = {};
+        uint32_t st[68] = {};
         uint32_t n = 0;
         cpu::Context c;
         bool have = false;
         Thread* th = target_thread;
+        if (th && th->task->mem && th->task->mem->is64 && flavor == 6) {
+            // ARM_THREAD_STATE64 (6): x0-x28, fp, lr, sp, pc (u64), cpsr, pad (68 words). xnu stops a running target
+            // (thread_get_state -> thread_hold/thread_stop) so the state is current; objc's method-cache collector
+            // depends on it (_collecting_in_critical: a stale or zero pc lets it free a cache another thread reads).
+            // Same here: halt the target's Jit and wait until it is out of guest code or parked in a syscall.
+            bool stopped = true;
+            if (th != current() && th->cpu && !th->task->zombie) {
+                th->suspend_count++;
+                th->cpu->halt();
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                while (th->cpu->in_guest() && th->in_sys.load() == 0 && std::chrono::steady_clock::now() < until)
+                    std::this_thread::yield();
+                stopped = !th->cpu->in_guest() || th->in_sys.load() != 0;
+            }
+            {
+                std::lock_guard<std::mutex> tg(threads_mu);
+                if (stopped && th->cpu && !th->task->zombie) { th->cpu->save(c); have = true; }
+            }
+            if (th != current() && th->suspend_count > 0 && --th->suspend_count == 0) ipc.cv.notify_key(&th->suspend_count);
+            if (!have || cnt < 68) { simple(have ? KERN_INVALID_ARGUMENT : KERN_FAILURE); break; }
+            memcpy(st, c.a64.x, 29 * 8);
+            memcpy(st + 58, &c.a64.x[29], 8);
+            memcpy(st + 60, &c.a64.x[30], 8);
+            memcpy(st + 62, &c.a64.sp, 8);
+            memcpy(st + 64, &c.a64.pc, 8);
+            st[66] = c.a64.pstate;
+            Reply r(m); r.ndr(); r.u32(0); r.u32(68);
+            for (uint32_t i = 0; i < 68; i++) r.u32(st[i]);
+            rep = r.build();
+            break;
+        }
         {
             std::lock_guard<std::mutex> tg(threads_mu);   // a dying thread hands its Jit to spare_cpu under it
             if (th && th->cpu && !th->task->zombie) { th->cpu->save(c); have = true; }

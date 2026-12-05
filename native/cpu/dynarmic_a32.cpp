@@ -166,6 +166,15 @@ struct CodeMemoryWait {
     }
 };
 
+void code_memory_wait(unsigned& n, int64_t& since_ticks, const char* what) {
+    CodeMemoryWait w;
+    w.n = n;
+    w.since = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(since_ticks));
+    w.again(what);
+    n = w.n;
+    since_ticks = w.since.time_since_epoch().count();
+}
+
 namespace {
 
 using namespace Dynarmic;

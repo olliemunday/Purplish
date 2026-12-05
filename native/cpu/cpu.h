@@ -138,6 +138,8 @@ public:
     // xreg / set_xreg give the full 64-bit registers (index 31 = sp, 32 = pc).
     std::function<bool(uint64_t va, int size, uint64_t& out)> on_unmapped_read64;   // A64: reads outside the window
     virtual bool is64() const { return false; }
+    // Inside Jit::Run (guest code or a callback from it); false once a halt has taken it out. A64 only.
+    virtual bool in_guest() const { return false; }
     virtual uint64_t xreg(int i) const { return reg(i); }
     virtual void set_xreg(int i, uint64_t v) { set_reg(i, (uint32_t)v); }
 };

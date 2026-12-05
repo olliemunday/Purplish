@@ -293,6 +293,7 @@ bool Kernel::load_image64(mem::GuestMem& m, const std::string& guest, const std:
             uint32_t b = loader::map_shared_cache(*cache_template64, vfs.resolve("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"), e2, &cache_hi64);
             if (!b) fprintf(stderr, "ios-user: arm64 shared cache not mapped (%s); dyld will load dylibs itself\n", e2.c_str());
             cache_lo64 = b;
+            if (b) cpu::set_shared_code_range64(abi64::kBias | b, abi64::kBias | cache_hi64);
             cache_template64->sc_private = false;
         }
     }

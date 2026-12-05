@@ -42,6 +42,10 @@ void free_slot(size_t i) { std::lock_guard<std::mutex> g(g_mu); g_used[i] = fals
 
 inline bool in_win(uint64_t va) { return (va >> 32) == 1; }
 
+uint64_t g_sc64_lo = 0, g_sc64_hi = 0;
+class DynarmicA64;
+thread_local DynarmicA64* t_cur64 = nullptr;   // the Jit running on this host thread (shared-space callbacks)
+
 class DynarmicA64 final : public Cpu, public A64::UserCallbacks {
 public:
     DynarmicA64(mem::GuestMem& m, bool trace) : mem_(m), trace_(trace), slot_(alloc_slot()) {
@@ -60,18 +64,31 @@ public:
         static const bool precise = getenv("IOSUSER_PRECISE_FAULT") != nullptr;
         cfg.check_halt_on_memory_access = precise_ = precise;
         cfg.ctr_el0 = 0x8444c004;                     // 64-byte lines
+#ifdef OAKNUT_DUAL_MAP
+        // First chunk; the cache then grows by chunks of this size from the JIT pool (cpu/dual_map.cpp).
+        // A fixed 64 MB per thread exhausted the iPhone's 384 MB pool after a few threads (~560 threads at Home).
+        cfg.code_cache_size = 64u << 10;
+#else
         cfg.code_cache_size = 64u << 20;
+#endif
         if (const char* e = getenv("IOSUSER_JIT64_CACHE_MB")) cfg.code_cache_size = (size_t)atol(e) << 20;
         cfg.hook_hint_instructions = false;
         jit_ = std::make_unique<A64::Jit>(cfg);
+#ifdef OAKNUT_DUAL_MAP
+        if (A64::Jit* sc = shared_jit(cfg); sc && !m.sc_private.load()) jit_->SetSharedCodeRange(*sc, g_sc64_lo, g_sc64_hi);
+#endif
     }
+    static A64::Jit* shared_jit(const A64::UserConfig& base);
+    static size_t cur_slot() { return t_cur64 ? t_cur64->slot_ : 0; }
     ~DynarmicA64() override { monitor64().ClearProcessor(slot_); free_slot(slot_); }
 
     // --- Cpu ---
     bool is64() const override { return true; }
+    bool in_guest() const override { return in_run_.load(); }
     void run() override {
         while (!stop_) {
             in_run_ = true;
+            t_cur64 = this;
             HaltReason hr = jit_->Run();
             in_run_ = false;
             if (stop_) break;
@@ -85,6 +102,11 @@ public:
                 if (stop_) break;
             }
             if (Has(hr, HaltReason::UserDefined1)) break;
+            if (Has(hr, HaltReason::CodeMemoryLow)) {   // no code memory for the next block: wait, retry the same PC
+                code_memory_wait(cmw_n_, cmw_since_, "running thread");
+                continue;
+            }
+            cmw_n_ = 0;
         }
     }
     void halt() override { stop_ = true; jit_->HaltExecution(); }
@@ -230,12 +252,43 @@ public:
     uint16_t MemoryRead16(uint64_t a) override { return rd<uint16_t>(a); }
     uint32_t MemoryRead32(uint64_t a) override { return rd<uint32_t>(a); }
     uint64_t MemoryRead64(uint64_t a) override { return rd<uint64_t>(a); }
-    A64::Vector MemoryRead128(uint64_t a) override { return {rd<uint64_t>(a), rd<uint64_t>(a + 8)}; }
+    A64::Vector MemoryRead128(uint64_t a) override {
+        // Aligned: one 16-byte host LDP (single-copy atomic with FEAT_LSE2, every Apple host core), since a guest LDP
+        // pair is read through here (dynarmic A64 frontend) and objc_msgSend depends on it being atomic.
+        if (!(a & 15) && in_win(a) && mem_.is_mapped((uint32_t)a)) {
+#ifdef IOSUSER_SOFTMEM
+            const uint8_t* p = mem_.page_ptr((uint32_t)a, false);
+#else
+            const uint8_t* p = mem_.ptr((uint32_t)a);
+#endif
+            if (p) {
+                uint64_t lo, hi;
+                asm volatile("ldp %0, %1, [%2]" : "=r"(lo), "=r"(hi) : "r"(p) : "memory");
+                return {lo, hi};
+            }
+        }
+        return {rd<uint64_t>(a), rd<uint64_t>(a + 8)};
+    }
     void MemoryWrite8(uint64_t a, uint8_t v) override { wr(a, v); }
     void MemoryWrite16(uint64_t a, uint16_t v) override { wr(a, v); }
     void MemoryWrite32(uint64_t a, uint32_t v) override { wr(a, v); }
     void MemoryWrite64(uint64_t a, uint64_t v) override { wr(a, v); }
-    void MemoryWrite128(uint64_t a, A64::Vector v) override { wr(a, v[0]); wr(a + 8, v[1]); }
+    void MemoryWrite128(uint64_t a, A64::Vector v) override {
+        // Aligned: one 16-byte host STP (single-copy atomic, see MemoryRead128); guest STP pairs come through here.
+        if (!(a & 15) && in_win(a) && mem_.is_mapped((uint32_t)a)) {
+#ifdef IOSUSER_SOFTMEM
+            std::lock_guard<std::recursive_mutex> g(mem_.mu);   // as GuestMem::write: fork must not share the frame under us
+            uint8_t* p = mem_.page_ptr((uint32_t)a, true);       // breaks copy-on-write / write-protect like mem_.write
+#else
+            uint8_t* p = mem_.ptr((uint32_t)a);
+#endif
+            if (p) {
+                asm volatile("stp %0, %1, [%2]" :: "r"(v[0]), "r"(v[1]), "r"(p) : "memory");
+                return;
+            }
+        }
+        wr(a, v[0]); wr(a + 8, v[1]);
+    }
     bool MemoryWriteExclusive8(uint64_t a, uint8_t v, uint8_t e) override { return cas(a, v, e); }
     bool MemoryWriteExclusive16(uint64_t a, uint16_t v, uint16_t e) override { return cas(a, v, e); }
     bool MemoryWriteExclusive32(uint64_t a, uint32_t v, uint32_t e) override { return cas(a, v, e); }
@@ -302,12 +355,63 @@ private:
     std::atomic<int> sample_pid_{-1};
     std::atomic<bool> in_run_{false};
     bool precise_ = false;
+    unsigned cmw_n_ = 0;
+    int64_t cmw_since_ = 0;
     const char* pending_fault_ = nullptr;
     uint64_t sample_tid_ = 0;
     std::unique_ptr<A64::Jit> jit_;
 };
 
+// Callbacks of the shared code space: its trampolines are thread-agnostic, so route to this thread's Jit.
+struct Router64 final : A64::UserCallbacks {
+    static DynarmicA64& c() { return *t_cur64; }
+    std::optional<uint32_t> MemoryReadCode(uint64_t va) override { return c().MemoryReadCode(va); }
+    uint8_t MemoryRead8(uint64_t a) override { return c().MemoryRead8(a); }
+    uint16_t MemoryRead16(uint64_t a) override { return c().MemoryRead16(a); }
+    uint32_t MemoryRead32(uint64_t a) override { return c().MemoryRead32(a); }
+    uint64_t MemoryRead64(uint64_t a) override { return c().MemoryRead64(a); }
+    A64::Vector MemoryRead128(uint64_t a) override { return c().MemoryRead128(a); }
+    void MemoryWrite8(uint64_t a, uint8_t v) override { c().MemoryWrite8(a, v); }
+    void MemoryWrite16(uint64_t a, uint16_t v) override { c().MemoryWrite16(a, v); }
+    void MemoryWrite32(uint64_t a, uint32_t v) override { c().MemoryWrite32(a, v); }
+    void MemoryWrite64(uint64_t a, uint64_t v) override { c().MemoryWrite64(a, v); }
+    void MemoryWrite128(uint64_t a, A64::Vector v) override { c().MemoryWrite128(a, v); }
+    bool MemoryWriteExclusive8(uint64_t a, uint8_t v, uint8_t e) override { return c().MemoryWriteExclusive8(a, v, e); }
+    bool MemoryWriteExclusive16(uint64_t a, uint16_t v, uint16_t e) override { return c().MemoryWriteExclusive16(a, v, e); }
+    bool MemoryWriteExclusive32(uint64_t a, uint32_t v, uint32_t e) override { return c().MemoryWriteExclusive32(a, v, e); }
+    bool MemoryWriteExclusive64(uint64_t a, uint64_t v, uint64_t e) override { return c().MemoryWriteExclusive64(a, v, e); }
+    bool MemoryWriteExclusive128(uint64_t a, A64::Vector v, A64::Vector e) override { return c().MemoryWriteExclusive128(a, v, e); }
+    void InterpreterFallback(uint64_t pc, size_t n) override { c().InterpreterFallback(pc, n); }
+    void CallSVC(uint32_t imm) override { c().CallSVC(imm); }
+    void ExceptionRaised(uint64_t pc, A64::Exception e) override { c().ExceptionRaised(pc, e); }
+    void AddTicks(uint64_t t) override { c().AddTicks(t); }
+    uint64_t GetTicksRemaining() override { return c().GetTicksRemaining(); }
+    uint64_t GetCNTPCT() override { return c().GetCNTPCT(); }
+};
+
+A64::Jit* DynarmicA64::shared_jit(const A64::UserConfig& base) {
+    static const bool on = [] { const char* e = getenv("IOSUSER_JIT_SC64"); return !e || atoi(e) != 0; }();
+    if (!on || !g_sc64_hi) return nullptr;
+    static std::mutex mu;
+    static std::unique_ptr<A64::Jit> jit;
+    static Router64 router;
+    std::lock_guard<std::mutex> g(mu);
+    if (!jit) {
+        A64::UserConfig c = base;
+        c.callbacks = &router;
+        c.processor_id_fn = &DynarmicA64::cur_slot;
+        c.tpidr_el0 = nullptr;      // emitted code loads TLS through each running Jit's state
+        c.tpidrro_el0 = nullptr;
+        c.code_cache_size = 4u << 20;
+        jit = std::make_unique<A64::Jit>(c);
+        fprintf(stderr, "[jit64] shared code space for 0x%llx-0x%llx\n", (unsigned long long)g_sc64_lo, (unsigned long long)g_sc64_hi);
+    }
+    return jit.get();
+}
+
 }  // namespace
+
+void set_shared_code_range64(uint64_t lo, uint64_t hi) { g_sc64_lo = lo; g_sc64_hi = hi; }
 
 std::unique_ptr<Cpu> make_dynarmic_a64(mem::GuestMem& mem, bool trace, std::shared_ptr<ExclusiveMonitorHandle>, size_t) {
     try {
