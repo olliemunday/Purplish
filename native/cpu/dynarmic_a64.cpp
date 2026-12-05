@@ -68,12 +68,35 @@ public:
     bool is64() const override { return true; }
     void run() override {
         while (!stop_) {
+            in_run_ = true;
             HaltReason hr = jit_->Run();
+            in_run_ = false;
             if (stop_) break;
+            if (Has(hr, HaltReason::UserDefined2) && sample_pid_ >= 0) { print_sample("run"); sample_pid_ = -1; }
             if (Has(hr, HaltReason::UserDefined1)) break;
         }
     }
     void halt() override { stop_ = true; jit_->HaltExecution(); }
+    void sample(int pid, uint64_t tid) override {
+        sample_tid_ = tid; sample_pid_ = pid;
+        if (!in_run_) { print_sample("blocked"); sample_pid_ = -1; return; }   // parked in a syscall/trap: registers are at rest
+        jit_->HaltExecution(HaltReason::UserDefined2);
+    }
+    void print_sample(const char* how) {
+        char b[512];
+        int o = snprintf(b, sizeof b, "[pcsample] pid %d tid %llu %s pc=0x%llx lr=0x%llx x0=0x%llx x1=0x%llx bt:", sample_pid_.load(),
+                         (unsigned long long)sample_tid_, how, (unsigned long long)jit_->GetPC(), (unsigned long long)jit_->GetRegister(30),
+                         (unsigned long long)jit_->GetRegister(0), (unsigned long long)jit_->GetRegister(1));
+        uint64_t fp = jit_->GetRegister(29);
+        for (int i = 0; i < 14 && in_win(fp) && !(fp & 7) && o < (int)sizeof b - 24; i++) {
+            uint64_t fr[2] = {};
+            if (!mem_.is_mapped((uint32_t)fp) || !mem_.read((uint32_t)fp, fr, 16)) break;
+            o += snprintf(b + o, sizeof b - o, " 0x%llx", (unsigned long long)fr[1]);
+            if (fr[0] <= fp) break;
+            fp = fr[0];
+        }
+        fprintf(stderr, "%s\n", b);
+    }
     void resume() override { stop_ = false; }
 
     static int xmap(int i) {   // ARM32 register role -> A64 register (cpu.h)
@@ -222,7 +245,9 @@ public:
     void CallSVC(uint32_t imm) override {
         svc_count++;
         if (stats::on) stats::svc.fetch_add(1, std::memory_order_relaxed);
+        in_run_ = false;   // pcsample: registers are at rest while the syscall runs (and maybe blocks)
         if (on_svc) on_svc(imm);
+        in_run_ = true;
     }
     void ExceptionRaised(uint64_t pc, A64::Exception e) override {
         switch (e) {
@@ -253,6 +278,9 @@ private:
     size_t slot_;
     uint64_t tpidrro_ = 0, tpidr_ = 0;
     std::atomic<bool> stop_{false};
+    std::atomic<int> sample_pid_{-1};
+    std::atomic<bool> in_run_{false};
+    uint64_t sample_tid_ = 0;
     std::unique_ptr<A64::Jit> jit_;
 };
 

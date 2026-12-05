@@ -106,6 +106,19 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
     struct sigaction sa{};
     sa.sa_handler = kick_handler;   // no SA_RESTART: blocked host syscalls return EINTR
     sigaction(SIGUSR2, &sa, nullptr);
+    if (const char* e = getenv("IOSUSER_PCSAMPLE")) {   // debug: every 2 s, pc of each thread of pid / exe-suffix e (A64)
+        std::string want = e;
+        std::thread([this, want] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                std::lock_guard<std::mutex> g(ipc.mu);
+                for (auto& tp : tasks)
+                    if (!tp->reaped && (std::to_string(tp->pid) == want ||
+                        (tp->exe.size() >= want.size() && tp->exe.compare(tp->exe.size() - want.size(), want.size(), want) == 0)))
+                        for (Thread* th : tp->threads) if (th->cpu) th->cpu->sample(tp->pid, th->tid);
+            }
+        }).detach();
+    }
     ipc::g_wait_describe = [](char* b, size_t n) {
         Thread* t = g_cur;
         if (!t) { snprintf(b, n, "host"); return; }

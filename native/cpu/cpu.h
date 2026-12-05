@@ -90,6 +90,8 @@ public:
     // Runs until halt() is called from a callback. Returns when stopped.
     virtual void run() = 0;
     virtual void halt() = 0;
+    // Debug (IOSUSER_PCSAMPLE): print pc/lr at the next block boundary, then keep running. A64 only.
+    virtual void sample(int /*pid*/, uint64_t /*tid*/) {}
 
     virtual uint32_t reg(int i) const = 0;
     virtual void set_reg(int i, uint32_t v) = 0;
