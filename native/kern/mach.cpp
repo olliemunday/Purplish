@@ -1291,7 +1291,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     }
     case 3825:    // mach_make_memory_entry_64 (iOS 6; same layout)
     case 4817: {  // _mach_make_memory_entry(inout u64 size, u64 offset, permission, parent) -> u64 size, object_handle
-        uint64_t size = q.arg64(0), off = q.arg64(2);
+        uint64_t size = q.arg64(0), off = abi64::win(q.arg64(2));   // 64-bit task: a va -> window offset
         uint32_t perm = q.arg(4);
         Desc* parent = q.desc(0);
         bool create = perm & 0x20000;   // MAP_MEM_NAMED_CREATE: a new zero-filled object, not task memory

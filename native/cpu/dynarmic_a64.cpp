@@ -56,6 +56,9 @@ public:
         cfg.wall_clock_cntpct = true;
         cfg.cntfrq_el0 = 24000000;                    // A7 timebase: 24 MHz
         cfg.dczid_el0 = 4;                            // dc zva block = 64 bytes
+        // Debug: IOSUSER_PRECISE_FAULT=1 stops at the faulting instruction (a check after every access).
+        static const bool precise = getenv("IOSUSER_PRECISE_FAULT") != nullptr;
+        cfg.check_halt_on_memory_access = precise_ = precise;
         cfg.ctr_el0 = 0x8444c004;                     // 64-byte lines
         cfg.code_cache_size = 64u << 20;
         if (const char* e = getenv("IOSUSER_JIT64_CACHE_MB")) cfg.code_cache_size = (size_t)atol(e) << 20;
@@ -73,6 +76,14 @@ public:
             in_run_ = false;
             if (stop_) break;
             if (Has(hr, HaltReason::UserDefined2) && sample_pid_ >= 0) { print_sample("run"); sample_pid_ = -1; }
+            if (Has(hr, HaltReason::MemoryAbort) && pending_fault_) {   // precise mode: pc is the faulting instruction
+                const char* kind = pending_fault_; pending_fault_ = nullptr;
+                fprintf(stderr, "[cpu64] precise fault pc=0x%llx lr=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x8=0x%llx\n",
+                        (unsigned long long)jit_->GetPC(), (unsigned long long)jit_->GetRegister(30), (unsigned long long)jit_->GetRegister(0),
+                        (unsigned long long)jit_->GetRegister(1), (unsigned long long)jit_->GetRegister(2), (unsigned long long)jit_->GetRegister(8));
+                if (on_fault) on_fault((uint32_t)jit_->GetPC(), kind);
+                if (stop_) break;
+            }
             if (Has(hr, HaltReason::UserDefined1)) break;
         }
     }
@@ -205,6 +216,7 @@ public:
         fault_write = kind[0] != 'r';
         fprintf(stderr, "[cpu64] bad %s at 0x%llx (pc=0x%llx lr=0x%llx)\n", kind, (unsigned long long)va,
                 (unsigned long long)jit_->GetPC(), (unsigned long long)jit_->GetRegister(30));
+        if (precise_) { pending_fault_ = kind; jit_->HaltExecution(HaltReason::MemoryAbort); return; }
         if (on_fault) on_fault((uint32_t)jit_->GetPC(), kind);
     }
 
@@ -280,6 +292,8 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<int> sample_pid_{-1};
     std::atomic<bool> in_run_{false};
+    bool precise_ = false;
+    const char* pending_fault_ = nullptr;
     uint64_t sample_tid_ = 0;
     std::unique_ptr<A64::Jit> jit_;
 };
