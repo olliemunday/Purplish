@@ -128,13 +128,22 @@ Ret sys_sigaction(Kernel& k, const uint32_t* a) {
     if (sig == 0 || sig >= 32 || sig == 9 || sig == 17) return Ret::fail(EINVAL);  // not SIGKILL / SIGSTOP
     std::lock_guard<std::mutex> g(k.ipc.mu);
     SigAction& s = k.task().sig[sig];
+    // LP64: __sigaction {u64 handler, u64 tramp, u32 mask, i32 flags} (24 bytes), sigaction {u64 handler, u32 mask,
+    // i32 flags} (16). Handler/tramp are kept as window offsets (abi64::va gives the address back).
+    const bool lp = k.mem().is64;
     if (a[2]) {
-        uint32_t o[3] = {s.handler, s.mask, s.flags};
-        k.mem().write(a[2], o, 12);
+        if (lp) {
+            uint32_t o[4] = {s.handler, (s.handler > 1) ? 1u : 0u, s.mask, s.flags};
+            k.mem().write(a[2], o, 16);
+        } else {
+            uint32_t o[3] = {s.handler, s.mask, s.flags};
+            k.mem().write(a[2], o, 12);
+        }
     }
     if (a[1]) {
-        uint32_t n[4];
-        if (!k.mem().read(a[1], n, 16)) return Ret::fail(EFAULT);
+        uint32_t n[6];
+        if (!k.mem().read(a[1], n, lp ? 24 : 16)) return Ret::fail(EFAULT);
+        if (lp) { n[0] = (uint32_t)abi64::win(n[0] | (uint64_t)n[1] << 32); n[1] = (uint32_t)abi64::win(n[2] | (uint64_t)n[3] << 32); n[2] = n[4]; n[3] = n[5]; }
         s.handler = n[0]; s.tramp = n[1]; s.mask = n[2]; s.flags = n[3];
         // Setting an ignored disposition (SIG_IGN, or SIG_DFL on a default-ignored signal) discards a pending
         // instance (xnu sigaction: SIGCONT excepted since it still continues). SIGCHLD/URG/IO/WINCH default to ignore.

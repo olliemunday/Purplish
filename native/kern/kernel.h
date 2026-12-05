@@ -111,6 +111,8 @@ public:
     void fork_gate_wait(Thread& th);            // block while thread_suspend'ed (native only)
     bool deliver_signals(Thread& th);          // at a syscall boundary or after a kick; true if a frame was built
     void sigreturn(uint32_t uctx);
+    bool deliver_signal64(Thread& th, int sig, const SigAction& act, const SigInfoRec& rec, uint32_t oldmask, const cpu::Context& ctx);
+    void sigreturn64(uint32_t uctx);
     // Host fd of a guest fd in the current task (-1 if none).
     int hfd(uint32_t gfd) { return task().fds.host((int)gfd); }
     int new_fd(int hostfd, bool cloexec = false, bool kq = false);   // install, returns guest fd

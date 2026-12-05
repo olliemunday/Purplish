@@ -231,8 +231,12 @@ static bool fsevents_ioctl(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, R
     if (!f.fsev) {
         // The device itself: only FSEVENTS_CLONE _IOW('s', 1, fsevent_clone_args {int8_t* event_list;
         // int32_t num_events, event_queue_depth; int32_t* fd}).
-        if (cmd != 0x80107301) { r = Ret::fail(EINVAL); return true; }
-        uint32_t nev = k.mem().r32(arg + 4), depth = k.mem().r32(arg + 8), pfd = k.mem().r32(arg + 12);
+        // LP64 (64-bit fseventsd): 24 bytes {event_list @0, num_events @8, depth @12, fd @16}, so the command
+        // number is 0x80187301.
+        uint32_t nev, depth, pfd;
+        if (cmd == 0x80107301) { nev = k.mem().r32(arg + 4); depth = k.mem().r32(arg + 8); pfd = k.mem().r32(arg + 12); }
+        else if (cmd == 0x80187301 && k.mem().is64) { nev = k.mem().r32(arg + 8); depth = k.mem().r32(arg + 12); pfd = (uint32_t)abi64::win(k.mem().r64(arg + 16)); }
+        else { r = Ret::fail(EINVAL); return true; }
         if ((int32_t)nev < 0 || nev > 4096) { r = Ret::fail(EINVAL); return true; }
         int p[2];
         if (hostio::pipe(p) < 0) { r = Ret::fail(errno); return true; }   // as sys_pipe

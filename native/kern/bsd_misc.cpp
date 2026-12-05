@@ -245,15 +245,23 @@ Ret sys_sysctl(Kernel& k, const uint32_t* a) {
 // MINSIGSTKSZ = 32768 on ARM (xnu kern_sig.c).
 static Ret sys_sigaltstack(Kernel& k, const uint32_t* a) {
     Thread& th = k.thread();
-    uint32_t sp = k.cpu().reg(13);
+    // LP64 stack_t: {u64 ss_sp, u64 ss_size, i32 ss_flags} (24 bytes); ss_sp kept as a window offset.
+    const bool lp = k.mem().is64;
+    uint32_t sp = lp ? (uint32_t)k.cpu().xreg(31) : k.cpu().reg(13);
     bool on = !(th.alt_flags & 4) && sp >= th.alt_sp && sp - th.alt_sp < th.alt_size;
     if (a[1]) {
-        uint32_t o[3] = {th.alt_sp, th.alt_size, on ? 1u : th.alt_flags};
-        if (!k.mem().write(a[1], o, 12)) return Ret::fail(EFAULT);
+        if (lp) {
+            uint32_t o[6] = {th.alt_sp, th.alt_sp ? 1u : 0u, th.alt_size, 0, on ? 1u : th.alt_flags, 0};
+            if (!k.mem().write(a[1], o, 24)) return Ret::fail(EFAULT);
+        } else {
+            uint32_t o[3] = {th.alt_sp, th.alt_size, on ? 1u : th.alt_flags};
+            if (!k.mem().write(a[1], o, 12)) return Ret::fail(EFAULT);
+        }
     }
     if (a[0]) {
-        uint32_t n[3];
-        if (!k.mem().read(a[0], n, 12)) return Ret::fail(EFAULT);
+        uint32_t n[6];
+        if (!k.mem().read(a[0], n, lp ? 24 : 12)) return Ret::fail(EFAULT);
+        if (lp) { n[0] = (uint32_t)abi64::win(n[0] | (uint64_t)n[1] << 32); n[1] = n[2]; n[2] = n[4]; }
         if (on) return Ret::fail(EPERM);
         if (n[2] & ~4u) return Ret::fail(EINVAL);
         if (n[2] & 4) { th.alt_sp = 0; th.alt_size = 0; th.alt_flags = 4; }

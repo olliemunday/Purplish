@@ -1386,6 +1386,7 @@ bool Kernel::deliver_signals(Thread& th) {
     cpu::Cpu& c = *th.cpu;
     cpu::Context ctx;
     c.save(ctx);
+    if (ctx.is64) return deliver_signal64(th, sig, act, rec, oldmask, ctx);
     // sigaltstack: SA_ONSTACK handlers run on the alternate stack unless already on it.
     uint32_t cursp = ctx.r[13];
     bool alt_on = !(th.alt_flags & 4) && cursp >= th.alt_sp && cursp - th.alt_sp < th.alt_size;
@@ -1423,9 +1424,97 @@ bool Kernel::deliver_signals(Thread& th) {
     return true;
 }
 
+// arm64 signal frame (xnu-2423 bsd/dev/arm64 sendsig, LP64 user structs), below the interrupted sp (or on the
+// alternate stack): ucontext64 (56: onstack, sigmask, stack_t {sp, size, flags}, link, mcsize, mcontext*),
+// mcontext64 (816: es {far, esr, exception}, ss {x0..x28, fp, lr, sp, pc, cpsr}, ns {q0..q31, fpsr, fpcr}),
+// siginfo (104). libsystem_platform _sigtramp(x0 handler, w1 style, w2 sig, x3 siginfo, x4 uctx) calls the
+// handler and then sigreturn(uctx, 30).
+bool Kernel::deliver_signal64(Thread& th, int sig, const SigAction& act, const SigInfoRec& rec, uint32_t oldmask, const cpu::Context& ctx) {
+    Task& t = *th.task;
+    mem::GuestMem& m = *t.mem;
+    const uint32_t cursp = (uint32_t)ctx.a64.sp;
+    bool alt_on = !(th.alt_flags & 4) && cursp >= th.alt_sp && cursp - th.alt_sp < th.alt_size;
+    uint32_t base = cursp - 128;   // red zone
+    if ((act.flags & kSA_ONSTACK) && !(th.alt_flags & 4) && !alt_on) { base = th.alt_sp + th.alt_size; alt_on = true; }
+    constexpr uint32_t kUc = 56, kMc = 816, kSi = 104;
+    const uint32_t sp = (base - kUc - kMc - kSi - 16) & ~15u;
+    const uint32_t uc = sp, mc = (uc + kUc + 15) & ~15u, si = mc + kMc;
+    uint8_t ucb[kUc] = {};
+    auto put32 = [](uint8_t* b, int o, uint32_t v) { memcpy(b + o, &v, 4); };
+    auto put64 = [](uint8_t* b, int o, uint64_t v) { memcpy(b + o, &v, 8); };
+    put32(ucb, 0, alt_on ? 1u : 0u);
+    put32(ucb, 4, oldmask);
+    put64(ucb, 8, abi64::va_or_null(th.alt_sp));
+    put64(ucb, 16, th.alt_size);
+    put32(ucb, 24, alt_on ? 1u : (uint32_t)th.alt_flags);
+    put64(ucb, 40, kMc);
+    put64(ucb, 48, abi64::va(mc));
+    uint8_t mcb[kMc] = {};
+    put64(mcb, 0, abi64::va_or_null(rec.addr));   // far
+    put32(mcb, 8, rec.fsr);                        // esr
+    put32(mcb, 12, rec.exc);                       // exception
+    for (int i = 0; i < 31; i++) put64(mcb, 16 + 8 * i, ctx.a64.x[i]);
+    put64(mcb, 16 + 8 * 31, ctx.a64.sp);
+    put64(mcb, 16 + 8 * 32, ctx.a64.pc);
+    put32(mcb, 16 + 8 * 33, ctx.a64.pstate);
+    memcpy(mcb + 288, ctx.a64.v, 512);
+    put32(mcb, 800, ctx.a64.fpsr);
+    put32(mcb, 804, ctx.a64.fpcr);
+    uint8_t sib[kSi] = {};
+    put32(sib, 0, (uint32_t)sig);
+    put32(sib, 8, rec.code);
+    put32(sib, 12, rec.pid);
+    put32(sib, 16, rec.uid);
+    put32(sib, 20, rec.status);
+    put64(sib, 24, abi64::va_or_null(rec.addr));
+    if (!m.write(uc, ucb, kUc) || !m.write(mc, mcb, kMc) || !m.write(si, sib, kSi)) {
+        std::lock_guard<std::mutex> g(ipc.mu);
+        terminate_by_signal(*this, t, 4);   // xnu: bad stack -> SIGILL
+        return false;
+    }
+    cpu::Context n = ctx;
+    n.a64.x[0] = abi64::va(act.handler);
+    n.a64.x[1] = (act.flags & kSA_SIGINFO) ? 30 : 1;
+    n.a64.x[2] = (uint64_t)sig;
+    n.a64.x[3] = abi64::va(si);
+    n.a64.x[4] = abi64::va(uc);
+    n.a64.x[30] = 0;
+    n.a64.sp = abi64::va(sp);
+    n.a64.pc = abi64::va(act.tramp);
+    th.cpu->load(n);
+    if (trace) fprintf(stderr, "[sig] %d/t%llu deliver %d -> handler 0x%llx (pc was 0x%llx)\n", t.pid, (unsigned long long)th.tid, sig,
+                       (unsigned long long)abi64::va(act.handler), (unsigned long long)ctx.a64.pc);
+    return true;
+}
+
+void Kernel::sigreturn64(uint32_t uc) {
+    Thread& th = thread();
+    mem::GuestMem& m = mem();
+    uint8_t ucb[56];
+    if (!m.read(uc, ucb, 56)) { exit_task(task(), 139); return; }
+    uint32_t mask; uint64_t mcp;
+    memcpy(&mask, ucb + 4, 4); memcpy(&mcp, ucb + 48, 8);
+    uint8_t mcb[816];
+    if (!m.read((uint32_t)abi64::win(mcp), mcb, 816)) { exit_task(task(), 139); return; }
+    cpu::Context ctx;
+    cpu().save(ctx);
+    memcpy(ctx.a64.x, mcb + 16, 8 * 31);
+    memcpy(&ctx.a64.sp, mcb + 16 + 8 * 31, 8);
+    memcpy(&ctx.a64.pc, mcb + 16 + 8 * 32, 8);
+    uint32_t ps; memcpy(&ps, mcb + 16 + 8 * 33, 4);
+    ctx.a64.pstate = (ctx.a64.pstate & ~0xf0000000u) | (ps & 0xf0000000u);   // NZCV only (user cannot set mode bits)
+    memcpy(ctx.a64.v, mcb + 288, 512);
+    memcpy(&ctx.a64.fpsr, mcb + 800, 4);
+    memcpy(&ctx.a64.fpcr, mcb + 804, 4);
+    cpu().load(ctx);
+    th.sigmask = mask & ~((1u << 8) | (1u << 16));
+    if (trace) fprintf(stderr, "[sig] %d/t%llu sigreturn -> pc 0x%llx\n", task().pid, (unsigned long long)th.tid, (unsigned long long)ctx.a64.pc);
+}
+
 void Kernel::sigreturn(uint32_t uc) {
     Thread& th = thread();
     mem::GuestMem& m = mem();
+    if (m.is64) { sigreturn64(uc); return; }
     uint32_t mask = m.r32(uc + 4), mc = m.r32(uc + 28);
     cpu::Context ctx;
     cpu().save(ctx);
