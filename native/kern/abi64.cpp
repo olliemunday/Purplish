@@ -19,6 +19,36 @@ bool unmapped_read(Kernel& k, uint64_t va, int size, uint64_t& out) {
     return false;
 }
 
+void iov_at(const mem::GuestMem& m, uint32_t iov, uint32_t i, uint32_t& base, uint32_t& len) {
+    if (m.is64) { base = m.r32(iov + 16 * i); len = m.r32(iov + 16 * i + 8); }   // window offset = low 32 bits
+    else { base = m.r32(iov + 8 * i); len = m.r32(iov + 8 * i + 4); }
+}
+
+bool read_tvs(const mem::GuestMem& m, uint32_t addr, int32_t* out, int n) {
+    if (!m.is64) return m.read(addr, out, 8 * n);
+    for (int i = 0; i < n; i++) {
+        int64_t v[2];
+        if (!m.read(addr + 16 * i, v, 16)) return false;
+        out[2 * i] = (int32_t)v[0]; out[2 * i + 1] = (int32_t)v[1];
+    }
+    return true;
+}
+bool write_tvs(mem::GuestMem& m, uint32_t addr, const int32_t* in, int n) {
+    if (!m.is64) return m.write(addr, in, 8 * n);
+    for (int i = 0; i < n; i++) {
+        int64_t v[2] = {in[2 * i], in[2 * i + 1]};
+        if (!m.write(addr + 16 * i, v, 16)) return false;
+    }
+    return true;
+}
+bool write_rusage(mem::GuestMem& m, uint32_t addr, const uint32_t r[18]) {
+    if (!m.is64) return m.write(addr, r, 72);
+    uint64_t w[18];
+    for (int i = 0; i < 4; i++) w[i] = (uint64_t)(int64_t)(int32_t)r[i];   // ru_utime, ru_stime
+    for (int i = 4; i < 18; i++) w[i] = r[i];
+    return m.write(addr, w, 144);
+}
+
 static inline uint32_t lo(uint64_t v) { return (uint32_t)v; }
 static inline uint32_t hi(uint64_t v) { return (uint32_t)(v >> 32); }
 
@@ -40,6 +70,22 @@ void bsd_args(int num, const uint64_t* x, uint32_t* a) {
         a[2] = lo(x[2]); a[3] = hi(x[2]); a[4] = lo(x[3]); a[5] = lo(x[4]); a[6] = lo(x[5]); break;
     case 414:   // pread_nocancel
     case 415:   // pwrite_nocancel
+        a[3] = lo(x[3]); a[4] = hi(x[3]); break;
+    case 301:   // psynch_mutexwait(mutex, mgen, ugen, u64 tid, flags)
+    case 302:   // psynch_mutexdrop
+        a[3] = lo(x[3]); a[4] = hi(x[3]); a[5] = lo(x[4]); break;
+    case 303:   // psynch_cvbroad(cv, u64 cvlsgen, u64 cvudgen, flags, mutex, u64 mugen, u64 tid)
+        a[1] = lo(x[1]); a[2] = hi(x[1]); a[3] = lo(x[2]); a[4] = hi(x[2]); a[5] = lo(x[3]); a[6] = lo(x[4]); a[7] = lo(x[5]); break;
+    case 304:   // psynch_cvsignal(cv, u64 cvlsgen, cvugen, thread_port, mutex, u64 mugen, u64 tid, flags)
+        a[1] = lo(x[1]); a[2] = hi(x[1]); a[3] = lo(x[2]); a[4] = lo(x[3]); a[5] = lo(x[4]); a[6] = lo(x[5]); a[7] = hi(x[5]); break;
+    case 305:   // psynch_cvwait(cv, u64 cvlsgen, cvugen, mutex, u64 mugen, flags, i64 sec, u32 nsec): sec/nsec read from x6/x7
+        a[1] = lo(x[1]); a[2] = hi(x[1]); a[3] = lo(x[2]); a[4] = lo(x[3]); a[5] = lo(x[4]); a[6] = hi(x[4]); a[7] = lo(x[5]); break;
+    case 323:   // process_policy(scope, action, policy, subtype, attrp, pid, u64 target_threadid)
+        a[6] = lo(x[6]); a[7] = hi(x[6]); break;
+    case 334:   // __semwait_signal(cond, mutex, timeout, relative, i64 tv_sec, i32 tv_nsec)
+    case 423:   // __semwait_signal_nocancel
+        a[4] = lo(x[4]); a[5] = hi(x[4]); a[6] = lo(x[5]); break;
+    case 427:   // fsgetpath(buf, bufsize, fsid, u64 objid)
         a[3] = lo(x[3]); a[4] = hi(x[3]); break;
     case 200:   // truncate(path, len)
     case 201:   // ftruncate(fd, len)

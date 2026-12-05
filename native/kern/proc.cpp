@@ -23,6 +23,7 @@ extern "C" unsigned pthread_mach_thread_np(pthread_t);
 #include <thread>
 
 #include "kern/qos.h"
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "kern/hostio.h"
 #include "kern/timerq.h"
@@ -644,7 +645,7 @@ Ret sys_wait4(Kernel& k, const uint32_t* a) {
     if (a[3]) {
         uint32_t ru[18];
         fill_rusage(ru, ev.ru_u, ev.ru_s);
-        k.mem().write(a[3], ru, sizeof ru);
+        abi64::write_rusage(k.mem(), a[3], ru);
     }
     return Ret::ok(ev.pid);
 }
@@ -818,7 +819,7 @@ Ret sys_getitimer(Kernel& k, const uint32_t* a) {
         uint64_t iv = t.itimer_vp_interval_us[a[0] - 1], vl = t.itimer_vp_value_us[a[0] - 1];
         o[0] = (int32_t)(iv / 1000000); o[1] = (int32_t)(iv % 1000000); o[2] = (int32_t)(vl / 1000000); o[3] = (int32_t)(vl % 1000000);
     }
-    if (!k.mem().write(a[1], o, 16)) return Ret::fail(EFAULT);
+    if (!abi64::write_tvs(k.mem(), a[1], o, 2)) return Ret::fail(EFAULT);
     return Ret::ok(0);
 }
 
@@ -854,7 +855,7 @@ Ret sys_setitimer(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
     int32_t v[4] = {};
     if (a[1]) {
-        if (!k.mem().read(a[1], v, 16)) return Ret::fail(EFAULT);
+        if (!abi64::read_tvs(k.mem(), a[1], v, 2)) return Ret::fail(EFAULT);
         if (v[0] < 0 || v[2] < 0 || v[1] < 0 || v[1] >= 1000000 || v[3] < 0 || v[3] >= 1000000) return Ret::fail(EINVAL);
     }
     uint64_t now = now_ns();
@@ -871,7 +872,7 @@ Ret sys_setitimer(Kernel& k, const uint32_t* a) {
             uint64_t iv = t.itimer_vp_interval_us[a[0] - 1], vl = t.itimer_vp_value_us[a[0] - 1];
             o[0] = (int32_t)(iv / 1000000); o[1] = (int32_t)(iv % 1000000); o[2] = (int32_t)(vl / 1000000); o[3] = (int32_t)(vl % 1000000);
         }
-        if (!k.mem().write(a[2], o, 16)) return Ret::fail(EFAULT);
+        if (!abi64::write_tvs(k.mem(), a[2], o, 2)) return Ret::fail(EFAULT);
     }
     if (!a[1]) return Ret::ok(0);
     if (a[0] != 0) {
@@ -1051,7 +1052,7 @@ Ret sys_getrusage(Kernel& k, const uint32_t* a) {
         if (who == 0) task_times_us(t, u, s); else { u = t.cru_utime_us; s = t.cru_stime_us; }
         fill_rusage(r, u, s);
     }
-    if (!a[1] || !k.mem().write(a[1], r, sizeof r)) return Ret::fail(EFAULT);
+    if (!a[1] || !abi64::write_rusage(k.mem(), a[1], r)) return Ret::fail(EFAULT);
     return Ret::ok(0);
 }
 

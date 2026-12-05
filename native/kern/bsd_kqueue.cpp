@@ -16,6 +16,7 @@
 #include <mutex>
 #include <vector>
 
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "kern/hostio.h"
 
@@ -231,7 +232,16 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
 
 // kevent(kq, changelist, nchanges, eventlist, nevents, const struct timespec* timeout)
 // kevent64_s (iOS 6): ident u64, filter i16, flags u16, fflags u32, data i64, udata u64, ext[2] u64.
+// A 64-bit task's struct kevent (LP64) is kevent64_s without ext[2]: 32 bytes.
 bool kev_read(Kernel& k, bool k64, uint32_t addr, uint32_t i, GKevent& c) {
+    if (!k64 && k.mem().is64) {
+        uint8_t b[32];
+        if (!k.mem().read(addr + 32 * i, b, 32)) return false;
+        c = GKevent{};
+        memcpy(&c.ident, b, 8); memcpy(&c.filter, b + 8, 2); memcpy(&c.flags, b + 10, 2);
+        memcpy(&c.fflags, b + 12, 4); memcpy(&c.data, b + 16, 8); memcpy(&c.udata, b + 24, 8);
+        return true;
+    }
     if (!k64) {
         GKevent32 g;
         if (!k.mem().read(addr + 20 * i, &g, sizeof g)) return false;
@@ -246,6 +256,13 @@ bool kev_read(Kernel& k, bool k64, uint32_t addr, uint32_t i, GKevent& c) {
     return true;
 }
 void kev_write(Kernel& k, bool k64, uint32_t addr, uint32_t i, const GKevent& e) {
+    if (!k64 && k.mem().is64) {
+        uint8_t b[32];
+        memcpy(b, &e.ident, 8); memcpy(b + 8, &e.filter, 2); memcpy(b + 10, &e.flags, 2);
+        memcpy(b + 12, &e.fflags, 4); memcpy(b + 16, &e.data, 8); memcpy(b + 24, &e.udata, 8);
+        k.mem().write(addr + 32 * i, b, 32);
+        return;
+    }
     if (!k64) {
         GKevent32 g{(uint32_t)e.ident, e.filter, e.flags, e.fflags, (int32_t)e.data, (uint32_t)e.udata};
         k.mem().write(addr + 20 * i, &g, 20);
@@ -266,7 +283,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
     uint32_t tsaddr = k64 ? a[6] : a[5];
     int32_t tsv[2] = {0, 0};
     if (tsaddr) {
-        if (!k.mem().read(tsaddr, tsv, 8)) return Ret::fail(EFAULT);
+        if (!abi64::read_tvs(k.mem(), tsaddr, tsv, 1)) return Ret::fail(EFAULT);
         if (tsv[0] < 0 || tsv[1] < 0 || tsv[1] >= 1000000000) return Ret::fail(EINVAL);
     }
     FileRef kqf = k.task().fds.get((int)a[0]);

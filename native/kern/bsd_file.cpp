@@ -24,6 +24,7 @@
 #include <chrono>
 #include <sys/time.h>
 
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "net/net.h"
 #include "kern/stats.h"
@@ -176,7 +177,8 @@ Ret sys_writev(Kernel& k, const uint32_t* a) {
     std::vector<mem::GuestSpan> sp;
     sp.reserve(a[2]);
     for (uint32_t i = 0; i < a[2]; i++) {
-        uint32_t b = k.mem().r32(a[1] + i * 8), l = k.mem().r32(a[1] + i * 8 + 4);
+        uint32_t b, l;
+        abi64::iov_at(k.mem(), a[1], i, b, l);
         sp.emplace_back(k.mem(), b, l, true, false);
         iov[i] = {sp.back().data(), l};
     }
@@ -196,7 +198,8 @@ Ret sys_readv(Kernel& k, const uint32_t* a) {
     std::vector<mem::GuestSpan> sp;
     sp.reserve(a[2]);
     for (uint32_t i = 0; i < a[2]; i++) {
-        uint32_t b = k.mem().r32(a[1] + i * 8), l = k.mem().r32(a[1] + i * 8 + 4);
+        uint32_t b, l;
+        abi64::iov_at(k.mem(), a[1], i, b, l);
         sp.emplace_back(k.mem(), b, l, false, true);
         iov[i] = {sp.back().data(), l};
     }
@@ -1098,7 +1101,7 @@ Ret sys_flock(Kernel& k, const uint32_t* a) {
 static int read_times(Kernel& k, uint32_t tvp, struct timespec ts[2]) {
     if (!tvp) { ts[0].tv_sec = ts[1].tv_sec = 0; ts[0].tv_nsec = ts[1].tv_nsec = UTIME_NOW; return 0; }
     int32_t tv[4];
-    if (!k.mem().read(tvp, tv, sizeof tv)) return EFAULT;
+    if (!abi64::read_tvs(k.mem(), tvp, tv, 2)) return EFAULT;
     for (int i = 0; i < 2; i++) {
         if (tv[2 * i + 1] < 0 || tv[2 * i + 1] >= 1000000) return EINVAL;
         ts[i].tv_sec = tv[2 * i]; ts[i].tv_nsec = (long)tv[2 * i + 1] * 1000;

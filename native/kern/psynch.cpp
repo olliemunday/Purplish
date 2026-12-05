@@ -102,8 +102,9 @@ void cv_wake_all(Kernel& k, Cv& cv) {
 // psynch_cvwait(cv, lsgen_lo, lsgen_hi, ugen, mutex, mugen_lo, mugen_hi | stack: flags, sec_lo, sec_hi, nsec)
 Ret sys_psynch_cvwait(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
-    uint32_t sp = k.cpu().reg(13);
-    uint32_t sec = t.mem->r32(sp + 32), nsec = t.mem->r32(sp + 40);
+    uint32_t sec, nsec;
+    if (t.mem->is64) { sec = (uint32_t)k.cpu().xreg(6); nsec = (uint32_t)k.cpu().xreg(7); }   // A64: in registers
+    else { uint32_t sp = k.cpu().reg(13); sec = t.mem->r32(sp + 32); nsec = t.mem->r32(sp + 40); }
     std::unique_lock<std::mutex> lk(k.ipc.mu);
     Cv& cv = g_cvs[{&t, a[0]}];
     // The mutex: libpthread already did the unlock and passes it only when a waiter needs the

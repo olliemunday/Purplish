@@ -32,6 +32,16 @@ inline uint64_t win(uint64_t v) { return (v >> 32) == 1 ? (uint32_t)v : v; }
 // An address result for a task with memory `m` (MIG replies): va for a 64-bit task, else unchanged.
 uint64_t out(const mem::GuestMem& m, uint64_t off);
 
+// Entry i of a guest iovec array: 8-byte {base, len} for a 32-bit task, 16-byte {u64 base, u64 len} for 64-bit.
+void iov_at(const mem::GuestMem& m, uint32_t iov, uint32_t i, uint32_t& base, uint32_t& len);
+
+// n guest timeval/timespec values <-> int32 {sec, frac} pairs. 32-bit task: 8 bytes each. 64-bit (LP64): 16 bytes,
+// i64 sec at +0, frac at +8 (timespec: long tv_nsec, timeval: int tv_usec + pad; both read as the low 32 bits).
+bool read_tvs(const mem::GuestMem& m, uint32_t addr, int32_t* out, int n);
+bool write_tvs(mem::GuestMem& m, uint32_t addr, const int32_t* in, int n);
+// struct rusage from its ILP32 form (2 timevals + 14 longs = 18 words). LP64: 2 x 16 + 14 x 8 = 144 bytes.
+bool write_rusage(mem::GuestMem& m, uint32_t addr, const uint32_t r[18]);
+
 // Reads outside the window (A64 Jit callback): the commpage. False = fault.
 bool unmapped_read(Kernel& k, uint64_t va, int size, uint64_t& out);
 

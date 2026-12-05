@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "kern/hostio.h"
 #include "kern/guest_abi.h"
@@ -342,6 +343,24 @@ Ret sys_recvfrom(Kernel& k, const uint32_t* a) {
 // type} is 12 bytes with 4-byte alignment on both sides, so control data copies as is, except
 // SCM_RIGHTS fds.
 struct GMsg { uint32_t name, namelen, iov, iovlen, control, controllen; int32_t flags; };
+// LP64 (arm64) msghdr: {u64 name; u32 namelen; u64 iov; i32 iovlen; u64 control; u32 controllen; i32 flags}, 48 bytes.
+// Pointers are window addresses: the low 32 bits are the offset.
+struct GMsg64 { uint64_t name; uint32_t namelen, pad0; uint64_t iov; int32_t iovlen, pad1; uint64_t control; uint32_t controllen; int32_t flags; };
+static_assert(sizeof(GMsg64) == 48, "LP64 msghdr");
+bool read_msg(Kernel& k, uint32_t at, GMsg& g) {
+    if (!k.mem().is64) return k.mem().read(at, &g, sizeof g);
+    GMsg64 w;
+    if (!k.mem().read(at, &w, sizeof w)) return false;
+    g = {(uint32_t)w.name, w.namelen, (uint32_t)w.iov, (uint32_t)w.iovlen, (uint32_t)w.control, w.controllen, w.flags};
+    return true;
+}
+// recvmsg's write-back: namelen, controllen, flags only (pointers unchanged).
+void write_msg(Kernel& k, uint32_t at, const GMsg& g) {
+    if (!k.mem().is64) { k.mem().write(at, &g, sizeof g); return; }
+    k.mem().write(at + offsetof(GMsg64, namelen), &g.namelen, 4);
+    k.mem().write(at + offsetof(GMsg64, controllen), &g.controllen, 4);
+    k.mem().write(at + offsetof(GMsg64, flags), &g.flags, 4);
+}
 
 // Host iovecs over guest buffers; `sp` keeps the spans alive across the host call (out: the
 // caller hands the received byte count to iovs_done).
@@ -349,7 +368,8 @@ std::vector<iovec> iovs(Kernel& k, uint32_t iov, uint32_t n, std::vector<mem::Gu
     std::vector<iovec> v(n);
     sp.reserve(n);
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t b = k.mem().r32(iov + 8 * i), l = k.mem().r32(iov + 8 * i + 4);
+        uint32_t b, l;
+        abi64::iov_at(k.mem(), iov, i, b, l);
         sp.emplace_back(k.mem(), b, l, !out, out);
         v[i] = {sp.back().data(), l};
     }
@@ -363,7 +383,7 @@ Ret sys_sendmsg(Kernel& k, const uint32_t* a) {
     int s = k.hfd(a[0]);
     if (s < 0) return Ret::fail(EBADF);
     GMsg g;
-    if (!k.mem().read(a[1], &g, sizeof g)) return Ret::fail(EFAULT);
+    if (!read_msg(k, a[1], g)) return Ret::fail(EFAULT);
     msghdr m{};
     sockaddr_storage sa;
     socklen_t l;
@@ -400,7 +420,7 @@ Ret sys_recvmsg(Kernel& k, const uint32_t* a) {
     int s = k.hfd(a[0]);
     if (s < 0) return Ret::fail(EBADF);
     GMsg g;
-    if (!k.mem().read(a[1], &g, sizeof g)) return Ret::fail(EFAULT);
+    if (!read_msg(k, a[1], g)) return Ret::fail(EFAULT);
     msghdr m{};
     sockaddr_storage sa{};
     m.msg_name = &sa;   // always: dns_reply needs the source (written back only if the guest asked)
@@ -442,7 +462,7 @@ Ret sys_recvmsg(Kernel& k, const uint32_t* a) {
         g.namelen = std::min<uint32_t>(g.namelen, m.msg_namelen);
         k.mem().write(g.name, &sa, g.namelen);
     }
-    k.mem().write(a[1], &g, sizeof g);
+    write_msg(k, a[1], g);
     return Ret::ok(n);
 }
 
@@ -481,7 +501,7 @@ Ret sys_select(Kernel& k, const uint32_t* a) {
     int64_t tmo = -1;
     if (a[4]) {   // itimerfix before anything else; seconds in 64-bit arithmetic
         int32_t tv[2];
-        if (!k.mem().read(a[4], tv, 8)) return Ret::fail(EFAULT);
+        if (!abi64::read_tvs(k.mem(), a[4], tv, 1)) return Ret::fail(EFAULT);
         if (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000) return Ret::fail(EINVAL);
         tmo = std::min<int64_t>((int64_t)tv[0] * 1000 + tv[1] / 1000, INT32_MAX);
     }

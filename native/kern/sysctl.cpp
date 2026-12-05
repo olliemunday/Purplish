@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "profile/profile.h"
 
@@ -282,6 +283,13 @@ Node& build_tree() {
         lint(ipc, 10, "soqlimitcompat", [] { return (int64_t)1; });
     }
     lint(kn, 35, "usrstack", [] { return (int64_t)profile::os().usrstack; });   // KERN_USRSTACK32
+{   // KERN_USRSTACK64 (quad): the caller's stack top. arm64 libSystem asks for it.
+    Node& n = kn.add(59, "usrstack64", T_QUAD | F_RD | F_LOCKED, "Q");
+    n.get = [](Ctx& c, Out& o) {
+        pack_i64(o, c.k.mem().is64 ? (int64_t)abi64::va(abi64::kUsrStack) : (int64_t)profile::os().usrstack);
+        return 0;
+    };
+}
     lint(kn, 40, "netboot", [] { return (int64_t)0; });             // launchctl: not a netboot
     {
         Node& n = kn.add(38, "procargs", T_OPAQ | F_RD | F_ANY | F_LOCKED, "S");
