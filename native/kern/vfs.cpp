@@ -14,8 +14,29 @@
 #include <fstream>
 #include <thread>
 #include <vector>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 namespace kern {
+
+// The iPhone app sandbox refuses to create files named like iOS's own container metadata (EPERM), anywhere in the
+// app's container. iOS 8 containermanagerd writes exactly that name into every container it makes, so on the
+// iPhone host the file lives under another host name; the guest always sees the real one.
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(IOS_USER_MCM_ALIAS)
+static const std::string kMcmGuest = ".com.apple.mobile_container_manager.metadata.plist";
+static const std::string kMcmHost = ".purplish-mcm-metadata.plist";
+static std::string swap_leaf(const std::string& s, const std::string& from, const std::string& to) {
+    if (s.size() > from.size() && s.compare(s.size() - from.size(), from.size(), from) == 0 && s[s.size() - from.size() - 1] == '/')
+        return s.substr(0, s.size() - from.size()) + to;
+    return s;
+}
+std::string vfs_host_name(const std::string& s) { return swap_leaf(s, kMcmGuest, kMcmHost); }
+std::string vfs_guest_name(const std::string& s) { return s == kMcmHost ? kMcmGuest : swap_leaf(s, kMcmHost, kMcmGuest); }
+#else
+std::string vfs_host_name(const std::string& s) { return s; }
+std::string vfs_guest_name(const std::string& s) { return s; }
+#endif
 
 unsigned long long root_disk_bytes() { return profile::current().root_disk_bytes; }
 
@@ -461,6 +482,7 @@ void Vfs::remove_opaque(const std::string& n) const {
 std::string Vfs::resolve(const std::string& g, const std::string& cwd, bool follow_last, std::string* canon) const {
     std::string n = canonical(g, cwd, follow_last);
     if (canon) *canon = n;
+    n = vfs_host_name(n);
     if (host_dev(n)) return host_dev_path(n);
     if (disk_dev(n) && !overlay.empty()) return overlay + n;
     if (!overlay.empty()) {
@@ -476,7 +498,7 @@ std::string Vfs::resolve(const std::string& g, const std::string& cwd, bool foll
 }
 
 std::string Vfs::resolve_write(const std::string& g, const std::string& cwd, bool follow_last) const {
-    std::string n = canonical(g, cwd, follow_last);
+    std::string n = vfs_host_name(canonical(g, cwd, follow_last));
     if (host_dev(n)) return host_dev_path(n);
     if (disk_dev(n) && !overlay.empty()) return overlay + n;
     // Other /dev paths exist nowhere: creating one fails (ENOENT) and never touches the rootfs's /dev
@@ -524,7 +546,8 @@ std::string Vfs::resolve_write(const std::string& g, const std::string& cwd, boo
     return o;
 }
 
-std::string Vfs::to_guest(const std::string& s) const {
+std::string Vfs::to_guest(const std::string& h) const {
+    std::string s = vfs_guest_name(h);
     if (!overlay.empty() && s.rfind(overlay, 0) == 0) return s.size() == overlay.size() ? "/" : s.substr(overlay.size());
     if (s.rfind(root, 0) == 0) return s.size() == root.size() ? "/" : s.substr(root.size());
     return s;

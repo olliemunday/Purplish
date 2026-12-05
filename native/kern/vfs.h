@@ -12,6 +12,11 @@
 
 namespace kern {
 
+// Host <-> guest file names that differ (iPhone sandbox; vfs.cpp). Identity on other hosts.
+std::string vfs_host_name(const std::string& path);
+std::string vfs_guest_name(const std::string& path_or_leaf);
+
+
 // Sizes of the fake disk0s1 (rootfs: the profile's volume size, e.g. 8C148 = 108037 blocks of
 // 8 KB) and disk0s2.
 unsigned long long root_disk_bytes();

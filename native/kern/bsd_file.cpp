@@ -839,7 +839,8 @@ static bool list_dir(Kernel& k, HostFile& f) {
         while (dirent* e = readdir(d)) {
             if (root_dir && hi == 0 && !k.vfs.overlay.empty() && !strncmp(e->d_name, ".ios-user-", 10)) continue;   // vfs logs
             if (lower && k.vfs.is_whiteout((root_dir ? "" : f.gpath) + "/" + e->d_name)) continue;   // deleted by the guest
-            if (seen.insert(e->d_name).second) f.ents.push_back({e->d_name, e->d_type, e->d_ino});
+            std::string nm = vfs_guest_name(e->d_name);
+            if (seen.insert(nm).second) f.ents.push_back({nm, e->d_type, e->d_ino});
         }
         closedir(d);
     }
