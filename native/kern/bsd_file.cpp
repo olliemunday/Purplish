@@ -19,6 +19,7 @@
 #include <sys/ioctl.h>
 #include <sys/file.h>
 #include <termios.h>
+#include "profile/profile.h"
 #include <cstring>
 #include <thread>
 #include <chrono>
@@ -263,12 +264,42 @@ static bool fsevents_ioctl(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, R
     return true;
 }
 
+// /dev/pf and /dev/pfm (iOS 8+, xnu bsd/net/pf_ioctl.c): pfd opens /dev/pfm and exits 2 without it, and
+// misd's PFUserDeleteRules then waits on pfd forever, so wifid, mediaserverd, backboardd and SpringBoard
+// wait behind it (no first frame). No packet filter here: every ioctl succeeds and output-only (_IOR)
+// arguments read back zeroed; _IOWR arguments keep what the caller passed.
+static bool pf_dev(const std::string& g) { return g == "/dev/pf" || g == "/dev/pfm"; }
+static bool pf_open(Kernel& k, const std::string& g, int flags, Ret& r) {
+    if (!profile::ios8plus()) return false;
+    std::string n = k.vfs.normalize(g, k.task().cwd);
+    if (!pf_dev(n)) return false;
+    int fd = open("/dev/null", O_RDWR);
+    if (fd < 0) { r = Ret::fail(errno); return true; }
+    auto f = std::make_shared<HostFile>(fd);
+    f->gpath = n;
+    int gfd = k.task().fds.install(f, 0, (flags & O_CLOEXEC) != 0);
+    r = gfd < 0 ? Ret::fail(EMFILE) : Ret::ok(gfd);
+    return true;
+}
+static bool pf_ioctl(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, Ret& r) {
+    if (!pf_dev(f.gpath)) return false;
+    uint32_t len = (cmd >> 16) & 0x1fff;
+    if ((cmd & 0xc0000000u) == 0x40000000u && len && arg) {   // IOC_OUT only
+        std::vector<uint8_t> z(len, 0);
+        if (!k.mem().write(arg, z.data(), len)) { r = Ret::fail(EFAULT); return true; }
+    }
+    if (k.trace) fprintf(stderr, "[pf] %d ioctl 0x%08x -> 0\n", k.task().pid, cmd);
+    r = Ret::ok(0);
+    return true;
+}
+
 static bool in_overlay(Kernel& k, const std::string& h);
 Ret sys_open(Kernel& k, const uint32_t* a) {
     std::string g = k.gpath(a[0]);
     int flags = (int)a[1];
     if (Ret r; net::open_hook(k, g, flags, r)) return r;   // /dev/bpf* (net/)
     if (Ret r; fsevents_open(k, g, flags, r)) return r;
+    if (Ret r; pf_open(k, g, flags, r)) return r;
     if (Ret r; pty::open_hook(k, g, flags, r)) return r;   // /dev/ptmx, /dev/ttysNNN, /dev/tty (kern/pty.cpp)
     bool wr = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
     bool nofollow = flags & O_NOFOLLOW;
@@ -662,6 +693,7 @@ Ret sys_ioctl(Kernel& k, const uint32_t* a) {
     }
     }
     if (Ret r; fsevents_ioctl(k, *f, a[1], a[2], r)) return r;
+    if (Ret r; pf_ioctl(k, *f, a[1], a[2], r)) return r;
     // Fake disk nodes (kern/vfs.h disk_dev): the disk(4) ioctls fsck_hfs / mount_hfs ask.
     if (int d = Vfs::disk_dev(f->gpath)) {
         uint64_t blocks = (d & 0xf) == 1 ? root_disk_bytes() / 512 : kDataDiskBytes / 512;

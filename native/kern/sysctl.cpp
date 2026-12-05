@@ -531,12 +531,37 @@ std::string mib_str(const int* mib, uint32_t n) {
 }  // namespace
 
 // a = sysctl args: name, namelen, oldp, oldlenp, newp, newlen.
+Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a);
+// Name -> oid (name2oid, sysctlbyname). False if a component is unknown.
+bool sysctl_name2oid(const std::string& name, std::vector<int>& ids) {
+    Node* cur = &build_tree();
+    size_t pos = 0;
+    if (name.empty()) return false;
+    while (pos <= name.size()) {
+        size_t dot = name.find('.', pos);
+        std::string part = name.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+        Node* c = part.empty() ? nullptr : cur->find_name(part);
+        if (!c) return false;
+        ids.push_back(c->id);
+        cur = c;
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    return ids.size() <= 12;
+}
+
 Ret sysctl_dispatch(Kernel& k, const uint32_t* a) {
-    Node& root = build_tree();
     uint32_t namelen = a[1];
     if (namelen < 1 || namelen > 12) return Ret::fail(EINVAL);
     int mib[12] = {};
     for (uint32_t i = 0; i < namelen; i++) mib[i] = (int)k.mem().r32(a[0] + 4 * i);
+    return sysctl_dispatch_mib(k, mib, namelen, a);
+}
+
+// a[2..5] = oldp, oldlenp, newp, newlen (a[0], a[1] unused: the oid is mib[0..namelen)).
+Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a) {
+    Node& root = build_tree();
+    if (namelen < 1 || namelen > 12) return Ret::fail(EINVAL);
     const uint32_t oldp = a[2], oldlenp = a[3], newp = a[4], newlen = a[5];
 
     if (mib[0] == 0 && namelen >= 2) {   // CTL_UNSPEC introspection
@@ -558,20 +583,7 @@ Ret sysctl_dispatch(Kernel& k, const uint32_t* a) {
             std::string name = k.mem().read_str(newp, std::min<uint32_t>(newlen, 1024));
             while (!name.empty() && name.back() == 0) name.pop_back();
             std::vector<int> ids;
-            Node* cur = &root;
-            size_t pos = 0;
-            bool ok = !name.empty();
-            while (ok && pos <= name.size()) {
-                size_t dot = name.find('.', pos);
-                std::string part = name.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
-                Node* c = part.empty() ? nullptr : cur->find_name(part);
-                if (!c) { ok = false; break; }
-                ids.push_back(c->id);
-                cur = c;
-                if (dot == std::string::npos) break;
-                pos = dot + 1;
-            }
-            if (!ok || ids.size() > 12) {
+            if (!sysctl_name2oid(name, ids)) {
                 log_unknown("name:" + name, "[sysctl] UNKNOWN name \"%s\" -> ENOENT\n", name, -1);
                 return Ret::fail(ENOENT);
             }

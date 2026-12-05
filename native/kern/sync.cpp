@@ -22,6 +22,22 @@ void Semaphore::handle(Kernel& k, Task&, std::unique_ptr<Message> msg) {
     k.ipc.destroy_message(std::move(msg));
 }
 
+// mach_voucher.defs (subsystem 5400): extract_attr_content / extract_attr_recipe / extract_all_attr_recipes /
+// attr_command reply {NDR, RetCode, count, data[]}: success with nothing. debug_info: KERN_NOT_SUPPORTED.
+void Voucher::handle(Kernel& k, Task&, std::unique_ptr<Message> msg) {
+    if (msg->reply) {
+        if (msg->id >= 5400 && msg->id <= 5403) {
+            Reply r(*msg); r.ndr(); r.u32(0); r.u32(0);
+            k.ipc.deliver(r.build());
+        } else {
+            k.ipc.deliver(Reply::error(*msg, msg->id == 5404 ? 46 /*KERN_NOT_SUPPORTED*/ : MIG_BAD_ID));
+        }
+    }
+    k.ipc.destroy_message(std::move(msg));
+}
+
+PortRef new_voucher(Kernel& k) { return k.ipc.new_port("voucher", std::make_shared<Voucher>()); }
+
 PortRef new_semaphore(Kernel& k, int value) {
     auto s = std::make_shared<Semaphore>();
     s->count = value;

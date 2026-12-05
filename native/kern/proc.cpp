@@ -118,6 +118,9 @@ void inherit_state(Task& c, const Task& p) {
     memcpy(c.rlim_max, p.rlim_max, sizeof c.rlim_max);
     c.nice = p.nice; c.darwin_bg = p.darwin_bg;
     c.csflags = p.csflags;
+    // xnu ipc_task_init: a child task starts with copies of its parent's registered ports (mach_ports_register).
+    // iOS 8 launchd hands xpcproxy its bootstrap port this way (libxpc: "Invalid bootstrap port" without it).
+    for (int i = 0; i < 3; i++) c.registered[i] = p.registered[i];
 }
 
 // --- fork ---
@@ -143,6 +146,7 @@ Ret do_fork(Kernel& k, bool vfork) {
     c->own_mem = std::move(m);
     c->fds.copy_from(p.fds, true);
     c->threadstart = p.threadstart;
+    c->wq_fineprio = p.wq_fineprio;
     c->wqthread = p.wqthread;
     c->targconc = p.targconc;
     c->dispatchqueue_offset = p.dispatchqueue_offset;
@@ -262,6 +266,9 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
     }
     fprintf(stderr, "[proc] %d %s: %s %s t=%.3f\n", t.pid, t.exe.c_str(), how, strv_join(argv).c_str(), perf::t_s());
     if (getenv("IOSUSER_TRACE_ENV")) fprintf(stderr, "[proc] %d env: %s\n", t.pid, strv_join(envp).c_str());
+    // EVFILT_PROC NOTE_EXEC (xnu proc_knote in exec_mach_imgact). iOS 8 launchd marks a job as past xpcproxy on
+    // it; without it a deferred launch_get_running_pid_4SB (SpringBoard/FrontBoard app launch) never gets a reply.
+    if (profile::ios8plus()) kq_post_proc(t.pid, 0x20000000u /* NOTE_EXEC */, 0);
     {
         std::lock_guard<std::mutex> g(k.ipc.mu);
         t.exe = exe;
@@ -278,6 +285,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         t.sugid = t.euid != t.uid || t.egid != t.gid;
         t.csflags = 1;
         t.threadstart = t.wqthread = t.pthsize = 0;
+        t.wq_fineprio = false;
         t.targconc = t.dispatchqueue_offset = 0;
         t.wq_open = false;
         t.wq_items.clear();
@@ -326,8 +334,10 @@ constexpr uint16_t kPS_RESETIDS = 0x1, kPS_SETPGROUP = 0x2, kPS_SETSIGDEF = 0x4,
 int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t umask, uint32_t fap, uint32_t fa_size) {
     if (!fap) return 0;
     uint32_t alloc = k.mem().r32(fap), count = k.mem().r32(fap + 4);
-    uint32_t stride = alloc ? (fa_size - 8) / alloc : 0;
-    if (count > alloc || !stride) return count ? EINVAL : 0;
+    // sizeof(_psfa_action_t) = 1040 (ILP32 and LP64). The size passed may cover only the used entries
+    // (iOS 8 libc: PSF_ACTIONS_SIZE(count), alloc 4 count 3), so never derive the stride from alloc.
+    constexpr uint32_t stride = 1040;
+    if (count > alloc || fa_size < 8 + (uint64_t)count * stride) return count ? EINVAL : 0;
     const uint32_t maxfd = std::max<uint32_t>(fds.nofile_cur, 3);
     for (uint32_t i = 0; i < count; i++) {
         uint32_t act = fap + 8 + i * stride;
@@ -345,6 +355,12 @@ int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t
             std::string hp = wr ? open_write_path(k, gp, cwd, oflag) : k.vfs.resolve(gp, cwd);   // copy-up, as open() does
 #endif
             int hfd = open(hp.c_str(), oflag & ~O_CLOEXEC, (unsigned)(mode & ~umask & 07777));
+            // /dev/console -> host /dev/stderr, as sys_open: a read open of a write-only log redirect fails, and the
+            // guest console is ours to give (iOS 8 launchd spawns its boot tasks with stdin = /dev/console).
+            if (hfd < 0 && (errno == EACCES || errno == ENOENT || errno == EPERM) && hp == "/dev/stderr") {
+                hfd = dup(STDERR_FILENO);
+                if (hfd < 0) hfd = open("/dev/null", O_RDWR);
+            }
             if (k.trace || hfd < 0) fprintf(stderr, "[proc] spawn file action open(%s, 0x%x) -> fd %u%s\n", gp.c_str(), oflag, fd, hfd < 0 ? " FAILED" : "");
             if (hfd < 0) return errno;
             fds.install_at((int)fd, std::make_shared<HostFile>(hfd), (oflag & O_CLOEXEC) != 0);
@@ -373,7 +389,7 @@ int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t
             break;
         }
         default:
-            fprintf(stderr, "[proc] spawn: unknown file action %u\n", type);
+            fprintf(stderr, "[proc] spawn: unknown file action %u (#%u of %u, alloc %u, stride %u, size %u)\n", type, i, count, alloc, stride, fa_size);
             return EINVAL;
         }
     }
@@ -388,6 +404,31 @@ int check_spawn_pgroup(Kernel& k, Task& p, int32_t pgroup) {
     for (auto& tp : k.tasks)
         if (!tp->reaped && tp->pgid == pgroup && eff_sid(*tp) == eff_sid(p)) return 0;
     return EPERM;
+}
+
+// Port actions (xnu exec_handle_port_actions) on task `c`, rights named in `p`'s space. Ipc::mu held.
+// _posix_spawn_port_actions {int alloc; int count; _ps_port_action_t[]}, each 24 bytes (ILP32 and LP64):
+// {pspa_t type; exception_mask_t mask; mach_port_name_t new_port; behavior; flavor; int which}.
+// iOS 8 xpcproxy sets the daemon's bootstrap port this way on its posix_spawn(SETEXEC); before this the entries
+// were read as 16 bytes (port taken from the mask field), so no special port was ever set.
+void apply_port_actions(Kernel& k, Task& c, Task& p, uint32_t pap, uint32_t pa_size) {
+    if (!pap) return;
+    uint32_t alloc = k.mem().r32(pap), count = k.mem().r32(pap + 4);
+    if (count > alloc || pa_size < 8 + (uint64_t)count * 24) return;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t pa = pap + 8 + 24 * i;
+        uint32_t type = k.mem().r32(pa), mask = k.mem().r32(pa + 4), name = k.mem().r32(pa + 8);
+        uint32_t behavior = k.mem().r32(pa + 12), flavor = k.mem().r32(pa + 16), which = k.mem().r32(pa + 20);
+        ipc::Entry* e = p.space.find(name);
+        ipc::PortRef port = (e && e->port) ? e->port : nullptr;
+        if (type == 0 && which < 8) {   // PSPA_SPECIAL: task_set_special_port
+            c.special[which] = port;
+        } else if (type == 1) {         // PSPA_EXCEPTION: task_set_exception_ports
+            for (int x = 1; x < 14; x++)
+                if (mask & (1u << x)) { c.exc[x].port = port; c.exc[x].behavior = behavior; c.exc[x].flavor = flavor; }
+        }   // 2 PSPA_AU_SESSION, 3 PSPA_IMP_WATCHPORTS: not modeled
+        if (k.trace) fprintf(stderr, "[proc] spawn port action type %u which %u = 0x%x (%s)\n", type, which, name, port ? port->label.c_str() : "null");
+    }
 }
 
 Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
@@ -443,6 +484,10 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
             }
             old.clear();   // closes what the actions dropped
         }
+        {
+            std::lock_guard<std::mutex> g(k.ipc.mu);
+            apply_port_actions(k, p, p, ad[5], ad[4]);   // xnu exec_handle_port_actions: also for SETEXEC
+        }
         if (flags & kPS_START_SUSPENDED) {   // the new image parks at its first safe point (a syscall return)
             std::lock_guard<std::mutex> g(k.ipc.mu);
             p.pid_suspended = true;
@@ -489,21 +534,7 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     apply_setuid_image(k, *c, path);
     c->sugid = c->euid != c->uid || c->egid != c->gid;
     k.arm_breakpoints(*c);   // IOSUSER_BKPT, as after execve
-    // Port actions: special ports from the parent's name space.
-    if (ad[5]) {
-        uint32_t count = k.mem().r32(ad[5] + 4);
-        for (uint32_t i = 0; i < count; i++) {
-            uint32_t pa = ad[5] + 8 + 16 * i;
-            uint32_t type = k.mem().r32(pa), name = k.mem().r32(pa + 4), which = k.mem().r32(pa + 12);
-            ipc::Entry* e = p.space.find(name);
-            if (type == 0 && which < 8) {   // PSPA_SPECIAL
-                c->special[which] = (e && e->port) ? e->port : nullptr;
-                if (k.trace) fprintf(stderr, "[proc] spawn port action special %u = 0x%x (%s)\n", which, name, e && e->port ? e->port->label.c_str() : "null");
-            } else if (k.trace) {
-                fprintf(stderr, "[proc] spawn port action type %u (ignored)\n", type);
-            }
-        }
-    }
+    apply_port_actions(k, *c, p, ad[5], ad[4]);
     if (flags & kPS_SETSIGDEF)
         for (int s = 1; s < 32; s++)
             if (sigdef & (1u << (s - 1))) c->sig[s] = SigAction{};
@@ -1715,6 +1746,10 @@ Ret proc_pidinfo(Kernel& k, int pid, uint32_t flavor, uint64_t arg, uint32_t buf
     case 13: need = 64; break;             // PIDT_SHORTBSDINFO
     case 17: need = 56; break;             // PIDUNIQIDENTIFIERINFO (xnu-2422)
     case 18: need = 136 + 56; break;       // PIDT_BSDINFOWITHUNIQID (xnu-2422): bsdinfo + uniqidentifierinfo
+    case 20:                               // PIDCOALITIONINFO (xnu-2782): launchd asserts on any errno but ESRCH
+        if (!profile::ios8plus()) return Ret::fail(EINVAL);
+        need = 32;
+        break;
     default: return Ret::fail(EINVAL);
     }
     if (size < need && flavor != 11) return Ret::fail(ENOMEM);
@@ -1776,6 +1811,11 @@ Ret proc_pidinfo(Kernel& k, int pid, uint32_t flavor, uint64_t arg, uint32_t buf
         memcpy(u + 16, &uid, 8); memcpy(u + 24, &puid, 8);
         if (!k.mem().write(buf, b, need)) return Ret::fail(EFAULT);
         return Ret::ok(need);
+    }
+    case 20: {   // proc_pidcoalitioninfo {u64 coalition_id; 3 reserved}: one coalition (launchd's, id 1) for all
+        uint64_t b[4] = {1, 0, 0, 0};
+        if (!k.mem().write(buf, b, 32)) return Ret::fail(EFAULT);
+        return Ret::ok(32);
     }
     case 13: {
         uint8_t b[64] = {};
@@ -1858,6 +1898,17 @@ Ret sys_proc_info(Kernel& k, const uint32_t* a) {
     case 2: return proc_pidinfo(k, pid, a[2], arg, buf, size);
     case 3: return proc_pidfdinfo(k, pid, a[2], (int)(uint32_t)arg, buf, size);
     case 5: return Ret::ok(0);  // SETCONTROL (e.g. vm resource owner): accept
+    case 9: {   // PIDRUSAGE (xnu-2782 proc_pid_rusage): rusage_info_v0..v3, zombies too. launchd reads it for
+                // every exited job and asserts on failure. No usage accounting here: zeros.
+        if (!profile::ios8plus()) return Ret::fail(EINVAL);
+        static const uint32_t sizes[4] = {96, 144, 160, 232};
+        if (a[2] > 3) return Ret::fail(EINVAL);
+        Task* t = k.find_task(pid);
+        if (!t || t->reaped) return Ret::fail(ESRCH);
+        std::vector<uint8_t> z(sizes[a[2]], 0);
+        if (!k.mem().write(buf, z.data(), (uint32_t)z.size())) return Ret::fail(EFAULT);
+        return Ret::ok(0);
+    }
     case 7:     // TERMINATE: proc_terminate(), sudden termination
     case 8: {   // DIRTYCONTROL (iOS 6 launchd / proc_*_dirty): 1 TRACK, 2 SET, 3 GET
         // xnu proc_terminate() / proc_dirtycontrol(), bsd/kern/proc_info.c. p_dirty bits (sys/proc.h):

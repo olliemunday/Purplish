@@ -19,6 +19,8 @@
 
 namespace kern {
 Ret sysctl_dispatch(Kernel& k, const uint32_t* a);   // kern/sysctl.cpp
+Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a);
+bool sysctl_name2oid(const std::string& name, std::vector<int>& ids);
 namespace {
 
 
@@ -225,10 +227,27 @@ Ret put_out(Kernel& k, uint32_t oldp, uint32_t oldlenp, const void* data, uint32
 // CTL_NET.PF_ROUTE sysctls (getifaddrs' NET_RT_IFLIST, the NET_RT_DUMP routing table) are built in
 // net/net.cpp. Without NET_RT_IFLIST getifaddrs() fails, and IPConfiguration's ifl_init() then frees
 // an uninitialised pointer (configd: "pointer being freed was not allocated").
+static Ret sysctl_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a);
 Ret sys_sysctl(Kernel& k, const uint32_t* a) {
     uint32_t namelen = a[1];
+    if (namelen < 1 || namelen > 12) return Ret::fail(EINVAL);
     int mib[12] = {};
-    for (uint32_t i = 0; i < namelen && i < 12; i++) mib[i] = (int)k.mem().r32(a[0] + 4 * i);
+    for (uint32_t i = 0; i < namelen; i++) mib[i] = (int)k.mem().r32(a[0] + 4 * i);
+    return sysctl_mib(k, mib, namelen, a);
+}
+// sysctlbyname(name, namelen, old, oldlenp, new, newlen) (xnu-2782, syscall 274): name2oid, then sysctl.
+Ret sysctlbyname_impl(Kernel& k, const uint32_t* a) {
+    if (a[1] < 1 || a[1] > 1024) return Ret::fail(EINVAL);
+    std::string name = k.mem().read_str(a[0], a[1]);
+    while (!name.empty() && name.back() == 0) name.pop_back();
+    std::vector<int> ids;
+    if (!sysctl_name2oid(name, ids)) {
+        if (k.trace) fprintf(stderr, "[sysctl] %d sysctlbyname(%s) -> ENOENT\n", k.task().pid, name.c_str());
+        return Ret::fail(ENOENT);
+    }
+    return sysctl_mib(k, ids.data(), (uint32_t)ids.size(), a);
+}
+static Ret sysctl_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a) {
     if (namelen == 6 && mib[0] == 4 && mib[1] == 17 && mib[2] == 0 && mib[4] >= 1 && mib[4] <= 3) {  // CTL_NET.PF_ROUTE: DUMP/FLAGS/IFLIST
         auto v = net::route_sysctl(mib[3], mib[4], mib[5]);   // net/: lo0 (+ en0 unless --net off)
         return put_out(k, a[2], a[3], v.data(), (uint32_t)v.size());
@@ -236,10 +255,12 @@ Ret sys_sysctl(Kernel& k, const uint32_t* a) {
     if (std::vector<uint8_t> kp; kern_proc_sysctl(k, mib, namelen, kp)) {   // kern.proc.pid / .all (kern/proc.cpp)
         return put_out(k, a[2], a[3], kp.data(), (uint32_t)kp.size());
     }
-    return sysctl_dispatch(k, a);   // kern/sysctl.cpp
+    return sysctl_dispatch_mib(k, mib, namelen, a);   // kern/sysctl.cpp
 }
 
 }  // namespace
+
+Ret sys_sysctlbyname(Kernel& k, const uint32_t* a) { return sysctlbyname_impl(k, a); }   // ios8_table
 
 // sigaltstack(const stack_t* ss, stack_t* oss): {ss_sp, ss_size, ss_flags}; SS_ONSTACK = 1, SS_DISABLE = 4,
 // MINSIGSTKSZ = 32768 on ARM (xnu kern_sig.c).

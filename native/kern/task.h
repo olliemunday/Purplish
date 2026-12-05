@@ -145,6 +145,7 @@ struct Task {
     FdTable fds;
     // bsdthread_register
     uint32_t threadstart = 0, wqthread = 0, pthsize = 0;
+    bool wq_fineprio = false;   // iOS 8 pthread kext ABI: thread requests carry a pthread_priority_t (kern/workq.cpp)
     uint32_t targconc = 0, dispatchqueue_offset = 0;   // bsdthread_register: targetconc_ptr, dispatchqueue_offset
     // signals
     SigAction sig[32];
@@ -211,6 +212,7 @@ struct Thread {
     std::atomic<bool> gated{false};          // parked at the fork gate (Kernel::fork_gate_wait)
     std::atomic<int32_t> in_sys{0};      // kInSysGles: in a guest GL call (main.cpp gles_service)
     uint32_t sys_r[8] = {}, sys_pc = 0, sys_lr = 0, sys_r7 = 0;
+    uint64_t sys_fp64 = 0, sys_lr64 = 0;   // arm64: x29/x30 at syscall entry (thread dump frame chain)
     uint32_t qos_epoch = 0;                  // R5b: kern::qos::g_epoch this thread last checked (owner only)
     bool qos_raised = false;                 // R5b: this host thread is user-interactive (never lowered)
 #ifdef IOS_USER_COOPERATIVE

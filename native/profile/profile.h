@@ -102,6 +102,8 @@ inline const Os& os() { return *current().os; }
 inline const Device& dev() { return *current().dev; }
 // iPhone OS 1.x or 2.x: armv6, no dyld shared cache, the 1.x CoreSurface protocol (gfx v1), no GL override.
 inline bool pre3() { const char* v = os().version; return (v[0] == '1' || v[0] == '2') && v[1] == '.'; }
+// iOS 8 or later (xnu-2782+): Mach message vouchers, ...
+inline bool ios8plus() { const char* v = os().version; return v[0] >= '8' && v[0] <= '9' ? v[1] == '.' : v[0] == '1' && v[1] >= '0' && v[1] <= '9'; }
 uint32_t ncpu();                 // dev().ncpu, or PURPLISH_NCPU (1..8) to override for tests
 uint32_t physmem_mb();           // dev().physmem_mb, or PURPLISH_PHYSMEM_MB (128..4096) to override for tests
 void list(FILE* f);

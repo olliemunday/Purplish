@@ -432,10 +432,13 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
     // named keep their previous surface and rects. Bit 31 = background color specified.
     // iOS 7 (312 bytes): two u64 times, then +24 swap id, +28 four layer ids, +44 src rects, +108 rects,
     // +172 two words per layer, +204 dst rects, +268 mask, +276 bg (read from backboardd's blocks).
+    // iOS 8 (448 bytes): the iOS 7 block from +24 on moved down by 136 (swap id +160, ids +164, src +180,
+    // dst +340, mask +404, bg +412).
     const bool v7 = n >= 312;
-    const uint32_t mask = get32(sw + (v7 ? 268 : cfg.v6 ? 184 : 0x70));
-    const uint32_t idOff = v7 ? 28 : 0x04, srcOff = v7 ? 44 : 0x10, dstOff = v7 ? 204 : cfg.v6 ? 136 : 0x40,
-                   bgOff = v7 ? 276 : cfg.v6 ? 192 : 0x78;
+    const uint32_t d8 = n >= 448 ? 136 : 0;
+    const uint32_t mask = get32(sw + (v7 ? 268 + d8 : cfg.v6 ? 184 : 0x70));
+    const uint32_t idOff = v7 ? 28 + d8 : 0x04, srcOff = v7 ? 44 + d8 : 0x10, dstOff = v7 ? 204 + d8 : cfg.v6 ? 136 : 0x40,
+                   bgOff = v7 ? 276 + d8 : cfg.v6 ? 192 : 0x78;
     if (cfg.trace)
         fprintf(stderr, "[gfx] swap mask 0x%x ids %u %u %u L0 src %d,%d %dx%d dst %d,%d %dx%d bg 0x%x\n", mask, get32(sw + idOff), get32(sw + idOff + 4),
                 get32(sw + idOff + 8), (int)get32(sw + srcOff), (int)get32(sw + srcOff + 4), (int)get32(sw + srcOff + 8), (int)get32(sw + srcOff + 12),

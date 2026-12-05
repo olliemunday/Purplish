@@ -52,6 +52,7 @@ ios_user_target(ios-user
     kern/syscalls_ios4.cpp
     kern/syscalls_ios6.cpp
     kern/syscalls_ios7.cpp
+    kern/syscalls_ios8.cpp
     kern/bsd_ios6.cpp
     kern/psynch.cpp
     kern/bsd_file.cpp

@@ -7,6 +7,7 @@
 #include <new>
 
 #include "kern/kernel.h"
+#include "profile/profile.h"
 #include "kern/task.h"
 
 namespace kern::ipc {
@@ -425,6 +426,16 @@ int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, u
     }
     uint32_t bits = m->u32(0), remote = m->u32(8), local = m->u32(12);
     m->id = (int32_t)m->u32(20);
+    // xnu-2782 ipc_kmsg_copyin_header: msgh_reserved became msgh_voucher_port, its disposition in bits 16-20
+    // (MOVE_SEND or COPY_SEND). Vouchers are not modeled (host_create_mach_voucher gives none): the voucher is
+    // dropped, a moved send right consumed, and the message delivered without one (copyout zeroes the field).
+    if (uint32_t vtype = (bits >> 16) & 0x1f; vtype && profile::ios8plus()) {
+        if (vtype != MOVE_SEND && vtype != COPY_SEND) return 0x10000005;   // MACH_SEND_INVALID_VOUCHER
+        if (uint32_t vname = m->u32(16); vtype == MOVE_SEND && vname && vname + 1 > 1) mod_refs(t, vname, 0, -1);
+        bits &= ~0x1f0000u;
+        put32(m->data, 0, bits);
+        put32(m->data, 16, 0);
+    }
     // ipc_kmsg_copyin_header: only user bits, a send disposition for dest and reply (none if no reply port)
     {
         uint32_t dtype = bits & 0xff, rtype = (bits >> 8) & 0xff;
@@ -816,13 +827,17 @@ void Ipc::send_port_deleted(PortRef notify, uint32_t name) {
 }
 
 void Ipc::send_send_once(PortRef port) {
-    // mach_send_once_notification_t: header + NDR, sent on the send-once right itself.
+    // mach_send_once_notification_t, sent on the send-once right itself. XNU (2050 and 2782 alike) sends
+    // the bare 24-byte header; this used to add an NDR (32 bytes). iOS 8 libxpc's notify server checks
+    // msgh_size == 24 and otherwise fails MIG_BAD_ARGUMENTS without running the reply handler, so a
+    // sync XPC call whose server dropped the reply (cfprefsd for CFPreferencesFlushCaches) waited
+    // forever. Kept at 32 below iOS 8 so the older devices behave exactly as before.
     port->sorights++;
     auto m = std::make_unique<Message>();
     m->dest = Right{std::move(port), PORT_SEND_ONCE};
     m->id = 71;  // MACH_NOTIFY_SEND_ONCE
-    m->data.assign(32, 0);
-    put32(m->data, 28, 1);
+    if (profile::ios8plus()) m->data.assign(24, 0);
+    else { m->data.assign(32, 0); put32(m->data, 28, 1); }
     if (trace) fprintf(stderr, "[ipc] send-once notification to %s#%llu\n", m->dest.port->label.c_str(), (unsigned long long)m->dest.port->serial);
     deliver(std::move(m));
 }

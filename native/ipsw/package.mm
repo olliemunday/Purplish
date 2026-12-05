@@ -64,6 +64,14 @@ static const Firmware kFirmware[] = {
      "7d68225f85c5be2ac566860d0e181fbce3f373366d50fcf77a4b9ef7693fac676d3703e5",
      "c59a43d6ad9eb4389b11094d88b1255ee09e84bf99f5f0a40f59724eecbe3752",
      "e751f67e587827078385f9062d916915"},
+    // iOS 8.0 on the iPhone 5s (12A365, xnu-2783), bring-up. Keys from api.ipsw.me/v4/keys/ipsw/iPhone6,1/12A365;
+    // URL, size, SHA-1 (a1fdf212c4cd705bc5c81c5e79b98f951206a298) from api.ipsw.me/v4/device/iPhone6,1.
+    {"ios8.0", "iPhone6,1", "8.0", "12A365", "n51ap",
+     "https://secure-appldnld.apple.com/iOS8/031-05671.20140917.dyJlj/iPhone6,1_8.0_12A365_Restore.ipsw",
+     "iPhone6,1_8.0_12A365_Restore.ipsw", 2052054872ull,
+     "f258775d5eddff4adf0e6999bc202f2fb291d7a65770d600befbe46d7640bbc318d8e238",
+     "980d2fe4899695ca16028736ad816f2517259c1dcec6f7215e4de68932777f50",
+     "b2820454786950e9ff0e348f88a1b113"},
     // iOS 4.2.1 on the iPhone 4, bring-up (branch ios-versions). Keys "Jasper_8C148_(iPhone3,1)" from
     // api.ipsw.me/v4/keys/ipsw/iPhone3,1/8C148; URL, size, SHA-1 (b8b485c111fc25515487dbada0f2e630b66ccdb1)
     // from api.ipsw.me/v4/ipsw/iPhone3,1/8C148.

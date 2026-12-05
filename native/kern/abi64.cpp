@@ -96,6 +96,8 @@ void bsd_args(int num, const uint64_t* x, uint32_t* a) {
     case 334:   // __semwait_signal(cond, mutex, timeout, relative, i64 tv_sec, i32 tv_nsec)
     case 423:   // __semwait_signal_nocancel
         a[4] = lo(x[4]); a[5] = hi(x[4]); a[6] = lo(x[5]); break;
+    case 486:   // guarded_pwrite_np(fd, guard, buf, nbyte, off) (iOS 8)
+        a[4] = lo(x[4]); a[5] = hi(x[4]); break;
     case 427:   // fsgetpath(buf, bufsize, fsid, u64 objid)
         a[3] = lo(x[3]); a[4] = hi(x[3]); break;
     case 200:   // truncate(path, len)

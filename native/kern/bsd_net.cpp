@@ -319,6 +319,13 @@ Ret sys_sendto(Kernel& k, const uint32_t* a) {
     bool has = a[4] && sa_in(k, a[4], a[5], sa, l, false);
     if (has) net::rewrite_connect(&sa, l);
     mem::GuestSpan buf(k.mem(), a[1], a[2], true, false);
+    // Debug knob: IOSUSER_DUMP_SYSLOG=1 prints every sendto payload (asl/syslog lines) as text.
+    static const bool dump_sl = getenv("IOSUSER_DUMP_SYSLOG") != nullptr;
+    if (dump_sl && a[2]) {
+        std::string t((const char*)buf.data(), std::min<uint32_t>(a[2], 600));
+        for (char& c : t) if ((unsigned char)c < 32) c = ' ';
+        fprintf(stderr, "[syslog %d] %s\n", k.task().pid, t.c_str());
+    }
     ssize_t n = hostio::sendto(s, buf.data(), a[2], (int)a[3], has ? (sockaddr*)&sa : nullptr, has ? l : 0);
     if (n < 0) { int e = errno; sigpipe_on_epipe(k, s, e); return Ret::fail(e); }
     return Ret::ok(n);

@@ -27,6 +27,19 @@ constexpr uint32_t kStackSize = 512 * 1024, kGuard = 0x1000;
 constexpr int kMaxWqThreads = 512;   // WORKQUEUE_MAXTHREADS
 constexpr int kWqNumPrios = 4;       // WORKQUEUE_NUMPRIOS
 constexpr uint32_t kWqOvercommit = 0x10000;   // WORKQUEUE_OVERCOMMIT
+// iOS 8 (libpthread-105 kext, t.wq_fineprio): a request's priority is a pthread_priority_t. Queued as
+// (bucket index << 8) | qos_class_t value | WORKQUEUE_OVERCOMMIT: the index orders pop_item (0 = user-interactive
+// first), the rest is what _setup_wqthread passes in the flags (QoS class in the low bits, WQ_FLAG_THREAD_OVERCOMMIT).
+constexpr uint32_t kFineIdxMask = 0xff00;
+constexpr int kWqNumBuckets = 6;     // WORKQUEUE_NUM_BUCKETS
+// _pthread_priority_get_qos_newest + pthread_priority_get_class_index (kern_policy.c): the QoS class bit -> (qos, index).
+inline int fine_prio(uint32_t pp) {
+    static const struct { uint32_t cbit; int qos, idx; } m[] = {
+        {0x20, 0x21, 0}, {0x10, 0x19, 1}, {0x08, 0x15, 2}, {0x04, 0x11, 3}, {0x02, 0x09, 4}, {0x01, 0x05, 5}};
+    uint32_t cbit = (pp >> 8) & 0xffff;
+    for (auto& e : m) if (cbit == e.cbit) return e.idx << 8 | e.qos;
+    return 2 << 8;   // unknown: the default band, QOS_CLASS_UNSPECIFIED
+}
 constexpr int kReducePoolSecs = 5;   // WQ_REDUCE_POOL_WINDOW_USECS
 // uu_sigmask of a workqueue thread: everything blocked except the per-thread signals
 // (xnu workq_threadmask = threadmask | sigcantmask); the thread kept at this on every return.
@@ -50,7 +63,7 @@ void enter_item(cpu::Cpu& c, const Thread& th, uint32_t entry, uint32_t item, ui
         c.set_xreg(1, th.wq_kport);
         c.set_xreg(2, abi64::va_or_null(th.wq_stack));
         c.set_xreg(3, abi64::va_or_null(item));
-        c.set_xreg(4, item == 0 ? (kFlagNewSpi | (uint32_t)prio | (reuse ? kFlagReuse : 0)) : reuse);
+        c.set_xreg(4, item == 0 ? (kFlagNewSpi | ((uint32_t)prio & ~kFineIdxMask) | (reuse ? kFlagReuse : 0)) : reuse);
         c.set_xreg(31, abi64::va(th.wq_self));
         c.set_xreg(30, 0);
         c.set_xreg(32, abi64::va(entry));
@@ -60,7 +73,7 @@ void enter_item(cpu::Cpu& c, const Thread& th, uint32_t entry, uint32_t item, ui
     c.set_reg(1, th.wq_kport);
     c.set_reg(2, th.wq_stack);
     c.set_reg(3, item);
-    c.set_reg(4, item == 0 ? (kFlagNewSpi | (uint32_t)prio | (reuse ? kFlagReuse : 0)) : reuse);
+    c.set_reg(4, item == 0 ? (kFlagNewSpi | ((uint32_t)prio & ~kFineIdxMask) | (reuse ? kFlagReuse : 0)) : reuse);
     c.set_reg(13, th.wq_self);
     c.set_reg(14, 0);
     c.set_reg(15, entry & ~1u);
@@ -107,11 +120,17 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
     if ((int)a[0] == kQueueNewSpiSupp) return Ret::ok(0);
     if ((int)a[0] == kQueueReqThreads) {
         if (!t.wqthread) return Ret::fail(EINVAL);
-        // affinity = thread count, prio = priority [| WORKQUEUE_OVERCOMMIT] (xnu workq_kernreturn)
+        // affinity = thread count, prio = priority [| WORKQUEUE_OVERCOMMIT] (xnu workq_kernreturn);
+        // iOS 8: prio = pthread_priority_t, overcommit = _PTHREAD_PRIORITY_OVERCOMMIT_FLAG (bit 31).
         int reqcount = (int)a[2], pr_in = (int)(a[3] & ~kWqOvercommit);
-        if (reqcount <= 0 || pr_in < 0 || pr_in >= kWqNumPrios) return Ret::fail(EINVAL);
+        int rec = (int)(a[3] & (kWqOvercommit | 0xffff));
+        if (t.wq_fineprio) {
+            rec = fine_prio(a[3]) | ((a[3] & 0x80000000u) ? (int)kWqOvercommit : 0);
+            pr_in = (rec >> 8) & 0xff;
+            if (reqcount <= 0 || pr_in >= kWqNumBuckets) return Ret::fail(EINVAL);
+        } else if (reqcount <= 0 || pr_in < 0 || pr_in >= kWqNumPrios) return Ret::fail(EINVAL);
         for (int i = 0; i < reqcount; i++) {
-            t.wq_items.push_back({0u, (int)(a[3] & (kWqOvercommit | 0xffff))});
+            t.wq_items.push_back({0u, rec});
             if ((int)t.wq_items.size() <= t.wq_idle) { k.ipc.cv.notify_key(&t.wq_items); continue; }
             if (t.wq_threads < kMaxWqThreads) {
                 uint32_t item; int pr;

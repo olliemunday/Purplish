@@ -1,3 +1,4 @@
+#include <algorithm>
 // pthread support syscalls (bsdthread_*, thread_selfid, __semwait_signal, cancel state) and
 // minimal signals (sigaction / sigprocmask stored; nothing is delivered yet).
 #include <cerrno>
@@ -5,6 +6,7 @@
 #include <memory>
 
 #include "kern/kernel.h"
+#include "profile/profile.h"
 #include "kern/abi64.h"
 #include "kern/sync.h"
 
@@ -20,6 +22,30 @@ Ret sys_bsdthread_register(Kernel& k, const uint32_t* a) {
     t.threadstart = a[0];
     t.wqthread = a[1];
     t.pthsize = a[2];
+    if (profile::ios8plus()) {
+        // libpthread-105 kext _bsdthread_register: a[3] = struct _pthread_registration_data {u64 version (in),
+        // u64 dispatch_queue_offset (in), u32 main_qos (out)}, a[4] = its size (was targetconc_ptr). Returns the
+        // feature set: iOS 8 libdispatch requires FINEPRIO (no legacy workqueue fallback: brk #1).
+        if (a[3]) {
+            uint8_t d[24] = {};
+            uint32_t n = std::min<uint32_t>(a[4], sizeof d);
+            if (!k.mem().read(a[3], d, n)) return Ret::fail(EINVAL);
+            uint64_t off; memcpy(&off, d + 8, 8);
+            t.dispatchqueue_offset = (uint32_t)off;
+            // Main thread QoS unspecified -> the kernel imposes THREAD_QOS_LEGACY: pthread_qos_class_get_priority
+            // = _pthread_priority_make_newest(QOS_CLASS_DEFAULT, 0, 0).
+            uint32_t main_qos = 0x8ff;
+            memcpy(d + 16, &main_qos, 4);
+            if (!k.mem().write(a[3], d, n)) return Ret::fail(EINVAL);
+        } else {
+            t.targconc = a[4];
+            t.dispatchqueue_offset = a[5];
+        }
+        t.wq_fineprio = true;
+        if (k.trace) fprintf(stderr, "[thr] bsdthread_register(threadstart 0x%x, wqthread 0x%x, pthsize %u) iOS 8\n", a[0], a[1], a[2]);
+        // DISPATCHFUNC | FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | QOS_DEFAULT (PTHREAD_FEATURE_SUPPORTED)
+        return Ret::ok(0x4000001f);
+    }
     t.targconc = a[4];
     t.dispatchqueue_offset = a[5];
     if (k.trace) fprintf(stderr, "[thr] bsdthread_register(threadstart 0x%x, wqthread 0x%x, pthsize %u)\n", a[0], a[1], a[2]);

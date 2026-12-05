@@ -1643,6 +1643,19 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 414:  // host_set_exception_ports
         simple(0);
         break;
+    case 222: {  // host_create_mach_voucher(recipes[]) -> voucher (iOS 8 libdispatch _voucher_init; MIG_BAD_ID kills it)
+        Reply r(m); r.port(send_right(new_voucher(*this)));
+        rep = r.build();
+        break;
+    }
+    case 415: {  // host_get_exception_ports(mask): host handlers are not kept (414 is a no-op), so like xnu's realhost
+        // with none: one null-port entry carrying the mask, as 3414. iOS 8 launchd asserts (brk) if the call fails.
+        Reply r(m);
+        for (int i = 0; i < 32; i++) r.port(Right{});
+        r.ndr(); r.u32(1); r.u32(q.arg(0)); r.u32(1); r.u32(13);
+        rep = r.build();
+        break;
+    }
     // One processor set (xnu: pset0). Its name port is the host port and its control port the host-priv
     // port, so processor_set_tasks arrives here like any host call. iPhone OS 1 crashreporterd walks
     // host_processor_sets -> host_processor_set_priv -> processor_set_tasks at start (to set every task's

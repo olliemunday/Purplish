@@ -459,6 +459,9 @@ struct KeyStoreClient : UserClient {
                        size_t* sout) override {
         for (uint32_t i = 0; i < *nout; i++) out[i] = 0;
         if (sel == 17 && *nout >= 1) out[0] = 3;
+        // aks_get_lock_state (selector 7): bit 2 = unlocked since boot. iOS 8 MKBDeviceUnlockedSinceBoot reads it;
+        // 0 makes datamigrator launch PreBoard (the passcode-at-boot app) and wait for it forever.
+        if (sel == 7 && *nout >= 1 && profile::ios8plus()) out[0] = 4;
         *sout = 0;
         static int logged = 0;
         if (logged++ < 40) fprintf(stderr, "[iokit] AppleKeyStore externalMethod(selector %u, %u scalars, %zu struct bytes) -> ok\n", sel, nin, sin);

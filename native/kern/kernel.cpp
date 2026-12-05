@@ -1160,6 +1160,7 @@ void Kernel::on_svc(uint32_t imm) {
     for (int i = 0; i < 7; i++) cur.sys_r[i] = c.reg(i);
     cur.sys_r[7] = c.reg(8);
     cur.sys_pc = c.reg(15); cur.sys_lr = c.reg(14); cur.sys_r7 = c.reg(7);
+    if (c.is64()) { cur.sys_fp64 = c.xreg(29); cur.sys_lr64 = c.xreg(30); }
     cur.in_sys = r12 ? r12 : 0x10000 + (int32_t)c.reg(0);
     // in_sys = 0 BEFORE reading fork_gate (both seq_cst): fork_quiesce bumps fork_gate, then reads in_sys.
     // Either it sees 0 (and waits for this thread to gate at the block end), or this thread sees the gate.
@@ -1290,7 +1291,8 @@ void Kernel::dump_task(Task& t, bool ipc_locked) {
                 if (th->sys_r[1] & 1) fprintf(stderr, " send id %d", (int32_t)t.mem->r32(th->sys_r[0] + 20));
             }
             fprintf(stderr, "\n");
-            print_frames(t, th->sys_r7);
+            if (th->sys_fp64) print_frames64(t, th->sys_fp64, th->sys_lr64);
+            else print_frames(t, th->sys_r7);
         }
     }
 }
