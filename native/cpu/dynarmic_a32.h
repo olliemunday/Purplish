@@ -22,6 +22,9 @@ std::unique_ptr<Cpu> make_dynarmic_a64(mem::GuestMem& mem, bool trace, std::shar
 // Set once at startup, before any Jit exists; unset = the mcr is a no-op.
 using GuestServiceFn = void (*)(mem::GuestMem& mem, uint32_t rt);
 void set_guest_service(GuestServiceFn fn);
+GuestServiceFn guest_service();
+// arm64 guests trap with `svc #kSvcGuestService` instead (x0 = call struct VA, low 32 bits = window offset).
+constexpr uint32_t kSvcGuestService = 0x4751;
 // JIT code pool still full after a running thread waited 30 s: kill one guest task to free code memory (the kernel
 // picks it). Returns false when there is nothing to kill; the run then ends (code_pool_exhausted).
 using PoolVictimFn = bool (*)();

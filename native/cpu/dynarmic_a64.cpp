@@ -262,6 +262,11 @@ public:
         svc_count++;
         if (stats::on) stats::svc.fetch_add(1, std::memory_order_relaxed);
         in_run_ = false;   // pcsample: registers are at rest while the syscall runs (and maybe blocks)
+        if (imm == kSvcGuestService) {   // guest GL shim (arm64 slice): x0 = qemu_call_t VA
+            if (GuestServiceFn fn = guest_service()) fn(mem_, (uint32_t)xreg(0));
+            in_run_ = true;
+            return;
+        }
         if (on_svc) on_svc(imm);
         in_run_ = true;
     }
