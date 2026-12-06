@@ -356,6 +356,10 @@ void Kernel::wire_cpu(Thread* raw, cpu::Cpu* c) {
     if (c->is64()) c->on_unmapped_read64 = [this](uint64_t a, int s, uint64_t& o) { return abi64::unmapped_read(*this, a, s, o); };
     cpu::Cpu* cp = c;
     c->on_fault = [this, cp](uint32_t pc, const char* what) {
+        // The task is going away (exit_task halts its threads one by one): this thread dies with it. Its fault
+        // must not turn a clean exit into SIGSEGV (wifiFirmwareLoader / passd: a workqueue thread ran on with a
+        // syscall result that was never written back, see Kernel::bsd).
+        if (task().exiting) { cp->halt(); return; }
         // A guest handler for the fault's signal gets it (xnu: exception_triage -> ux_exception ->
         // threadsignal): SIGSEGV for an unmapped address, SIGBUS for a protection failure, SIGILL
         // for an undefined instruction. The Jit halts and run_current builds the frame; the saved
@@ -1238,6 +1242,7 @@ void Kernel::on_svc(uint32_t imm) {
 #ifdef IOS_USER_COOPERATIVE
         if (ipc.cv.parked()) return;   // restarting: no signals on a rewound svc
 #endif
+        if (task().exiting) { c.halt(); return; }   // as Kernel::bsd: an exiting task's thread does not run on
         suspend_point(*current());
         if (!task().exiting && (current()->kicked || task().sigpending)) deliver_signals(thread());
         return;
@@ -1384,7 +1389,10 @@ void Kernel::bsd(int num, const uint32_t* a) {
                     name_of(table.bsd_names, num), a[0], a[1], a[2], a[3], (long long)r.val, r.err ? " errno=" : "",
                     r.err ? strerror(r.err) : "");
     }
-    if (task().exiting) return;
+    // Exiting task: no result is written back, so the thread must not run on (XNU: it never returns to user space).
+    // exit_task halts every thread, but a syscall that ends between its exiting flag and this thread's halt used to
+    // return into guest code with stale x0 / carry (e.g. thread_selfid -> cerror with no TSD -> SIGSEGV).
+    if (task().exiting) { c.halt(); return; }
 #ifdef IOS_USER_COOPERATIVE
     if (r.err == iosweb::hostio_web::kParkErrno && !current()->kicked) {   // hostio would block: park on its key
         auto p = iosweb::hostio_web::take_park();
