@@ -229,6 +229,7 @@ void Ipc::destroy_port(const PortRef& pr) {
     }
     p->dead = true;
     p->receiver = nullptr;
+    const std::vector<PortSet*> sets0 = p->sets;   // compared as wait keys only (never dereferenced)
     port_set_leave_all(p.get());
     auto q = std::move(p->queue);
     p->queue.clear();
@@ -258,8 +259,18 @@ void Ipc::destroy_port(const PortRef& pr) {
         for (auto& [np, n] : notes) send_dead_name(np, n);
         for (auto& [np, n] : dels) send_port_deleted(np, n);
     }
+    // Wake the threads that wait on this port: a receive on it (MACH_RCV_PORT_DIED), a send blocked on its queue
+    // limit, a receive on a set it was in. A broadcast here woke every blocked guest thread of every task for each
+    // port death (reply ports die all the time): ~1000 threads during iOS 8 Setup, each then contending for Ipc::mu.
+    // Kernel-object ports (on_destroy) still broadcast: their cleanup may end other waits.
+    const bool kobj_cleanup = (bool)p->on_destroy;
     if (p->on_destroy) { auto f = std::move(p->on_destroy); f(); }
-    cv.notify_all();
+    if (kobj_cleanup) {
+        cv.notify_all();
+    } else {
+        cv.notify_key(p.get());
+        for (PortSet* s : sets0) cv.notify_key(s);
+    }
 }
 
 void Ipc::drop_entry(Task& t, uint32_t name) {
