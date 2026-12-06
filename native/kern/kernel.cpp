@@ -282,7 +282,10 @@ bool Kernel::load_image64(mem::GuestMem& m, const std::string& guest, const std:
     if (!loader::load_macho(m, vfs.resolve(guest), main_img, err, true, abi64::kMainSlide)) return false;
     if (!main_img.is64) { err = "arm64 slice expected"; return false; }
     if (main_img.dylinker.empty()) { err = "static executables not supported"; return false; }
-    if (!loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err, true)) { err = "dyld: " + err; return false; }
+    m.host_loading = true;   // the loader's writes of dyld's text (write_fault) are not a guest store into shared code
+    const bool dyld_ok = loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err, true);
+    m.host_loading = false;
+    if (!dyld_ok) { err = "dyld: " + err; return false; }
     if (!dyld_img.is64) { err = "dyld: no arm64 slice"; return false; }
     {
         static std::mutex cmu;
@@ -295,6 +298,34 @@ bool Kernel::load_image64(mem::GuestMem& m, const std::string& guest, const std:
             cache_lo64 = b;
             if (b) cpu::set_shared_code_range64(abi64::kBias | b, abi64::kBias | cache_hi64);
             cache_template64->sc_private = false;
+        }
+    }
+    {
+        // dyld's code is translated once for every 64-bit task, in the cross-task space with the shared cache
+        // (~450k blocks per iOS 8 boot were dyld recompiled in each task). Only while every task maps the same
+        // dyld text at the same place; a task with another dyld runs all shared code privately (sc_private).
+        // IOSUSER_JIT_SHARE_DYLD=0: off.
+        static const bool on = [] { const char* e = getenv("IOSUSER_JIT_SHARE_DYLD"); return !e || atoi(e) != 0; }();
+        static std::mutex dmu;
+        static std::string dyld_path;
+        static uint32_t dyld_lo = 0, dyld_hi = 0;
+        static off_t dyld_size = 0;
+        static time_t dyld_mtime = 0;
+        std::lock_guard<std::mutex> g(dmu);
+        struct stat st = {};
+        const std::string hp = vfs.resolve(main_img.dylinker);
+        const bool ok = on && cache_lo64 && dyld_img.text_hi && stat(hp.c_str(), &st) == 0;
+        if (ok && dyld_path.empty()) {
+            dyld_path = hp; dyld_lo = dyld_img.text_lo; dyld_hi = dyld_img.text_hi; dyld_size = st.st_size; dyld_mtime = st.st_mtime;
+            mem::GuestMem::dl_text_lo = dyld_lo;
+            mem::GuestMem::dl_text_hi = dyld_hi;
+            cpu::set_shared_dyld_range64(abi64::kBias | dyld_lo, abi64::kBias | dyld_hi);
+            fprintf(stderr, "[jit64] dyld text 0x%llx-0x%llx shared across tasks\n", (unsigned long long)(abi64::kBias | dyld_lo),
+                    (unsigned long long)(abi64::kBias | dyld_hi));
+        } else if (!dyld_path.empty() && (!ok || hp != dyld_path || dyld_img.text_lo != dyld_lo || dyld_img.text_hi != dyld_hi ||
+                                          st.st_size != dyld_size || st.st_mtime != dyld_mtime)) {
+            fprintf(stderr, "[jit64] %s: another dyld (%s): shared code translated privately\n", guest.c_str(), hp.c_str());
+            m.sc_private = true;
         }
     }
     if (cache_lo64) m.cow_copy_from(*cache_template64, cache_lo64, cache_hi64 - cache_lo64);

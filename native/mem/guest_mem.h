@@ -168,7 +168,11 @@ public:
     // is then set (soft memory: write_fault), the task's Jits stop using the shared space, and fork
     // children inherit it.
     static inline std::atomic<uint32_t> sc_text_lo{0}, sc_text_hi{0};
+    // arm64 dyld's text (the same file at the same address in every 64-bit task): translated once for all tasks too,
+    // in the same cross-task space (kern/kernel.cpp load_image64), so a store into it also sets sc_private.
+    static inline std::atomic<uint32_t> dl_text_lo{0}, dl_text_hi{0};
     std::atomic<bool> sc_private{false};
+    bool host_loading = false;   // the loader writes an image (load_image64): its stores are not guest stores into shared code
 
     // Debug: the last 128 unmaps (address, length, tag), so a guest fault on unmapped memory can
     // name who unmapped it. tag_hook (set by the kernel) returns the caller's tag

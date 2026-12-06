@@ -196,6 +196,7 @@ static bool load_macho64(mem::GuestMem& m, const uint8_t* h, size_t size, Image&
                 }
                 if (fileoff == 0 && filesize) out.mach_header = o;
                 out.end = std::max<uint32_t>(out.end, (uint32_t)(o + vmsize));
+                if ((initprot & 4) && !out.text_hi) { out.text_lo = o; out.text_hi = (uint32_t)(o + vmsize); }
             }
             if (!strcmp(name, "__DATA")) {   // section_64: sectname[16] segname[16] addr(8) size(8) ...
                 uint32_t nsects = le32(lc + 64);

@@ -44,6 +44,7 @@ void free_slot(size_t i) { std::lock_guard<std::mutex> g(g_mu); g_used[i] = fals
 inline bool in_win(uint64_t va) { return (va >> 32) == 1; }
 
 uint64_t g_sc64_lo = 0, g_sc64_hi = 0;
+uint64_t g_dl64_lo = 0, g_dl64_hi = 0;   // dyld's text: translated in the same cross-task space
 class DynarmicA64;
 thread_local DynarmicA64* t_cur64 = nullptr;   // the Jit running on this host thread (shared-space callbacks)
 
@@ -98,7 +99,7 @@ public:
 #endif
         jit_ = std::make_unique<A64::Jit>(cfg);
 #ifdef OAKNUT_DUAL_MAP
-        if (A64::Jit* sc = shared_jit(cfg); sc && !m.sc_private.load()) jit_->SetSharedCodeRange(*sc, g_sc64_lo, g_sc64_hi);
+        if (A64::Jit* sc = shared_jit(cfg); sc && !m.sc_private.load()) jit_->SetSharedCodeRange(*sc, g_sc64_lo, g_sc64_hi, g_dl64_lo, g_dl64_hi);
         base_cfg_ = cfg;
         bind_task_space(false);
 #endif
@@ -479,6 +480,7 @@ std::shared_ptr<A64::Jit> DynarmicA64::task_jit(mem::GuestMem& m, const A64::Use
 }  // namespace
 
 void set_shared_code_range64(uint64_t lo, uint64_t hi) { g_sc64_lo = lo; g_sc64_hi = hi; }
+void set_shared_dyld_range64(uint64_t lo, uint64_t hi) { g_dl64_lo = lo; g_dl64_hi = hi; }
 
 std::unique_ptr<Cpu> make_dynarmic_a64(mem::GuestMem& mem, bool trace, std::shared_ptr<ExclusiveMonitorHandle>, size_t) {
     try {

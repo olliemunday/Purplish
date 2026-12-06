@@ -19,6 +19,8 @@ std::unique_ptr<Cpu> make_dynarmic_a64(mem::GuestMem& mem, bool trace, std::shar
 // arm64 guest PCs in [lo, hi) (full 64-bit VAs: the arm64 dyld shared cache) are identical in every 64-bit task:
 // translated once into one code space shared by all A64 Jits (dual-map JIT only; IOSUSER_JIT_SC64=0 turns it off).
 void set_shared_code_range64(uint64_t lo, uint64_t hi);
+// arm64 dyld's text, run from the shared-cache code space too (same file, same address in every 64-bit task).
+void set_shared_dyld_range64(uint64_t lo, uint64_t hi);
 
 // Guest service trap `mcr p15, 3, Rt, c15, c15, 0` (qemu-ios GL device; Rt = guest address of the
 // call struct). Runs synchronously on the trapping guest thread with that thread's address space.
