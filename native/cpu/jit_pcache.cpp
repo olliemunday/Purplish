@@ -275,6 +275,16 @@ bool load(const std::string& path) {
 }
 
 bool g_recording = false;
+std::chrono::steady_clock::time_point g_t0;
+
+void status_line() {
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_t0).count();
+    if (dynarmic_pcache_find)
+        fprintf(stderr, "[pcache] %.0f s: installed %llu blocks, %llu not cached, %llu guest code changed\n", t, (unsigned long long)n_hit.load(),
+                (unsigned long long)n_miss.load(), (unsigned long long)n_hash_miss.load());
+    else if (g_recording && r_on.load())
+        fprintf(stderr, "[pcache] %.0f s: recorded %zu blocks, %.1f MB\n", t, r_idx.size(), r_off / 1048576.0);
+}
 
 }  // namespace
 
@@ -284,6 +294,10 @@ void jit_pcache_init(const std::string& path) {
     if (path.empty() || !g_path.empty()) return;
     g_path = path;
     host_uuid();
+    g_t0 = std::chrono::steady_clock::now();
+    std::thread([] {   // progress in the log (the app shows no other sign of the cache)
+        for (int i = 0; i < 10; ++i) { std::this_thread::sleep_for(std::chrono::seconds(60)); status_line(); }
+    }).detach();
     if (load(path)) {
         const char* v = getenv("IOSUSER_JIT_PCACHE_VERIFY");
         if (v && atoi(v)) {
@@ -315,6 +329,12 @@ void jit_pcache_init(const std::string& path) {
         std::this_thread::sleep_for(std::chrono::milliseconds((long long)(secs * 1000)));
         jit_pcache_finish();
     }).detach();
+}
+
+void jit_pcache_checkpoint(double min_secs) {
+    if (!g_recording || !r_on.load()) return;
+    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - g_t0).count() < min_secs) return;
+    jit_pcache_finish();
 }
 
 void jit_pcache_finish() {

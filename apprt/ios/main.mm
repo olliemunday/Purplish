@@ -412,6 +412,21 @@ static void* prime_thread(void*) {
     LOG("First boot done after %.0f s: iOS is ready", now_s() - t0);
     return nullptr;
 }
+// Precompiled system code (native/cpu/jit_pcache.cpp): going to the background ends a recording that has run 2+
+// minutes (index sort + fsync of ~300 MB, off the main thread in background time); else it continues on return.
+namespace cpu { void jit_pcache_finish(); void jit_pcache_checkpoint(double min_secs); }
+static void pcache_checkpoint_background(void) {
+    __block UIBackgroundTaskIdentifier bt = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"pcache" expirationHandler:^{
+        [UIApplication.sharedApplication endBackgroundTask:bt]; bt = UIBackgroundTaskInvalid;
+    }];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        cpu::jit_pcache_checkpoint(120);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (bt != UIBackgroundTaskInvalid) { [UIApplication.sharedApplication endBackgroundTask:bt]; bt = UIBackgroundTaskInvalid; }
+        });
+    });
+}
+
 // Erase iPhone (UI). Never boots iOS: the device is left off, and starting it shows Setup. Leaves the flag, which the
 // next boot's setup turns into a fresh overlay (prepare_package at the app's first boot, erase_overlay_now() in
 // ios_user_reboot_hook for later boots). iOS running: it is powered off now (no app restart) and erased while off.
@@ -838,6 +853,7 @@ static void* boot_thread(void*);
 extern "C" void purplish_frame_unlit(void);   // native/host/display_ios.mm
 extern "C" int ios_user_reboot_hook(int howto) {
     bool halt = (howto & 8) != 0;
+    cpu::jit_pcache_finish();   // a recording of precompiled system code is kept (index written) when iOS goes down
     LOG(halt ? "iOS is off" : "iOS is restarting");
     footprint_line(halt ? "ios-off" : "ios-restart");
     purplish_frame_unlit();   // boot logo again until iOS draws
@@ -1255,6 +1271,8 @@ static void* footprint_thread(void*) {
         }];
         LOG("perf logger on: %s/perf.log", g_docs.c_str());
     }
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification*) { pcache_checkpoint_background(); }];
 #ifdef PURPLISH_HAVE_GLES
     NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
     for (NSNotificationName n in @[UIApplicationWillResignActiveNotification, UIApplicationDidEnterBackgroundNotification])
