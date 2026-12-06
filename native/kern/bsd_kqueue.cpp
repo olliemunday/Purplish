@@ -4,6 +4,7 @@
 // a message is queued anywhere (Ipc::on_enqueue) or the task exits. Host events are fetched no
 // more than the guest's list can take (see sys_kevent): a fetched-and-dropped EV_DISPATCH or
 // EV_CLEAR event is lost for good.
+#include "profile/profile.h"
 #include <sys/event.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -76,7 +77,7 @@ struct SoftKnote {
 struct FdReg { int gfd; int16_t filter; int hfd; };
 // Filters whose ident is a file descriptor (translated guest <-> host). EVFILT_SOCK (-13): socket state
 // (connected, reset, closed...); iOS 8 CFNetwork arms it on every TCP socket and drops the connection if it fails.
-inline bool fd_filter(int16_t f) { return f == EVFILT_READ || f == EVFILT_WRITE || f == EVFILT_VNODE || f == -13; }
+inline bool fd_filter(int16_t f) { return f == EVFILT_READ || f == EVFILT_WRITE || f == EVFILT_VNODE || (f == -13 && profile::ios8plus()); }
 struct Kq {
     Task* owner = nullptr; FdTable* fdt = nullptr; int w = -1;
     std::vector<MachKnote> mach; std::vector<SoftKnote> soft; std::vector<FdReg> regs;
@@ -441,11 +442,6 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
         std::vector<struct kevent> hev(max - out.size());
         int n = hostio::kevent(kqfd, nullptr, 0, hev.data(), (int)hev.size(), &zero);
         if (n < 0 && errno != EINTR) return Ret::fail(errno);
-        // EVFILT_SOCK data: the guest's xnu (2782) puts so_error there; the host's newer xnu puts the
-        // socket state bits (SOCKEV_CONNECTED 1, SOCKEV_DISCONNECTED 2). CFNetwork read 1 as EPERM and dropped
-        // every fresh TCP connection ("network connection was lost"). Keep only real errnos.
-        for (int i = 0; i < n; i++)
-            if (hev[i].filter == -13 && hev[i].data <= 3) hev[i].data = 0;
         bool internal = false;
         for (int i = 0; i < n; i++) {
             if (hev[i].filter == EVFILT_USER && (hev[i].ident == kWakeIdent || hev[i].ident == kReadyIdent)) { internal = ate_ready = true; continue; }

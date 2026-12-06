@@ -233,17 +233,6 @@ Ret sys_sysctl(Kernel& k, const uint32_t* a) {
     if (namelen < 1 || namelen > 12) return Ret::fail(EINVAL);
     int mib[12] = {};
     for (uint32_t i = 0; i < namelen; i++) mib[i] = (int)k.mem().r32(a[0] + 4 * i);
-    if (namelen == 2 && mib[0] == 0 && mib[1] == 3) {   // sysctl.name2oid (sysctlnametomib): new = name, old = int[]
-        if (!a[4] || a[5] < 1 || a[5] > 1024) return Ret::fail(EINVAL);
-        std::string name = k.mem().read_str(a[4], a[5]);
-        while (!name.empty() && name.back() == 0) name.pop_back();
-        std::vector<int> ids;
-        if (!sysctl_name2oid(name, ids)) {
-            if (k.trace) fprintf(stderr, "[sysctl] %d name2oid(%s) -> ENOENT\n", k.task().pid, name.c_str());
-            return Ret::fail(ENOENT);
-        }
-        return put_out(k, a[2], a[3], ids.data(), (uint32_t)(ids.size() * sizeof(int)));
-    }
     Ret r = sysctl_mib(k, mib, namelen, a);
     if (r.err == ENOENT && k.trace) {
         fprintf(stderr, "[sysctl] %d mib", k.task().pid);

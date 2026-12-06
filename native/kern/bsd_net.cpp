@@ -6,6 +6,7 @@
 // AF_INET/AF_INET6 are host sockets too (the host is Darwin: same sockaddr layouts, sockopt numbers
 // and errno); the guest's own address (en0, net/) is mapped to the host's on bind/connect and back
 // on getsockname. PF_ROUTE and PF_SYSTEM are emulated in net/.
+#include "profile/profile.h"
 #include <poll.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -265,7 +266,7 @@ Ret sys_setsockopt(Kernel& k, const uint32_t* a) {
     // SO_DELEGATED / SO_DELEGATED_UUID / SO_NECP_ATTRIBUTES: a process acting for another (WebKit networking
     // for Safari) tags its sockets, the dns_sd connection to mDNSResponder included. The host refuses them on its
     // own sockets (not entitled: EINVAL/EPERM) and libdns_sd then fails every lookup. Not modeled: accepted.
-    if (a[1] == 0xffff && a[2] >= 0x1107 && a[2] <= 0x1109) return Ret::ok(0);
+    if (profile::ios8plus() && a[1] == 0xffff && a[2] >= 0x1107 && a[2] <= 0x1109) return Ret::ok(0);
     // Emulated PF_ROUTE / PF_SYSTEM sockets sit on a host datagram stand-in that rejects options the real
     // protocol accepts: the guest sees success (no option state is kept).
     if (auto f = k.task().fds.get((int)a[0]); f && f->net) return Ret::ok(0);

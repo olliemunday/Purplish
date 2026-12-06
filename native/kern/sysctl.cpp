@@ -338,14 +338,16 @@ Node& build_tree() {
     lint(kn, 0x103, "memorystatus_level", [] { return (int64_t)70; });   // percent of memory free
     // kern.monotonicclock_usecs (xnu-2782, "Q"): monotonic clock in microseconds, counting sleep. PowerlogCore's
     // time manager reads it; without it aggregated threw on a nil reference time every few seconds (respawn loop).
-    lquad(kn, 0x104, "monotonicclock_usecs", [] {
-        uint64_t v[2] = {};
-        size_t l = sizeof v;
-        if (sysctlbyname("kern.monotonicclock_usecs", v, &l, nullptr, 0) == 0 && v[0]) return (int64_t)v[0];
-        timespec ts; clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
-        return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
-    });
-    lquad(kn, 0x105, "monotonicclock_rate_usecs", [] { return (int64_t)30; });   // tick of that clock (host value)
+    if (profile::ios8plus()) {
+        lquad(kn, 0x104, "monotonicclock_usecs", [] {
+            uint64_t v[2] = {};
+            size_t l = sizeof v;
+            if (sysctlbyname("kern.monotonicclock_usecs", v, &l, nullptr, 0) == 0 && v[0]) return (int64_t)v[0];
+            timespec ts; clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+            return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+        });
+        lquad(kn, 0x105, "monotonicclock_rate_usecs", [] { return (int64_t)30; });   // tick of that clock (host value)
+    }
 
     // ---- vm (2) ----
     Node& vm = nd(root, 2, "vm");
