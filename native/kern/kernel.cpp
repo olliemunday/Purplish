@@ -119,7 +119,8 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
             }
         }).detach();
     }
-    ipc::g_wait_describe = [](char* b, size_t n) {
+    // Each blocked waiter's description for IOSUSER_WAITDUMP only (a 16-frame guest walk + snprintf on every wait).
+    if (getenv("IOSUSER_WAITDUMP")) ipc::g_wait_describe = [](char* b, size_t n) {
         Thread* t = g_cur;
         if (!t) { snprintf(b, n, "host"); return; }
         int o = snprintf(b, n, "pid %d tid %llu pc=%08x lr=%08x bt:", t->task->pid, (unsigned long long)t->tid, t->cpu->reg(15), t->cpu->reg(14));

@@ -131,7 +131,7 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
         } else if (reqcount <= 0 || pr_in < 0 || pr_in >= kWqNumPrios) return Ret::fail(EINVAL);
         for (int i = 0; i < reqcount; i++) {
             t.wq_items.push_back({0u, rec});
-            if ((int)t.wq_items.size() <= t.wq_idle) { k.ipc.cv.notify_key(&t.wq_items); continue; }
+            if ((int)t.wq_items.size() <= t.wq_idle) { k.ipc.cv.notify_key_one(&t.wq_items); continue; }
             if (t.wq_threads < kMaxWqThreads) {
                 uint32_t item; int pr;
                 pop_item(t, item, &pr);
@@ -153,7 +153,7 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
         // behind a first one that blocks on it (libdispatch: CFMachPort teardown waits on a
         // worker for the low queue for a cancel handler that needs a worker for the default
         // queue; lockdownd and CommCenter deadlocked there).
-        if ((int)t.wq_items.size() <= t.wq_idle) { k.ipc.cv.notify_key(&t.wq_items); return Ret::ok(0); }
+        if ((int)t.wq_items.size() <= t.wq_idle) { k.ipc.cv.notify_key_one(&t.wq_items); return Ret::ok(0); }
         if (t.wq_threads < kMaxWqThreads) {
             uint32_t item;
             pop_item(t, item);

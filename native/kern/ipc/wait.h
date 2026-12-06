@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <unordered_map>
 
 #include "host/perf.h"
 
@@ -91,8 +92,23 @@ public:
         static const bool keyed = getenv("IOSUSER_BROADCAST_WAKE") == nullptr;
         if (!keyed) { notify_all(); return; }
         std::lock_guard<std::mutex> g(list_mu_);
-        for (Node* n = head_.next; n != &head_; n = n->next)
-            if (n->key == key) n->cv.notify_one();
+        auto it = by_key_.find(key);
+        if (it == by_key_.end()) return;
+        for (Node* n = it->second; n; n = n->knext) { n->woken = true; n->cv.notify_one(); }
+    }
+    // Wakes one waiter on `key` that no earlier notify has woken yet (a waiter stays linked until it gets
+    // Ipc::mu back, so a second call before then must pick another). For pools of equivalent waiters (idle
+    // workqueue threads): one item, one thread, not the whole pool fighting for Ipc::mu. False if none.
+    bool notify_key_one(const void* key) {
+        if (!key) return false;
+        static const bool keyed = getenv("IOSUSER_BROADCAST_WAKE") == nullptr;
+        if (!keyed) { notify_all(); return true; }
+        std::lock_guard<std::mutex> g(list_mu_);
+        auto it = by_key_.find(key);
+        if (it == by_key_.end()) return false;
+        for (Node* n = it->second; n; n = n->knext)
+            if (!n->woken) { n->woken = true; n->cv.notify_one(); return true; }
+        return false;
     }
     // Callers loop on their own condition: wakeups may be spurious.
     // perf (host/perf.h): each wait is blocked time for the calling thread, charged to its syscall.
@@ -131,13 +147,16 @@ public:
 private:
     struct Node {
         explicit Node(const void* k = nullptr, WaitPoint w = WaitPoint::Other) : key(k), wp(w) {
-            if (g_wait_describe) g_wait_describe(tag, sizeof tag);
+            tag[0] = 0;
+            if (g_wait_describe) g_wait_describe(tag, sizeof tag);   // set only with IOSUSER_WAITDUMP (kernel.cpp)
         }
         std::condition_variable cv;
         const void* key;
         WaitPoint wp;
-        char tag[320] = {};
+        bool woken = false;   // a notify reached it (under list_mu_)
+        char tag[320];
         Node *prev = this, *next = this;
+        Node *kprev = nullptr, *knext = nullptr;   // waiters on the same key (by_key_)
     };
     void link(Node& n) {
         std::lock_guard<std::mutex> g(list_mu_);
@@ -145,14 +164,27 @@ private:
         n.prev = head_.prev;
         head_.prev->next = &n;
         head_.prev = &n;
+        if (n.key) {
+            Node*& h = by_key_[n.key];
+            n.knext = h;
+            if (h) h->kprev = &n;
+            h = &n;
+        }
     }
     void unlink(Node& n) {
         std::lock_guard<std::mutex> g(list_mu_);
         n.prev->next = n.next;
         n.next->prev = n.prev;
+        if (n.key) {
+            if (n.knext) n.knext->kprev = n.kprev;
+            if (n.kprev) n.kprev->knext = n.knext;
+            else if (n.knext) by_key_[n.key] = n.knext;
+            else by_key_.erase(n.key);
+        }
     }
     std::mutex list_mu_;
     Node head_;
+    std::unordered_map<const void*, Node*> by_key_;   // first waiter per key
 };
 #else
 // ios-web (one worker, web/sched): the same interface on the cooperative scheduler.
@@ -169,6 +201,7 @@ public:
     using Clock = std::chrono::steady_clock;
     void notify_all() { coop::notify_all(); }
     void notify_key(const void* key) { if (key) coop::notify_key(key); }
+    bool notify_key_one(const void* key) { if (key) coop::notify_key(key); return key != nullptr; }
     bool parked() const { return parked_; }
     bool take_parked() { bool p = parked_; parked_ = false; return p; }
 
