@@ -25,3 +25,6 @@ bool purplish_install_ipa(const char* path);    // apprt/ios/main.mm: queue an I
 void purplish_jailbreak(void);                  // apprt/ios/main.mm: Settings > Jailbreak (Cydia bootstrap into the overlay)
 int purplish_jailbreak_poll(double* progress, char* buf, size_t n);   // -1 failed (buf = why), 0 no, 1 downloading, 2 pending, 3 installing, 4 done
 int purplish_install_poll(char* buf, size_t n);// IPAs waiting; buf = guest status line (state\tpercent\tfile\tdetail)
+void purplish_pcache_set_enabled(bool on);      // apprt/ios/main.mm: precompiled system code (iOS 8+) on/off from the next start
+int64_t purplish_pcache_info(int* state);       // bytes on disk; state 0 none, 1 ready, 2 recording now
+void purplish_pcache_reset(void);               // deletes it (a recording stops); the next start records it again

@@ -290,14 +290,36 @@ void status_line() {
 
 void jit_pcache_set_filter(bool (*filter)()) { g_filter = filter; }
 
+// A later boot in the same process (iOS restart in the app): goes on as it is if the cache in use is still there and
+// wanted, else starts over (no guest code runs between boots, so the hooks and the map can go).
+static void reset_state() {
+    dynarmic_pcache_find = nullptr;
+    dynarmic_pcache_record = nullptr;
+    if (g_map) munmap(const_cast<uint8_t*>(g_map), g_map_len);
+    g_map = nullptr; g_map_len = 0; g_idx = nullptr; g_n_idx = 0;
+    g_recording = false;
+    g_path.clear();
+}
+
 void jit_pcache_init(const std::string& path) {
-    if (path.empty() || !g_path.empty()) return;
+    static bool status_thread = false;
+    if (!g_path.empty()) {
+        struct stat st{};
+        if (path == g_path && g_recording && r_on.load()) return;   // still recording (iOS restarted within the window)
+        if (path == g_path && dynarmic_pcache_find && stat(path.c_str(), &st) == 0) return;   // in use, still there
+        jit_pcache_discard();
+        reset_state();
+    }
+    if (path.empty()) return;   // off for this boot
     g_path = path;
     host_uuid();
     g_t0 = std::chrono::steady_clock::now();
-    std::thread([] {   // progress in the log (the app shows no other sign of the cache)
-        for (int i = 0; i < 10; ++i) { std::this_thread::sleep_for(std::chrono::seconds(60)); status_line(); }
-    }).detach();
+    if (!status_thread) {
+        status_thread = true;
+        std::thread([] {   // progress in the log (the app shows no other sign of the cache)
+            for (int i = 0; i < 10; ++i) { std::this_thread::sleep_for(std::chrono::seconds(60)); status_line(); }
+        }).detach();
+    }
     if (load(path)) {
         const char* v = getenv("IOSUSER_JIT_PCACHE_VERIFY");
         if (v && atoi(v)) {
@@ -319,15 +341,18 @@ void jit_pcache_init(const std::string& path) {
     memcpy(h.uuid, g_uuid, 16);
     fwrite(&h, sizeof h, 1, r_f);
     r_off = sizeof h;
+    r_skipped = 0;
     r_on = true;
     g_recording = true;
     dynarmic_pcache_record = record_hook;
     const char* e = getenv("IOSUSER_JIT_PCACHE_RECORD_S");
     const double secs = e ? atof(e) : 600;
     fprintf(stderr, "[pcache] recording system code to %s for %.0f s\n", tmp.c_str(), secs);
-    std::thread([secs] {
+    static std::atomic<unsigned> gen{0};
+    const unsigned my = ++gen;
+    std::thread([secs, my] {
         std::this_thread::sleep_for(std::chrono::milliseconds((long long)(secs * 1000)));
-        jit_pcache_finish();
+        if (my == gen.load()) jit_pcache_finish();   // not a later recording's window
     }).detach();
 }
 
@@ -375,6 +400,23 @@ void jit_pcache_finish() {
     }
     std::vector<Idx>().swap(r_idx);
     std::unordered_set<uint64_t>().swap(r_seen);
+}
+
+bool jit_pcache_recording() { return g_recording && r_on.load(); }
+
+void jit_pcache_discard() {
+    if (!g_recording) return;
+    r_on = false;
+    std::lock_guard<std::mutex> l(r_mu);
+    if (r_f) {
+        fclose(r_f);
+        r_f = nullptr;
+        unlink((g_path + ".tmp").c_str());
+        fprintf(stderr, "[pcache] recording discarded\n");
+    }
+    std::vector<Idx>().swap(r_idx);
+    std::unordered_set<uint64_t>().swap(r_seen);
+    g_recording = false;
 }
 
 }  // namespace cpu

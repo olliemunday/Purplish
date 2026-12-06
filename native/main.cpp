@@ -610,7 +610,9 @@ int main(int argc, char** argv) {
 
     kern::Kernel k(vfs, profile::os().table(), trace);
     // Persistent JIT block cache (cpu/jit_pcache.cpp), iOS 8+ (A64) only: load it, or record system code into it.
-    if (const char* pc = getenv("IOSUSER_JIT_PCACHE"); pc && *pc && profile::ios8plus()) {
+    // Each boot: an iOS restart in the app may have turned it off or reset it.
+    if (const char* pc = getenv("IOSUSER_JIT_PCACHE"); !(pc && *pc && profile::ios8plus())) cpu::jit_pcache_init("");
+    else {
         cpu::jit_pcache_set_filter([]() -> bool {
             kern::Thread* t = kern::Kernel::current();
             if (!t || !t->task) return true;

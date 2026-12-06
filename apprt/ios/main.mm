@@ -452,6 +452,36 @@ extern "C" int purplish_erase_ios(void) {
 // Erase Device (UI): deletes the downloaded iOS package (rootfs + overlay), so the device asks to download it again.
 // Running: iOS is powered off first (the reboot hook wipes it). Off, ready or waiting: wiped now. Not while installing.
 static std::atomic<bool> g_wipe_rootfs{false};
+
+// ---- Precompiled system code (native/cpu/jit_pcache.cpp), Settings > Graphics ----
+namespace cpu { bool jit_pcache_recording(); void jit_pcache_discard(); }
+static const bool g_pcache_user_env = getenv("IOSUSER_JIT_PCACHE") != nullptr;   // set by hand: left alone
+static std::atomic<int> g_pcache_on{-1};   // -1 = from purplish.env at launch
+static bool pcache_enabled() {
+    int v = g_pcache_on.load();
+    return v >= 0 ? v != 0 : env_or("PURPLISH_PCACHE", "1") != "0";
+}
+static int os_major_num() { return atoi(os_major().c_str()); }
+// Applies at the next iOS start (the UI also saves it to purplish.env for later launches).
+extern "C" void purplish_pcache_set_enabled(bool on) { g_pcache_on = on ? 1 : 0; LOG("Precompiled system code: %s from the next start", on ? "on" : "off"); }
+// Bytes on disk for the current device's package (the finished file, or the recording so far); state: 0 none,
+// 1 ready, 2 recording now.
+extern "C" int64_t purplish_pcache_info(int* state) {
+    struct stat st{};
+    const std::string pc = ipsw_pkg_dir() + "/jit.pcache";
+    if (cpu::jit_pcache_recording() && stat((pc + ".tmp").c_str(), &st) == 0) { *state = 2; return st.st_size; }
+    if (stat(pc.c_str(), &st) == 0) { *state = 1; return st.st_size; }
+    *state = 0;
+    return 0;
+}
+// Deletes it; a recording in progress stops. The next start records it again (if on).
+extern "C" void purplish_pcache_reset(void) {
+    if (g_boot_pkg == ipsw_pkg_dir()) cpu::jit_pcache_discard();
+    const std::string pc = ipsw_pkg_dir() + "/jit.pcache";
+    unlink(pc.c_str());
+    unlink((pc + ".tmp").c_str());
+    LOG("Precompiled system code deleted; the next start records it again");
+}
 static void wipe_rootfs_now(void);
 extern "C" int purplish_erase_device(void) {
     int ph = g_ui_phase.load();
@@ -1107,11 +1137,16 @@ static void* boot_thread(void*) {
         // Precompiled system code (native/cpu/jit_pcache.cpp; the core uses it on iOS 8+ only). The first boot of a
         // restored package records it (system daemons, shared cache, dyld; not apps) into the package directory;
         // later boots install those blocks instead of translating them. A new app build re-records on its next boot.
-        // Erase Device deletes it with the package. PURPLISH_PCACHE=0 turns it off.
-        if (env_or("PURPLISH_PCACHE", "1") != "0" && !getenv("IOSUSER_JIT_PCACHE")) {
-            const std::string pc = pkg + "/jit.pcache";
-            setenv("IOSUSER_JIT_PCACHE", pc.c_str(), 1);
-            LOG("Precompiled system code: %s", access(pc.c_str(), R_OK) == 0 ? "present (used if made by this build)" : "none yet (this boot records it)");
+        // Erase Device deletes it with the package. Settings > Graphics turns it off (PURPLISH_PCACHE=0, read again at
+        // every boot) and resets it (purplish_pcache_reset).
+        if (!g_pcache_user_env) {
+            if (pcache_enabled() && os_major_num() >= 8) {
+                const std::string pc = pkg + "/jit.pcache";
+                setenv("IOSUSER_JIT_PCACHE", pc.c_str(), 1);
+                LOG("Precompiled system code: %s", access(pc.c_str(), R_OK) == 0 ? "present (used if made by this build)" : "none yet (this boot records it)");
+            } else {
+                unsetenv("IOSUSER_JIT_PCACHE");
+            }
         }
         jailbreak_overlay_now();   // queued before this boot
         if (seed_app_installer(pkg, ovp)) {

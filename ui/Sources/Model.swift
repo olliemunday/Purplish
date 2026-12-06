@@ -89,6 +89,11 @@ protocol EmulatorBackend: AnyObject {
     func jailbreak()    // Cydia bootstrap into iOS's data (download, then iOS restarts for it if it runs)
     func jailbreakPoll() -> (state: Int, progress: Double, message: String)   // state: JailbreakState raw value
     func setUpscale(mode: Int, stops: Float)   // native/host/upscale.mm: 0 smooth, 1 FSR; stops 0 = sharpest
+    /// Precompiled system code (iOS 8+, native/cpu/jit_pcache.cpp): iPhone only.
+    var hasPrecompile: Bool { get }
+    func setPrecompile(_ on: Bool)             // from the next iOS start
+    func precompileInfo() -> (bytes: Int64, state: Int)   // state: 0 none, 1 ready, 2 recording now
+    func resetPrecompile()                     // deletes it; the next start records it again
     func frameImage() -> CGImage?   // latest guest frame (3D phone)
     func touch(phase: Int, x: Int, y: Int)   // one finger in guest screen pixels: 0 began, 1 moved, 2 ended
     func touches(_ t: [ScreenTouch])          // multitouch: the fingers that changed in one host event (3D phone)
@@ -114,6 +119,10 @@ extension EmulatorBackend {
     /// Backends without multitouch (macOS mouse, Simulator mock): the first finger only.
     func touches(_ t: [ScreenTouch]) { if let f = t.first { touch(phase: f.phase, x: f.x, y: f.y) } }
     func setProfile(_ p: String) -> Bool { true }
+    var hasPrecompile: Bool { false }
+    func setPrecompile(_ on: Bool) {}
+    func precompileInfo() -> (bytes: Int64, state: Int) { (0, 0) }
+    func resetPrecompile() {}
 }
 
 /// Settings > Jailbreak (apprt/ios/main.mm purplish_jailbreak_poll). done = Cydia is in iOS's data (Erase removes it).
@@ -143,6 +152,20 @@ final class EmuModel: ObservableObject {
     @Published var perfLog: Bool { didSet { setEnv("PURPLISH_PERF", perfLog ? "1" : nil) } }
     /// JIT cache (code pool) in MB, 0 = Automatic (JitCache.auto). iPhone only: the Mac has no pool.
     @Published var jitCacheMB: Int { didSet { setEnv("PURPLISH_POOL_MB", jitCacheMB > 0 ? String(jitCacheMB) : nil) } }
+    /// Precompiled system code (iOS 8+). Saved to purplish.env for later launches; the running app uses it from the
+    /// next iOS start.
+    @Published var precompile: Bool {
+        didSet { writeEnv("PURPLISH_PCACHE", precompile ? nil : "0"); backend.setPrecompile(precompile) }
+    }
+    @Published var precompileBytes: Int64 = 0
+    @Published var precompileState = 0   // 0 none, 1 ready, 2 recording now
+    var precompileAvailable: Bool { backend.hasPrecompile && (Int(osVersion.split(separator: ".").first ?? "") ?? 0) >= 8 }
+    func refreshPrecompile() {
+        let i = backend.precompileInfo()
+        if i.bytes != precompileBytes { precompileBytes = i.bytes }
+        if i.state != precompileState { precompileState = i.state }
+    }
+    func resetPrecompile() { backend.resetPrecompile(); refreshPrecompile() }
     @Published var rootfsProgress = 0.0
     @Published var eraseQueued = false
     /// Erase iPhone: never starts iOS. Running = it powers off and is erased (the page shows it off); off = erased now;
@@ -288,6 +311,7 @@ final class EmuModel: ObservableObject {
         graphics = env["PURPLISH_GL"] != "off"
         perfLog = (Int(env["PURPLISH_PERF"] ?? "0") ?? 0) != 0
         jitCacheMB = Int(env["PURPLISH_POOL_MB"] ?? "") ?? 0
+        precompile = env["PURPLISH_PCACHE"] != "0"
         // The device the host boots: launch env (tests) wins over purplish.env, as in the host.
         let prof = ProcessInfo.processInfo.environment["PURPLISH_PROFILE"] ?? env["PURPLISH_PROFILE"] ?? defaultProfile
         let known = devices.contains { $0.firmwares.contains { $0.profile == prof } }
