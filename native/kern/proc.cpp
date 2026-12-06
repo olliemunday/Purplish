@@ -2026,7 +2026,10 @@ bool Kernel::kill_for_code_pool() {
     for (auto& tp : tasks) {
         Task& t = *tp;
         if (t.zombie || t.exiting || t.pid <= 1) continue;
-        if (t.exe.find("/var/mobile/Applications/") == std::string::npos) continue;
+        // iOS 8: stock apps (/Applications/X.app, relaunched only from the Home screen) may go too, as jetsam would.
+        const bool stock = profile::ios8plus() && t.exe.rfind("/Applications/", 0) == 0;
+        if (!stock && t.exe.find("/var/mobile/Applications/") == std::string::npos &&
+            !(profile::ios8plus() && t.exe.find("/Containers/Bundle/Application/") != std::string::npos)) continue;
         const size_t n = t.code_pages.count();
         if (!best || n > best_n) { best = &t; best_n = n; }
     }

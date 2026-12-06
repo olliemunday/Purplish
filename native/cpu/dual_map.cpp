@@ -55,6 +55,7 @@ extern "C" unsigned long long dynarmic_jit_far_links();
 extern "C" unsigned long long dynarmic_jit_tail_waste();   // bytes left unused at chunk ends (cumulative)
 // Live use by kind and pool-pressure events (dynarmic address_space.cpp).
 extern "C" void dynarmic_jit_space_stats(size_t* sc_bytes, size_t* task_bytes, size_t* task_spaces, size_t* tails);
+extern "C" void dynarmic_jit_space_stats64(size_t* sc, size_t* task, size_t* ntask, size_t* thr, size_t* nthr);
 extern "C" void dynarmic_jit_pressure_stats(unsigned long long* reclaims, unsigned long long* reclaimed_bytes,
                                             unsigned long long* alloc_failures, unsigned long long* small_chunks,
                                             unsigned long long* bails);
@@ -163,6 +164,11 @@ struct Pool {
                             secs(), live / 1048576.0, hw() / 1048576.0, size >> 20, freed.size(), largest / 1048576.0, dynarmic_jit_far_links(),
                             tails / 1048576.0, dynarmic_jit_tail_waste() / 1048576.0, sc / 1048576.0, nt, task / 1048576.0,
                             rc, rb / 1048576.0, af, sm, bl);
+                    size_t s64 = 0, t64 = 0, nt64 = 0, th64 = 0, nth64 = 0;
+                    dynarmic_jit_space_stats64(&s64, &t64, &nt64, &th64, &nth64);
+                    if (s64 | t64 | th64)
+                        fprintf(stderr, "[jit] a64 spaces: shared %.1f MB, %zu tasks %.1f MB, %zu threads %.1f MB\n",
+                                s64 / 1048576.0, nt64, t64 / 1048576.0, nth64, th64 / 1048576.0);
                 }
             }).detach();
         }

@@ -1362,12 +1362,15 @@ static void try_self_jit(void) {
 // Tier by RAM, then cap so the pool plus the rest of the emulator (~1.2 GB measured with Citadel, PERFORMANCE.md R3)
 // stays under what jetsam allows this app now (os_proc_available_memory: includes increased-memory-limit), with
 // 300 MB spare for GL and the UI.
-static int auto_pool_mb(void) {
+static int auto_pool_mb(bool is64) {
     uint64_t ram = 0; size_t n = sizeof ram;
     sysctlbyname("hw.memsize", &ram, &n, nullptr, 0);
     const int gb = (int)((ram + (512ull << 20)) >> 30);
     // hw.memsize is below the marketed size (8 GB iPhone 16 Pro: ~7.4 GiB), so tiers start at marketed - 1.
     int mb = gb >= 7 ? 384 : gb >= 6 ? 256 : gb >= 4 ? 192 : 128;
+    // 64-bit guests (A7 profiles, iOS 7/8): ~90 tasks and a 156 MB shared-cache space at Home; 384 MB ran out
+    // after a few minutes. Pool pages cost memory only once used.
+    if (is64) mb += mb / 3 * 2;
     const long avail = (long)(os_proc_available_memory() >> 20);
     if (avail > 0) {
         const long room = avail - 1200 - 300;
@@ -1437,12 +1440,15 @@ __attribute__((constructor(101))) static void early_ctor(void) {
     // Pool size: launch env, else Documents/purplish.env (Settings > Performance > JIT Cache; main() reads the
     // rest of that file later, after static init has already set up the pool), else from RAM (auto_pool_mb).
     const char* pm = getenv("PURPLISH_POOL_MB");
-    char saved[16] = {};
+    char saved[16] = {}, prof[64] = {};
+    if (const char* p = getenv("PURPLISH_PROFILE")) strlcpy(prof, p, sizeof prof);
     if ((!pm || !*pm) && h) {
         if (FILE* ef = fopen((std::string(h) + "/Documents/purplish.env").c_str(), "r")) {
             char ln[256];
-            while (fgets(ln, sizeof ln, ef))
+            while (fgets(ln, sizeof ln, ef)) {
                 if (strncmp(ln, "PURPLISH_POOL_MB=", 17) == 0) { strlcpy(saved, ln + 17, sizeof saved); saved[strcspn(saved, "\r\n")] = 0; }
+                if (strncmp(ln, "PURPLISH_PROFILE=", 17) == 0) strlcpy(prof, ln + 17, sizeof prof);
+            }
             fclose(ef);
         }
         if (atoi(saved) > 0) pm = saved;
@@ -1451,7 +1457,7 @@ __attribute__((constructor(101))) static void early_ctor(void) {
     sysctlbyname("hw.memsize", &ram, &rn, nullptr, 0);
     const char* src = pm == saved ? "Settings" : pm && *pm ? "launch env" : "Automatic";
     if (pm && *pm && atoi(pm) > 0) strlcpy(g_pool_mb, pm, sizeof g_pool_mb);
-    else snprintf(g_pool_mb, sizeof g_pool_mb, "%d", auto_pool_mb());
+    else snprintf(g_pool_mb, sizeof g_pool_mb, "%d", auto_pool_mb(strstr(prof, "n51ap") || strstr(prof, "n53ap")));
     snprintf(g_pool_why, sizeof g_pool_why, "JIT cache %s MB (%s; RAM %.1f GB, app may use %ld MB)", g_pool_mb, src,
              ram / 1073741824.0, (long)(os_proc_available_memory() >> 20));
     setenv("IOSUSER_JIT_POOL_MB", g_pool_mb, 1);

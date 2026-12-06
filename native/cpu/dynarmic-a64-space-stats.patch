@@ -1,0 +1,83 @@
+A64 code spaces in the pool registry (never reclaimed: A64 threads do not track EnterActive/LeaveActive) and
+per-role sizes for IOSUSER_JIT_STATS (dynarmic_jit_space_stats64: shared-cache, per-task, per-thread spaces).
+Apply after dynarmic-rsb-literal.patch: git -C <dynarmic> apply <file>
+
+diff --color -ru a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
+--- a/src/dynarmic/backend/arm64/a64_address_space.cpp	2026-12-06 11:19:55
++++ b/src/dynarmic/backend/arm64/a64_address_space.cpp	2026-12-06 11:19:47
+@@ -325,6 +325,12 @@
+         : AddressSpace(conf.code_cache_size)
+         , conf(conf) {
+     EmitPrelude();
++    reclaimable = false;  // A64 threads do not track EnterActive/LeaveActive: never emptied under a running thread
++    RegisterSpace();
++}
++
++A64AddressSpace::~A64AddressSpace() {
++    UnregisterSpace();
+ }
+ 
+ IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+diff --color -ru a/src/dynarmic/backend/arm64/a64_address_space.h b/src/dynarmic/backend/arm64/a64_address_space.h
+--- a/src/dynarmic/backend/arm64/a64_address_space.h	2026-12-06 11:19:55
++++ b/src/dynarmic/backend/arm64/a64_address_space.h	2026-12-06 11:19:47
+@@ -16,6 +16,7 @@
+ class A64AddressSpace final : public AddressSpace {
+ public:
+     explicit A64AddressSpace(const A64::UserConfig& conf);
++    ~A64AddressSpace() override;
+ 
+     IR::Block GenerateIR(IR::LocationDescriptor) const override;
+ 
+diff --color -ru a/src/dynarmic/backend/arm64/a64_interface.cpp b/src/dynarmic/backend/arm64/a64_interface.cpp
+--- a/src/dynarmic/backend/arm64/a64_interface.cpp	2026-12-06 11:19:55
++++ b/src/dynarmic/backend/arm64/a64_interface.cpp	2026-12-06 11:19:47
+@@ -56,6 +56,7 @@
+         current_address_space.task64 = owner ? &owner->current_address_space : nullptr;
+         if (owner) {
+             owner->current_address_space.reclaimable = false;
++            owner->current_address_space.role64 = 2;
+         }
+         if (current_state.lookup_cache) {
+             current_state.lookup_cache->Flush();
+@@ -64,6 +65,7 @@
+ 
+     void SetSharedCodeRange(Impl& owner, std::uint64_t lo, std::uint64_t hi) {
+         owner.current_address_space.reclaimable = false;
++        owner.current_address_space.role64 = 1;
+         current_address_space.sc64 = &owner.current_address_space;
+         current_address_space.sc_lo64 = lo;
+         current_address_space.sc_hi64 = hi;
+diff --color -ru a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+--- a/src/dynarmic/backend/arm64/address_space.cpp	2026-12-06 11:19:55
++++ b/src/dynarmic/backend/arm64/address_space.cpp	2026-12-06 11:19:47
+@@ -114,6 +114,18 @@
+ }
+ 
+ // A64 spaces by role: shared-cache, per-task (and count), per-thread (and count).
++extern "C" void dynarmic_jit_space_stats64(size_t* sc, size_t* task, size_t* ntask, size_t* thr, size_t* nthr) {
++    using namespace Dynarmic::Backend::Arm64;
++    std::lock_guard<std::mutex> g(g_spaces_mu);
++    *sc = *task = *ntask = *thr = *nthr = 0;
++    for (AddressSpace* a : g_spaces) {
++        const size_t b = a->reserved_bytes.load();
++        if (a->role64 == 1) *sc += b;
++        else if (a->role64 == 2) { *task += b; ++*ntask; }
++        else if (!a->reclaimable) { *thr += b; ++*nthr; }
++    }
++}
++
+ // Pool-pressure events: reclaims (spaces emptied), bytes they freed, chunk allocations that failed,
+ // chunks opened smaller than asked, and Run() exits for CodeMemoryLow.
+ extern "C" void dynarmic_jit_pressure_stats(unsigned long long* reclaims, unsigned long long* reclaimed_bytes,
+diff --color -ru a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+--- a/src/dynarmic/backend/arm64/address_space.h	2026-12-06 11:19:55
++++ b/src/dynarmic/backend/arm64/address_space.h	2026-12-06 11:19:47
+@@ -85,6 +85,7 @@
+     // code, where the host stack holds no return address into this space; its RSB entries (which may
+     // point into this space) are scrubbed on unpark if the space was emptied meanwhile.
+     bool reclaimable = true;  // false for the cross-task shared-cache space
++    unsigned char role64 = 0;  // A64 (stats only): 0 per-thread, 1 shared-cache space, 2 per-task space
+     std::atomic<int> active_threads{0};
+     std::atomic<bool> reclaiming{false};
+     std::atomic<u64> reclaim_gen{0};

@@ -68,7 +68,9 @@ public:
 #ifdef OAKNUT_DUAL_MAP
         // First chunk; the cache then grows by chunks of this size from the JIT pool (cpu/dual_map.cpp).
         // A fixed 64 MB per thread exhausted the iPhone's 384 MB pool after a few threads (~560 threads at Home).
-        cfg.code_cache_size = 64u << 10;
+        // With per-task spaces (default) a thread's own space holds only its prelude (~4 KB): one 16 KB page.
+        // iOS 8 runs ~1000 threads at Home, so 64 KB each was 62 MB of the pool.
+        cfg.code_cache_size = task64_on() ? 16u << 10 : 64u << 10;
 #else
         cfg.code_cache_size = 64u << 20;
 #endif
@@ -105,9 +107,12 @@ public:
     static std::shared_ptr<A64::Jit> task_jit(mem::GuestMem& m, const A64::UserConfig& base, bool fresh);
     // Threads of one task share one code space (dual-map JIT only; IOSUSER_JIT_TASK64=0: one space per thread).
     // fresh: exec replaced the image, so start a new space (the old one holds the previous image's code).
-    void bind_task_space(bool fresh) {
+    static bool task64_on() {
         static const bool on = [] { const char* e = getenv("IOSUSER_JIT_TASK64"); return !e || atoi(e) != 0; }();
-        if (!on) return;
+        return on;
+    }
+    void bind_task_space(bool fresh) {
+        if (!task64_on()) return;
         task_owner_ = task_jit(mem_, base_cfg_, fresh);
         jit_->SetTaskSpace(task_owner_.get());
     }
