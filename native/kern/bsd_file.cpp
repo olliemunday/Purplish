@@ -35,6 +35,7 @@
 #include "kern/vfsops.h"
 
 namespace kern {
+bool conninfo_ioctl(Kernel& k, int hfd, uint32_t req, uint32_t arg, Ret& r);   // kern/bsd_net.cpp
 std::string open_write_path(Kernel& k, const std::string& g, const std::string& cwd, int flags);
 namespace {
 
@@ -714,6 +715,7 @@ Ret sys_ioctl(Kernel& k, const uint32_t* a) {
         fprintf(stderr, "[bsd] disk ioctl %s req=0x%08x -> ENOTTY\n", f->gpath.c_str(), a[1]);
         return Ret::fail(ENOTTY);
     }
+    if (Ret r; conninfo_ioctl(k, f->fd, a[1], a[2], r)) return r;   // SIOCGCONNINFO (kern/bsd_net.cpp)
     if (Ret r; net::ioctl_hook(k, *f, a[1], a[2], r)) return r;   // interfaces, kernel events, 802.11 (net/)
     // _IOC(inout, group, num, len): the BSD ioctl encoding
     switch (a[1]) {

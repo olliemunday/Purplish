@@ -85,6 +85,27 @@ Ret sys_guarded_writev(Kernel& k, const uint32_t* a) { uint32_t b[8] = {a[0], a[
 // (arm32 register pair; A64 repacked in kern/abi64.cpp).
 Ret sys_guarded_pwrite(Kernel& k, const uint32_t* a) { uint32_t b[8] = {a[0], a[2], a[3], a[4], a[5]}; return call(k, 154, b); }
 
+// connectx(s, src, srclen, dsts, dstlen, ifscope, associd, connid_t* cid) (xnu-2782 uipc_syscalls.c): CFNetwork's
+// TCP connects. One TCP/UDP association per socket here (no MPTCP): an optional bind to src, connect to the
+// destination (EINPROGRESS for a non-blocking socket, as connect), connection id 1. ifscope (bound interface)
+// is not modeled: there is one interface. An ENOSYS here left every iOS 8 HTTP(S) request to time out.
+Ret sys_connectx(Kernel& k, const uint32_t* a) {
+    const uint32_t s = a[0], src = a[1], srclen = a[2], dst = a[3], dstlen = a[4], cidp = a[7];
+    if (!dst || !dstlen) return Ret::fail(EINVAL);
+    if (src && srclen) {
+        uint32_t b[8] = {s, src, srclen};
+        Ret r = call(k, 104, b);   // bind
+        if (r.err) return r;
+    }
+    uint32_t b[8] = {s, dst, dstlen};
+    Ret r = call(k, 98, b);        // connect
+    if ((!r.err || r.err == EINPROGRESS) && cidp) {
+        const uint32_t one = 1;
+        if (!k.mem().write(cidp, &one, 4)) return Ret::fail(EFAULT);
+    }
+    return r;
+}
+
 }  // namespace
 
 const SyscallTable& ios8_table() {
@@ -147,6 +168,15 @@ const SyscallTable& ios8_table() {
             return Ret::ok(0);
         };
         s.bsd_names[460] = "necp_match_policy";
+        s.bsd[447] = sys_connectx;
+        s.bsd_names[447] = "connectx";
+        // disconnectx(s, associd, connid): the socket's one connection: shutdown both ways.
+        s.bsd[448] = [](Kernel& k, const uint32_t* a) {
+            uint32_t b[8] = {a[0], 2};
+            Ret r = call(k, 134, b);
+            return r.err == ENOTCONN ? Ret::ok(0) : r;
+        };
+        s.bsd_names[448] = "disconnectx";
         s.bsd[477] = [](Kernel&, const uint32_t*) { return Ret::ok(0); };   // proc_trace_log(pid, uniqueid)
         s.bsd_names[477] = "proc_trace_log";
         return s;

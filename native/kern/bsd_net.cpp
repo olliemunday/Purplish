@@ -262,6 +262,10 @@ Ret sys_setsockopt(Kernel& k, const uint32_t* a) {
     int e = errno;
     if (k.trace) fprintf(stderr, "[net] setsockopt(%u, %u) -> %s\n", a[1], a[2], strerror(e));
     if (e == ENOPROTOOPT && xnu_only_sockopt((int)a[1], (int)a[2])) return Ret::ok(0);
+    // SO_DELEGATED / SO_DELEGATED_UUID / SO_NECP_ATTRIBUTES: a process acting for another (WebKit networking
+    // for Safari) tags its sockets, the dns_sd connection to mDNSResponder included. The host refuses them on its
+    // own sockets (not entitled: EINVAL/EPERM) and libdns_sd then fails every lookup. Not modeled: accepted.
+    if (a[1] == 0xffff && a[2] >= 0x1107 && a[2] <= 0x1109) return Ret::ok(0);
     // Emulated PF_ROUTE / PF_SYSTEM sockets sit on a host datagram stand-in that rejects options the real
     // protocol accepts: the guest sees success (no option state is kept).
     if (auto f = k.task().fds.get((int)a[0]); f && f->net) return Ret::ok(0);
@@ -589,6 +593,50 @@ Ret sys_poll(Kernel& k, const uint32_t* a) {
 }
 
 }  // namespace
+
+// SIOCGCONNINFO _IOWR('s', 152, struct so_cinforeq) (xnu-2782 sys/socket.h, LP64 layout, 64 bytes):
+// {u32 cid, flags, ifindex; i32 error; u64 src; u32 src_len; u64 dst; u32 dst_len; u32 aux_type; u64 aux_data; u32 aux_len}.
+// iOS 8 CFNetwork asks it on every freshly connected TCP socket. Answered as tcp_getconninfo does: state flags,
+// outbound interface (en0), pending so_error (peeked), addresses, and struct tcp_info as CIAUX_TCP aux data.
+bool conninfo_ioctl(Kernel& k, int hfd, uint32_t req, uint32_t arg, Ret& r) {
+    if (req != 0xc0407398 || !k.mem().is64 || hfd < 0) return false;
+    struct stat st;
+    if (hostio::fstat(hfd, &st) < 0 || !S_ISSOCK(st.st_mode)) return false;
+    uint8_t q[64];
+    if (!arg || !k.mem().read(arg, q, sizeof q)) { r = Ret::fail(EFAULT); return true; }
+    auto u32 = [&](int o) { uint32_t v; memcpy(&v, q + o, 4); return v; };
+    auto u64 = [&](int o) { uint64_t v; memcpy(&v, q + o, 8); return v; };
+    auto put32 = [&](int o, uint32_t v) { memcpy(q + o, &v, 4); };
+    sockaddr_storage src{}, dst{};
+    socklen_t sl = sizeof src, dl = sizeof dst;
+    bool have_src = hostio::getsockname(hfd, (sockaddr*)&src, &sl) == 0;
+    bool connected = hostio::getpeername(hfd, (sockaddr*)&dst, &dl) == 0;
+    if (have_src) net::rewrite_local(&src, sl); else sl = 0;
+    if (!connected) dl = 0;
+    put32(4, connected ? 0x2 /* CIF_CONNECTED */ : 0);
+    put32(8, connected ? 2 : 0);   // en0
+    put32(12, 0);
+    auto addr_out = [&](int po, int lo, const sockaddr_storage& sa, socklen_t len) {
+        uint32_t p = (uint32_t)u64(po), cap = u32(lo);
+        if (p && cap && len) k.mem().write(p, &sa, std::min<uint32_t>(cap, len));
+        put32(lo, len);
+    };
+    addr_out(16, 24, src, sl);
+    addr_out(32, 40, dst, dl);
+    put32(44, 1);   // CIAUX_TCP
+    uint32_t ap = (uint32_t)u64(48), al = u32(56);
+    if (ap && al) {
+        uint8_t ti[512] = {};
+        socklen_t tl = sizeof ti;
+        if (hostio::getsockopt(hfd, IPPROTO_TCP, 0x200 /* TCP_INFO */, ti, &tl) < 0) tl = 0;
+        al = std::min<uint32_t>(al, tl);
+        if (al) k.mem().write(ap, ti, al);
+        put32(56, al);
+    }
+    k.mem().write(arg, q, sizeof q);
+    r = Ret::ok(0);
+    return true;
+}
 
 void register_bsd_net(SyscallTable& t) {
     t.bsd[27] = sys_recvmsg;

@@ -74,6 +74,9 @@ struct SoftKnote {
 // the udata of a job it had already freed (use after free: "pointer being freed/reallocated was
 // not allocated" aborts in launchd).
 struct FdReg { int gfd; int16_t filter; int hfd; };
+// Filters whose ident is a file descriptor (translated guest <-> host). EVFILT_SOCK (-13): socket state
+// (connected, reset, closed...); iOS 8 CFNetwork arms it on every TCP socket and drops the connection if it fails.
+inline bool fd_filter(int16_t f) { return f == EVFILT_READ || f == EVFILT_WRITE || f == EVFILT_VNODE || f == -13; }
 struct Kq {
     Task* owner = nullptr; FdTable* fdt = nullptr; int w = -1;
     std::vector<MachKnote> mach; std::vector<SoftKnote> soft; std::vector<FdReg> regs;
@@ -361,7 +364,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
             continue;
         }
         uintptr_t ident = c.ident;
-        if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_VNODE) {
+        if (fd_filter(c.filter)) {
             int h = (c.ident >> 32) ? -1 : k.hfd((uint32_t)c.ident);
             if (h < 0) { if (!emit(GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, EBADF, c.udata}, EBADF)) break; continue; }
             ident = (uintptr_t)h;
@@ -373,7 +376,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
         int n = hostio::kevent(kqfd, &hc, 1, &res, 1, &zero);
         int32_t err = (n == 1 && (res.flags & EV_ERROR)) ? (int32_t)res.data : (n < 0 ? errno : 0);
         if (err && k.trace) fprintf(stderr, "[kq] change ident %llu filter %d -> error %d\n", (unsigned long long)c.ident, c.filter, err);
-        if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_VNODE) {
+        if (fd_filter(c.filter)) {
             std::lock_guard<std::mutex> g(g_mu);
             auto& regs = g_kqs[kqfd].regs;
             auto it = std::find_if(regs.begin(), regs.end(), [&](const FdReg& r) { return r.gfd == (int)(uint32_t)c.ident && r.filter == c.filter; });
@@ -438,6 +441,11 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
         std::vector<struct kevent> hev(max - out.size());
         int n = hostio::kevent(kqfd, nullptr, 0, hev.data(), (int)hev.size(), &zero);
         if (n < 0 && errno != EINTR) return Ret::fail(errno);
+        // EVFILT_SOCK data: the guest's xnu (2782) puts so_error there; the host's newer xnu puts the
+        // socket state bits (SOCKEV_CONNECTED 1, SOCKEV_DISCONNECTED 2). CFNetwork read 1 as EPERM and dropped
+        // every fresh TCP connection ("network connection was lost"). Keep only real errnos.
+        for (int i = 0; i < n; i++)
+            if (hev[i].filter == -13 && hev[i].data <= 3) hev[i].data = 0;
         bool internal = false;
         for (int i = 0; i < n; i++) {
             if (hev[i].filter == EVFILT_USER && (hev[i].ident == kWakeIdent || hev[i].ident == kReadyIdent)) { internal = ate_ready = true; continue; }
@@ -454,7 +462,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
                 }
             }
             uint64_t ident = (uint32_t)hev[i].ident;
-            if (hev[i].filter == EVFILT_READ || hev[i].filter == EVFILT_WRITE || hev[i].filter == EVFILT_VNODE) {
+            if (fd_filter(hev[i].filter)) {
                 int g = -1;
                 {
                     std::lock_guard<std::mutex> gl(g_mu);
