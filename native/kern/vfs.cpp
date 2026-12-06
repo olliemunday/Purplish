@@ -272,6 +272,33 @@ static std::string host_dev_path(const std::string& n) {
     return n == "/dev/console" ? "/dev/stderr" : n;
 }
 
+// True if host path h (in the rootfs) is a symlink; target = its target ("" if readlink failed). Cached when an
+// overlay takes all writes (the rootfs is then read-only): canonical() asks this for every path component.
+bool Vfs::root_link(const std::string& h, std::string& target) const {
+    if (!overlay.empty()) {
+        std::shared_lock<std::shared_mutex> g(rlink_mu);
+        auto it = rlink.find(h);
+        if (it != rlink.end()) {
+            if (it->second.size() == 1 && it->second[0] == '\x01') return false;
+            target = it->second;
+            return true;
+        }
+    }
+    struct stat st;
+    bool link = lstat(h.c_str(), &st) == 0 && S_ISLNK(st.st_mode);
+    target.clear();
+    if (link) {
+        char buf[1024];
+        ssize_t n = readlink(h.c_str(), buf, sizeof buf - 1);
+        if (n > 0) target.assign(buf, (size_t)n);
+    }
+    if (!overlay.empty()) {
+        std::unique_lock<std::shared_mutex> g(rlink_mu);
+        if (rlink.size() < 100000) rlink.emplace(h, link ? target : std::string(1, '\x01'));
+    }
+    return link;
+}
+
 std::string Vfs::canonical(const std::string& g, const std::string& cwd, bool follow_last) const {
     std::string in = (!g.empty() && g[0] == '/') ? g : (cwd + "/" + g);
     if (g.size() > 1 && g.back() == '/') follow_last = true;   // "link/" names the target (POSIX), e.g. lstat("/tmp/")
@@ -297,17 +324,19 @@ std::string Vfs::canonical(const std::string& g, const std::string& cwd, bool fo
             if (S_ISLNK(st.st_mode)) host = overlay + cur;
             else if (!S_ISDIR(st.st_mode)) continue;
         }
+        std::string target;
         if (host.empty()) {
             if (wh_any.load(std::memory_order_relaxed) && is_whiteout(cur)) continue;   // deleted rootfs link
-            if (lstat((root + cur).c_str(), &st) == 0 && S_ISLNK(st.st_mode)) host = root + cur;
-            else continue;
+            if (!root_link(root + cur, target)) continue;
+            if (++links > 32) break;
+            if (target.empty()) continue;
+        } else {
+            if (++links > 32) break;
+            char buf[1024];
+            ssize_t n = readlink(host.c_str(), buf, sizeof buf - 1);
+            if (n <= 0) continue;
+            target.assign(buf, (size_t)n);
         }
-        if (++links > 32) break;
-        char buf[1024];
-        ssize_t n = readlink(host.c_str(), buf, sizeof buf - 1);
-        if (n <= 0) continue;
-        buf[n] = 0;
-        std::string target = buf;
         done.pop_back();
         std::vector<std::string> rest(todo.begin() + i + 1, todo.end());
         std::vector<std::string> t = split(target);
