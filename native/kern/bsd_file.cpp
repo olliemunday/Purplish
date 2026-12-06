@@ -1330,10 +1330,8 @@ struct AttrPacker {
         while (var.size() & 3) var.push_back(0);
     }
 };
-Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, uint32_t alp, uint32_t buf, uint32_t size, uint32_t opts) {
-    uint32_t al[6] = {};
-    if (!k.mem().read(alp, al, sizeof al)) return Ret::fail(EFAULT);
-    if ((al[0] & 0xffff) != 5) return Ret::fail(EINVAL);   // ATTR_BIT_MAP_COUNT
+// Packs one object's attributes (u32 length, fixed part, variable part; length left 0) into `out`.
+static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath, const uint32_t* al, std::vector<uint8_t>& out) {
     uint32_t cmn = al[1], vol = al[2], dir = al[3], file = al[4];
     bool isdir = S_ISDIR(s.st_mode);
     if (isdir) file = 0; else dir = 0;   // xnu: file attrs only for files, dir attrs only for dirs
@@ -1343,6 +1341,7 @@ Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, ui
     auto host_uid = [&](uint32_t u) { return u == getuid() ? 0u : u; };
     std::string name = gpath == "/" || gpath.empty() ? "/" : gpath.substr(gpath.find_last_of('/') + 1);
     if (cmn & 0x80000000) { uint32_t r[5] = {cmn & 0x7fffffff, vol, dir, file, 0}; p.put(r, 20); }   // ATTR_CMN_RETURNED_ATTRS
+    if (cmn & 0x20000000) p.u32(0);                                  // ERROR (right after RETURNED_ATTRS)
     if (cmn & 0x1) p.ref(name);                                      // NAME
     if (cmn & 0x2) p.u32((uint32_t)s.st_dev);                        // DEVID
     if (cmn & 0x4) { p.u32((uint32_t)s.st_dev); p.u32(0x11); }       // FSID
@@ -1437,16 +1436,57 @@ Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, ui
         int32_t off = (int32_t)(fixed_end + vo - (4 + fo));
         memcpy(p.fixed.data() + fo, &off, 4);
     }
-    std::vector<uint8_t> out(4);
+    out.assign(4, 0);
     out.insert(out.end(), p.fixed.begin(), p.fixed.end());
     out.insert(out.end(), p.var.begin(), p.var.end());
+    if (k.trace) fprintf(stderr, "[bsd] %d getattrlist(%s, cmn 0x%x vol 0x%x dir 0x%x file 0x%x) = %zu bytes\n", k.task().pid, gpath.c_str(), cmn, vol, dir, file, out.size());
+    return Ret::ok(0);
+}
+Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, uint32_t alp, uint32_t buf, uint32_t size, uint32_t opts) {
+    uint32_t al[6] = {};
+    if (!k.mem().read(alp, al, sizeof al)) return Ret::fail(EFAULT);
+    if ((al[0] & 0xffff) != 5) return Ret::fail(EINVAL);   // ATTR_BIT_MAP_COUNT
+    std::vector<uint8_t> out;
+    if (Ret r = build_attrs(k, s, gpath, al, out); r.err) return r;
     uint32_t full = (uint32_t)out.size();
     uint32_t n = std::min<uint32_t>(full, size);
     uint32_t len = (opts & 0x4) ? full : n;   // FSOPT_REPORT_FULLSIZE
     memcpy(out.data(), &len, 4);
     if (n && !k.mem().write(buf, out.data(), n)) return Ret::fail(EFAULT);
-    if (k.trace) fprintf(stderr, "[bsd] %d getattrlist(%s, cmn 0x%x vol 0x%x dir 0x%x file 0x%x) = %u bytes\n", k.task().pid, gpath.c_str(), cmn, vol, dir, file, full);
     return Ret::ok(0);
+}
+// getattrlistbulk(dirfd, attrlist*, buf, bufsize, u64 options) (xnu-2782, syscall 461): attributes of the next
+// directory entries ("." and ".." never), one record each {u32 length; ...}, records padded to 8 bytes.
+// ATTR_CMN_RETURNED_ATTRS is required, volume attributes are refused. Returns the record count, 0 at the end.
+// iOS 8 CFURLEnumerator / NSFileManager enumerate directories with it.
+Ret sys_getattrlistbulk(Kernel& k, const uint32_t* a) {
+    auto f = k.task().fds.get((int)a[0]);
+    if (!f) return Ret::fail(EBADF);
+    if (Ret r = dir_fd_check(*f); r.err) return r;
+    uint32_t al[6] = {};
+    if (!k.mem().read(a[1], al, sizeof al)) return Ret::fail(EFAULT);
+    if ((al[0] & 0xffff) != 5 || !(al[1] & 0x80000000) || al[2]) return Ret::fail(EINVAL);
+    if (!list_dir(k, *f)) return Ret::fail(ENOTDIR);
+    uint32_t used = 0, count = 0;
+    std::string base = f->gpath == "/" ? "" : f->gpath;
+    while (f->dpos < f->ents.size()) {
+        auto& e = f->ents[f->dpos];
+        if (e.name == "." || e.name == "..") { f->dpos++; continue; }
+        std::string g = base + "/" + e.name;
+        struct stat st;
+        if (lstat(k.vfs.resolve(g, "/", false).c_str(), &st) < 0) { f->dpos++; continue; }
+        std::vector<uint8_t> rec;
+        if (Ret r = build_attrs(k, st, g, al, rec); r.err) return r;
+        while (rec.size() & 7) rec.push_back(0);
+        uint32_t len = (uint32_t)rec.size();
+        if (used + len > a[3]) { if (!count) return Ret::fail(ERANGE); break; }
+        memcpy(rec.data(), &len, 4);
+        if (!k.mem().write(a[2] + used, rec.data(), len)) return Ret::fail(EFAULT);
+        used += len;
+        count++;
+        f->dpos++;
+    }
+    return Ret::ok(count);
 }
 Ret sys_getattrlist(Kernel& k, const uint32_t* a) {
     std::string g = k.gpath(a[0]);
@@ -1818,6 +1858,7 @@ void register_bsd_file(SyscallTable& t) {
     t.bsd[200] = sys_truncate;
     t.bsd[220] = sys_getattrlist;
     t.bsd[228] = sys_fgetattrlist;
+    if (profile::ios8plus()) { t.bsd[461] = sys_getattrlistbulk; t.bsd_names[461] = "getattrlistbulk"; }   // xnu-2782
     t.bsd[221] = sys_setattrlist;   // times, mode, safe flags stored; Finder info / owner dropped
     t.bsd[34] = sys_chflags;    // proc.cpp's later sys_ok registration still wins until removed
     t.bsd[35] = sys_fchflags;
