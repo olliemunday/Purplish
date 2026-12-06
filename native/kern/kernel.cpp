@@ -353,8 +353,27 @@ void Kernel::wire_cpu(Thread* raw, cpu::Cpu* c) {
         fprintf(stderr, "ios-user: [%d %s] guest fault (%s) at pc=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x lr=%08x tid=%llu\n", task().pid,
                 task().exe.c_str(), what, pc, cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), cp->reg(14),
                 (unsigned long long)current()->tid);
-        if (cp->is64()) print_frames64(task(), cp->xreg(29), cp->xreg(30));
-        else print_frames(task(), cp->reg(7));
+        if (cp->is64()) {
+            fprintf(stderr, "[regs64]");
+            for (int i = 0; i < 29; i++) fprintf(stderr, " x%d=%llx", i, (unsigned long long)cp->xreg(i));
+            fprintf(stderr, "\n");
+            if (getenv("IOSUSER_FAULT_MEM"))   // debug: 64 bytes at each register that points at mapped memory
+                for (int i = 0; i < 29; i++) {
+                    uint64_t a = cp->xreg(i);
+                    if ((uint32_t)a < 0x1000 || !task().mem->is_mapped((uint32_t)a)) continue;
+                    fprintf(stderr, "[mem] x%d %llx:", i, (unsigned long long)a);
+                    for (int j = 0; j < 64; j += 8)
+                        if (task().mem->is_mapped((uint32_t)(a + j)))
+                            fprintf(stderr, " %08x%08x", task().mem->r32((uint32_t)(a + j + 4)), task().mem->r32((uint32_t)(a + j)));
+                    fprintf(stderr, "\n");
+                    uint32_t p = task().mem->is_mapped((uint32_t)(a + 24)) ? task().mem->r32((uint32_t)(a + 24)) : 0;   // *(x+24)
+                    if (p < 0x1000 || !task().mem->is_mapped(p)) continue;
+                    fprintf(stderr, "[mem]   *(x%d+24) %x:", i, p);
+                    for (int j = 0; j < 64; j += 4) if (task().mem->is_mapped(p + j)) fprintf(stderr, " %08x", task().mem->r32(p + j));
+                    fprintf(stderr, "\n");
+                }
+            print_frames64(task(), cp->xreg(29), cp->xreg(30));
+        } else print_frames(task(), cp->reg(7));
         // dyld (mapped just above the main stack, profile usrstack) halts with a trap (0xe7ffdefe) after copying its
         // error text to r0: show it.
         const uint32_t dyld_lo = profile::os().usrstack;
@@ -1395,6 +1414,12 @@ uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, ui
         std::lock_guard<std::recursive_mutex> g(m.mu);
         if (flags & MAP_FIXED_) {
             where = addr & ~mem::kPageMask;
+            // A 64-bit fixed map at a 4K (not 16K) address (dyld does these): the 16K-rounded length must not
+            // run into pages already mapped past the 4K-rounded request, or the remap zeroes them
+            // (LaunchServices' guard page mmap(store_end, 0x1000, PROT_NONE, MAP_FIXED) wiped the first page
+            // of the next store copy received by IPC, and every UTType lookup then crashed).
+            const uint32_t alen4 = (uint32_t)(((uint64_t)len + mem::kPageMask) & ~(uint64_t)mem::kPageMask);
+            if (m.is64 && alen > alen4 && !m.range_free(where + alen4, alen - alen4)) alen = alen4;
         } else if (shared) {
             where = m.find_free_aligned(alen, t.mmap_hint);
             if (!where) { err = ENOMEM; return 0; }

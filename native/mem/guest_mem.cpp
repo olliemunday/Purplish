@@ -68,8 +68,15 @@ void GuestMem::host_sync(uint32_t addr, uint32_t len) {
     }
 }
 
+static uint32_t watch_addr() { static const uint32_t w = getenv("IOSUSER_WATCH") ? (uint32_t)strtoul(getenv("IOSUSER_WATCH"), nullptr, 16) : 0; return w; }
+static void watch_note(const char* what, uint32_t addr, uint32_t len) {   // debug: IOSUSER_WATCH=<hex guest page>
+    uint32_t w = watch_addr();
+    if (w && w >= (addr & ~0xfffu) && (uint64_t)w < (uint64_t)addr + len) fprintf(stderr, "[watch] %s [0x%x, +0x%x) covers 0x%x tag %llx\n", what, addr, len, w, (unsigned long long)(GuestMem::tag_hook ? GuestMem::tag_hook() : 0));
+}
+
 bool GuestMem::map(uint32_t addr, uint32_t len, uint8_t prot) {
     std::lock_guard<std::recursive_mutex> g(mu);
+    watch_note("map", addr, len);
     if (len == 0) return true;
     unshare(addr, len);
     uint64_t end = ((uint64_t)addr + len + kPageMask) & ~(uint64_t)kPageMask;
@@ -158,6 +165,7 @@ void GuestMem::print_unmaps(FILE* f, const uint32_t* addrs, int n) const {
 
 void GuestMem::unmap(uint32_t addr, uint32_t len) {
     std::lock_guard<std::recursive_mutex> g(mu);
+    watch_note("unmap", addr, len);
     unmaps_[unmap_n_++ % 128] = UnmapRec{addr, len, tag_hook ? tag_hook() : 0};
     unshare(addr, len);
     uint64_t end = ((uint64_t)addr + len + kPageMask) & ~(uint64_t)kPageMask;
