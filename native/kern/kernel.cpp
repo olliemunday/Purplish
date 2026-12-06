@@ -497,7 +497,9 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
         static const size_t stack = [] {   // IOSUSER_THREAD_STACK_KB overrides (A/B, overflow hunts)
             const char* e = getenv("IOSUSER_THREAD_STACK_KB");
             size_t kb = e ? strtoul(e, nullptr, 0) : 0;
-            return kb >= 256 ? kb << 10 : (size_t)2 << 20;
+            // iOS 8 (64-bit): ~600 guest threads plus the 2x-mapped JIT pool ran the host out of VA at 2 MB
+            // (pthread_create EAGAIN, 2026-12-06); 512 KB is the iOS default for secondary threads.
+            return kb >= 256 ? kb << 10 : profile::ios8plus() ? (size_t)512 << 10 : (size_t)2 << 20;
         }();
         pthread_attr_setstacksize(&attr, stack);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -507,6 +509,20 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
             (*f)();
             return nullptr;
         }, body);
+        if (rc == EAGAIN && profile::ios8plus()) {
+            // Host VA or thread limit: retry with a smaller stack, then after a pause (exiting threads free theirs).
+            fprintf(stderr, "[proc] pid %d (%s): host thread create failed (EAGAIN, %zu threads in task); retrying\n",
+                    t.pid, t.exe.c_str(), t.threads.size());
+            pthread_attr_setstacksize(&attr, (size_t)256 << 10);
+            for (int i = 0; i < 20 && rc == EAGAIN; i++) {
+                if (i) usleep(50000);
+                rc = pthread_create(&pt, &attr, [](void* p) -> void* {
+                    std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()>*>(p));
+                    (*f)();
+                    return nullptr;
+                }, body);
+            }
+        }
         pthread_attr_destroy(&attr);
         if (rc != 0) { delete body; throw std::system_error(rc, std::generic_category(), "guest host thread"); }
     } else {
