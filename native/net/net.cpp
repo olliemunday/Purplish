@@ -3,6 +3,7 @@
 #include "kern/abi64.h"
 
 #include <fcntl.h>
+#include <dlfcn.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -10,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <resolv.h>   // after the socket headers; only types and MAXNS are used (libresolv is loaded with dlopen)
 
 #include <algorithm>
 #include <cctype>
@@ -308,6 +310,26 @@ std::vector<std::string> host_dns() {
             }
         }
         fclose(f);
+    }
+    // No resolv.conf (an iPhone host): ask the system resolver (libresolv res_ninit reads the live DNS configuration:
+    // the Wi-Fi network's, or a VPN's such as Tailscale's 100.100.100.100). A fixed public server can be unreachable
+    // there, and a guest lookup then waits for a reply that never comes (Setup's Apple ID step hung on it).
+    if (v.empty()) {
+        if (void* h = dlopen("/usr/lib/libresolv.9.dylib", RTLD_LAZY)) {
+            auto ninit = (int (*)(res_state))dlsym(h, "res_9_ninit");
+            auto getsv = (int (*)(res_state, union res_sockaddr_union*, int))dlsym(h, "res_9_getservers");
+            auto ndestroy = (void (*)(res_state))dlsym(h, "res_9_ndestroy");
+            struct __res_state rs = {};
+            if (ninit && getsv && ndestroy && ninit(&rs) == 0) {
+                union res_sockaddr_union sv[MAXNS] = {};
+                int n = getsv(&rs, sv, MAXNS);
+                for (int i = 0; i < n; i++) {
+                    char b[INET_ADDRSTRLEN];
+                    if (sv[i].sin.sin_family == AF_INET && inet_ntop(AF_INET, &sv[i].sin.sin_addr, b, sizeof b)) v.push_back(b);
+                }
+                ndestroy(&rs);
+            }
+        }
     }
     if (v.empty()) v = {"8.8.8.8", "1.1.1.1"};
     return v;
