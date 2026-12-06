@@ -3,14 +3,15 @@
 // pixels straight into the guest's output IOSurfaces. VXD-NOTES.md has the reply contract.
 //
 // AppleVXD375Framework (guest) usage, from its disassembly:
-//   sel 0  open: in 88 B {w, h, codec(2 = H.264, 1 = MPEG-4 Part 2), ..., [16] bitstream surface id, [20] user address of
-//          the config (4-byte-length-prefixed SPS/PPS NALs), [21] & 0xffffff its length}.
+//   sel 0  open: in 88 B (84 on iOS 4.2.1: every word from [16] one lower) {w, h, codec(2 = H.264, 1 = MPEG-4 Part 2), ..., [16] bitstream surface id, [20] user address of
+//          the config (length-prefixed SPS/PPS NALs), [21] & 0xffffff its length, [21] >> 24 the NAL length
+//          size of config and frames (avcC lengthSize: 4, or 2 for some streams)}.
 //          out 40 B: [0] DPB size (output pool = out[0] + 3 slots, max 18), [1..8] -> GetParameter(10),
 //          [9] context handle.
 //   sel 3  {slot, IOSurface id}: bind an output slot (slot 0x3f = the bitstream surface).
 //   sel 4  {slot}: unbind.
 //   sel 2  decode: in {user address of the frame, size, frame no, output slot, flags (bit 0 encrypted),
-//          offset in the bitstream surface, ?}. The frame is 4-byte-length-prefixed NALs. out 0x41c B:
+//          offset in the bitstream surface, ?}. The frame is length-prefixed NALs (size from sel 0). out 0x41c B (0x418 on iOS 4.3/5):
 //          [1] count + [2..] slots the decoder no longer references (the framework drops one ref each),
 //          [0x42] decode error, [0x43] decrypt error, [0x44..] frame info. The framework hands the slot it
 //          passed in to VideoToolbox right after the call (decode order), so the pixels must be there.
@@ -21,7 +22,8 @@
 // surface base, where the framework copied it) and its length at [27] & 0xffffff; [27] >> 24 is the NAL
 // length size of config and frames (the avcC lengthSize, 2 or 4). [22] = bitstream surface id. sel 2 in is
 // 88 B, words 0..5 as above ([8] = a second output slot, only with a debug pref). The bitstream surface
-// is bound as slot 0x80. Out structs are unchanged. VXD-NOTES.md has the details.
+// is bound as slot 0x80. Out structs are unchanged. iOS 5.0's AppleVXD390Framework passes a 172-byte sel 0
+// struct instead: bitstream surface id [18], config address [22], length + NAL size [23]. VXD-NOTES.md has the details.
 // Ours first: the Apple headers below #define kIOReturn* as macros (same values).
 #include "gfx/gfx.h"
 #include "kern/iokit/user_client.h"
@@ -68,7 +70,10 @@ struct VxdClient : UserClient {
     uint64_t decoded = 0, failed = 0;
 
     VxdClient(std::shared_ptr<gfx::Gfx> gg, bool is390) : g(std::move(gg)), v390(is390) {}
-    ~VxdClient() override { closeSession(); }
+    ~VxdClient() override {
+        if (decoded || failed) fprintf(stderr, "[vxd] close after %llu decoded frames (%llu failed)\n", (unsigned long long)decoded, (unsigned long long)failed);
+        closeSession();
+    }
 
     void closeSession() {
         if (session) {
@@ -258,14 +263,17 @@ struct VxdClient : UserClient {
         uint32_t* o = (uint32_t*)sout;
         switch (sel) {
             case 0: {
-                if (!o || outMax < 40 || sinSize < (v390 ? 112u : 88u)) return kIOReturnSuccess;
+                if (!o || outMax < 40 || sinSize < (v390 ? 112u : 84u)) return kIOReturnSuccess;
                 memset(o, 0, 40);
                 width = w[0];
                 height = w[1];
                 codec = w[2];
                 std::vector<uint8_t> cfg;
-                uint32_t cfgAddr = v390 ? w[26] : w[20], cfgLen = v390 ? w[27] : w[21];
-                int nal = v390 && (cfgLen >> 24) == 2 ? 2 : 4;
+                // Config address / length words: VXD375 [20]/[21] (88-byte struct), [19]/[20] (84 bytes, iOS 4.2.1 8C148);
+                // VXD390 [26]/[27] (188 bytes, iOS 5.1+), [22]/[23] (172 bytes, iOS 5.0 9A334, bitstream surface id at [18]).
+                int ci = !v390 ? (sinSize >= 88 ? 20 : 19) : sinSize >= 188 ? 26 : 22;
+                uint32_t cfgAddr = w[ci], cfgLen = w[ci + 1];
+                int nal = (cfgLen >> 24) == 2 ? 2 : 4;   // VXD375 [21] / VXD390 [27] top byte
                 if (codec == 2 && readGuest(cfgAddr, cfg, cfgLen & 0xffffff)) openH264(cfg, nal);
                 else if (codec == 1) closeSession();  // MPEG-4: config arrives with the first frame (sel 2)
                 else fprintf(stderr, "[vxd] codec %u not decoded on the host\n", codec);
@@ -283,8 +291,10 @@ struct VxdClient : UserClient {
                 if (o && outMax >= 4) { o[0] = 0; *soutSize = 4; }
                 return kIOReturnSuccess;
             case 2: {
-                if (!o || outMax < 0x41c || sinSize < 28) return kIOReturnSuccess;
-                memset(o, 0, 0x41c);
+                // iOS 6+ frameworks pass a 0x41c out struct, iOS 4.3 / 5.x 0x418 (the leading fields are the same).
+                if (!o || outMax < 0x418 || sinSize < 28) return kIOReturnSuccess;
+                size_t outSize = std::min<size_t>(outMax, 0x41c);
+                memset(o, 0, outSize);
                 uint32_t slot = w[3];
                 if (v390 && sinSize >= 36 && w[8] != 0xffffffffu) {
                     static int warned;
@@ -315,12 +325,13 @@ struct VxdClient : UserClient {
                 // VT keeps its own reference frames, so the slot is free once the framework hands it on.
                 o[1] = 1;
                 o[2] = slot;
-                *soutSize = 0x41c;
+                *soutSize = outSize;
                 return kIOReturnSuccess;
             }
             case 1:
                 if (session) VTDecompressionSessionWaitForAsynchronousFrames(session);
                 fprintf(stderr, "[vxd] flush after %llu decoded frames (%llu failed)\n", (unsigned long long)decoded, (unsigned long long)failed);
+                decoded = failed = 0;   // counts are per flush (the close line reports the rest)
                 if (o && outMax >= 8) { size_t n = std::min<size_t>(outMax, 264); memset(o, 0, n); *soutSize = n; }
                 return kIOReturnSuccess;
             default:

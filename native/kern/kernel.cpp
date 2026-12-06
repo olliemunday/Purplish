@@ -944,8 +944,8 @@ void Kernel::on_svc(uint32_t imm) {
             if (ia != t.bkpts.end() && t.tracepts.count(aa) && (ia->second & 0xffff0000u) == 0xe92d0000u) {
                 // ARM tracepoint: log, then do the original stmdb sp!, {regs} and continue after it.
                 uint32_t ins = ia->second;
-                fprintf(stderr, "[tp] %d t%llu 0x%08x lr=%08x r0=%08x r1=%08x r2=%08x r3=%08x\n", t.pid,
-                        (unsigned long long)thread().tid, aa, c.reg(14), c.reg(0), c.reg(1), c.reg(2), c.reg(3));
+                fprintf(stderr, "[tp] %.6f %d t%llu 0x%08x lr=%08x r0=%08x r1=%08x r2=%08x r3=%08x\n",
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - g_boot).count(), t.pid, (unsigned long long)thread().tid, aa, c.reg(14), c.reg(0), c.reg(1), c.reg(2), c.reg(3));
                 if (getenv("IOSUSER_TP_DUMP") && mem().is_mapped(c.reg(0)) && mem().is_mapped(c.reg(0) + 95)) {   // 96 bytes at r0
                     fprintf(stderr, "[tp]   [r0]:");
                     for (int i = 0; i < 24; i++) fprintf(stderr, " %08x", mem().r32(c.reg(0) + 4 * (uint32_t)i));
@@ -964,8 +964,8 @@ void Kernel::on_svc(uint32_t imm) {
             if (it != t.bkpts.end() && t.tracepts.count(a) && (it->second & 0xfe00u) == 0xb400u) {
                 // Tracepoint: log, then do the original 16-bit push {regs[, lr]} and continue after it.
                 uint16_t ins = (uint16_t)it->second;
-                fprintf(stderr, "[tp] %d t%llu 0x%08x lr=%08x r0=%08x r1=%08x r2=%08x r3=%08x\n", t.pid,
-                        (unsigned long long)thread().tid, a, c.reg(14), c.reg(0), c.reg(1), c.reg(2), c.reg(3));
+                fprintf(stderr, "[tp] %.6f %d t%llu 0x%08x lr=%08x r0=%08x r1=%08x r2=%08x r3=%08x\n",
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - g_boot).count(), t.pid, (unsigned long long)thread().tid, a, c.reg(14), c.reg(0), c.reg(1), c.reg(2), c.reg(3));
                 if (getenv("IOSUSER_TP_STR")) {   // printable bytes at r0-r3 (e.g. inline CFString names)
                     int n = atoi(getenv("IOSUSER_TP_STR"));   // IOSUSER_TP_STR=<bytes> (1 or less: 48)
                     if (n <= 1) n = 48;

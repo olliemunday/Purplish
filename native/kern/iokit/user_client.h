@@ -58,6 +58,12 @@ struct UserClient {
     // IOAudio2 HAL's device object, which its notifications must carry back). Default: drop it.
     virtual void setNotificationPort(uint32_t type, uint32_t reference) { setNotificationPort(type); }
     UserClientHost* host = nullptr;
+    // The task making the current externalMethod call: `host` when it is the task that opened the connection;
+    // another task's host when the connection's port was handed on (IOSurfaceCreateMachPort ->
+    // IOSurfaceLookupFromMachPort): methods run in the caller's context, as on XNU. Set only during a call.
+    UserClientHost* caller = nullptr;
+    // A caller host built for another task is being dropped (connection closed or the task's address space gone).
+    virtual void hostGone(UserClientHost*) {}
 };
 
 // Extra registry services published by modules (registered before Registry::load_device_tree).

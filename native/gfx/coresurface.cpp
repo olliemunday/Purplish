@@ -106,13 +106,17 @@ struct CoreSurfaceClient : UserClient {
     ~CoreSurfaceClient() override {
         if (host) g->dropHost(host);  // the connection's UserClientHost dies with the connection
     }
+    void hostGone(UserClientHost* h) override { g->dropHost(h); }
 
+    // Map the surface into the calling task and describe it there. The caller differs from the opener for
+    // IOSurfaceCreateMachPort connections: the creator opens it, the task the port is sent to calls sel 0.
     int infoOut(Surface& s, void* structOut, size_t* structOutSize) {
-        if (!g->ensureMapped(s, host)) return kIOReturnNoMemory;
+        UserClientHost* h = caller ? caller : host;
+        if (!g->ensureMapped(s, h)) return kIOReturnNoMemory;
         // iOS 3 passes 0x4b8 (no tile-mode byte at +0x4b8); iOS 4 passes kInfoSize.
         if (!structOut || !structOutSize || *structOutSize < kInfoSizeV3) return kIOReturnBadArgument;
         uint8_t info[kInfoSize];
-        g->fillInfo(s, host, info);
+        g->fillInfo(s, h, info);
         size_t n = std::min(*structOutSize, (size_t)kInfoSize);
         memcpy(structOut, info, n);
         *structOutSize = n;

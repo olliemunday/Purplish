@@ -428,7 +428,14 @@ struct Conn : KObject {
     uint32_t type;
     std::shared_ptr<NotifyPorts> notify = std::make_shared<NotifyPorts>();
     UserClientHost host;
+    // Task that opened the connection (host's address space) and hosts for other tasks that call through the
+    // connection's port (Registry::handle, io_connect_method), by pid; mem tells a reused pid apart.
+    int ownerPid = 0;
+    mem::GuestMem* ownerMem = nullptr;
+    struct Foreign { mem::GuestMem* mem = nullptr; std::unique_ptr<UserClientHost> host; };
+    std::map<int, Foreign> foreign;
     std::unique_ptr<UserClient> client;  // declared after host: destroyed first, host still valid
+    ~Conn() { if (client) for (auto& [pid, f] : foreign) client->hostGone(f.host.get()); }
     const char* kind() const override { return "io_connect"; }
     void handle(Kernel&, Task& s, std::unique_ptr<Message> m) override { r->handle(s, std::move(m), nullptr, nullptr, this); }
 };
@@ -860,6 +867,26 @@ PortRef Registry::port_of(Entry* e) {
 
 // ---- MIG server (iokit subsystem 2800) ----
 
+// Point a user-client host's memory functions at `t`'s address space.
+static void bindTaskMemory(UserClientHost& h, Task& t) {
+    mem::GuestMem* gm = t.mem;
+    Task* st = &t;
+    h.read = [gm](uint32_t a, void* d, size_t n) { return gm->read(a, d, n); };
+    h.write = [gm](uint32_t a, const void* s, size_t n) { return gm->write(a, s, n); };
+    h.map_anywhere = [gm, st](uint32_t size) {
+        std::lock_guard<std::recursive_mutex> g(gm->mu);
+        uint32_t len = (size + mem::kPageMask) & ~mem::kPageMask;
+        uint32_t a = gm->find_free(len, st->mmap_hint);
+        if (a) gm->map(a, len, 3);
+        return a;
+    };
+    h.map_shared = [gm](void* p, uint32_t size) { return gm->map_shared(p, size, 3); };
+    h.unmap_shared = [gm](uint32_t a, uint32_t size) { gm->unmap_shared(a, size); };
+#ifdef IOS_USER_SOFT_MMU
+    h.map_object = [gm](const std::shared_ptr<mem::MemObject>& o, uint32_t size) { return gm->map_shared(o, 0, size, 3); };
+#endif
+}
+
 void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, Iter* it, Conn* conn) {
     Message& m = *mp;
     Req q(m);
@@ -1063,22 +1090,9 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         for (auto& cls : target->classes)
             if (auto fit = factories().find(cls); fit != factories().end()) { f = fit->second; break; }
         c->client = f ? f(target->classes[0], type) : std::make_unique<StubClient>(target->classes[0]);
-        mem::GuestMem* gm = sender.mem;
-        Task* st = &sender;
-        c->host.read = [gm](uint32_t a, void* d, size_t n) { return gm->read(a, d, n); };
-        c->host.write = [gm](uint32_t a, const void* s, size_t n) { return gm->write(a, s, n); };
-        c->host.map_anywhere = [gm, st](uint32_t size) {
-            std::lock_guard<std::recursive_mutex> g(gm->mu);
-            uint32_t len = (size + mem::kPageMask) & ~mem::kPageMask;
-            uint32_t a = gm->find_free(len, st->mmap_hint);
-            if (a) gm->map(a, len, 3);
-            return a;
-        };
-        c->host.map_shared = [gm](void* p, uint32_t size) { return gm->map_shared(p, size, 3); };
-        c->host.unmap_shared = [gm](uint32_t a, uint32_t size) { gm->unmap_shared(a, size); };
-#ifdef IOS_USER_SOFT_MMU
-        c->host.map_object = [gm](const std::shared_ptr<mem::MemObject>& o, uint32_t size) { return gm->map_shared(o, 0, size, 3); };
-#endif
+        bindTaskMemory(c->host, sender);
+        c->ownerPid = sender.pid;
+        c->ownerMem = sender.mem;
         {
             std::weak_ptr<NotifyPorts> np = c->notify;
             ipc::Ipc* ipcp = &k_.ipc;
@@ -1176,7 +1190,22 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         bool big = ool_out && ool_out_size && !nbout;
         std::vector<uint8_t> bout(big ? std::min<uint32_t>(ool_out_size, 16u << 20) : 4096);
         size_t bout_size = big ? bout.size() : nbout;
+        // The method runs in the caller's context: a task other than the opener (the connection's port was
+        // handed on, e.g. IOSurfaceCreateMachPort) gets a host bound to its own address space.
+        UserClientHost* caller = &conn->host;
+        if (sender.pid != conn->ownerPid || sender.mem != conn->ownerMem) {
+            auto& f = conn->foreign[sender.pid];
+            if (!f.host || f.mem != sender.mem) {
+                if (f.host) conn->client->hostGone(f.host.get());
+                f.host = std::make_unique<UserClientHost>(conn->host);
+                bindTaskMemory(*f.host, sender);
+                f.mem = sender.mem;
+            }
+            caller = f.host.get();
+        }
+        conn->client->caller = caller;
         int kr = conn->client->externalMethod(selector, sin, nsin, bin.data(), bin.size(), sout, &nsout, bout.data(), &bout_size);
+        conn->client->caller = nullptr;
         if (k_.trace) fprintf(stderr, "[iokit] connect_method(%s, sel %u, %u scalars in, %zu bytes in) -> 0x%x, %u scalars, %zu bytes\n",
                               conn->service->name.c_str(), selector, nsin, bin.size(), (uint32_t)kr, nsout, bout_size);
         if (kr) { simple(kr); break; }

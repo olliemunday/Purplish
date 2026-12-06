@@ -757,6 +757,9 @@ Ret sys_kill(Kernel& k, const uint32_t* a) {
         if (targets.empty()) return Ret::fail(posix ? EPERM : ESRCH);
     }
     if (k.trace || sig) fprintf(stderr, "[sig] %d: kill(%d, %d) -> %zu task(s)\n", me.pid, pid, sig, targets.size());
+    // Debug: a task SIGKILLing itself (CoreMedia RPCTimeout terminate, abort paths): every task's threads.
+    if (sig == 9 && pid == me.pid && getenv("IOSUSER_DUMP_THREADS"))
+        for (auto& tp : k.tasks) if (!tp->zombie && tp->mem) k.dump_task(*tp, true);
     if (sig)
         for (Task* t : targets) { SigInfoRec ri; ri.pid = me.pid; ri.uid = me.uid; k.post_signal(*t, sig, &ri); }
     return Ret::ok(0);

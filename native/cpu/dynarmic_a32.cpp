@@ -554,12 +554,12 @@ static std::unique_ptr<A32::Jit> new_jit(A&&... a) {
 
 static bool share_enabled() {
     static const bool on = [] {
+        // Default on everywhere. Per-thread code caches made every new guest thread recompile all the code it ran:
+        // ~6-9 ms on its first pass through a cold path, long enough to open real lock-order races in guest code
+        // (iOS 6/7 mediaserverd: a decode thread's first frame vs FigVisualContext's write lock, then an RPC-timeout
+        // SIGKILL; native/tests/vxdtest README). Also ~1/3 less boot CPU. IOSUSER_JIT_SHARE=0 restores per-thread.
         const char* e = getenv("IOSUSER_JIT_SHARE");
-#ifdef OAKNUT_DUAL_MAP
         return !e || atoi(e) != 0;
-#else
-        return e && atoi(e) != 0;
-#endif
     }();
     return on;
 }
