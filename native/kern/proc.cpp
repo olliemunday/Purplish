@@ -1084,6 +1084,14 @@ Ret sys_setpriority(Kernel& k, const uint32_t* a) {
     qos::log_req("pid=%d exe=%s tid=%llu setpriority which=%u who=%d prio=%d", k.task().pid, k.task().exe.c_str(),
                  (unsigned long long)k.thread().tid, which, who, prio);   // R5b: log only
 #endif
+    // PRIO_DARWIN_GPU (5, xnu-2422: iOS 7): backboardd allows (1) or denies (2) a launched app the GPU. Nothing is
+    // enforced here; iOS 6's kernel (2107) has no such class, so it stays EINVAL there.
+    if (which == 5 && atoi(profile::os().version) >= 7) {
+        if (who == 0 || (prio != 1 && prio != 2)) return Ret::fail(EINVAL);
+        std::lock_guard<std::mutex> g(k.ipc.mu);
+        Task* t = k.find_task(who);
+        return t && !t->reaped ? Ret::ok(0) : Ret::fail(ESRCH);
+    }
     if (which > 4) return Ret::fail(EINVAL);
     if (which == 3) return Ret::ok(0);
     std::lock_guard<std::mutex> g(k.ipc.mu);

@@ -1,9 +1,12 @@
 // iOS 6 (xnu-2107) BSD syscalls that iOS 4 does not have, and the numbers that moved.
 // Registered only by ios6_table() (kern/syscalls_ios6.cpp).
 #include "kern/kernel.h"
+#include "profile/profile.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace kern {
 namespace {
@@ -35,6 +38,81 @@ Ret sys_gettid(Kernel& k, const uint32_t* a) {
     if (!th.assumed_id) return Ret::fail(ESRCH);
     if (!k.mem().write(a[0], &th.tid_uid, 4) || !k.mem().write(a[1], &th.tid_gid, 4)) return Ret::fail(EFAULT);
     return Ret::ok(0);
+}
+
+// ledger(cmd, arg1, arg2, arg3) (xnu-2050 sys_generic.c, osfmk/kern/ledger.c): the per-task ledger. Every task has
+// one, built from the kernel's task template (task.c init_task_ledgers): 2050/2107 for iOS 6, 2423 for iOS 7, which
+// adds iokit_mem, phys_footprint, phys_compressed and the purgeable entries (DuetLST looks up phys_footprint).
+// Callers size their buffers from LEDGER_INFO's li_entries and the counts written back, so those must be filled.
+// Balances: no accounting here, so the physmem entries report the same resident estimate as task_info; the rest 0.
+// LEDGER_LIMIT is LEDGER_DEBUG-only in XNU, so EINVAL like any other cmd.
+struct LedgerEntry { const char *name, *group, *units; bool rss; };
+const LedgerEntry kLedger6[] = {
+    {"cpu_time", "sched", "ns", false},          {"tkm_private", "physmem", "bytes", false},
+    {"tkm_shared", "physmem", "bytes", false},   {"phys_mem", "physmem", "bytes", true},
+    {"wired_mem", "physmem", "bytes", false},    {"platform_idle_wakeups", "power", "count", false},
+    {"interrupt_wakeups", "power", "count", false},
+};
+const LedgerEntry kLedger7[] = {
+    {"cpu_time", "sched", "ns", false},          {"tkm_private", "physmem", "bytes", false},
+    {"tkm_shared", "physmem", "bytes", false},   {"phys_mem", "physmem", "bytes", true},
+    {"wired_mem", "physmem", "bytes", false},    {"iokit_mem", "physmem", "bytes", false},
+    {"phys_footprint", "physmem", "bytes", true}, {"phys_compressed", "physmem", "bytes", false},
+    {"purgeable_volatile", "physmem", "bytes", false},       {"purgeable_nonvolatile", "physmem", "bytes", false},
+    {"purgeable_volatile_compress", "physmem", "bytes", false}, {"purgeable_nonvolatile_compress", "physmem", "bytes", false},
+    {"platform_idle_wakeups", "power", "count", false},      {"interrupt_wakeups", "power", "count", false},
+};
+Ret sys_ledger(Kernel& k, const uint32_t* a) {
+    enum { kInfo = 0, kEntryInfo = 1, kTemplateInfo = 2 };
+    const bool ios7 = atoi(profile::os().version) >= 7;
+    const LedgerEntry* tmpl = ios7 ? kLedger7 : kLedger6;
+    const int n = ios7 ? (int)(sizeof kLedger7 / sizeof kLedger7[0]) : (int)(sizeof kLedger6 / sizeof kLedger6[0]);
+    const uint32_t cmd = a[0];
+    int32_t len = 0;
+    if (cmd == kEntryInfo && !k.mem().read(a[3], &len, 4)) return Ret::fail(EFAULT);
+    if (cmd == kTemplateInfo && !k.mem().read(a[2], &len, 4)) return Ret::fail(EFAULT);
+    if (len < 0) return Ret::fail(EINVAL);
+    if (cmd == kTemplateInfo) {
+        if (len > n) len = n;
+        std::vector<char> buf((size_t)len * 96, 0);
+        for (int i = 0; i < len; i++) {
+            strlcpy(&buf[i * 96], tmpl[i].name, 32);
+            strlcpy(&buf[i * 96 + 32], tmpl[i].group, 32);
+            strlcpy(&buf[i * 96 + 64], tmpl[i].units, 32);
+        }
+        if (len && !k.mem().write(a[1], buf.data(), buf.size())) return Ret::fail(EFAULT);
+        return k.mem().write(a[2], &len, 4) ? Ret::ok(0) : Ret::fail(EFAULT);
+    }
+    if (cmd != kInfo && cmd != kEntryInfo) return Ret::fail(EINVAL);
+    mem::GuestMem* tm = nullptr;
+    int pid = 0;
+    {
+        std::lock_guard<std::mutex> g(k.ipc.mu);
+        Task* t = k.find_task((int)a[1]);
+        if (!t || t->reaped) return Ret::fail(ESRCH);
+        tm = t->mem; pid = t->pid;
+    }
+    if (cmd == kInfo) {   // struct ledger_info: name[32], int64 id, int64 entries
+        char info[48] = {};
+        strlcpy(info, "Per-task ledger", 32);
+        const int64_t id = pid, entries = n;
+        memcpy(info + 32, &id, 8); memcpy(info + 40, &entries, 8);
+        return k.mem().write(a[2], info, sizeof info) ? Ret::ok(0) : Ret::fail(EFAULT);
+    }
+    uint64_t vsize = 0;
+    if (tm) {
+        std::lock_guard<std::recursive_mutex> g(tm->mu);
+        for (uint8_t p : tm->prot_table()) vsize += (p & mem::Mapped) ? mem::kPageSize : 0;
+    }
+    const int64_t rss = (int64_t)(vsize / 2);   // as task_info: no resident-set accounting
+    std::vector<int64_t> e((size_t)n * 6, 0);   // struct ledger_entry_info: balance, credit, debit, limit, refill period, last refill
+    for (int i = 0; i < n; i++) {
+        if (tmpl[i].rss) e[i * 6] = e[i * 6 + 1] = rss;
+        e[i * 6 + 3] = INT64_MAX;               // LEDGER_LIMIT_INFINITY
+    }
+    len = n;
+    if (!k.mem().write(a[2], e.data(), e.size() * 8)) return Ret::fail(EFAULT);
+    return k.mem().write(a[3], &len, 4) ? Ret::ok(0) : Ret::fail(EFAULT);
 }
 
 // One fake audit session; its port is a plain port the guest can hold and pass around.
@@ -121,7 +199,8 @@ Ret sys_fileport_makefd(Kernel& k, const uint32_t* a) {
     return fd < 0 ? Ret::fail(24) : Ret::ok(fd);
 }
 // __mac_syscall(policy, call, arg): no Sandbox kext, nothing is enforced.
-//   1 sandbox_init/apply: accepted.
+//   0 set_profile (a compiled profile: sandbox_init/sandbox_apply), 1 set_profile_builtin: accepted. sandboxd
+//     applies its own profile at start and abort()s when that fails.
 //   2 sandbox_check(pid, op, type, ...): args {u64* result, ...}; result 0 = allowed. tccd checks
 //     its clients with it; failing it made tccd deny assetsd (NSInternalInconsistencyException
 //     "should be allowed to access the photo service"), which kept DataMigrator, and so
@@ -136,7 +215,7 @@ Ret sys_mac_syscall_log(Kernel& k, const uint32_t* a) {
     bool ok = false;
     if (pol == "Sandbox") {
         switch (a[1]) {
-        case 1: ok = true; break;
+        case 0: case 1: ok = true; break;
         case 2: {
             uint32_t res = k.mem().r32(a[2]);
             uint32_t z[2] = {0, 0};
@@ -197,7 +276,7 @@ void register_bsd_ios6(SyscallTable& t) {
     t.bsd[322] = sys_ok;         // iopolicysys
     t.bsd[323] = sys_ok;         // process_policy
     t.bsd[357] = sys_getaudit_addr;
-    t.bsd[373] = sys_ok;         // ledger (LEDGER_INFO and friends: nothing to report)
+    t.bsd[373] = sys_ledger;
     t.bsd[428] = sys_audit_session_self;
     t.bsd[432] = sys_audit_session_port;
     t.bsd[440] = sys_ok;         // memorystatus_control
