@@ -43,6 +43,7 @@ ios_user_target(ios-user
     profile/profile.cpp
     cpu/dynarmic_a32.cpp
     cpu/dynarmic_a64.cpp
+    cpu/jit_pcache.cpp
     $<$<BOOL:${IOS_USER_DUAL_MAP}>:cpu/dual_map.cpp>
     $<$<NOT:$<BOOL:${IOS_USER_SOFTMEM}>>:mem/guest_mem.cpp>
     $<$<BOOL:${IOS_USER_SOFTMEM}>:mem/guest_mem_soft.cpp>

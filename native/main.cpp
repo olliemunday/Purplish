@@ -40,6 +40,7 @@
 #include "kern/iokit/registry.h"
 #include "kern/iokit/user_client.h"
 #include "kern/kernel.h"
+#include "cpu/jit_pcache.h"
 #include "kern/seed.h"
 #include "kern/vfs.h"
 #include "loader/macho.h"
@@ -608,6 +609,16 @@ int main(int argc, char** argv) {
     vfs.overlay = overlay;
 
     kern::Kernel k(vfs, profile::os().table(), trace);
+    // Persistent JIT block cache (cpu/jit_pcache.cpp), iOS 8+ (A64) only: load it, or record system code into it.
+    if (const char* pc = getenv("IOSUSER_JIT_PCACHE"); pc && *pc && profile::ios8plus()) {
+        cpu::jit_pcache_set_filter([]() -> bool {
+            kern::Thread* t = kern::Kernel::current();
+            if (!t || !t->task) return true;
+            const std::string& e = t->task->exe;
+            return e.rfind("/Applications/", 0) != 0 && e.rfind("/var/", 0) != 0 && e.rfind("/private/var/", 0) != 0;
+        });
+        cpu::jit_pcache_init(pc);
+    }
     static kern::Kernel* s_pool_k = &k;   // JIT cache full: kill one guest app instead of ending the run
     cpu::set_pool_victim([] { return s_pool_k->kill_for_code_pool(); });
     k.registry->load_device_tree(devicetree);
@@ -734,6 +745,7 @@ int main(int argc, char** argv) {
         double wall = since_start(), cpu = cpu_seconds() - cpu0;
         fflush(stdout);
         stats_exit();
+        cpu::jit_pcache_finish();
         perf::flush_exit();   // IOSUSER_PERF: last [perf] line, pending [jank]s, [perf-hist]
         if (getenv("IOSUSER_DUMP_THREADS")) k.dump_threads();
         size_t live_tasks = 0, live_threads = 0;

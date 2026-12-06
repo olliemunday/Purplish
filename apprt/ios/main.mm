@@ -1088,6 +1088,15 @@ static void* boot_thread(void*) {
         std::string pkg, ovp;
         if (!prepare_package(pkg, ovp)) { g_ui_phase = UI_FAILED; return nullptr; }
         g_boot_pkg = pkg; g_boot_ov = ovp;
+        // Precompiled system code (native/cpu/jit_pcache.cpp; the core uses it on iOS 8+ only). The first boot of a
+        // restored package records it (system daemons, shared cache, dyld; not apps) into the package directory;
+        // later boots install those blocks instead of translating them. A new app build re-records on its next boot.
+        // Erase Device deletes it with the package. PURPLISH_PCACHE=0 turns it off.
+        if (env_or("PURPLISH_PCACHE", "1") != "0" && !getenv("IOSUSER_JIT_PCACHE")) {
+            const std::string pc = pkg + "/jit.pcache";
+            setenv("IOSUSER_JIT_PCACHE", pc.c_str(), 1);
+            LOG("Precompiled system code: %s", access(pc.c_str(), R_OK) == 0 ? "present (used if made by this build)" : "none yet (this boot records it)");
+        }
         jailbreak_overlay_now();   // queued before this boot
         if (seed_app_installer(pkg, ovp)) {
             std::lock_guard<std::mutex> lk(g_ipa_mu);
