@@ -1,6 +1,7 @@
 // iOS 6 (xnu-2107) BSD syscalls that iOS 4 does not have, and the numbers that moved.
 // Registered only by ios6_table() (kern/syscalls_ios6.cpp).
 #include "kern/kernel.h"
+#include "profile/profile.h"
 
 #include <atomic>
 #include <cstring>
@@ -168,6 +169,7 @@ Ret sys_fileport_makefd(Kernel& k, const uint32_t* a) {
     return fd < 0 ? Ret::fail(24) : Ret::ok(fd);
 }
 // __mac_syscall(policy, call, arg): no Sandbox kext, nothing is enforced.
+//   0 (iOS 8) set profile: accepted.
 //   1 sandbox_init/apply: accepted.
 //   2 sandbox_check(pid, op, type, ...): args {u64* result, ...}; result 0 = allowed. tccd checks
 //     its clients with it; failing it made tccd deny assetsd (NSInternalInconsistencyException
@@ -184,6 +186,9 @@ Ret sys_mac_syscall_log(Kernel& k, const uint32_t* a) {
     if (pol == "Sandbox") {
         switch (a[1]) {
         case 1: ok = true; break;
+        // iOS 8 0: set a (compiled) profile on the caller. sandboxd enters its own sandbox and abort()s on failure
+        // ("Failed to enter sandbox"); launchd relaunched it every 10 s while a client waited on com.apple.sandboxd.
+        case 0: ok = profile::ios8plus(); break;
         case 2: {
             uint32_t res = k.mem().r32(a[2]);
             uint32_t z[2] = {0, 0};
