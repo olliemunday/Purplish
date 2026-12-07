@@ -111,6 +111,7 @@ void set_shared_code_range(uint32_t lo, uint32_t hi) { g_sc_lo = lo; g_sc_hi = h
 
 static GuestServiceFn g_guest_service = nullptr;
 void set_guest_service(GuestServiceFn fn) { g_guest_service = fn; }
+GuestServiceFn guest_service() { return g_guest_service; }
 
 // JIT code pool pressure (dynarmic address_space.cpp; the pool is cpu/dual_map.cpp).
 extern "C" size_t dynarmic_jit_reclaim(size_t want);
@@ -164,6 +165,15 @@ struct CodeMemoryWait {
         return true;
     }
 };
+
+void code_memory_wait(unsigned& n, int64_t& since_ticks, const char* what) {
+    CodeMemoryWait w;
+    w.n = n;
+    w.since = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(since_ticks));
+    w.again(what);
+    n = w.n;
+    since_ticks = w.since.time_since_epoch().count();
+}
 
 namespace {
 

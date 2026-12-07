@@ -28,7 +28,14 @@ set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4/iphone4.usdz" "
 set(IPSW_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../native/ipsw")
 set(IPSW_SOURCES "${IPSW_DIR}/zip.cpp" "${IPSW_DIR}/crypt.cpp" "${IPSW_DIR}/udif.cpp" "${IPSW_DIR}/hfsplus.cpp"
     "${IPSW_DIR}/build.cpp" "${IPSW_DIR}/http_dev.mm" "${IPSW_DIR}/package.mm" "${IPSW_DIR}/jailbreak.cpp")
-set(GLES_OVERRIDE "$ENV{HOME}/Developer/ios-web-assets/OpenGLES" CACHE FILEPATH "guest OpenGLES override (fat armv6+armv7)")
+# Default: the armv6+armv7+arm64 build (native/gles/guest/build-arm64.sh, for the iPhone 5S) if there is one, else
+# the armv6+armv7 one. Its 32-bit slices are the same bytes either way.
+if(EXISTS "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES")
+    set(GLES_OVERRIDE_DEFAULT "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES")
+else()
+    set(GLES_OVERRIDE_DEFAULT "$ENV{HOME}/Developer/ios-web-assets/OpenGLES")
+endif()
+set(GLES_OVERRIDE "${GLES_OVERRIDE_DEFAULT}" CACHE FILEPATH "guest OpenGLES override (fat armv6+armv7[+arm64])")
 set(GSCAP_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities.plist")
 set(GSCAP_N41_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-n41ap.plist")
 set(PKG_RESOURCES "${GSCAP_PLIST}" "${GSCAP_N41_PLIST}")

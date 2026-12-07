@@ -4,6 +4,7 @@
 // a message is queued anywhere (Ipc::on_enqueue) or the task exits. Host events are fetched no
 // more than the guest's list can take (see sys_kevent): a fetched-and-dropped EV_DISPATCH or
 // EV_CLEAR event is lost for good.
+#include "profile/profile.h"
 #include <sys/event.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -16,6 +17,7 @@
 #include <mutex>
 #include <vector>
 
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "kern/hostio.h"
 
@@ -73,6 +75,9 @@ struct SoftKnote {
 // the udata of a job it had already freed (use after free: "pointer being freed/reallocated was
 // not allocated" aborts in launchd).
 struct FdReg { int gfd; int16_t filter; int hfd; };
+// Filters whose ident is a file descriptor (translated guest <-> host). EVFILT_SOCK (-13): socket state
+// (connected, reset, closed...); iOS 8 CFNetwork arms it on every TCP socket and drops the connection if it fails.
+inline bool fd_filter(int16_t f) { return f == EVFILT_READ || f == EVFILT_WRITE || f == EVFILT_VNODE || (f == -13 && profile::ios8plus()); }
 struct Kq {
     Task* owner = nullptr; FdTable* fdt = nullptr; int w = -1;
     std::vector<MachKnote> mach; std::vector<SoftKnote> soft; std::vector<FdReg> regs;
@@ -231,7 +236,16 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
 
 // kevent(kq, changelist, nchanges, eventlist, nevents, const struct timespec* timeout)
 // kevent64_s (iOS 6): ident u64, filter i16, flags u16, fflags u32, data i64, udata u64, ext[2] u64.
+// A 64-bit task's struct kevent (LP64) is kevent64_s without ext[2]: 32 bytes.
 bool kev_read(Kernel& k, bool k64, uint32_t addr, uint32_t i, GKevent& c) {
+    if (!k64 && k.mem().is64) {
+        uint8_t b[32];
+        if (!k.mem().read(addr + 32 * i, b, 32)) return false;
+        c = GKevent{};
+        memcpy(&c.ident, b, 8); memcpy(&c.filter, b + 8, 2); memcpy(&c.flags, b + 10, 2);
+        memcpy(&c.fflags, b + 12, 4); memcpy(&c.data, b + 16, 8); memcpy(&c.udata, b + 24, 8);
+        return true;
+    }
     if (!k64) {
         GKevent32 g;
         if (!k.mem().read(addr + 20 * i, &g, sizeof g)) return false;
@@ -246,6 +260,13 @@ bool kev_read(Kernel& k, bool k64, uint32_t addr, uint32_t i, GKevent& c) {
     return true;
 }
 void kev_write(Kernel& k, bool k64, uint32_t addr, uint32_t i, const GKevent& e) {
+    if (!k64 && k.mem().is64) {
+        uint8_t b[32];
+        memcpy(b, &e.ident, 8); memcpy(b + 8, &e.filter, 2); memcpy(b + 10, &e.flags, 2);
+        memcpy(b + 12, &e.fflags, 4); memcpy(b + 16, &e.data, 8); memcpy(b + 24, &e.udata, 8);
+        k.mem().write(addr + 32 * i, b, 32);
+        return;
+    }
     if (!k64) {
         GKevent32 g{(uint32_t)e.ident, e.filter, e.flags, e.fflags, (int32_t)e.data, (uint32_t)e.udata};
         k.mem().write(addr + 20 * i, &g, 20);
@@ -266,7 +287,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
     uint32_t tsaddr = k64 ? a[6] : a[5];
     int32_t tsv[2] = {0, 0};
     if (tsaddr) {
-        if (!k.mem().read(tsaddr, tsv, 8)) return Ret::fail(EFAULT);
+        if (!abi64::read_tvs(k.mem(), tsaddr, tsv, 1)) return Ret::fail(EFAULT);
         if (tsv[0] < 0 || tsv[1] < 0 || tsv[1] >= 1000000000) return Ret::fail(EINVAL);
     }
     FileRef kqf = k.task().fds.get((int)a[0]);
@@ -344,7 +365,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
             continue;
         }
         uintptr_t ident = c.ident;
-        if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_VNODE) {
+        if (fd_filter(c.filter)) {
             int h = (c.ident >> 32) ? -1 : k.hfd((uint32_t)c.ident);
             if (h < 0) { if (!emit(GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, EBADF, c.udata}, EBADF)) break; continue; }
             ident = (uintptr_t)h;
@@ -356,7 +377,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
         int n = hostio::kevent(kqfd, &hc, 1, &res, 1, &zero);
         int32_t err = (n == 1 && (res.flags & EV_ERROR)) ? (int32_t)res.data : (n < 0 ? errno : 0);
         if (err && k.trace) fprintf(stderr, "[kq] change ident %llu filter %d -> error %d\n", (unsigned long long)c.ident, c.filter, err);
-        if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_VNODE) {
+        if (fd_filter(c.filter)) {
             std::lock_guard<std::mutex> g(g_mu);
             auto& regs = g_kqs[kqfd].regs;
             auto it = std::find_if(regs.begin(), regs.end(), [&](const FdReg& r) { return r.gfd == (int)(uint32_t)c.ident && r.filter == c.filter; });
@@ -437,7 +458,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
                 }
             }
             uint64_t ident = (uint32_t)hev[i].ident;
-            if (hev[i].filter == EVFILT_READ || hev[i].filter == EVFILT_WRITE || hev[i].filter == EVFILT_VNODE) {
+            if (fd_filter(hev[i].filter)) {
                 int g = -1;
                 {
                     std::lock_guard<std::mutex> gl(g_mu);

@@ -27,6 +27,14 @@ final class DeviceBackend: EmulatorBackend {
         let n = purplish_install_poll(&buf, buf.count)
         return (Int(n), String(cString: buf))
     }
+    var hasPrecompile: Bool { true }
+    func setPrecompile(_ on: Bool) { purplish_pcache_set_enabled(on) }
+    func precompileInfo() -> (bytes: Int64, state: Int) {
+        var st: Int32 = 0
+        let b = purplish_pcache_info(&st)
+        return (b, Int(st))
+    }
+    func resetPrecompile() { purplish_pcache_reset() }
     func jailbreak() { purplish_jailbreak() }
     func jailbreakPoll() -> (state: Int, progress: Double, message: String) {
         var buf = [CChar](repeating: 0, count: 512)

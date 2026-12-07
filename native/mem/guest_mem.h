@@ -128,6 +128,7 @@ public:
     bool read(uint32_t a, void* dst, size_t n) const;
     bool write(uint32_t a, const void* src, size_t n);
     uint32_t r32(uint32_t a) const { uint32_t v = 0; read(a, &v, 4); return v; }
+    uint64_t r64(uint32_t a) const { uint64_t v = 0; read(a, &v, 8); return v; }
     void w32(uint32_t a, uint32_t v) { write(a, &v, 4); }
     std::string read_cstr(uint32_t a, size_t max = 4096) const;
     // n bytes as a string (unmapped bytes read as zero).
@@ -154,6 +155,12 @@ public:
     // across find_free + map. Reads/writes of guest data are not locked (guest threads race
     // like real threads would).
     mutable std::recursive_mutex mu;
+    // The image in this address space is arm64 (set by Kernel::load_image, copied by fork_from): its threads
+    // get A64 Jits and the 64-bit ABI; guest addresses are offset + 4 GB (kern/abi64.h).
+    bool is64 = false;
+    // Lowest window offset given out to a 64-bit task: [0, kLow64) stays unmapped, so the A64 Jit's 32-bit-indexed
+    // page table sends NULL-page and commpage (0xffffff80001fc000 -> offset 0x1fc000) accesses to the callbacks.
+    static constexpr uint32_t kLow64 = 0x00400000;
 
     // Executable mappings of the dyld shared cache (set once by loader::map_shared_cache). The cpu
     // translates code there once for every task (cross-task JIT space), so a store into it makes
@@ -161,7 +168,11 @@ public:
     // is then set (soft memory: write_fault), the task's Jits stop using the shared space, and fork
     // children inherit it.
     static inline std::atomic<uint32_t> sc_text_lo{0}, sc_text_hi{0};
+    // arm64 dyld's text (the same file at the same address in every 64-bit task): translated once for all tasks too,
+    // in the same cross-task space (kern/kernel.cpp load_image64), so a store into it also sets sc_private.
+    static inline std::atomic<uint32_t> dl_text_lo{0}, dl_text_hi{0};
     std::atomic<bool> sc_private{false};
+    bool host_loading = false;   // the loader writes an image (load_image64): its stores are not guest stores into shared code
 
     // Debug: the last 128 unmaps (address, length, tag), so a guest fault on unmapped memory can
     // name who unmapped it. tag_hook (set by the kernel) returns the caller's tag

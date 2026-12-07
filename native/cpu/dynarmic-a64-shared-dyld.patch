@@ -1,0 +1,66 @@
+A second guest PC range for the A64 shared code space (Purplish: arm64 dyld, the same text at 0x120000000 in every
+task, so it is translated once instead of once per task).
+Apply after dynarmic-a64-space-stats.patch: git -C <dynarmic> apply <file>
+
+diff --color -ru a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
+--- a/src/dynarmic/backend/arm64/a64_address_space.cpp	2026-12-06 12:40:14
++++ b/src/dynarmic/backend/arm64/a64_address_space.cpp	2026-12-06 12:40:14
+@@ -360,7 +360,7 @@
+     // tls_private: the running Jit's own space (set for each Run/Step), whichever space's dispatcher called.
+     A64AddressSpace* priv = tls_private ? static_cast<A64AddressSpace*>(tls_private) : this;
+     const u64 pc = A64::LocationDescriptor{descriptor}.PC();
+-    A64AddressSpace* target = (priv->sc64 && pc >= priv->sc_lo64 && pc < priv->sc_hi64) ? priv->sc64
++    A64AddressSpace* target = (priv->sc64 && ((pc >= priv->sc_lo64 && pc < priv->sc_hi64) || (pc >= priv->sc_lo64b && pc < priv->sc_hi64b))) ? priv->sc64
+                             : priv->task64                                             ? priv->task64
+                                                                                        : priv;
+     // Per-Jit direct-mapped cache in front of GetOrEmit (which takes the space's mutex): every indirect
+diff --color -ru a/src/dynarmic/backend/arm64/a64_address_space.h b/src/dynarmic/backend/arm64/a64_address_space.h
+--- a/src/dynarmic/backend/arm64/a64_address_space.h	2026-12-06 12:40:14
++++ b/src/dynarmic/backend/arm64/a64_address_space.h	2026-12-06 12:40:14
+@@ -29,6 +29,7 @@
+ 
+     A64AddressSpace* sc64 = nullptr;
+     u64 sc_lo64 = 0, sc_hi64 = 0;
++    u64 sc_lo64b = 0, sc_hi64b = 0;  // second range of the shared space (dyld)
+     A64AddressSpace* task64 = nullptr;  // code space shared by the threads of one guest task
+ 
+ protected:
+diff --color -ru a/src/dynarmic/backend/arm64/a64_interface.cpp b/src/dynarmic/backend/arm64/a64_interface.cpp
+--- a/src/dynarmic/backend/arm64/a64_interface.cpp	2026-12-06 12:40:14
++++ b/src/dynarmic/backend/arm64/a64_interface.cpp	2026-12-06 12:40:13
+@@ -63,7 +63,9 @@
+         }
+     }
+ 
+-    void SetSharedCodeRange(Impl& owner, std::uint64_t lo, std::uint64_t hi) {
++    void SetSharedCodeRange(Impl& owner, std::uint64_t lo, std::uint64_t hi, std::uint64_t lo2, std::uint64_t hi2) {
++        current_address_space.sc_lo64b = lo2;
++        current_address_space.sc_hi64b = hi2;
+         owner.current_address_space.reclaimable = false;
+         owner.current_address_space.role64 = 1;
+         current_address_space.sc64 = &owner.current_address_space;
+@@ -259,8 +261,8 @@
+     impl->SetTaskSpace(owner ? owner->impl.get() : nullptr);
+ }
+ 
+-void Jit::SetSharedCodeRange(Jit& owner, std::uint64_t lo, std::uint64_t hi) {
+-    impl->SetSharedCodeRange(*owner.impl, lo, hi);
++void Jit::SetSharedCodeRange(Jit& owner, std::uint64_t lo, std::uint64_t hi, std::uint64_t lo2, std::uint64_t hi2) {
++    impl->SetSharedCodeRange(*owner.impl, lo, hi, lo2, hi2);
+ }
+ 
+ HaltReason Jit::Run() {
+diff --color -ru a/src/dynarmic/interface/A64/a64.h b/src/dynarmic/interface/A64/a64.h
+--- a/src/dynarmic/interface/A64/a64.h	2026-12-06 12:40:14
++++ b/src/dynarmic/interface/A64/a64.h	2026-12-06 12:40:13
+@@ -132,8 +132,9 @@
+      * Guest PCs in [lo, hi) are translated into, and run from, the code space of `owner` (shared by
+      * every Jit pointed at it; owner must outlive them and run nothing itself). The owner's callbacks
+      * must route to the calling thread's Jit, and its processor_id_fn must name that thread's processor.
++     * [lo2, hi2): a second range for the same space (Purplish: dyld), empty when lo2 == hi2.
+      */
+-    void SetSharedCodeRange(Jit& owner, std::uint64_t lo, std::uint64_t hi);
++    void SetSharedCodeRange(Jit& owner, std::uint64_t lo, std::uint64_t hi, std::uint64_t lo2 = 0, std::uint64_t hi2 = 0);
+ 
+     /**
+      * Guest PCs outside the shared code range are translated into, and run from, the code space of `owner`

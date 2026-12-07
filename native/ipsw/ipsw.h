@@ -62,6 +62,9 @@ bool hfs_probe(BlockDev& dev, uint64_t base);
 
 // ---- IMG3 ----
 // Decrypts the DATA payload of an IMG3 with AES-CBC (key 16/24/32 bytes, iv 16). Empty key = payload as stored.
+// IMG4 (.im4p, A7+) payload, decrypted with key/iv when given.
+bool im4p_payload(const std::vector<uint8_t>& im4p, const std::vector<uint8_t>& key, const std::vector<uint8_t>& iv,
+                  std::vector<uint8_t>* out, std::string* err);
 bool img3_payload(const std::vector<uint8_t>& img3, const std::vector<uint8_t>& key, const std::vector<uint8_t>& iv,
                   std::vector<uint8_t>* out, std::string* err);
 // ---- 8900 / IMG2 (iPhone OS 1.x) ----
@@ -99,6 +102,11 @@ struct Firmware {
     uint64_t size;
     const char *rootfs_key, *dt_key, *dt_iv;   // hex
 };
+// Package dir tag: the major ("6", "7") for the first firmware of a major on a board, the full version ("7.0.1")
+// for a later one, so two firmwares of one major on one board do not share a package.
+// iOS 7.0.x: launchd overrides (wirelessproxd off) in overlay `ov`; no-op for other builds. Safe to repeat.
+bool launchd_overrides(const std::string& rootfs, const std::string& ov, std::string* err);
+std::string package_os_tag(const Firmware* fw);
 const Firmware* known_firmware(const std::string& profile);   // "ios6.1.3" (iPhone 4) or "ios6.1.3:n41ap"; nullptr if unknown
 struct PackageOptions {
     std::string ipsw, pkgdir, board;   // ipsw: local path or URL

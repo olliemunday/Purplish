@@ -7,6 +7,7 @@
 #include <new>
 
 #include "kern/kernel.h"
+#include "profile/profile.h"
 #include "kern/task.h"
 
 namespace kern::ipc {
@@ -228,6 +229,7 @@ void Ipc::destroy_port(const PortRef& pr) {
     }
     p->dead = true;
     p->receiver = nullptr;
+    const std::vector<PortSet*> sets0 = p->sets;   // compared as wait keys only (never dereferenced)
     port_set_leave_all(p.get());
     auto q = std::move(p->queue);
     p->queue.clear();
@@ -257,8 +259,18 @@ void Ipc::destroy_port(const PortRef& pr) {
         for (auto& [np, n] : notes) send_dead_name(np, n);
         for (auto& [np, n] : dels) send_port_deleted(np, n);
     }
+    // Wake the threads that wait on this port: a receive on it (MACH_RCV_PORT_DIED), a send blocked on its queue
+    // limit, a receive on a set it was in. A broadcast here woke every blocked guest thread of every task for each
+    // port death (reply ports die all the time): ~1000 threads during iOS 8 Setup, each then contending for Ipc::mu.
+    // Kernel-object ports (on_destroy) still broadcast: their cleanup may end other waits.
+    const bool kobj_cleanup = (bool)p->on_destroy;
     if (p->on_destroy) { auto f = std::move(p->on_destroy); f(); }
-    cv.notify_all();
+    if (kobj_cleanup) {
+        cv.notify_all();
+    } else {
+        cv.notify_key(p.get());
+        for (PortSet* s : sets0) cv.notify_key(s);
+    }
 }
 
 void Ipc::drop_entry(Task& t, uint32_t name) {
@@ -366,6 +378,50 @@ int32_t Ipc::allocate(Task& t, uint32_t right, uint32_t& name, uint32_t want) {
 
 // --- messages ---
 
+// 64-bit task message layout <-> the 32-bit one kept in Message::data. Port descriptors are 12 bytes in both;
+// OOL (1), OOL ports (2) and volatile OOL (3) are {u32 address, u32 size, u8 dealloc, copy, pad, type} on arm32
+// and {u64 address, u8 dealloc, copy, pad, type, u32 size} on arm64. Addresses: window offset <-> va.
+bool msg64_to_32(std::vector<uint8_t>& d) {
+    if (d.size() < 28) return false;
+    uint32_t cnt; memcpy(&cnt, &d[24], 4);
+    std::vector<uint8_t> o(d.begin(), d.begin() + 28);
+    size_t off = 28;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (off + 12 > d.size()) return false;
+        uint8_t type = d[off + 11];
+        if (type == 0) { o.insert(o.end(), d.begin() + off, d.begin() + off + 12); off += 12; continue; }
+        if (off + 16 > d.size()) return false;
+        uint64_t a; uint32_t size;
+        memcpy(&a, &d[off], 8); memcpy(&size, &d[off + 12], 4);
+        uint32_t a32 = (uint32_t)a, w[3] = {a32, size, 0};
+        memcpy(&w[2], &d[off + 8], 4);
+        const uint8_t* b = (const uint8_t*)w;
+        o.insert(o.end(), b, b + 12);
+        off += 16;
+    }
+    o.insert(o.end(), d.begin() + off, d.end());
+    d.swap(o);
+    return true;
+}
+std::vector<uint8_t> msg32_to_64(const std::vector<uint8_t>& d) {
+    if (d.size() < 28) return d;
+    uint32_t cnt; memcpy(&cnt, &d[24], 4);
+    std::vector<uint8_t> o(d.begin(), d.begin() + 28);
+    size_t off = 28;
+    for (uint32_t i = 0; i < cnt && off + 12 <= d.size(); i++, off += 12) {
+        uint8_t type = d[off + 11];
+        if (type == 0) { o.insert(o.end(), d.begin() + off, d.begin() + off + 12); continue; }
+        uint32_t a32, size, flags;
+        memcpy(&a32, &d[off], 4); memcpy(&size, &d[off + 4], 4); memcpy(&flags, &d[off + 8], 4);
+        uint64_t a = a32 ? (1ull << 32) + a32 : 0;
+        uint8_t b[16];
+        memcpy(b, &a, 8); memcpy(b + 8, &flags, 4); memcpy(b + 12, &size, 4);
+        o.insert(o.end(), b, b + 16);
+    }
+    o.insert(o.end(), d.begin() + off, d.end());
+    return o;
+}
+
 int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, uint32_t timeout, std::unique_lock<std::mutex>* lk) {
     // ipc_kmsg_get
     if (send_size < 24 || (send_size & 3)) return SEND_MSG_TOO_SMALL;
@@ -373,8 +429,24 @@ int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, u
     auto m = std::make_unique<Message>();
     m->data.resize(send_size);
     if (!t.mem->read(addr, m->data.data(), send_size)) return SEND_INVALID_DATA;
+    if (t.mem->is64 && (m->u32(0) & kComplex)) {
+        // 64-bit sender (kern/abi64.h): OOL / OOL-ports descriptors are 16 bytes {u64 address, flags, size};
+        // store the message in the 32-bit layout {address, size, flags} every other path uses.
+        if (!msg64_to_32(m->data)) return SEND_MSG_TOO_SMALL;
+        send_size = (uint32_t)m->data.size();
+    }
     uint32_t bits = m->u32(0), remote = m->u32(8), local = m->u32(12);
     m->id = (int32_t)m->u32(20);
+    // xnu-2782 ipc_kmsg_copyin_header: msgh_reserved became msgh_voucher_port, its disposition in bits 16-20
+    // (MOVE_SEND or COPY_SEND). Vouchers are not modeled (host_create_mach_voucher gives none): the voucher is
+    // dropped, a moved send right consumed, and the message delivered without one (copyout zeroes the field).
+    if (uint32_t vtype = (bits >> 16) & 0x1f; vtype && profile::ios8plus()) {
+        if (vtype != MOVE_SEND && vtype != COPY_SEND) return 0x10000005;   // MACH_SEND_INVALID_VOUCHER
+        if (uint32_t vname = m->u32(16); vtype == MOVE_SEND && vname && vname + 1 > 1) mod_refs(t, vname, 0, -1);
+        bits &= ~0x1f0000u;
+        put32(m->data, 0, bits);
+        put32(m->data, 16, 0);
+    }
     // ipc_kmsg_copyin_header: only user bits, a send disposition for dest and reply (none if no reply port)
     {
         uint32_t dtype = bits & 0xff, rtype = (bits >> 8) & 0xff;
@@ -703,8 +775,15 @@ int32_t Ipc::copyout(Task& t, Message& m, uint32_t addr, uint32_t rcv_size, uint
     put32(m.data, 12, local_name);
     put32(m.data, 16, 0);
     put32(m.data, 20, (uint32_t)m.id);
-    if (!t.mem->write(addr, m.data.data(), m.data.size())) return (int32_t)kRcvInvalidData;
-    write_trailer(t, addr + (uint32_t)m.data.size(), m, from, option);
+    if (t.mem->is64 && (bits & kComplex)) {   // 64-bit receiver: 16-byte OOL descriptors (kern/abi64.h)
+        std::vector<uint8_t> w = msg32_to_64(m.data);
+        put32(w, 4, (uint32_t)w.size());
+        if (!t.mem->write(addr, w.data(), w.size())) return (int32_t)kRcvInvalidData;
+        write_trailer(t, addr + (uint32_t)w.size(), m, from, option);
+    } else {
+        if (!t.mem->write(addr, m.data.data(), m.data.size())) return (int32_t)kRcvInvalidData;
+        write_trailer(t, addr + (uint32_t)m.data.size(), m, from, option);
+    }
     (void)rcv_size;
     if (trace) fprintf(stderr, "[ipc] recv id %d size %zu on %s#%llu pid %d tid %llu from pid %d\n", m.id, m.data.size(), from->label.c_str(), (unsigned long long)from->serial,
                        t.pid, Kernel::current() ? (unsigned long long)Kernel::current()->tid : 0ull, m.sender_pid);
@@ -759,13 +838,17 @@ void Ipc::send_port_deleted(PortRef notify, uint32_t name) {
 }
 
 void Ipc::send_send_once(PortRef port) {
-    // mach_send_once_notification_t: header + NDR, sent on the send-once right itself.
+    // mach_send_once_notification_t, sent on the send-once right itself. XNU (2050 and 2782 alike) sends
+    // the bare 24-byte header; this used to add an NDR (32 bytes). iOS 8 libxpc's notify server checks
+    // msgh_size == 24 and otherwise fails MIG_BAD_ARGUMENTS without running the reply handler, so a
+    // sync XPC call whose server dropped the reply (cfprefsd for CFPreferencesFlushCaches) waited
+    // forever. Kept at 32 below iOS 8 so the older devices behave exactly as before.
     port->sorights++;
     auto m = std::make_unique<Message>();
     m->dest = Right{std::move(port), PORT_SEND_ONCE};
     m->id = 71;  // MACH_NOTIFY_SEND_ONCE
-    m->data.assign(32, 0);
-    put32(m->data, 28, 1);
+    if (profile::ios8plus()) m->data.assign(24, 0);
+    else { m->data.assign(32, 0); put32(m->data, 28, 1); }
     if (trace) fprintf(stderr, "[ipc] send-once notification to %s#%llu\n", m->dest.port->label.c_str(), (unsigned long long)m->dest.port->serial);
     deliver(std::move(m));
 }

@@ -46,6 +46,7 @@ const SyscallTable& ios2_table();   // ios1_table + xnu-1228 deltas (kern/syscal
 const SyscallTable& ios3_table();   // ios4_table + xnu-1357 deltas (kern/syscalls_ios4.cpp)
 const SyscallTable& ios6_table();   // ios4_table + xnu-2107 deltas (kern/syscalls_ios6.cpp)
 const SyscallTable& ios7_table();   // ios6_table + xnu-2423 deltas (kern/syscalls_ios7.cpp)
+const SyscallTable& ios8_table();   // ios7_table + xnu-2782 deltas (kern/syscalls_ios8.cpp)
 
 namespace iokit { class Registry; }
 class Bootstrap;
@@ -64,9 +65,14 @@ public:
     // Returns false + err. On success ctx holds the entry registers.
     bool load_image(mem::GuestMem& m, const std::string& guest_path, const std::vector<std::string>& argv,
                     const std::vector<std::string>& envp, cpu::Context& ctx, std::string& err, std::string* exe_out = nullptr);
+    void wire_cpu(Thread* raw, cpu::Cpu* c);
+    bool load_image64(mem::GuestMem& m, const std::string& guest, const std::string& path, const std::vector<std::string>& argv,
+                      const std::vector<std::string>& envp, cpu::Context& ctx, std::string& err, std::string* exe_out);
     // The shared cache is loaded once into this template and COW-remapped into each task.
     std::unique_ptr<mem::GuestMem> cache_template;
     uint32_t cache_lo = 0, cache_hi = 0;
+    std::unique_ptr<mem::GuestMem> cache_template64;   // dyld_shared_cache_arm64 (64-bit device), window offsets
+    uint32_t cache_lo64 = 0, cache_hi64 = 0;
     // dyld's all_image_infos (load_image): dyld always loads at its preferred address, so one value for every task.
     // task_info TASK_DYLD_INFO returns it (xnu task_set_dyld_info at exec); cynject finds dyld in its target with it.
     std::atomic<uint32_t> dyld_info_addr{0}, dyld_info_size{0};
@@ -106,6 +112,8 @@ public:
     void fork_gate_wait(Thread& th);            // block while thread_suspend'ed (native only)
     bool deliver_signals(Thread& th);          // at a syscall boundary or after a kick; true if a frame was built
     void sigreturn(uint32_t uctx);
+    bool deliver_signal64(Thread& th, int sig, const SigAction& act, const SigInfoRec& rec, uint32_t oldmask, const cpu::Context& ctx);
+    void sigreturn64(uint32_t uctx);
     // Host fd of a guest fd in the current task (-1 if none).
     int hfd(uint32_t gfd) { return task().fds.host((int)gfd); }
     int new_fd(int hostfd, bool cloexec = false, bool kq = false);   // install, returns guest fd
@@ -132,7 +140,8 @@ public:
     void on_svc(uint32_t imm);
     void dump_threads();   // debug: every live thread's syscall + frame chain (stderr)
     void dump_task(Task& t, bool ipc_locked);   // debug: same for one task
-    void print_frames(Task& t, uint32_t fp);   // debug: r7 frame chain, images outside the shared cache located
+    void print_frames(Task& t, uint32_t fp);
+    void print_frames64(Task& t, uint64_t fp, uint64_t lr);   // debug: r7 frame chain, images outside the shared cache located
     bool on_unmapped_read(uint32_t addr, int size, uint64_t& out);
 
     // Current guest thread (thread_local).

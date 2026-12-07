@@ -122,8 +122,7 @@ static std::string pkg_suffix(void) {
 }
 static std::string ipsw_pkg_dir(void) {
     const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
-    std::string major = fw ? std::string(fw->version, strcspn(fw->version, ".")) : "6";
-    return g_base + "/ios" + major + "-ipsw" + pkg_suffix();
+    return g_base + "/ios" + ipsw::package_os_tag(fw) + "-ipsw" + pkg_suffix();
 }
 // The package to boot and the dir that holds the phone's overlay and flags (the package itself for the IPSW build).
 static std::string boot_pkg_dir(void) { return dev_pkg() ? env_or("PURPLISH_PKG", "") : ipsw_pkg_dir(); }
@@ -452,7 +451,12 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
         unlink(erase_flag().c_str());
         LOG("erased: fresh iOS install");
     }
-    if ([fm fileExistsAtPath:ov]) { clean_overlay(ovp); return true; }
+    std::string oerr;   // iOS 7.0.x launchd overrides, also for overlays/packages made before they existed
+    if ([fm fileExistsAtPath:ov]) {
+        clean_overlay(ovp);
+        if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
+        return true;
+    }
     unlink(primed_stamp().c_str());
     double t = now_s();
     NSError* err = nil;
@@ -463,6 +467,7 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
         return false;
     }
     LOG("new iPhone overlay in %.1f s (first boot: Setup.app)", now_s() - t);
+    if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
     return true;
 }
 

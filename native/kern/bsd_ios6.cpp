@@ -200,7 +200,8 @@ Ret sys_fileport_makefd(Kernel& k, const uint32_t* a) {
 }
 // __mac_syscall(policy, call, arg): no Sandbox kext, nothing is enforced.
 //   0 set_profile (a compiled profile: sandbox_init/sandbox_apply), 1 set_profile_builtin: accepted. sandboxd
-//     applies its own profile at start and abort()s when that fails.
+//     applies its own profile at start and abort()s when that fails
+//     (iOS 8: "Failed to enter sandbox", relaunched every 10 s).
 //   2 sandbox_check(pid, op, type, ...): args {u64* result, ...}; result 0 = allowed. tccd checks
 //     its clients with it; failing it made tccd deny assetsd (NSInternalInconsistencyException
 //     "should be allowed to access the photo service"), which kept DataMigrator, and so

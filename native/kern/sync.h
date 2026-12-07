@@ -28,6 +28,13 @@ struct Semaphore : ipc::KObject {
     void handle(Kernel& k, Task& sender, std::unique_ptr<ipc::Message> msg) override;
 };
 ipc::PortRef new_semaphore(Kernel& k, int value);
+// iOS 8 Mach voucher (xnu-2782 ipc_voucher): a kernel object with no attributes. host_create_mach_voucher hands one
+// out; mach_voucher_* (5400-5404) report empty contents. Messages carrying vouchers have them dropped (kern/ipc).
+struct Voucher : ipc::KObject {
+    const char* kind() const override { return "voucher"; }
+    void handle(Kernel& k, Task& sender, std::unique_ptr<ipc::Message> msg) override;
+};
+ipc::PortRef new_voucher(Kernel& k);
 
 // All of these expect Ipc::mu held through `lk`.
 int32_t sem_trap(Kernel& k, int num, std::unique_lock<std::mutex>& lk);

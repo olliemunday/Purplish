@@ -278,6 +278,47 @@ struct DeviceOptionsSection: View {
     }
 }
 
+/// Settings > Graphics: precompiled system code (iOS 8+, native/cpu/jit_pcache.cpp). On/off applies at the next iOS
+/// start; Reset deletes the file (a recording in progress stops) and the next start records it again.
+struct PrecompileSection: View {
+    @EnvironmentObject var m: EmuModel
+    @State private var confirmReset = false
+
+    private var sizeText: String {
+        let mb = ByteCountFormatter.string(fromByteCount: m.precompileBytes, countStyle: .file)
+        switch m.precompileState {
+        case 2: return "Recording… \(mb)"
+        case 1: return mb
+        default: return m.precompile ? "None yet" : "None"
+        }
+    }
+
+    var body: some View {
+        Section {
+            Toggle(isOn: $m.precompile) { Label("Precompiled System Code", systemImage: "bolt") }
+            LabeledContent("Size", value: sizeText)
+            Button(role: .destructive) { confirmReset = true } label: {
+                Label("Reset Precompiled Code", systemImage: "arrow.counterclockwise")
+            }
+            .disabled(m.precompileState == 0)
+        } footer: {
+            Text("Keeps iOS \(m.osVersion)'s translated system code after the first start, so later starts use less CPU. Takes about 300 MB. It is made again after each Purplish update. On or off applies the next time iOS starts.")
+        }
+        .task {
+            while !Task.isCancelled {
+                m.refreshPrecompile()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+        .alert("Reset Precompiled Code?", isPresented: $confirmReset) {
+            Button("Reset", role: .destructive) { m.resetPrecompile() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deletes the precompiled system code for iOS \(m.osVersion). It is made again the next time iOS starts\(m.precompile ? "" : " with it on").")
+        }
+    }
+}
+
 /// IPA file types for the picker: the system's .ipa type when it has one, else any file named *.ipa.
 let ipaTypes: [UTType] = [UTType("com.apple.itunes.ipa"), UTType(filenameExtension: "ipa")].compactMap { $0 }
 
@@ -306,6 +347,7 @@ struct GraphicsPage: View {
             } footer: {
                 Text("Memory for translated code. Bigger means fewer slowdowns in big games; too big and iOS may close Purplish. Automatic picks from this iPhone's \(JitCache.ramGB) GB of RAM. Takes effect the next time Purplish starts.")
             }
+            if m.precompileAvailable { PrecompileSection() }
             #endif
             Section {
                 Picker("Upscaling", selection: $m.upscaler) {

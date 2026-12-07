@@ -39,6 +39,8 @@ struct UserClientHost {
     // port's queue is at its limit (MACH_SEND_TIMEOUT 0). Callable from any thread, also after the
     // connection is gone (then it does nothing). A port that was never set: dropped.
     std::function<void(uint32_t port_type, int32_t msgh_id, const void* body, size_t n)> send_async;
+    // The opening task is 64-bit (kern/abi64.h): guest addresses handed back in structs are va = offset + 4 GB.
+    bool is64 = false;
     // Set one registry property of the opened service (value as IOCFSerialize XML). Takes
     // Ipc::mu, so never call it from inside a handler call (externalMethod etc. hold it).
     std::function<void(const std::string& key, const std::string& value_xml)> set_property;

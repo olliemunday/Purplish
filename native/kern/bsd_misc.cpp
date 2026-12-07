@@ -1,4 +1,5 @@
 // BSD process / memory / misc syscalls.
+#include "abi64.h"
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "kern/kernel.h"
+#include "kern/abi64.h"
 #include "profile/profile.h"
 #include "net/net.h"
 #include "net/wifi.h"
@@ -17,6 +19,8 @@
 
 namespace kern {
 Ret sysctl_dispatch(Kernel& k, const uint32_t* a);   // kern/sysctl.cpp
+Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a);
+bool sysctl_name2oid(const std::string& name, std::vector<int>& ids);
 namespace {
 
 
@@ -105,6 +109,11 @@ Ret sys_csops(Kernel& k, const uint32_t* a) {
     }
 }
 Ret sys_shared_region_check_np(Kernel& k, const uint32_t* a) {
+    if (k.mem().is64) {   // 64-bit task: the arm64 cache, as a 64-bit address
+        if (!k.cache_lo64) return Ret::fail(EINVAL);
+        uint64_t b = abi64::va(k.cache_lo64);
+        return k.mem().write(a[0], &b, 8) ? Ret::ok(0) : Ret::fail(EFAULT);
+    }
     if (!k.shared_cache_base) return Ret::fail(EINVAL);
     uint64_t b = k.shared_cache_base;
     return k.mem().write(a[0], &b, 8) ? Ret::ok(0) : Ret::fail(EFAULT);
@@ -206,22 +215,45 @@ Ret sys_shared_region_make_private_np(Kernel&, const uint32_t*) { return Ret::ok
 // --- sysctl: the OID tree lives in kern/sysctl.cpp ---
 Ret put_out(Kernel& k, uint32_t oldp, uint32_t oldlenp, const void* data, uint32_t len) {
     if (!oldlenp) return Ret::ok(0);
-    uint32_t cap = k.mem().r32(oldlenp);
+    uint32_t cap = abi64::rd_size(k.mem(), oldlenp);
     if (oldp) {
-        if (cap < len) { k.mem().w32(oldlenp, len); return Ret::fail(ENOMEM); }
+        if (cap < len) { abi64::wr_size(k.mem(), oldlenp, len); return Ret::fail(ENOMEM); }
         k.mem().write(oldp, data, len);
     }
-    k.mem().w32(oldlenp, len);
+    abi64::wr_size(k.mem(), oldlenp, len);
     return Ret::ok(0);
 }
 
 // CTL_NET.PF_ROUTE sysctls (getifaddrs' NET_RT_IFLIST, the NET_RT_DUMP routing table) are built in
 // net/net.cpp. Without NET_RT_IFLIST getifaddrs() fails, and IPConfiguration's ifl_init() then frees
 // an uninitialised pointer (configd: "pointer being freed was not allocated").
+static Ret sysctl_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a);
 Ret sys_sysctl(Kernel& k, const uint32_t* a) {
     uint32_t namelen = a[1];
+    if (namelen < 1 || namelen > 12) return Ret::fail(EINVAL);
     int mib[12] = {};
-    for (uint32_t i = 0; i < namelen && i < 12; i++) mib[i] = (int)k.mem().r32(a[0] + 4 * i);
+    for (uint32_t i = 0; i < namelen; i++) mib[i] = (int)k.mem().r32(a[0] + 4 * i);
+    Ret r = sysctl_mib(k, mib, namelen, a);
+    if (r.err == ENOENT && k.trace) {
+        fprintf(stderr, "[sysctl] %d mib", k.task().pid);
+        for (uint32_t i = 0; i < namelen; i++) fprintf(stderr, " %d", mib[i]);
+        fprintf(stderr, " -> ENOENT\n");
+    }
+    return r;
+}
+// sysctlbyname(name, namelen, old, oldlenp, new, newlen) (xnu-2782, syscall 274): name2oid, then sysctl.
+Ret sysctlbyname_impl(Kernel& k, const uint32_t* a) {
+    if (a[1] < 1 || a[1] > 1024) return Ret::fail(EINVAL);
+    std::string name = k.mem().read_str(a[0], a[1]);
+    while (!name.empty() && name.back() == 0) name.pop_back();
+    std::vector<int> ids;
+    if (!sysctl_name2oid(name, ids)) {
+        if (k.trace) fprintf(stderr, "[sysctl] %d sysctlbyname(%s) -> ENOENT\n", k.task().pid, name.c_str());
+        return Ret::fail(ENOENT);
+    }
+    return sysctl_mib(k, ids.data(), (uint32_t)ids.size(), a);
+}
+static Ret sysctl_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a) {
     if (namelen == 6 && mib[0] == 4 && mib[1] == 17 && mib[2] == 0 && mib[4] >= 1 && mib[4] <= 3) {  // CTL_NET.PF_ROUTE: DUMP/FLAGS/IFLIST
         auto v = net::route_sysctl(mib[3], mib[4], mib[5]);   // net/: lo0 (+ en0 unless --net off)
         return put_out(k, a[2], a[3], v.data(), (uint32_t)v.size());
@@ -229,24 +261,34 @@ Ret sys_sysctl(Kernel& k, const uint32_t* a) {
     if (std::vector<uint8_t> kp; kern_proc_sysctl(k, mib, namelen, kp)) {   // kern.proc.pid / .all (kern/proc.cpp)
         return put_out(k, a[2], a[3], kp.data(), (uint32_t)kp.size());
     }
-    return sysctl_dispatch(k, a);   // kern/sysctl.cpp
+    return sysctl_dispatch_mib(k, mib, namelen, a);   // kern/sysctl.cpp
 }
 
 }  // namespace
+
+Ret sys_sysctlbyname(Kernel& k, const uint32_t* a) { return sysctlbyname_impl(k, a); }   // ios8_table
 
 // sigaltstack(const stack_t* ss, stack_t* oss): {ss_sp, ss_size, ss_flags}; SS_ONSTACK = 1, SS_DISABLE = 4,
 // MINSIGSTKSZ = 32768 on ARM (xnu kern_sig.c).
 static Ret sys_sigaltstack(Kernel& k, const uint32_t* a) {
     Thread& th = k.thread();
-    uint32_t sp = k.cpu().reg(13);
+    // LP64 stack_t: {u64 ss_sp, u64 ss_size, i32 ss_flags} (24 bytes); ss_sp kept as a window offset.
+    const bool lp = k.mem().is64;
+    uint32_t sp = lp ? (uint32_t)k.cpu().xreg(31) : k.cpu().reg(13);
     bool on = !(th.alt_flags & 4) && sp >= th.alt_sp && sp - th.alt_sp < th.alt_size;
     if (a[1]) {
-        uint32_t o[3] = {th.alt_sp, th.alt_size, on ? 1u : th.alt_flags};
-        if (!k.mem().write(a[1], o, 12)) return Ret::fail(EFAULT);
+        if (lp) {
+            uint32_t o[6] = {th.alt_sp, th.alt_sp ? 1u : 0u, th.alt_size, 0, on ? 1u : th.alt_flags, 0};
+            if (!k.mem().write(a[1], o, 24)) return Ret::fail(EFAULT);
+        } else {
+            uint32_t o[3] = {th.alt_sp, th.alt_size, on ? 1u : th.alt_flags};
+            if (!k.mem().write(a[1], o, 12)) return Ret::fail(EFAULT);
+        }
     }
     if (a[0]) {
-        uint32_t n[3];
-        if (!k.mem().read(a[0], n, 12)) return Ret::fail(EFAULT);
+        uint32_t n[6];
+        if (!k.mem().read(a[0], n, lp ? 24 : 12)) return Ret::fail(EFAULT);
+        if (lp) { n[0] = (uint32_t)abi64::win(n[0] | (uint64_t)n[1] << 32); n[1] = n[2]; n[2] = n[4]; }
         if (on) return Ret::fail(EPERM);
         if (n[2] & ~4u) return Ret::fail(EINVAL);
         if (n[2] & 4) { th.alt_sp = 0; th.alt_size = 0; th.alt_flags = 4; }

@@ -264,7 +264,7 @@ static std::string os_major(void) {
 }
 static bool is_ios6(void) { return os_major() == "6"; }
 static std::string ipsw_pkg_dir(void) {
-    return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios" + os_major() + "-ipsw" + pkg_suffix();
+    return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios" + ipsw::package_os_tag(ipsw::known_firmware(profile_name())) + "-ipsw" + pkg_suffix();
 }
 
 static std::atomic<bool> g_build_requested{false};
@@ -412,6 +412,21 @@ static void* prime_thread(void*) {
     LOG("First boot done after %.0f s: iOS is ready", now_s() - t0);
     return nullptr;
 }
+// Precompiled system code (native/cpu/jit_pcache.cpp): going to the background ends a recording that has run 2+
+// minutes (index sort + fsync of ~300 MB, off the main thread in background time); else it continues on return.
+namespace cpu { void jit_pcache_finish(); void jit_pcache_checkpoint(double min_secs); }
+static void pcache_checkpoint_background(void) {
+    __block UIBackgroundTaskIdentifier bt = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"pcache" expirationHandler:^{
+        [UIApplication.sharedApplication endBackgroundTask:bt]; bt = UIBackgroundTaskInvalid;
+    }];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        cpu::jit_pcache_checkpoint(120);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (bt != UIBackgroundTaskInvalid) { [UIApplication.sharedApplication endBackgroundTask:bt]; bt = UIBackgroundTaskInvalid; }
+        });
+    });
+}
+
 // Erase iPhone (UI). Never boots iOS: the device is left off, and starting it shows Setup. Leaves the flag, which the
 // next boot's setup turns into a fresh overlay (prepare_package at the app's first boot, erase_overlay_now() in
 // ios_user_reboot_hook for later boots). iOS running: it is powered off now (no app restart) and erased while off.
@@ -437,6 +452,36 @@ extern "C" int purplish_erase_ios(void) {
 // Erase Device (UI): deletes the downloaded iOS package (rootfs + overlay), so the device asks to download it again.
 // Running: iOS is powered off first (the reboot hook wipes it). Off, ready or waiting: wiped now. Not while installing.
 static std::atomic<bool> g_wipe_rootfs{false};
+
+// ---- Precompiled system code (native/cpu/jit_pcache.cpp), Settings > Graphics ----
+namespace cpu { bool jit_pcache_recording(); void jit_pcache_discard(); }
+static const bool g_pcache_user_env = getenv("IOSUSER_JIT_PCACHE") != nullptr;   // set by hand: left alone
+static std::atomic<int> g_pcache_on{-1};   // -1 = from purplish.env at launch
+static bool pcache_enabled() {
+    int v = g_pcache_on.load();
+    return v >= 0 ? v != 0 : env_or("PURPLISH_PCACHE", "1") != "0";
+}
+static int os_major_num() { return atoi(os_major().c_str()); }
+// Applies at the next iOS start (the UI also saves it to purplish.env for later launches).
+extern "C" void purplish_pcache_set_enabled(bool on) { g_pcache_on = on ? 1 : 0; LOG("Precompiled system code: %s from the next start", on ? "on" : "off"); }
+// Bytes on disk for the current device's package (the finished file, or the recording so far); state: 0 none,
+// 1 ready, 2 recording now.
+extern "C" int64_t purplish_pcache_info(int* state) {
+    struct stat st{};
+    const std::string pc = ipsw_pkg_dir() + "/jit.pcache";
+    if (cpu::jit_pcache_recording() && stat((pc + ".tmp").c_str(), &st) == 0) { *state = 2; return st.st_size; }
+    if (stat(pc.c_str(), &st) == 0) { *state = 1; return st.st_size; }
+    *state = 0;
+    return 0;
+}
+// Deletes it; a recording in progress stops. The next start records it again (if on).
+extern "C" void purplish_pcache_reset(void) {
+    if (g_boot_pkg == ipsw_pkg_dir()) cpu::jit_pcache_discard();
+    const std::string pc = ipsw_pkg_dir() + "/jit.pcache";
+    unlink(pc.c_str());
+    unlink((pc + ".tmp").c_str());
+    LOG("Precompiled system code deleted; the next start records it again");
+}
 static void wipe_rootfs_now(void);
 extern "C" int purplish_erase_device(void) {
     int ph = g_ui_phase.load();
@@ -676,6 +721,8 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
                 std::filesystem::create_directories(std::filesystem::path(bin).parent_path(), ec);
                 if (std::filesystem::copy_file(src, bin, ec)) LOG("overlay: GL override restored");
             }
+            std::string oerr;
+            if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
             return true;
         }
         unlink(primed_stamp().c_str());
@@ -684,6 +731,8 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
             return false;
         }
         LOG("new iPhone overlay in %.1f s (first boot: Setup.app)", now_s() - t);
+        std::string oerr;   // packages built before launchd_overrides existed
+        if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
         return true;
     }
     ovp = pkg + "/ov-run";
@@ -834,6 +883,7 @@ static void* boot_thread(void*);
 extern "C" void purplish_frame_unlit(void);   // native/host/display_ios.mm
 extern "C" int ios_user_reboot_hook(int howto) {
     bool halt = (howto & 8) != 0;
+    cpu::jit_pcache_finish();   // a recording of precompiled system code is kept (index written) when iOS goes down
     LOG(halt ? "iOS is off" : "iOS is restarting");
     footprint_line(halt ? "ios-off" : "ios-restart");
     purplish_frame_unlit();   // boot logo again until iOS draws
@@ -1084,6 +1134,20 @@ static void* boot_thread(void*) {
         std::string pkg, ovp;
         if (!prepare_package(pkg, ovp)) { g_ui_phase = UI_FAILED; return nullptr; }
         g_boot_pkg = pkg; g_boot_ov = ovp;
+        // Precompiled system code (native/cpu/jit_pcache.cpp; the core uses it on iOS 8+ only). The first boot of a
+        // restored package records it (system daemons, shared cache, dyld; not apps) into the package directory;
+        // later boots install those blocks instead of translating them. A new app build re-records on its next boot.
+        // Erase Device deletes it with the package. Settings > Graphics turns it off (PURPLISH_PCACHE=0, read again at
+        // every boot) and resets it (purplish_pcache_reset).
+        if (!g_pcache_user_env) {
+            if (pcache_enabled() && os_major_num() >= 8) {
+                const std::string pc = pkg + "/jit.pcache";
+                setenv("IOSUSER_JIT_PCACHE", pc.c_str(), 1);
+                LOG("Precompiled system code: %s", access(pc.c_str(), R_OK) == 0 ? "present (used if made by this build)" : "none yet (this boot records it)");
+            } else {
+                unsetenv("IOSUSER_JIT_PCACHE");
+            }
+        }
         jailbreak_overlay_now();   // queued before this boot
         if (seed_app_installer(pkg, ovp)) {
             std::lock_guard<std::mutex> lk(g_ipa_mu);
@@ -1242,6 +1306,8 @@ static void* footprint_thread(void*) {
         }];
         LOG("perf logger on: %s/perf.log", g_docs.c_str());
     }
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification*) { pcache_checkpoint_background(); }];
 #ifdef PURPLISH_HAVE_GLES
     NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
     for (NSNotificationName n in @[UIApplicationWillResignActiveNotification, UIApplicationDidEnterBackgroundNotification])
@@ -1358,12 +1424,15 @@ static void try_self_jit(void) {
 // Tier by RAM, then cap so the pool plus the rest of the emulator (~1.2 GB measured with Citadel, PERFORMANCE.md R3)
 // stays under what jetsam allows this app now (os_proc_available_memory: includes increased-memory-limit), with
 // 300 MB spare for GL and the UI.
-static int auto_pool_mb(void) {
+static int auto_pool_mb(bool is64) {
     uint64_t ram = 0; size_t n = sizeof ram;
     sysctlbyname("hw.memsize", &ram, &n, nullptr, 0);
     const int gb = (int)((ram + (512ull << 20)) >> 30);
     // hw.memsize is below the marketed size (8 GB iPhone 16 Pro: ~7.4 GiB), so tiers start at marketed - 1.
     int mb = gb >= 7 ? 384 : gb >= 6 ? 256 : gb >= 4 ? 192 : 128;
+    // 64-bit guests (A7 profiles, iOS 7/8): ~90 tasks and a 156 MB shared-cache space at Home; 384 MB ran out
+    // after a few minutes. Pool pages cost memory only once used.
+    if (is64) mb += mb / 3 * 2;
     const long avail = (long)(os_proc_available_memory() >> 20);
     if (avail > 0) {
         const long room = avail - 1200 - 300;
@@ -1433,12 +1502,15 @@ __attribute__((constructor(101))) static void early_ctor(void) {
     // Pool size: launch env, else Documents/purplish.env (Settings > Performance > JIT Cache; main() reads the
     // rest of that file later, after static init has already set up the pool), else from RAM (auto_pool_mb).
     const char* pm = getenv("PURPLISH_POOL_MB");
-    char saved[16] = {};
+    char saved[16] = {}, prof[64] = {};
+    if (const char* p = getenv("PURPLISH_PROFILE")) strlcpy(prof, p, sizeof prof);
     if ((!pm || !*pm) && h) {
         if (FILE* ef = fopen((std::string(h) + "/Documents/purplish.env").c_str(), "r")) {
             char ln[256];
-            while (fgets(ln, sizeof ln, ef))
+            while (fgets(ln, sizeof ln, ef)) {
                 if (strncmp(ln, "PURPLISH_POOL_MB=", 17) == 0) { strlcpy(saved, ln + 17, sizeof saved); saved[strcspn(saved, "\r\n")] = 0; }
+                if (strncmp(ln, "PURPLISH_PROFILE=", 17) == 0) strlcpy(prof, ln + 17, sizeof prof);
+            }
             fclose(ef);
         }
         if (atoi(saved) > 0) pm = saved;
@@ -1447,7 +1519,7 @@ __attribute__((constructor(101))) static void early_ctor(void) {
     sysctlbyname("hw.memsize", &ram, &rn, nullptr, 0);
     const char* src = pm == saved ? "Settings" : pm && *pm ? "launch env" : "Automatic";
     if (pm && *pm && atoi(pm) > 0) strlcpy(g_pool_mb, pm, sizeof g_pool_mb);
-    else snprintf(g_pool_mb, sizeof g_pool_mb, "%d", auto_pool_mb());
+    else snprintf(g_pool_mb, sizeof g_pool_mb, "%d", auto_pool_mb(strstr(prof, "n51ap") || strstr(prof, "n53ap")));
     snprintf(g_pool_why, sizeof g_pool_why, "JIT cache %s MB (%s; RAM %.1f GB, app may use %ld MB)", g_pool_mb, src,
              ram / 1073741824.0, (long)(os_proc_available_memory() >> 20));
     setenv("IOSUSER_JIT_POOL_MB", g_pool_mb, 1);

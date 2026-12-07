@@ -10,6 +10,8 @@
 // Introspection ({0,2} next, {0,3} name2oid, {0,4} oidfmt, {0,5} name) is in sysctl_dispatch().
 // Unknown mibs and names log one `[sysctl] UNKNOWN` line per distinct mib and return ENOENT.
 // Writes: EPERM unless the node has F_WR and a `set` (all callers are root).
+#include <sys/sysctl.h>
+#include "abi64.h"
 #include <sys/time.h>
 
 #include <algorithm>
@@ -25,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "profile/profile.h"
 
@@ -282,6 +285,13 @@ Node& build_tree() {
         lint(ipc, 10, "soqlimitcompat", [] { return (int64_t)1; });
     }
     lint(kn, 35, "usrstack", [] { return (int64_t)profile::os().usrstack; });   // KERN_USRSTACK32
+{   // KERN_USRSTACK64 (quad): the caller's stack top. arm64 libSystem asks for it.
+    Node& n = kn.add(59, "usrstack64", T_QUAD | F_RD | F_LOCKED, "Q");
+    n.get = [](Ctx& c, Out& o) {
+        pack_i64(o, c.k.mem().is64 ? (int64_t)abi64::va(abi64::kUsrStack) : (int64_t)profile::os().usrstack);
+        return 0;
+    };
+}
     lint(kn, 40, "netboot", [] { return (int64_t)0; });             // launchctl: not a netboot
     {
         Node& n = kn.add(38, "procargs", T_OPAQ | F_RD | F_ANY | F_LOCKED, "S");
@@ -326,6 +336,18 @@ Node& build_tree() {
         return fmt_uuid((uint64_t)t.tv_sec * 1000003u + t.tv_usec, fnv("bootsession", (uint64_t)t.tv_sec));
     });
     lint(kn, 0x103, "memorystatus_level", [] { return (int64_t)70; });   // percent of memory free
+    // kern.monotonicclock_usecs (xnu-2782, "Q"): monotonic clock in microseconds, counting sleep. PowerlogCore's
+    // time manager reads it; without it aggregated threw on a nil reference time every few seconds (respawn loop).
+    if (profile::ios8plus()) {
+        lquad(kn, 0x104, "monotonicclock_usecs", [] {
+            uint64_t v[2] = {};
+            size_t l = sizeof v;
+            if (sysctlbyname("kern.monotonicclock_usecs", v, &l, nullptr, 0) == 0 && v[0]) return (int64_t)v[0];
+            timespec ts; clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+            return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+        });
+        lquad(kn, 0x105, "monotonicclock_rate_usecs", [] { return (int64_t)30; });   // tick of that clock (host value)
+    }
 
     // ---- vm (2) ----
     Node& vm = nd(root, 2, "vm");
@@ -339,7 +361,8 @@ Node& build_tree() {
         Out o; pack(o, b, sizeof b); return o;
     });
     lint(vm, 300, "shared_region_version", [] { return (int64_t)3; });   // xnu-1357; iOS 3 dyld asks (ours); iOS 4+ dyld never does
-    lint(vm, 0x101, "pagesize", [] { return (int64_t)4096; });
+    { Node& n = lint(vm, 0x101, "pagesize", [] { return (int64_t)4096; });
+      n.get = [](Ctx& c, Out& o) { pack_i32(o, c.k.mem().is64 ? 16384 : 4096); return 0; }; }
     lint(vm, 0x102, "page_free_count", [] { return (int64_t)(profile::physmem_mb() * 256 / 10); });   // ~10% of pages
     lint(vm, 0x103, "page_speculative_count", [] { return (int64_t)0; });
     lint(vm, 0x104, "page_purgeable_count", [] { return (int64_t)0; });
@@ -431,7 +454,8 @@ Node& build_tree() {
     lint(hw, 106, "logicalcpu_max", [] { return (int64_t)profile::ncpu(); });
     lint(hw, 107, "physicalcpu_max", [] { return (int64_t)profile::ncpu(); });
     lint(hw, 108, "activecpu", [] { return (int64_t)profile::ncpu(); });
-    lquad(hw, 109, "pagesize", [] { return (int64_t)4096; }, true);
+    { Node& n = lquad(hw, 109, "pagesize", [] { return (int64_t)4096; }, true);
+      n.get = [](Ctx& c, Out& o) { pack_i64(o, c.k.mem().is64 ? 16384 : 4096); return 0; }; }
     lquad(hw, 110, "busfrequency", [] { return (int64_t)100000000; });
     lquad(hw, 111, "busfrequency_min", [] { return (int64_t)100000000; });
     lquad(hw, 112, "busfrequency_max", [] { return (int64_t)100000000; });
@@ -474,16 +498,16 @@ void log_unknown(const std::string& key, const char* fmt, const std::string& det
 // Copies out like put_out used to (ENOMEM tells the caller the needed length), but a short buffer still receives the head.
 Ret emit(Kernel& k, uint32_t oldp, uint32_t oldlenp, const uint8_t* data, size_t len) {
     if (!oldlenp) return Ret::ok(0);
-    uint32_t cap = k.mem().r32(oldlenp);
+    uint32_t cap = abi64::rd_size(k.mem(), oldlenp);
     if (oldp) {
         if (cap < len) {
             if (cap) k.mem().write(oldp, data, cap);
-            k.mem().w32(oldlenp, (uint32_t)len);
+            abi64::wr_size(k.mem(), oldlenp, (uint32_t)len);
             return Ret::fail(ENOMEM);
         }
         k.mem().write(oldp, data, (uint32_t)len);
     }
-    k.mem().w32(oldlenp, (uint32_t)len);
+    abi64::wr_size(k.mem(), oldlenp, (uint32_t)len);
     return Ret::ok(0);
 }
 
@@ -520,12 +544,37 @@ std::string mib_str(const int* mib, uint32_t n) {
 }  // namespace
 
 // a = sysctl args: name, namelen, oldp, oldlenp, newp, newlen.
+Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a);
+// Name -> oid (name2oid, sysctlbyname). False if a component is unknown.
+bool sysctl_name2oid(const std::string& name, std::vector<int>& ids) {
+    Node* cur = &build_tree();
+    size_t pos = 0;
+    if (name.empty()) return false;
+    while (pos <= name.size()) {
+        size_t dot = name.find('.', pos);
+        std::string part = name.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+        Node* c = part.empty() ? nullptr : cur->find_name(part);
+        if (!c) return false;
+        ids.push_back(c->id);
+        cur = c;
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    return ids.size() <= 12;
+}
+
 Ret sysctl_dispatch(Kernel& k, const uint32_t* a) {
-    Node& root = build_tree();
     uint32_t namelen = a[1];
     if (namelen < 1 || namelen > 12) return Ret::fail(EINVAL);
     int mib[12] = {};
     for (uint32_t i = 0; i < namelen; i++) mib[i] = (int)k.mem().r32(a[0] + 4 * i);
+    return sysctl_dispatch_mib(k, mib, namelen, a);
+}
+
+// a[2..5] = oldp, oldlenp, newp, newlen (a[0], a[1] unused: the oid is mib[0..namelen)).
+Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a) {
+    Node& root = build_tree();
+    if (namelen < 1 || namelen > 12) return Ret::fail(EINVAL);
     const uint32_t oldp = a[2], oldlenp = a[3], newp = a[4], newlen = a[5];
 
     if (mib[0] == 0 && namelen >= 2) {   // CTL_UNSPEC introspection
@@ -547,20 +596,7 @@ Ret sysctl_dispatch(Kernel& k, const uint32_t* a) {
             std::string name = k.mem().read_str(newp, std::min<uint32_t>(newlen, 1024));
             while (!name.empty() && name.back() == 0) name.pop_back();
             std::vector<int> ids;
-            Node* cur = &root;
-            size_t pos = 0;
-            bool ok = !name.empty();
-            while (ok && pos <= name.size()) {
-                size_t dot = name.find('.', pos);
-                std::string part = name.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
-                Node* c = part.empty() ? nullptr : cur->find_name(part);
-                if (!c) { ok = false; break; }
-                ids.push_back(c->id);
-                cur = c;
-                if (dot == std::string::npos) break;
-                pos = dot + 1;
-            }
-            if (!ok || ids.size() > 12) {
+            if (!sysctl_name2oid(name, ids)) {
                 log_unknown("name:" + name, "[sysctl] UNKNOWN name \"%s\" -> ENOENT\n", name, -1);
                 return Ret::fail(ENOENT);
             }
@@ -612,8 +648,11 @@ Ret sysctl_dispatch(Kernel& k, const uint32_t* a) {
     // Activation shim: lockdownd's dealwith_activation short-circuits to "Activated" on dev
     // boards (hw.model ending in "DEV", not K48). Activation records need Apple's signature,
     // so lockdownd alone sees the profile's dev_model (N90DEV); it reads hw.model nowhere else. IOSUSER_NO_HACTIVATE=1: off.
+    // iOS 8 moved dealwith_activation into mobactivationd, which reads hw.model itself: same shim for it.
     static const bool hact = !getenv("IOSUSER_NO_HACTIVATE");
-    if (hact && namelen == 2 && mib[0] == 6 && mib[1] == 2 && !newp && k.task().exe == "/usr/libexec/lockdownd") {
+    if (hact && namelen == 2 && mib[0] == 6 && mib[1] == 2 && !newp &&
+        (k.task().exe == "/usr/libexec/lockdownd" ||
+         k.task().exe == "/System/Library/PrivateFrameworks/MobileActivation.framework/Support/mobactivationd")) {
         const char* dm = profile::dev().dev_model;
         return emit(k, oldp, oldlenp, (const uint8_t*)dm, strlen(dm) + 1);
     }
@@ -622,7 +661,7 @@ Ret sysctl_dispatch(Kernel& k, const uint32_t* a) {
     Out o;
     int e = cur->get ? cur->get(c, o) : ENOENT;
     if (e) return Ret::fail(e);
-    if (cur->dual && o.size() == 8 && oldp && oldlenp && k.mem().r32(oldlenp) == 4) o.resize(4);   // int-sized caller
+    if (cur->dual && o.size() == 8 && oldp && oldlenp && abi64::rd_size(k.mem(), oldlenp) == 4) o.resize(4);   // int-sized caller
     Ret r = (oldp || oldlenp) ? emit(k, oldp, oldlenp, o.data(), o.size()) : Ret::ok(0);
     if (r.err) return r;
     if (newp) {

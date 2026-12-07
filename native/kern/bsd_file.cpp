@@ -1,3 +1,4 @@
+#include <cstddef>
 // BSD file syscalls. Guest fds are host fds (pass-through); paths go through the Vfs.
 // Struct layouts are translated by hand: ILP32 armv7 with 4-byte aligned 64-bit fields.
 #include <dirent.h>
@@ -18,11 +19,13 @@
 #include <sys/ioctl.h>
 #include <sys/file.h>
 #include <termios.h>
+#include "profile/profile.h"
 #include <cstring>
 #include <thread>
 #include <chrono>
 #include <sys/time.h>
 
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "net/net.h"
 #include "kern/stats.h"
@@ -32,6 +35,7 @@
 #include "kern/vfsops.h"
 
 namespace kern {
+bool conninfo_ioctl(Kernel& k, int hfd, uint32_t req, uint32_t arg, Ret& r);   // kern/bsd_net.cpp
 std::string open_write_path(Kernel& k, const std::string& g, const std::string& cwd, int flags);
 namespace {
 
@@ -82,7 +86,43 @@ void fill_common(T& g, const struct stat& s) {
     g.size = s.st_size; g.blocks = s.st_blocks; g.blksize = s.st_blksize; g.flags = IOS_USER_ST_FLAGS(s); g.gen = 0;
 }
 
+// arm64 layouts (natural alignment, 16-byte timespec): struct stat64 144 bytes, struct stat (32-bit ino) 120 bytes.
+struct gts64 { int64_t sec, nsec; };
+struct gstat64_a64 {
+    int32_t dev; uint16_t mode, nlink; uint64_t ino; uint32_t uid, gid; int32_t rdev;
+    gts64 at, mt, ct, bt;
+    int64_t size, blocks; int32_t blksize; uint32_t flags, gen; int32_t lspare; int64_t qspare[2];
+};
+struct gstat_a64 {
+    int32_t dev; uint32_t ino; uint16_t mode, nlink; uint32_t uid, gid; int32_t rdev;
+    gts64 at, mt, ct;
+    int64_t size, blocks; int32_t blksize; uint32_t flags, gen; int32_t lspare; int64_t qspare[2];
+};
+static_assert(sizeof(gstat64_a64) == 144 && offsetof(gstat64_a64, at) == 32 && offsetof(gstat64_a64, size) == 96);
+static_assert(sizeof(gstat_a64) == 120 && offsetof(gstat_a64, at) == 24);
+
+template <typename T>
+static void fill_a64(T& g, const struct stat& s) {
+    g.dev = (int32_t)s.st_dev; g.mode = s.st_mode; g.nlink = (uint16_t)s.st_nlink;
+    g.uid = s.st_uid == getuid() ? 0 : s.st_uid; g.gid = s.st_uid == getuid() ? 0 : s.st_gid; g.rdev = (int32_t)s.st_rdev;
+    g.at = {s.st_atimespec.tv_sec, s.st_atimespec.tv_nsec};
+    g.mt = {s.st_mtimespec.tv_sec, s.st_mtimespec.tv_nsec};
+    g.ct = {s.st_ctimespec.tv_sec, s.st_ctimespec.tv_nsec};
+    g.size = s.st_size; g.blocks = s.st_blocks; g.blksize = s.st_blksize; g.flags = IOS_USER_ST_FLAGS(s); g.gen = 0;
+}
+
 Ret put_stat(Kernel& k, uint32_t buf, const struct stat& s, bool is64) {
+    if (k.mem().is64) {   // 64-bit task (kern/abi64.h)
+        if (is64) {
+            gstat64_a64 g{}; fill_a64(g, s); g.ino = s.st_ino;
+            g.bt = {s.st_birthtimespec.tv_sec, s.st_birthtimespec.tv_nsec};
+            if (!k.mem().write(buf, &g, sizeof g)) return Ret::fail(EFAULT);
+        } else {
+            gstat_a64 g{}; fill_a64(g, s); g.ino = (uint32_t)s.st_ino;
+            if (!k.mem().write(buf, &g, sizeof g)) return Ret::fail(EFAULT);
+        }
+        return Ret::ok(0);
+    }
     if (is64) {
         gstat64 g{}; fill_common(g, s); g.ino = s.st_ino;
         g.bt = {(int32_t)s.st_birthtimespec.tv_sec, (int32_t)s.st_birthtimespec.tv_nsec};
@@ -139,7 +179,8 @@ Ret sys_writev(Kernel& k, const uint32_t* a) {
     std::vector<mem::GuestSpan> sp;
     sp.reserve(a[2]);
     for (uint32_t i = 0; i < a[2]; i++) {
-        uint32_t b = k.mem().r32(a[1] + i * 8), l = k.mem().r32(a[1] + i * 8 + 4);
+        uint32_t b, l;
+        abi64::iov_at(k.mem(), a[1], i, b, l);
         sp.emplace_back(k.mem(), b, l, true, false);
         iov[i] = {sp.back().data(), l};
     }
@@ -159,7 +200,8 @@ Ret sys_readv(Kernel& k, const uint32_t* a) {
     std::vector<mem::GuestSpan> sp;
     sp.reserve(a[2]);
     for (uint32_t i = 0; i < a[2]; i++) {
-        uint32_t b = k.mem().r32(a[1] + i * 8), l = k.mem().r32(a[1] + i * 8 + 4);
+        uint32_t b, l;
+        abi64::iov_at(k.mem(), a[1], i, b, l);
         sp.emplace_back(k.mem(), b, l, false, true);
         iov[i] = {sp.back().data(), l};
     }
@@ -191,8 +233,12 @@ static bool fsevents_ioctl(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, R
     if (!f.fsev) {
         // The device itself: only FSEVENTS_CLONE _IOW('s', 1, fsevent_clone_args {int8_t* event_list;
         // int32_t num_events, event_queue_depth; int32_t* fd}).
-        if (cmd != 0x80107301) { r = Ret::fail(EINVAL); return true; }
-        uint32_t nev = k.mem().r32(arg + 4), depth = k.mem().r32(arg + 8), pfd = k.mem().r32(arg + 12);
+        // LP64 (64-bit fseventsd): 24 bytes {event_list @0, num_events @8, depth @12, fd @16}, so the command
+        // number is 0x80187301.
+        uint32_t nev, depth, pfd;
+        if (cmd == 0x80107301) { nev = k.mem().r32(arg + 4); depth = k.mem().r32(arg + 8); pfd = k.mem().r32(arg + 12); }
+        else if (cmd == 0x80187301 && k.mem().is64) { nev = k.mem().r32(arg + 8); depth = k.mem().r32(arg + 12); pfd = (uint32_t)abi64::win(k.mem().r64(arg + 16)); }
+        else { r = Ret::fail(EINVAL); return true; }
         if ((int32_t)nev < 0 || nev > 4096) { r = Ret::fail(EINVAL); return true; }
         int p[2];
         if (hostio::pipe(p) < 0) { r = Ret::fail(errno); return true; }   // as sys_pipe
@@ -219,11 +265,42 @@ static bool fsevents_ioctl(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, R
     return true;
 }
 
+// /dev/pf and /dev/pfm (iOS 8+, xnu bsd/net/pf_ioctl.c): pfd opens /dev/pfm and exits 2 without it, and
+// misd's PFUserDeleteRules then waits on pfd forever, so wifid, mediaserverd, backboardd and SpringBoard
+// wait behind it (no first frame). No packet filter here: every ioctl succeeds and output-only (_IOR)
+// arguments read back zeroed; _IOWR arguments keep what the caller passed.
+static bool pf_dev(const std::string& g) { return g == "/dev/pf" || g == "/dev/pfm"; }
+static bool pf_open(Kernel& k, const std::string& g, int flags, Ret& r) {
+    if (!profile::ios8plus()) return false;
+    std::string n = k.vfs.normalize(g, k.task().cwd);
+    if (!pf_dev(n)) return false;
+    int fd = open("/dev/null", O_RDWR);
+    if (fd < 0) { r = Ret::fail(errno); return true; }
+    auto f = std::make_shared<HostFile>(fd);
+    f->gpath = n;
+    int gfd = k.task().fds.install(f, 0, (flags & O_CLOEXEC) != 0);
+    r = gfd < 0 ? Ret::fail(EMFILE) : Ret::ok(gfd);
+    return true;
+}
+static bool pf_ioctl(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, Ret& r) {
+    if (!pf_dev(f.gpath)) return false;
+    uint32_t len = (cmd >> 16) & 0x1fff;
+    if ((cmd & 0xc0000000u) == 0x40000000u && len && arg) {   // IOC_OUT only
+        std::vector<uint8_t> z(len, 0);
+        if (!k.mem().write(arg, z.data(), len)) { r = Ret::fail(EFAULT); return true; }
+    }
+    if (k.trace) fprintf(stderr, "[pf] %d ioctl 0x%08x -> 0\n", k.task().pid, cmd);
+    r = Ret::ok(0);
+    return true;
+}
+
+static bool in_overlay(Kernel& k, const std::string& h);
 Ret sys_open(Kernel& k, const uint32_t* a) {
     std::string g = k.gpath(a[0]);
     int flags = (int)a[1];
     if (Ret r; net::open_hook(k, g, flags, r)) return r;   // /dev/bpf* (net/)
     if (Ret r; fsevents_open(k, g, flags, r)) return r;
+    if (Ret r; pf_open(k, g, flags, r)) return r;
     if (Ret r; pty::open_hook(k, g, flags, r)) return r;   // /dev/ptmx, /dev/ttysNNN, /dev/tty (kern/pty.cpp)
     bool wr = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
     bool nofollow = flags & O_NOFOLLOW;
@@ -231,6 +308,20 @@ Ret sys_open(Kernel& k, const uint32_t* a) {
     int fd = Vfs::open_bt_uart(h);
     if (fd == -2) fd = open(h.c_str(), flags & ~O_CLOEXEC, (mode_t)(a[2] & ~k.task().umask));
     else if (fd >= 0) fcntl(fd, F_SETFL, flags & O_NONBLOCK);   // dups share one description: set it per open
+    // Root ignores mode bits (xnu vnode_authorize: suser passes DAC). The host user does not: open with the owner
+    // bits added, then put the mode back. backupd (root) creates /tmp/RestoreFromBackupLock with open(O_CREAT) and no
+    // mode, so the file gets stack junk (e.g. 0140); every later backupd then died on "Permission denied".
+    if (fd < 0 && errno == EACCES && k.task().euid == 0) {
+        struct stat st;
+        if (stat(h.c_str(), &st) == 0 && st.st_uid == getuid() && !S_ISDIR(st.st_mode) && in_overlay(k, h)) {
+            mode_t m = st.st_mode & 07777;
+            chmod(h.c_str(), m | 0600);
+            fd = open(h.c_str(), flags & ~O_CLOEXEC, (mode_t)(a[2] & ~k.task().umask));
+            int e = errno;
+            chmod(h.c_str(), m);
+            errno = e;
+        }
+    }
     // /dev/console -> host /dev/stderr: reopening it O_RDWR fails when stderr is a write-only file (a log redirect);
     // the guest console is ours to give, so hand out the host stderr itself (iPhone OS 1.0 launchd opens it O_RDWR).
     // In the iOS app sandbox /dev/stderr does not open at all (ENOENT): same fallback, /dev/null as the last resort.
@@ -529,9 +620,12 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
     case 64: {
         struct stat st;
         if (!is_vnode(*f, &st)) return Ret::fail(EBADF);
-        if ((hostio::fcntl(f->fd, F_GETFL) & O_ACCMODE) == O_RDONLY) return Ret::fail(EBADF);   // write access
+        // xnu checks write permission on the vnode (vnode_authorize WRITE_DATA), not the fd's open mode. A directory
+        // fd is always O_RDONLY: iOS 8 installd / containermanagerd set class 4 on new dirs (else no app containers).
+        if (!S_ISDIR(st.st_mode) && (hostio::fcntl(f->fd, F_GETFL) & O_ACCMODE) == O_RDONLY) return Ret::fail(EBADF);
         uint32_t cls = a[2];
-        if (cls < 1 || cls > 4) return Ret::fail(EINVAL);   // PROTECTION_CLASS_A..D
+        // PROTECTION_CLASS_A..D; directories may also be DIR_NONE (0) (xnu cp_is_valid_class)
+        if (cls < (S_ISDIR(st.st_mode) ? 0u : 1u) || cls > 4) return Ret::fail(EINVAL);
         std::lock_guard<std::mutex> g(prot_mu);
         prot_class[{st.st_dev, st.st_ino}] = int(cls);
         return Ret::ok(0);
@@ -603,6 +697,7 @@ Ret sys_ioctl(Kernel& k, const uint32_t* a) {
     }
     }
     if (Ret r; fsevents_ioctl(k, *f, a[1], a[2], r)) return r;
+    if (Ret r; pf_ioctl(k, *f, a[1], a[2], r)) return r;
     // Fake disk nodes (kern/vfs.h disk_dev): the disk(4) ioctls fsck_hfs / mount_hfs ask.
     if (int d = Vfs::disk_dev(f->gpath)) {
         uint64_t blocks = (d & 0xf) == 1 ? root_disk_bytes() / 512 : kDataDiskBytes / 512;
@@ -620,6 +715,7 @@ Ret sys_ioctl(Kernel& k, const uint32_t* a) {
         fprintf(stderr, "[bsd] disk ioctl %s req=0x%08x -> ENOTTY\n", f->gpath.c_str(), a[1]);
         return Ret::fail(ENOTTY);
     }
+    if (Ret r; conninfo_ioctl(k, f->fd, a[1], a[2], r)) return r;   // SIOCGCONNINFO (kern/bsd_net.cpp)
     if (Ret r; net::ioctl_hook(k, *f, a[1], a[2], r)) return r;   // interfaces, kernel events, 802.11 (net/)
     // _IOC(inout, group, num, len): the BSD ioctl encoding
     switch (a[1]) {
@@ -745,9 +841,22 @@ static bool list_dir(Kernel& k, HostFile& f) {
         while (dirent* e = readdir(d)) {
             if (root_dir && hi == 0 && !k.vfs.overlay.empty() && !strncmp(e->d_name, ".ios-user-", 10)) continue;   // vfs logs
             if (lower && k.vfs.is_whiteout((root_dir ? "" : f.gpath) + "/" + e->d_name)) continue;   // deleted by the guest
-            if (seen.insert(e->d_name).second) f.ents.push_back({e->d_name, e->d_type, e->d_ino});
+            std::string nm = vfs_guest_name(e->d_name);
+            if (seen.insert(nm).second) f.ents.push_back({nm, e->d_type, e->d_ino});
         }
         closedir(d);
+    }
+    // iOS volumes are HFS+: entries come back in catalog key order (case-insensitive name order), not the host's
+    // APFS hash order. iOS 8 datamigrator runs DataClassMigrators in directory order ("00LaunchServicesMigrator",
+    // "0AppMigrator" sort first by design); in hash order MobileSlideShow ran before Accounts and deadlocked on
+    // accountsd, which holds clients until Accounts.migrator posts ACMigrationDidFinish.
+    if (profile::ios8plus() && f.gpath != "/dev") {
+        auto dot = [](const std::string& n) { return n == "." || n == ".."; };
+        auto it = std::stable_partition(f.ents.begin(), f.ents.end(), [&](const auto& e) { return dot(e.name); });
+        std::sort(it, f.ents.end(), [](const auto& x, const auto& y) {
+            int c = strcasecmp(x.name.c_str(), y.name.c_str());
+            return c ? c < 0 : x.name < y.name;
+        });
     }
     if (f.gpath == "/dev")   // ptmx and the live ttysNNN (ttyname walks /dev for the slave's st_rdev)
         for (auto& n : pty::dev_names())
@@ -1061,7 +1170,7 @@ Ret sys_flock(Kernel& k, const uint32_t* a) {
 static int read_times(Kernel& k, uint32_t tvp, struct timespec ts[2]) {
     if (!tvp) { ts[0].tv_sec = ts[1].tv_sec = 0; ts[0].tv_nsec = ts[1].tv_nsec = UTIME_NOW; return 0; }
     int32_t tv[4];
-    if (!k.mem().read(tvp, tv, sizeof tv)) return EFAULT;
+    if (!abi64::read_tvs(k.mem(), tvp, tv, 2)) return EFAULT;
     for (int i = 0; i < 2; i++) {
         if (tv[2 * i + 1] < 0 || tv[2 * i + 1] >= 1000000) return EINVAL;
         ts[i].tv_sec = tv[2 * i]; ts[i].tv_nsec = (long)tv[2 * i + 1] * 1000;
@@ -1204,7 +1313,11 @@ struct AttrPacker {
     void put(const void* p, size_t n) { const uint8_t* b = (const uint8_t*)p; fixed.insert(fixed.end(), b, b + n); }
     void u32(uint32_t v) { put(&v, 4); }
     void u64(uint64_t v) { put(&v, 8); }
-    void ts(const struct timespec& t) { int32_t v[2] = {(int32_t)t.tv_sec, (int32_t)t.tv_nsec}; put(v, 8); }
+    bool lp64 = false;   // 64-bit task: times are user64_timespec {i64 sec, i64 nsec} (xnu attr_pack_time)
+    void ts(const struct timespec& t) {
+        if (lp64) { int64_t v[2] = {(int64_t)t.tv_sec, (int64_t)t.tv_nsec}; put(v, 16); }
+        else { int32_t v[2] = {(int32_t)t.tv_sec, (int32_t)t.tv_nsec}; put(v, 8); }
+    }
     void zero(size_t n) { fixed.insert(fixed.end(), n, 0); }
     // attrreference: offset is from the reference itself; fixed up in finish() once the fixed size is known.
     std::vector<std::pair<size_t, size_t>> refs;   // (fixed offset of ref, var offset)
@@ -1217,18 +1330,18 @@ struct AttrPacker {
         while (var.size() & 3) var.push_back(0);
     }
 };
-Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, uint32_t alp, uint32_t buf, uint32_t size, uint32_t opts) {
-    uint32_t al[6] = {};
-    if (!k.mem().read(alp, al, sizeof al)) return Ret::fail(EFAULT);
-    if ((al[0] & 0xffff) != 5) return Ret::fail(EINVAL);   // ATTR_BIT_MAP_COUNT
+// Packs one object's attributes (u32 length, fixed part, variable part; length left 0) into `out`.
+static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath, const uint32_t* al, std::vector<uint8_t>& out) {
     uint32_t cmn = al[1], vol = al[2], dir = al[3], file = al[4];
     bool isdir = S_ISDIR(s.st_mode);
     if (isdir) file = 0; else dir = 0;   // xnu: file attrs only for files, dir attrs only for dirs
     if (vol && !(vol & 0x80000000)) return Ret::fail(EINVAL);   // ATTR_VOL_INFO required
     AttrPacker p;
+    p.lp64 = k.mem().is64;
     auto host_uid = [&](uint32_t u) { return u == getuid() ? 0u : u; };
     std::string name = gpath == "/" || gpath.empty() ? "/" : gpath.substr(gpath.find_last_of('/') + 1);
     if (cmn & 0x80000000) { uint32_t r[5] = {cmn & 0x7fffffff, vol, dir, file, 0}; p.put(r, 20); }   // ATTR_CMN_RETURNED_ATTRS
+    if (cmn & 0x20000000) p.u32(0);                                  // ERROR (right after RETURNED_ATTRS)
     if (cmn & 0x1) p.ref(name);                                      // NAME
     if (cmn & 0x2) p.u32((uint32_t)s.st_dev);                        // DEVID
     if (cmn & 0x4) { p.u32((uint32_t)s.st_dev); p.u32(0x11); }       // FSID
@@ -1251,7 +1364,7 @@ Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, ui
     if (cmn & 0x400) p.ts(s.st_mtimespec);                           // MODTIME
     if (cmn & 0x800) p.ts(s.st_ctimespec);                           // CHGTIME
     if (cmn & 0x1000) p.ts(s.st_atimespec);                          // ACCTIME
-    if (cmn & 0x2000) p.zero(8);                                     // BKUPTIME
+    if (cmn & 0x2000) p.zero(p.lp64 ? 16 : 8);                       // BKUPTIME
     if (cmn & 0x4000) p.zero(32);                                    // FNDRINFO
     if (cmn & 0x8000) p.u32(host_uid(s.st_uid));                     // OWNERID
     if (cmn & 0x10000) p.u32(s.st_uid == getuid() ? 0 : s.st_gid);   // GRPID
@@ -1323,16 +1436,57 @@ Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, ui
         int32_t off = (int32_t)(fixed_end + vo - (4 + fo));
         memcpy(p.fixed.data() + fo, &off, 4);
     }
-    std::vector<uint8_t> out(4);
+    out.assign(4, 0);
     out.insert(out.end(), p.fixed.begin(), p.fixed.end());
     out.insert(out.end(), p.var.begin(), p.var.end());
+    if (k.trace) fprintf(stderr, "[bsd] %d getattrlist(%s, cmn 0x%x vol 0x%x dir 0x%x file 0x%x) = %zu bytes\n", k.task().pid, gpath.c_str(), cmn, vol, dir, file, out.size());
+    return Ret::ok(0);
+}
+Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, uint32_t alp, uint32_t buf, uint32_t size, uint32_t opts) {
+    uint32_t al[6] = {};
+    if (!k.mem().read(alp, al, sizeof al)) return Ret::fail(EFAULT);
+    if ((al[0] & 0xffff) != 5) return Ret::fail(EINVAL);   // ATTR_BIT_MAP_COUNT
+    std::vector<uint8_t> out;
+    if (Ret r = build_attrs(k, s, gpath, al, out); r.err) return r;
     uint32_t full = (uint32_t)out.size();
     uint32_t n = std::min<uint32_t>(full, size);
     uint32_t len = (opts & 0x4) ? full : n;   // FSOPT_REPORT_FULLSIZE
     memcpy(out.data(), &len, 4);
     if (n && !k.mem().write(buf, out.data(), n)) return Ret::fail(EFAULT);
-    if (k.trace) fprintf(stderr, "[bsd] %d getattrlist(%s, cmn 0x%x vol 0x%x dir 0x%x file 0x%x) = %u bytes\n", k.task().pid, gpath.c_str(), cmn, vol, dir, file, full);
     return Ret::ok(0);
+}
+// getattrlistbulk(dirfd, attrlist*, buf, bufsize, u64 options) (xnu-2782, syscall 461): attributes of the next
+// directory entries ("." and ".." never), one record each {u32 length; ...}, records padded to 8 bytes.
+// ATTR_CMN_RETURNED_ATTRS is required, volume attributes are refused. Returns the record count, 0 at the end.
+// iOS 8 CFURLEnumerator / NSFileManager enumerate directories with it.
+Ret sys_getattrlistbulk(Kernel& k, const uint32_t* a) {
+    auto f = k.task().fds.get((int)a[0]);
+    if (!f) return Ret::fail(EBADF);
+    if (Ret r = dir_fd_check(*f); r.err) return r;
+    uint32_t al[6] = {};
+    if (!k.mem().read(a[1], al, sizeof al)) return Ret::fail(EFAULT);
+    if ((al[0] & 0xffff) != 5 || !(al[1] & 0x80000000) || al[2]) return Ret::fail(EINVAL);
+    if (!list_dir(k, *f)) return Ret::fail(ENOTDIR);
+    uint32_t used = 0, count = 0;
+    std::string base = f->gpath == "/" ? "" : f->gpath;
+    while (f->dpos < f->ents.size()) {
+        auto& e = f->ents[f->dpos];
+        if (e.name == "." || e.name == "..") { f->dpos++; continue; }
+        std::string g = base + "/" + e.name;
+        struct stat st;
+        if (lstat(k.vfs.resolve(g, "/", false).c_str(), &st) < 0) { f->dpos++; continue; }
+        std::vector<uint8_t> rec;
+        if (Ret r = build_attrs(k, st, g, al, rec); r.err) return r;
+        while (rec.size() & 7) rec.push_back(0);
+        uint32_t len = (uint32_t)rec.size();
+        if (used + len > a[3]) { if (!count) return Ret::fail(ERANGE); break; }
+        memcpy(rec.data(), &len, 4);
+        if (!k.mem().write(a[2] + used, rec.data(), len)) return Ret::fail(EFAULT);
+        used += len;
+        count++;
+        f->dpos++;
+    }
+    return Ret::ok(count);
 }
 Ret sys_getattrlist(Kernel& k, const uint32_t* a) {
     std::string g = k.gpath(a[0]);
@@ -1704,6 +1858,7 @@ void register_bsd_file(SyscallTable& t) {
     t.bsd[200] = sys_truncate;
     t.bsd[220] = sys_getattrlist;
     t.bsd[228] = sys_fgetattrlist;
+    if (profile::ios8plus()) { t.bsd[461] = sys_getattrlistbulk; t.bsd_names[461] = "getattrlistbulk"; }   // xnu-2782
     t.bsd[221] = sys_setattrlist;   // times, mode, safe flags stored; Finder info / owner dropped
     t.bsd[34] = sys_chflags;    // proc.cpp's later sys_ok registration still wins until removed
     t.bsd[35] = sys_fchflags;

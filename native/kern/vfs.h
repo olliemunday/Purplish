@@ -8,9 +8,16 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <shared_mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace kern {
+
+// Host <-> guest file names that differ (iPhone sandbox; vfs.cpp). Identity on other hosts.
+std::string vfs_host_name(const std::string& path);
+std::string vfs_guest_name(const std::string& path_or_leaf);
+
 
 // Sizes of the fake disk0s1 (rootfs: the profile's volume size, e.g. 8C148 = 108037 blocks of
 // 8 KB) and disk0s2.
@@ -80,6 +87,11 @@ private:
     mutable std::mutex wh_mu;
     mutable std::atomic<bool> wh_loaded{false}, wh_any{false};
     mutable std::unordered_set<std::string> wh, opq;
+    // canonical(): rootfs symlink lookups by host path (read-only rootfs, so only with an overlay). Value: "\x01"
+    // not a symlink (or missing), else the link target ("" = readlink failed).
+    mutable std::shared_mutex rlink_mu;
+    mutable std::unordered_map<std::string, std::string> rlink;
+    bool root_link(const std::string& host, std::string& target) const;
     mutable std::mutex suid_mu;
     mutable bool suid_loaded = false;
     mutable std::unordered_set<uint64_t> suid;

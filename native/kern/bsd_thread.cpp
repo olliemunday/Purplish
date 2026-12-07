@@ -1,3 +1,4 @@
+#include <algorithm>
 // pthread support syscalls (bsdthread_*, thread_selfid, __semwait_signal, cancel state) and
 // minimal signals (sigaction / sigprocmask stored; nothing is delivered yet).
 #include <cerrno>
@@ -5,6 +6,8 @@
 #include <memory>
 
 #include "kern/kernel.h"
+#include "profile/profile.h"
+#include "kern/abi64.h"
 #include "kern/sync.h"
 
 namespace kern {
@@ -19,6 +22,30 @@ Ret sys_bsdthread_register(Kernel& k, const uint32_t* a) {
     t.threadstart = a[0];
     t.wqthread = a[1];
     t.pthsize = a[2];
+    if (profile::ios8plus()) {
+        // libpthread-105 kext _bsdthread_register: a[3] = struct _pthread_registration_data {u64 version (in),
+        // u64 dispatch_queue_offset (in), u32 main_qos (out)}, a[4] = its size (was targetconc_ptr). Returns the
+        // feature set: iOS 8 libdispatch requires FINEPRIO (no legacy workqueue fallback: brk #1).
+        if (a[3]) {
+            uint8_t d[24] = {};
+            uint32_t n = std::min<uint32_t>(a[4], sizeof d);
+            if (!k.mem().read(a[3], d, n)) return Ret::fail(EINVAL);
+            uint64_t off; memcpy(&off, d + 8, 8);
+            t.dispatchqueue_offset = (uint32_t)off;
+            // Main thread QoS unspecified -> the kernel imposes THREAD_QOS_LEGACY: pthread_qos_class_get_priority
+            // = _pthread_priority_make_newest(QOS_CLASS_DEFAULT, 0, 0).
+            uint32_t main_qos = 0x8ff;
+            memcpy(d + 16, &main_qos, 4);
+            if (!k.mem().write(a[3], d, n)) return Ret::fail(EINVAL);
+        } else {
+            t.targconc = a[4];
+            t.dispatchqueue_offset = a[5];
+        }
+        t.wq_fineprio = true;
+        if (k.trace) fprintf(stderr, "[thr] bsdthread_register(threadstart 0x%x, wqthread 0x%x, pthsize %u) iOS 8\n", a[0], a[1], a[2]);
+        // DISPATCHFUNC | FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | QOS_DEFAULT (PTHREAD_FEATURE_SUPPORTED)
+        return Ret::ok(0x4000001f);
+    }
     t.targconc = a[4];
     t.dispatchqueue_offset = a[5];
     if (k.trace) fprintf(stderr, "[thr] bsdthread_register(threadstart 0x%x, wqthread 0x%x, pthsize %u)\n", a[0], a[1], a[2]);
@@ -39,8 +66,9 @@ Ret sys_bsdthread_create(Kernel& k, const uint32_t* a) {
         stacksize = stack;   // xnu passes user_stack as the stack size in custom mode too
     } else {
         stacksize = stack;
-        uint32_t pth = (t.pthsize + mem::kPageMask) & ~mem::kPageMask;
-        uint32_t guard = mem::kPageSize;
+        const uint32_t pg = t.mem->is64 ? 0x4000 : mem::kPageSize;   // vm_map_page_size: 16K for a 64-bit task
+        uint32_t pth = (t.pthsize + pg - 1) & ~(pg - 1);
+        uint32_t guard = pg;
         int err;
         uint32_t base = k.do_mmap(0, guard + stacksize + pth, 3, 0x1002, -1, 0, err);
         if (err) return Ret::fail(ENOMEM);
@@ -49,9 +77,21 @@ Ret sys_bsdthread_create(Kernel& k, const uint32_t* a) {
         th_pthread = th_stack;
     }
     uint32_t entry = t.threadstart;
+    const uint64_t arg64 = k.cpu().is64() ? k.cpu().xreg(1) : arg;   // 64-bit task: the whole func_arg (any value)
     auto kport = std::make_shared<uint32_t>(0);
     std::lock_guard<std::mutex> g(k.ipc.mu);
     Thread* nt = k.create_thread(t, true, [=](cpu::Cpu& c) {
+        if (c.is64()) {   // A64 thread_start(pthread, kport, func, arg, stacksize, flags) (kern/abi64.h)
+            c.set_xreg(0, abi64::va(th_pthread));
+            c.set_xreg(1, *kport);
+            c.set_xreg(2, abi64::va_or_null(func));
+            c.set_xreg(3, arg64);
+            c.set_xreg(4, stacksize);
+            c.set_xreg(5, flags);
+            c.set_xreg(31, abi64::va(th_stack));
+            c.set_xreg(32, abi64::va(entry));
+            return;
+        }
         c.set_reg(0, th_pthread);
         c.set_reg(1, *kport);
         c.set_reg(2, func);
@@ -114,13 +154,22 @@ Ret sys_sigaction(Kernel& k, const uint32_t* a) {
     if (sig == 0 || sig >= 32 || sig == 9 || sig == 17) return Ret::fail(EINVAL);  // not SIGKILL / SIGSTOP
     std::lock_guard<std::mutex> g(k.ipc.mu);
     SigAction& s = k.task().sig[sig];
+    // LP64: __sigaction {u64 handler, u64 tramp, u32 mask, i32 flags} (24 bytes), sigaction {u64 handler, u32 mask,
+    // i32 flags} (16). Handler/tramp are kept as window offsets (abi64::va gives the address back).
+    const bool lp = k.mem().is64;
     if (a[2]) {
-        uint32_t o[3] = {s.handler, s.mask, s.flags};
-        k.mem().write(a[2], o, 12);
+        if (lp) {
+            uint32_t o[4] = {s.handler, (s.handler > 1) ? 1u : 0u, s.mask, s.flags};
+            k.mem().write(a[2], o, 16);
+        } else {
+            uint32_t o[3] = {s.handler, s.mask, s.flags};
+            k.mem().write(a[2], o, 12);
+        }
     }
     if (a[1]) {
-        uint32_t n[4];
-        if (!k.mem().read(a[1], n, 16)) return Ret::fail(EFAULT);
+        uint32_t n[6];
+        if (!k.mem().read(a[1], n, lp ? 24 : 16)) return Ret::fail(EFAULT);
+        if (lp) { n[0] = (uint32_t)abi64::win(n[0] | (uint64_t)n[1] << 32); n[1] = (uint32_t)abi64::win(n[2] | (uint64_t)n[3] << 32); n[2] = n[4]; n[3] = n[5]; }
         s.handler = n[0]; s.tramp = n[1]; s.mask = n[2]; s.flags = n[3];
         // Setting an ignored disposition (SIG_IGN, or SIG_DFL on a default-ignored signal) discards a pending
         // instance (xnu sigaction: SIGCONT excepted since it still continues). SIGCHLD/URG/IO/WINCH default to ignore.

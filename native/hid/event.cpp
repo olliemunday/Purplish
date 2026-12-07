@@ -38,11 +38,18 @@ struct Layout {
 constexpr Layout kV4{0x18, 0x14, 0x1c, 0x5c, 0x28, false, false};
 constexpr Layout kV6{0x10, 0x20, 0x28, 0x68, 0x34, true, false};
 constexpr Layout kV7{0x1c, 0x10, 0x18, 0x58, 0x24, true, true};
+// iOS 7.0 (11A470a IOKit _IOHIDEventCreateWithBytes 0x182597aac, arm64): header 0x24 {u64 ts, u64, u64, u32
+// options, u32 attribute length, u32 count}; event base as 7.1.
+constexpr Layout kV70{0x24, 0x10, 0x18, 0x58, 0x24, true, true};
+// iOS 8 (12A365 IOKit _IOHIDEventCreateDigitizerEvent 0x182e03a5c): digitizer 0x5c, one more word at the end;
+// twist and auxPressure trade places (+0x28/+0x2c), both 0 here. Header and other events as 7.1.
+constexpr Layout kV8{0x1c, 0x10, 0x18, 0x5c, 0x24, true, true};
 
 // v6: the iOS 6 family layout, which iOS 7 changed (profile version 7+).
 const Layout& layout(bool v6) {
     static const bool ios7 = atoi(profile::os().version) >= 7;
-    return !v6 ? kV4 : ios7 ? kV7 : kV6;
+    static const bool ios70 = strncmp(profile::os().version, "7.0", 3) == 0;
+    return !v6 ? kV4 : ios70 ? kV70 : profile::ios8plus() ? kV8 : ios7 ? kV7 : kV6;
 }
 
 void put32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
@@ -54,7 +61,7 @@ void header(const Layout& L, std::vector<uint8_t>& out, uint64_t ts, uint32_t co
     out.assign(L.header, 0);
     put64(&out[0x00], ts);
     if (L.v7) {
-        put32(&out[0x18], count);   // senderID, options, attribute length: 0
+        put32(&out[L.header - 4], count);   // senderID, options, attribute length: 0
     } else if (L.v6) {
         put32(&out[0x08], 0);  // options
         put32(&out[0x0c], count);

@@ -1,4 +1,5 @@
 #include "profile/profile.h"
+#include "kern/abi64.h"
 #include "kern/iokit/registry.h"
 
 #include <algorithm>
@@ -461,10 +462,37 @@ struct StubClient : UserClient {
 // AppleKeyStore with no passcode and no content protection keys: every call succeeds with zero
 // outputs, except selector 17 (MKBGetDeviceLockState) = 3 (kMobileKeyBagDisabled: no passcode).
 struct KeyStoreClient : UserClient {
-    int externalMethod(uint32_t sel, const uint64_t*, uint32_t nin, const void*, size_t sin, uint64_t* out, uint32_t* nout, void*,
-                       size_t* sout) override {
+    int externalMethod(uint32_t sel, const uint64_t* in, uint32_t nin, const void* sin_p, size_t sin, uint64_t* out, uint32_t* nout,
+                       void* sout_p, size_t* sout) override {
         for (uint32_t i = 0; i < *nout; i++) out[i] = 0;
+        // aks_wrap_key (10: in keybag, class; struct key -> out actual class; struct wrapped) and aks_unwrap_key (11: in
+        // keybag, class; struct wrapped -> struct key). iOS 8 securityd stores the class wrap returns in every keychain
+        // item (v3 blob) and maps it to the item's protection on read: class 0 and an empty wrapped key made securityd
+        // crash (SecAccessControlCopyData(NULL)) on every boot after the first. No device keys here: the "wrap" is the
+        // RFC 3394 IV (8 bytes, the real wrap's overhead) then the key, and unwrap strips it.
+        if (profile::ios8plus() && (sel == 10 || sel == 11) && nin >= 2) {
+            static const uint8_t iv[8] = {0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6};
+            const uint8_t* src = (const uint8_t*)sin_p;
+            uint8_t* dst = (uint8_t*)sout_p;
+            if (sel == 10) {
+                if (sin + 8 > *sout) return gfx::kIOReturnNoSpace;
+                memcpy(dst, iv, 8);
+                memcpy(dst + 8, src, sin);
+                *sout = sin + 8;
+                if (*nout >= 1) out[0] = in[1];   // the class asked for
+            } else {
+                if (sin < 8 || memcmp(src, iv, 8) != 0) return kIOReturnBadArgument;   // not ours (e.g. empty, old items)
+                if (sin - 8 > *sout) return gfx::kIOReturnNoSpace;
+                memcpy(dst, src + 8, sin - 8);
+                *sout = sin - 8;
+                *nout = 0;
+            }
+            return kIOReturnSuccess;
+        }
         if (sel == 17 && *nout >= 1) out[0] = 3;
+        // aks_get_lock_state (selector 7): bit 2 = unlocked since boot. iOS 8 MKBDeviceUnlockedSinceBoot reads it;
+        // 0 makes datamigrator launch PreBoard (the passcode-at-boot app) and wait for it forever.
+        if (sel == 7 && *nout >= 1 && profile::ios8plus()) out[0] = 4;
         *sout = 0;
         static int logged = 0;
         if (logged++ < 40) fprintf(stderr, "[iokit] AppleKeyStore externalMethod(selector %u, %u scalars, %zu struct bytes) -> ok\n", sel, nin, sin);
@@ -871,6 +899,7 @@ PortRef Registry::port_of(Entry* e) {
 static void bindTaskMemory(UserClientHost& h, Task& t) {
     mem::GuestMem* gm = t.mem;
     Task* st = &t;
+    h.is64 = gm->is64;
     h.read = [gm](uint32_t a, void* d, size_t n) { return gm->read(a, d, n); };
     h.write = [gm](uint32_t a, const void* s, size_t n) { return gm->write(a, s, n); };
     h.map_anywhere = [gm, st](uint32_t size) {
@@ -913,7 +942,10 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
             if (plane != "IODeviceTree" || !c->dt_name.empty()) v.push_back(c.get());
         return v;
     };
-    if (k_.trace) fprintf(stderr, "[iokit] id %d %s on %s\n", m.id, k_.mig_name(m.id), target ? target->name.c_str() : it ? "iterator" : conn ? "connect" : "main");
+    // Debug: IOSUSER_IOKIT_PID=<pid> traces every IOKit MIG call of that task (as --trace does for all).
+    static const int trace_pid = [] { const char* e = getenv("IOSUSER_IOKIT_PID"); return e ? atoi(e) : -1; }();
+    if (k_.trace || k_.task().pid == trace_pid)
+        fprintf(stderr, "[iokit] %d id %d %s on %s\n", k_.task().pid, m.id, k_.mig_name(m.id), target ? target->name.c_str() : it ? "iterator" : conn ? "connect" : "main");
     perf::set_call_key(perf::kKeyMig | ((uint32_t)m.id & 0xffffffu));   // the mach_msg in progress is this routine
 
     switch (m.id) {
@@ -1246,7 +1278,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         int kr = conn->client->mapMemory(type, &addr, &size);
         if (kr) { simple(kr); break; }
         Reply r(m); r.ndr(); r.u32(0);
-        if (m.id == 2819) { r.u32(addr); r.u32(size); } else { r.u64(addr); r.u64(size); }
+        if (m.id == 2819) { r.u32(addr); r.u32(size); } else { r.u64(abi64::out(*sender.mem, addr)); r.u64(size); }   // va for a 64-bit task
         rep = r.build();
         break;
     }

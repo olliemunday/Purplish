@@ -6,6 +6,7 @@
 // AF_INET/AF_INET6 are host sockets too (the host is Darwin: same sockaddr layouts, sockopt numbers
 // and errno); the guest's own address (en0, net/) is mapped to the host's on bind/connect and back
 // on getsockname. PF_ROUTE and PF_SYSTEM are emulated in net/.
+#include "profile/profile.h"
 #include <poll.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -20,6 +21,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "kern/hostio.h"
 #include "kern/guest_abi.h"
@@ -261,6 +263,10 @@ Ret sys_setsockopt(Kernel& k, const uint32_t* a) {
     int e = errno;
     if (k.trace) fprintf(stderr, "[net] setsockopt(%u, %u) -> %s\n", a[1], a[2], strerror(e));
     if (e == ENOPROTOOPT && xnu_only_sockopt((int)a[1], (int)a[2])) return Ret::ok(0);
+    // SO_DELEGATED / SO_DELEGATED_UUID / SO_NECP_ATTRIBUTES: a process acting for another (WebKit networking
+    // for Safari) tags its sockets, the dns_sd connection to mDNSResponder included. The host refuses them on its
+    // own sockets (not entitled: EINVAL/EPERM) and libdns_sd then fails every lookup. Not modeled: accepted.
+    if (profile::ios8plus() && a[1] == 0xffff && a[2] >= 0x1107 && a[2] <= 0x1109) return Ret::ok(0);
     // Emulated PF_ROUTE / PF_SYSTEM sockets sit on a host datagram stand-in that rejects options the real
     // protocol accepts: the guest sees success (no option state is kept).
     if (auto f = k.task().fds.get((int)a[0]); f && f->net) return Ret::ok(0);
@@ -318,6 +324,13 @@ Ret sys_sendto(Kernel& k, const uint32_t* a) {
     bool has = a[4] && sa_in(k, a[4], a[5], sa, l, false);
     if (has) net::rewrite_connect(&sa, l);
     mem::GuestSpan buf(k.mem(), a[1], a[2], true, false);
+    // Debug knob: IOSUSER_DUMP_SYSLOG=1 prints every sendto payload (asl/syslog lines) as text.
+    static const bool dump_sl = getenv("IOSUSER_DUMP_SYSLOG") != nullptr;
+    if (dump_sl && a[2]) {
+        std::string t((const char*)buf.data(), std::min<uint32_t>(a[2], 600));
+        for (char& c : t) if ((unsigned char)c < 32) c = ' ';
+        fprintf(stderr, "[syslog %d] %s\n", k.task().pid, t.c_str());
+    }
     ssize_t n = hostio::sendto(s, buf.data(), a[2], (int)a[3], has ? (sockaddr*)&sa : nullptr, has ? l : 0);
     if (n < 0) { int e = errno; sigpipe_on_epipe(k, s, e); return Ret::fail(e); }
     return Ret::ok(n);
@@ -342,6 +355,24 @@ Ret sys_recvfrom(Kernel& k, const uint32_t* a) {
 // type} is 12 bytes with 4-byte alignment on both sides, so control data copies as is, except
 // SCM_RIGHTS fds.
 struct GMsg { uint32_t name, namelen, iov, iovlen, control, controllen; int32_t flags; };
+// LP64 (arm64) msghdr: {u64 name; u32 namelen; u64 iov; i32 iovlen; u64 control; u32 controllen; i32 flags}, 48 bytes.
+// Pointers are window addresses: the low 32 bits are the offset.
+struct GMsg64 { uint64_t name; uint32_t namelen, pad0; uint64_t iov; int32_t iovlen, pad1; uint64_t control; uint32_t controllen; int32_t flags; };
+static_assert(sizeof(GMsg64) == 48, "LP64 msghdr");
+bool read_msg(Kernel& k, uint32_t at, GMsg& g) {
+    if (!k.mem().is64) return k.mem().read(at, &g, sizeof g);
+    GMsg64 w;
+    if (!k.mem().read(at, &w, sizeof w)) return false;
+    g = {(uint32_t)w.name, w.namelen, (uint32_t)w.iov, (uint32_t)w.iovlen, (uint32_t)w.control, w.controllen, w.flags};
+    return true;
+}
+// recvmsg's write-back: namelen, controllen, flags only (pointers unchanged).
+void write_msg(Kernel& k, uint32_t at, const GMsg& g) {
+    if (!k.mem().is64) { k.mem().write(at, &g, sizeof g); return; }
+    k.mem().write(at + offsetof(GMsg64, namelen), &g.namelen, 4);
+    k.mem().write(at + offsetof(GMsg64, controllen), &g.controllen, 4);
+    k.mem().write(at + offsetof(GMsg64, flags), &g.flags, 4);
+}
 
 // Host iovecs over guest buffers; `sp` keeps the spans alive across the host call (out: the
 // caller hands the received byte count to iovs_done).
@@ -349,7 +380,8 @@ std::vector<iovec> iovs(Kernel& k, uint32_t iov, uint32_t n, std::vector<mem::Gu
     std::vector<iovec> v(n);
     sp.reserve(n);
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t b = k.mem().r32(iov + 8 * i), l = k.mem().r32(iov + 8 * i + 4);
+        uint32_t b, l;
+        abi64::iov_at(k.mem(), iov, i, b, l);
         sp.emplace_back(k.mem(), b, l, !out, out);
         v[i] = {sp.back().data(), l};
     }
@@ -363,7 +395,7 @@ Ret sys_sendmsg(Kernel& k, const uint32_t* a) {
     int s = k.hfd(a[0]);
     if (s < 0) return Ret::fail(EBADF);
     GMsg g;
-    if (!k.mem().read(a[1], &g, sizeof g)) return Ret::fail(EFAULT);
+    if (!read_msg(k, a[1], g)) return Ret::fail(EFAULT);
     msghdr m{};
     sockaddr_storage sa;
     socklen_t l;
@@ -400,7 +432,7 @@ Ret sys_recvmsg(Kernel& k, const uint32_t* a) {
     int s = k.hfd(a[0]);
     if (s < 0) return Ret::fail(EBADF);
     GMsg g;
-    if (!k.mem().read(a[1], &g, sizeof g)) return Ret::fail(EFAULT);
+    if (!read_msg(k, a[1], g)) return Ret::fail(EFAULT);
     msghdr m{};
     sockaddr_storage sa{};
     m.msg_name = &sa;   // always: dns_reply needs the source (written back only if the guest asked)
@@ -442,7 +474,7 @@ Ret sys_recvmsg(Kernel& k, const uint32_t* a) {
         g.namelen = std::min<uint32_t>(g.namelen, m.msg_namelen);
         k.mem().write(g.name, &sa, g.namelen);
     }
-    k.mem().write(a[1], &g, sizeof g);
+    write_msg(k, a[1], g);
     return Ret::ok(n);
 }
 
@@ -481,7 +513,7 @@ Ret sys_select(Kernel& k, const uint32_t* a) {
     int64_t tmo = -1;
     if (a[4]) {   // itimerfix before anything else; seconds in 64-bit arithmetic
         int32_t tv[2];
-        if (!k.mem().read(a[4], tv, 8)) return Ret::fail(EFAULT);
+        if (!abi64::read_tvs(k.mem(), a[4], tv, 1)) return Ret::fail(EFAULT);
         if (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000) return Ret::fail(EINVAL);
         tmo = std::min<int64_t>((int64_t)tv[0] * 1000 + tv[1] / 1000, INT32_MAX);
     }
@@ -562,6 +594,50 @@ Ret sys_poll(Kernel& k, const uint32_t* a) {
 }
 
 }  // namespace
+
+// SIOCGCONNINFO _IOWR('s', 152, struct so_cinforeq) (xnu-2782 sys/socket.h, LP64 layout, 64 bytes):
+// {u32 cid, flags, ifindex; i32 error; u64 src; u32 src_len; u64 dst; u32 dst_len; u32 aux_type; u64 aux_data; u32 aux_len}.
+// iOS 8 CFNetwork asks it on every freshly connected TCP socket. Answered as tcp_getconninfo does: state flags,
+// outbound interface (en0), pending so_error (peeked), addresses, and struct tcp_info as CIAUX_TCP aux data.
+bool conninfo_ioctl(Kernel& k, int hfd, uint32_t req, uint32_t arg, Ret& r) {
+    if (req != 0xc0407398 || !k.mem().is64 || hfd < 0) return false;
+    struct stat st;
+    if (hostio::fstat(hfd, &st) < 0 || !S_ISSOCK(st.st_mode)) return false;
+    uint8_t q[64];
+    if (!arg || !k.mem().read(arg, q, sizeof q)) { r = Ret::fail(EFAULT); return true; }
+    auto u32 = [&](int o) { uint32_t v; memcpy(&v, q + o, 4); return v; };
+    auto u64 = [&](int o) { uint64_t v; memcpy(&v, q + o, 8); return v; };
+    auto put32 = [&](int o, uint32_t v) { memcpy(q + o, &v, 4); };
+    sockaddr_storage src{}, dst{};
+    socklen_t sl = sizeof src, dl = sizeof dst;
+    bool have_src = hostio::getsockname(hfd, (sockaddr*)&src, &sl) == 0;
+    bool connected = hostio::getpeername(hfd, (sockaddr*)&dst, &dl) == 0;
+    if (have_src) net::rewrite_local(&src, sl); else sl = 0;
+    if (!connected) dl = 0;
+    put32(4, connected ? 0x2 /* CIF_CONNECTED */ : 0);
+    put32(8, connected ? 2 : 0);   // en0
+    put32(12, 0);
+    auto addr_out = [&](int po, int lo, const sockaddr_storage& sa, socklen_t len) {
+        uint32_t p = (uint32_t)u64(po), cap = u32(lo);
+        if (p && cap && len) k.mem().write(p, &sa, std::min<uint32_t>(cap, len));
+        put32(lo, len);
+    };
+    addr_out(16, 24, src, sl);
+    addr_out(32, 40, dst, dl);
+    put32(44, 1);   // CIAUX_TCP
+    uint32_t ap = (uint32_t)u64(48), al = u32(56);
+    if (ap && al) {
+        uint8_t ti[512] = {};
+        socklen_t tl = sizeof ti;
+        if (hostio::getsockopt(hfd, IPPROTO_TCP, 0x200 /* TCP_INFO */, ti, &tl) < 0) tl = 0;
+        al = std::min<uint32_t>(al, tl);
+        if (al) k.mem().write(ap, ti, al);
+        put32(56, al);
+    }
+    k.mem().write(arg, q, sizeof q);
+    r = Ret::ok(0);
+    return true;
+}
 
 void register_bsd_net(SyscallTable& t) {
     t.bsd[27] = sys_recvmsg;

@@ -51,6 +51,8 @@ struct Device {
                                                // looks up "WM8758 Output Device audio0"; later releases use "Codec")
     bool abm_baseband = false;                 // CommCenter uses AppleBasebandManager (iPhone 5): iOS 7+ gets an
                                                // AppleBaseband IOKit entry (main.cpp), or CommCenter asserts
+    bool arm64 = false;                        // 64-bit device (A7+): launchd and the system run arm64 (A64 JIT,
+                                               // 64-bit ABI, kern/abi64.cpp); 32-bit apps still use the A32 path
 };
 
 struct Os {
@@ -100,6 +102,8 @@ inline const Os& os() { return *current().os; }
 inline const Device& dev() { return *current().dev; }
 // iPhone OS 1.x or 2.x: armv6, no dyld shared cache, the 1.x CoreSurface protocol (gfx v1), no GL override.
 inline bool pre3() { const char* v = os().version; return (v[0] == '1' || v[0] == '2') && v[1] == '.'; }
+// iOS 8 or later (xnu-2782+): Mach message vouchers, ...
+inline bool ios8plus() { const char* v = os().version; return v[0] >= '8' && v[0] <= '9' ? v[1] == '.' : v[0] == '1' && v[1] >= '0' && v[1] <= '9'; }
 uint32_t ncpu();                 // dev().ncpu, or PURPLISH_NCPU (1..8) to override for tests
 uint32_t physmem_mb();           // dev().physmem_mb, or PURPLISH_PHYSMEM_MB (128..4096) to override for tests
 void list(FILE* f);

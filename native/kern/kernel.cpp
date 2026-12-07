@@ -1,5 +1,7 @@
 #include "profile/profile.h"
 #include "kern/kernel.h"
+#include "kern/abi64.h"
+#include "kern/host_time.h"
 #include <thread>
 #include <chrono>
 
@@ -104,7 +106,21 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
     struct sigaction sa{};
     sa.sa_handler = kick_handler;   // no SA_RESTART: blocked host syscalls return EINTR
     sigaction(SIGUSR2, &sa, nullptr);
-    ipc::g_wait_describe = [](char* b, size_t n) {
+    if (const char* e = getenv("IOSUSER_PCSAMPLE")) {   // debug: every 2 s, pc of each thread of pid / exe-suffix e (A64)
+        std::string want = e;
+        std::thread([this, want] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                std::lock_guard<std::mutex> g(ipc.mu);
+                for (auto& tp : tasks)
+                    if (!tp->reaped && (std::to_string(tp->pid) == want ||
+                        (tp->exe.size() >= want.size() && tp->exe.compare(tp->exe.size() - want.size(), want.size(), want) == 0)))
+                        for (Thread* th : tp->threads) if (th->cpu) th->cpu->sample(tp->pid, th->tid);
+            }
+        }).detach();
+    }
+    // Each blocked waiter's description for IOSUSER_WAITDUMP only (a 16-frame guest walk + snprintf on every wait).
+    if (getenv("IOSUSER_WAITDUMP")) ipc::g_wait_describe = [](char* b, size_t n) {
         Thread* t = g_cur;
         if (!t) { snprintf(b, n, "host"); return; }
         int o = snprintf(b, n, "pid %d tid %llu pc=%08x lr=%08x bt:", t->task->pid, (unsigned long long)t->tid, t->cpu->reg(15), t->cpu->reg(14));
@@ -206,6 +222,10 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
                         const std::vector<std::string>& envp, cpu::Context& ctx, std::string& err, std::string* exe_out) {
     loader::Image main_img, dyld_img;
     std::string guest = vfs.canonical(path, current() ? task().cwd : "/");
+    // 64-bit device: an image with an arm64 slice runs as a 64-bit task (A64 Jit, kern/abi64.h).
+    const bool want64 = profile::dev().arm64 && !getenv("PURPLISH_FORCE32") && loader::has_arm64_slice(vfs.resolve(guest));
+    if (want64) return load_image64(m, guest, path, argv, envp, ctx, err, exe_out);
+    m.is64 = false;
     if (!loader::load_macho(m, vfs.resolve(guest), main_img, err)) return false;
     if (main_img.dylinker.empty()) { err = "static executables not supported"; return false; }
     if (!loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err)) { err = "dyld: " + err; return false; }
@@ -216,7 +236,9 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
         if (!cache_template) {
             cache_template = std::make_unique<mem::GuestMem>();
             std::string e2;
-            uint32_t b = loader::map_shared_cache(*cache_template, vfs.resolve(std::string("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_") + profile::dev().cache_arch), e2, &cache_hi);
+            // 64-bit device: 32-bit processes use the armv7s cache next to the arm64 one.
+            const char* arch = profile::dev().arm64 ? "armv7s" : profile::dev().cache_arch;
+            uint32_t b = loader::map_shared_cache(*cache_template, vfs.resolve(std::string("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_") + arch), e2, &cache_hi);
             if (!b) fprintf(stderr, "ios-user: shared cache not mapped (%s); dyld will load dylibs itself\n", e2.c_str());
             cache_lo = b;
             shared_cache_base = b;
@@ -250,6 +272,156 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
         fprintf(stderr, "[load] %s mh=0x%08x entry=0x%08x dyld entry=0x%08x cache=0x%08x sp=0x%08x\n", guest.c_str(), main_img.mach_header,
                 main_img.entry, dyld_img.entry, cache_lo, sp);
     return true;
+}
+
+// arm64 image (64-bit device). Window offsets throughout (kern/abi64.h): main executable slid off offset 0,
+// dyld at its preferred 0x120000000, the arm64 cache at 0x180000000, stack under 0x16fe00000 (xnu USRSTACK64).
+bool Kernel::load_image64(mem::GuestMem& m, const std::string& guest, const std::string& path, const std::vector<std::string>& argv,
+                          const std::vector<std::string>& envp, cpu::Context& ctx, std::string& err, std::string* exe_out) {
+    loader::Image main_img, dyld_img;
+    m.is64 = true;
+    if (!loader::load_macho(m, vfs.resolve(guest), main_img, err, true, abi64::kMainSlide)) return false;
+    if (!main_img.is64) { err = "arm64 slice expected"; return false; }
+    if (main_img.dylinker.empty()) { err = "static executables not supported"; return false; }
+    m.host_loading = true;   // the loader's writes of dyld's text (write_fault) are not a guest store into shared code
+    const bool dyld_ok = loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err, true);
+    m.host_loading = false;
+    if (!dyld_ok) { err = "dyld: " + err; return false; }
+    if (!dyld_img.is64) { err = "dyld: no arm64 slice"; return false; }
+    {
+        static std::mutex cmu;
+        std::lock_guard<std::mutex> g(cmu);
+        if (!cache_template64) {
+            cache_template64 = std::make_unique<mem::GuestMem>();
+            std::string e2;
+            uint32_t b = loader::map_shared_cache(*cache_template64, vfs.resolve("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"), e2, &cache_hi64);
+            if (!b) fprintf(stderr, "ios-user: arm64 shared cache not mapped (%s); dyld will load dylibs itself\n", e2.c_str());
+            cache_lo64 = b;
+            if (b) cpu::set_shared_code_range64(abi64::kBias | b, abi64::kBias | cache_hi64);
+            cache_template64->sc_private = false;
+        }
+    }
+    {
+        // dyld's code is translated once for every 64-bit task, in the cross-task space with the shared cache
+        // (~450k blocks per iOS 8 boot were dyld recompiled in each task). Only while every task maps the same
+        // dyld text at the same place; a task with another dyld runs all shared code privately (sc_private).
+        // IOSUSER_JIT_SHARE_DYLD=0: off.
+        static const bool on = [] { const char* e = getenv("IOSUSER_JIT_SHARE_DYLD"); return !e || atoi(e) != 0; }();
+        static std::mutex dmu;
+        static std::string dyld_path;
+        static uint32_t dyld_lo = 0, dyld_hi = 0;
+        static off_t dyld_size = 0;
+        static time_t dyld_mtime = 0;
+        std::lock_guard<std::mutex> g(dmu);
+        struct stat st = {};
+        const std::string hp = vfs.resolve(main_img.dylinker);
+        const bool ok = on && cache_lo64 && dyld_img.text_hi && stat(hp.c_str(), &st) == 0;
+        if (ok && dyld_path.empty()) {
+            dyld_path = hp; dyld_lo = dyld_img.text_lo; dyld_hi = dyld_img.text_hi; dyld_size = st.st_size; dyld_mtime = st.st_mtime;
+            mem::GuestMem::dl_text_lo = dyld_lo;
+            mem::GuestMem::dl_text_hi = dyld_hi;
+            cpu::set_shared_dyld_range64(abi64::kBias | dyld_lo, abi64::kBias | dyld_hi);
+            fprintf(stderr, "[jit64] dyld text 0x%llx-0x%llx shared across tasks\n", (unsigned long long)(abi64::kBias | dyld_lo),
+                    (unsigned long long)(abi64::kBias | dyld_hi));
+        } else if (!dyld_path.empty() && (!ok || hp != dyld_path || dyld_img.text_lo != dyld_lo || dyld_img.text_hi != dyld_hi ||
+                                          st.st_size != dyld_size || st.st_mtime != dyld_mtime)) {
+            fprintf(stderr, "[jit64] %s: another dyld (%s): shared code translated privately\n", guest.c_str(), hp.c_str());
+            m.sc_private = true;
+        }
+    }
+    if (cache_lo64) m.cow_copy_from(*cache_template64, cache_lo64, cache_hi64 - cache_lo64);
+    const uint32_t stack_top = abi64::kUsrStack, stack_size = 1 << 20;
+    uint32_t sp = loader::build_stack64(m, stack_top, stack_size, main_img.mach_header, argv, envp, {path});
+    sysctl_record_args(&m, path, argv, envp);
+    ctx = cpu::Context{};
+    ctx.is64 = true;
+    ctx.a64.sp = abi64::va(sp);
+    ctx.a64.pc = abi64::va(dyld_img.entry);
+    ctx.r[13] = sp; ctx.r[15] = dyld_img.entry;   // the uint32_t view (callers that log or test r[15])
+    if (exe_out) *exe_out = guest;
+    if (trace)
+        fprintf(stderr, "[load64] %s mh=0x%llx entry=0x%llx dyld entry=0x%llx cache=0x%llx sp=0x%llx\n", guest.c_str(),
+                (unsigned long long)abi64::va(main_img.mach_header), (unsigned long long)abi64::va(main_img.entry),
+                (unsigned long long)abi64::va(dyld_img.entry), (unsigned long long)abi64::va(cache_lo64), (unsigned long long)abi64::va(sp));
+    return true;
+}
+
+// Kernel hooks of a thread's Jit: syscalls, code pages, unmapped reads, faults (create_thread, exec across ABIs).
+void Kernel::wire_cpu(Thread* raw, cpu::Cpu* c) {
+    c->on_svc = [this](uint32_t imm) { on_svc(imm); };
+    if (c->tracks_code_pages()) c->code_pages = &raw->task->code_pages;   // before it can translate anything
+    else raw->task->code_filter_off.store(true);
+    c->insn_sink = stats::on ? &raw->task->insns : nullptr;
+    c->on_unmapped_read = [this](uint32_t a, int s, uint64_t& o) { return on_unmapped_read(a, s, o); };
+    if (c->is64()) c->on_unmapped_read64 = [this](uint64_t a, int s, uint64_t& o) { return abi64::unmapped_read(*this, a, s, o); };
+    cpu::Cpu* cp = c;
+    c->on_fault = [this, cp](uint32_t pc, const char* what) {
+        // The task is going away (exit_task halts its threads one by one): this thread dies with it. Its fault
+        // must not turn a clean exit into SIGSEGV (wifiFirmwareLoader / passd: a workqueue thread ran on with a
+        // syscall result that was never written back, see Kernel::bsd).
+        if (task().exiting) { cp->halt(); return; }
+        // A guest handler for the fault's signal gets it (xnu: exception_triage -> ux_exception ->
+        // threadsignal): SIGSEGV for an unmapped address, SIGBUS for a protection failure, SIGILL
+        // for an undefined instruction. The Jit halts and run_current builds the frame; the saved
+        // pc is where the Jit stopped, not necessarily the faulting instruction.
+        {
+            Thread* th = current();
+            bool data = strcmp(what, "exception") != 0 && strcmp(what, "interpreter fallback") != 0;
+            int fsig = !data ? 4 /*SIGILL*/ : task().mem->is_mapped(cp->fault_addr) ? 10 /*SIGBUS*/ : 11 /*SIGSEGV*/;
+            std::lock_guard<std::mutex> g(ipc.mu);
+            const SigAction& sa = task().sig[fsig];
+            if (th && !th->fault_sig && sa.handler > 1 && !(th->sigmask & (1u << (fsig - 1))) && !task().exiting) {
+                SigInfoRec r;
+                r.pid = 0; r.uid = 0;
+                r.addr = data ? cp->fault_addr : pc;
+                if (fsig == 11) { r.code = 1; r.exc = 1; r.fsr = 5 | (cp->fault_write ? 0x800 : 0); }       // SEGV_MAPERR, EXC_BAD_ACCESS
+                else if (fsig == 10) { r.code = 2; r.exc = 1; r.fsr = 0xd | (cp->fault_write ? 0x800 : 0); }  // BUS_ADRERR
+                else { r.code = 1; r.exc = 2; r.fsr = 0; }                                                     // ILL_ILLOPC, EXC_BAD_INSTRUCTION
+                th->fault_sig = fsig;
+                th->fault = r;
+                task().siginfo[fsig] = r;
+                th->sigpend_thr |= 1u << (fsig - 1);
+                th->kicked = true;
+                cp->halt();
+                return;
+            }
+        }
+        fprintf(stderr, "ios-user: [%d %s] guest fault (%s) at pc=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x lr=%08x tid=%llu\n", task().pid,
+                task().exe.c_str(), what, pc, cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), cp->reg(14),
+                (unsigned long long)current()->tid);
+        if (cp->is64()) {
+            fprintf(stderr, "[regs64]");
+            for (int i = 0; i < 29; i++) fprintf(stderr, " x%d=%llx", i, (unsigned long long)cp->xreg(i));
+            fprintf(stderr, "\n");
+            if (getenv("IOSUSER_FAULT_MEM"))   // debug: 64 bytes at each register that points at mapped memory
+                for (int i = 0; i < 29; i++) {
+                    uint64_t a = cp->xreg(i);
+                    if ((uint32_t)a < 0x1000 || !task().mem->is_mapped((uint32_t)a)) continue;
+                    fprintf(stderr, "[mem] x%d %llx:", i, (unsigned long long)a);
+                    for (int j = 0; j < 64; j += 8)
+                        if (task().mem->is_mapped((uint32_t)(a + j)))
+                            fprintf(stderr, " %08x%08x", task().mem->r32((uint32_t)(a + j + 4)), task().mem->r32((uint32_t)(a + j)));
+                    fprintf(stderr, "\n");
+                    uint32_t p = task().mem->is_mapped((uint32_t)(a + 24)) ? task().mem->r32((uint32_t)(a + 24)) : 0;   // *(x+24)
+                    if (p < 0x1000 || !task().mem->is_mapped(p)) continue;
+                    fprintf(stderr, "[mem]   *(x%d+24) %x:", i, p);
+                    for (int j = 0; j < 64; j += 4) if (task().mem->is_mapped(p + j)) fprintf(stderr, " %08x", task().mem->r32(p + j));
+                    fprintf(stderr, "\n");
+                }
+            print_frames64(task(), cp->xreg(29), cp->xreg(30));
+        } else print_frames(task(), cp->reg(7));
+        // dyld (mapped just above the main stack, profile usrstack) halts with a trap (0xe7ffdefe) after copying its
+        // error text to r0: show it.
+        const uint32_t dyld_lo = profile::os().usrstack;
+        if (pc >= dyld_lo && pc < dyld_lo + 0x100000 && task().mem->is_mapped(pc) && task().mem->r32(pc) == 0xe7ffdefeu && task().mem->is_mapped(cp->reg(0))) {
+            std::string msg = task().mem->read_str(cp->reg(0), 512);
+            fprintf(stderr, "[dyld] %s\n", msg.c_str());
+        }
+        uint32_t regs[6] = {cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), pc};
+        task().mem->print_unmaps(stderr, regs, 6);
+        task().wait_status = 11;   // SIGSEGV
+        exit_task(task(), 139, false);
+    };
 }
 
 Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)> init) {
@@ -288,13 +460,18 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
             // owns the slot, and task_died cannot clear the pool while this thread is listed.
             std::lock_guard<std::mutex> g(threads_mu);
             auto& sp = raw->task->spare_cpu;
-            if (raw->slot < sp.size() && sp[raw->slot].second && sp[raw->slot].first == raw->task->mem) {
+            if (raw->slot < sp.size() && sp[raw->slot].second && sp[raw->slot].first == raw->task->mem &&
+                sp[raw->slot].second->is64() == raw->task->mem->is64) {
                 c = sp[raw->slot].second.get();
                 c->load(cpu::Context{});
                 c->resume();
             }
         }
-        if (!c) { fresh = cpu::make_dynarmic_a32(*raw->task->mem, trace, raw->task->monitor, raw->slot); c = fresh.get(); }
+        if (!c) {
+            fresh = raw->task->mem->is64 ? cpu::make_dynarmic_a64(*raw->task->mem, trace, raw->task->monitor, raw->slot)
+                                         : cpu::make_dynarmic_a32(*raw->task->mem, trace, raw->task->monitor, raw->slot);
+            c = fresh.get();
+        }
         if (!c) {
             // No JIT code memory for this thread (pool exhausted by running code): kill only its task, as
             // an out-of-memory kill would, instead of the emulator. The thread then exits without running.
@@ -303,55 +480,7 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
             exit_task(*raw->task, 137, false);
             return false;
         }
-        c->on_svc = [this](uint32_t imm) { on_svc(imm); };
-        if (c->tracks_code_pages()) c->code_pages = &raw->task->code_pages;   // before it can translate anything
-        else raw->task->code_filter_off.store(true);
-        c->insn_sink = stats::on ? &raw->task->insns : nullptr;
-        c->on_unmapped_read = [this](uint32_t a, int s, uint64_t& o) { return on_unmapped_read(a, s, o); };
-        cpu::Cpu* cp = c;
-        c->on_fault = [this, cp](uint32_t pc, const char* what) {
-            // A guest handler for the fault's signal gets it (xnu: exception_triage -> ux_exception ->
-            // threadsignal): SIGSEGV for an unmapped address, SIGBUS for a protection failure, SIGILL
-            // for an undefined instruction. The Jit halts and run_current builds the frame; the saved
-            // pc is where the Jit stopped, not necessarily the faulting instruction.
-            {
-                Thread* th = current();
-                bool data = strcmp(what, "exception") != 0 && strcmp(what, "interpreter fallback") != 0;
-                int fsig = !data ? 4 /*SIGILL*/ : task().mem->is_mapped(cp->fault_addr) ? 10 /*SIGBUS*/ : 11 /*SIGSEGV*/;
-                std::lock_guard<std::mutex> g(ipc.mu);
-                const SigAction& sa = task().sig[fsig];
-                if (th && !th->fault_sig && sa.handler > 1 && !(th->sigmask & (1u << (fsig - 1))) && !task().exiting) {
-                    SigInfoRec r;
-                    r.pid = 0; r.uid = 0;
-                    r.addr = data ? cp->fault_addr : pc;
-                    if (fsig == 11) { r.code = 1; r.exc = 1; r.fsr = 5 | (cp->fault_write ? 0x800 : 0); }       // SEGV_MAPERR, EXC_BAD_ACCESS
-                    else if (fsig == 10) { r.code = 2; r.exc = 1; r.fsr = 0xd | (cp->fault_write ? 0x800 : 0); }  // BUS_ADRERR
-                    else { r.code = 1; r.exc = 2; r.fsr = 0; }                                                     // ILL_ILLOPC, EXC_BAD_INSTRUCTION
-                    th->fault_sig = fsig;
-                    th->fault = r;
-                    task().siginfo[fsig] = r;
-                    th->sigpend_thr |= 1u << (fsig - 1);
-                    th->kicked = true;
-                    cp->halt();
-                    return;
-                }
-            }
-            fprintf(stderr, "ios-user: [%d %s] guest fault (%s) at pc=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x lr=%08x tid=%llu\n", task().pid,
-                    task().exe.c_str(), what, pc, cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), cp->reg(14),
-                    (unsigned long long)current()->tid);
-            print_frames(task(), cp->reg(7));
-            // dyld (mapped just above the main stack, profile usrstack) halts with a trap (0xe7ffdefe) after copying its
-            // error text to r0: show it.
-            const uint32_t dyld_lo = profile::os().usrstack;
-            if (pc >= dyld_lo && pc < dyld_lo + 0x100000 && task().mem->is_mapped(pc) && task().mem->r32(pc) == 0xe7ffdefeu && task().mem->is_mapped(cp->reg(0))) {
-                std::string msg = task().mem->read_str(cp->reg(0), 512);
-                fprintf(stderr, "[dyld] %s\n", msg.c_str());
-            }
-            uint32_t regs[6] = {cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), pc};
-            task().mem->print_unmaps(stderr, regs, 6);
-            task().wait_status = 11;   // SIGSEGV
-            exit_task(task(), 139, false);
-        };
+        wire_cpu(raw, c);
         for (int r = 0; r < 16; r++) c->set_reg(r, 0);
         init(*c);
         std::lock_guard<std::mutex> g(ipc.mu);
@@ -404,7 +533,9 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
         static const size_t stack = [] {   // IOSUSER_THREAD_STACK_KB overrides (A/B, overflow hunts)
             const char* e = getenv("IOSUSER_THREAD_STACK_KB");
             size_t kb = e ? strtoul(e, nullptr, 0) : 0;
-            return kb >= 256 ? kb << 10 : (size_t)2 << 20;
+            // iOS 8 (64-bit): ~600 guest threads plus the 2x-mapped JIT pool ran the host out of VA at 2 MB
+            // (pthread_create EAGAIN, 2026-12-06); 512 KB is the iOS default for secondary threads.
+            return kb >= 256 ? kb << 10 : profile::ios8plus() ? (size_t)512 << 10 : (size_t)2 << 20;
         }();
         pthread_attr_setstacksize(&attr, stack);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -414,6 +545,20 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
             (*f)();
             return nullptr;
         }, body);
+        if (rc == EAGAIN && profile::ios8plus()) {
+            // Host VA or thread limit: retry with a smaller stack, then after a pause (exiting threads free theirs).
+            fprintf(stderr, "[proc] pid %d (%s): host thread create failed (EAGAIN, %zu threads in task); retrying\n",
+                    t.pid, t.exe.c_str(), t.threads.size());
+            pthread_attr_setstacksize(&attr, (size_t)256 << 10);
+            for (int i = 0; i < 20 && rc == EAGAIN; i++) {
+                if (i) usleep(50000);
+                rc = pthread_create(&pt, &attr, [](void* p) -> void* {
+                    std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()>*>(p));
+                    (*f)();
+                    return nullptr;
+                }, body);
+            }
+        }
         pthread_attr_destroy(&attr);
         if (rc != 0) { delete body; throw std::system_error(rc, std::generic_category(), "guest host thread"); }
     } else {
@@ -432,6 +577,15 @@ void Kernel::run_current(Thread& th) {
         if (th.fault_sig) { th.cpu->resume(); deliver_signals(th); continue; }
         if (th.exec_pending) {
             th.exec_pending = false;
+            if (th.cpu->is64() != th.task->mem->is64) {   // exec across ABIs (64-bit device): a Jit of the new kind
+                std::unique_ptr<cpu::Cpu> nc = th.task->mem->is64 ? cpu::make_dynarmic_a64(*th.task->mem, trace, th.task->monitor, th.slot)
+                                                                  : cpu::make_dynarmic_a32(*th.task->mem, trace, th.task->monitor, th.slot);
+                if (!nc) { exit_task(*th.task, 137, false); break; }
+                wire_cpu(&th, nc.get());
+                std::lock_guard<std::mutex> g(ipc.mu);
+                std::lock_guard<std::mutex> g2(threads_mu);
+                th.cpu = std::move(nc);
+            }
             th.cpu->clear_cache();
             th.cpu->load(th.exec_ctx);
             th.cpu->resume();
@@ -1077,20 +1231,33 @@ void Kernel::on_svc(uint32_t imm) {
     for (int i = 0; i < 7; i++) cur.sys_r[i] = c.reg(i);
     cur.sys_r[7] = c.reg(8);
     cur.sys_pc = c.reg(15); cur.sys_lr = c.reg(14); cur.sys_r7 = c.reg(7);
+    if (c.is64()) { cur.sys_fp64 = c.xreg(29); cur.sys_lr64 = c.xreg(30); }
     cur.in_sys = r12 ? r12 : 0x10000 + (int32_t)c.reg(0);
     // in_sys = 0 BEFORE reading fork_gate (both seq_cst): fork_quiesce bumps fork_gate, then reads in_sys.
     // Either it sees 0 (and waits for this thread to gate at the block end), or this thread sees the gate.
     struct Clear { Kernel& k; Thread& t; ~Clear() { t.in_sys.store(0); if (t.task->fork_gate.load()) k.fork_gate_wait(t); } } clear{*this, cur};
     if (r12 < 0) {
+        if (c.is64() && r12 == -3) { c.set_xreg(0, mach_absolute_time()); return; }   // one 64-bit register, not r0:r1
         mach_trap(r12);
 #ifdef IOS_USER_COOPERATIVE
         if (ipc.cv.parked()) return;   // restarting: no signals on a rewound svc
 #endif
+        if (task().exiting) { c.halt(); return; }   // as Kernel::bsd: an exiting task's thread does not run on
         suspend_point(*current());
         if (!task().exiting && (current()->kicked || task().sigpending)) deliver_signals(thread());
         return;
     }
     uint32_t a[8];
+    if (c.is64()) {   // x16 = number (0: indirect, number in x0), args x0..x7 (kern/abi64.h)
+        uint64_t x[9] = {};
+        for (int i = 0; i < 8; i++) x[i] = c.xreg(i);
+        int num = r12;
+        const uint64_t* args = x;
+        if (r12 == 0) { num = (int)x[0]; args = x + 1; }
+        abi64::bsd_args(num, args, a);
+        bsd(num, a);
+        return;
+    }
     if (r12 == 0) {  // indirect: number in r0, args shifted by one register
         uint32_t num = c.reg(0);
         a[0] = c.reg(1); a[1] = c.reg(2); a[2] = c.reg(3); a[3] = c.reg(4);
@@ -1115,6 +1282,18 @@ void Kernel::print_frames(Task& t, uint32_t fp) {
                 if (t.mem->is_mapped(a) && t.mem->r32(a) == 0xfeedfaceu) { base = a; break; }
         if (base) fprintf(stderr, " 0x%08x(img 0x%x+0x%x)", lr, base, lr - base);
         else fprintf(stderr, " 0x%08x", lr);
+        if (next <= fp) break;
+        fp = next;
+    }
+    fprintf(stderr, "\n");
+}
+
+// arm64: x29 frame chain {fp, lr}; addresses are 64-bit window addresses (low half = offset).
+void Kernel::print_frames64(Task& t, uint64_t fp, uint64_t lr0) {
+    fprintf(stderr, "[frames64] 0x%llx", (unsigned long long)lr0);
+    for (int i = 0; i < 32 && fp && !(fp & 7) && t.mem && t.mem->is_mapped((uint32_t)fp); i++) {
+        uint64_t next = t.mem->r64((uint32_t)fp), lr = t.mem->r64((uint32_t)fp + 8);
+        fprintf(stderr, " 0x%llx", (unsigned long long)lr);
         if (next <= fp) break;
         fp = next;
     }
@@ -1184,7 +1363,8 @@ void Kernel::dump_task(Task& t, bool ipc_locked) {
                 if (th->sys_r[1] & 1) fprintf(stderr, " send id %d", (int32_t)t.mem->r32(th->sys_r[0] + 20));
             }
             fprintf(stderr, "\n");
-            print_frames(t, th->sys_r7);
+            if (th->sys_fp64) print_frames64(t, th->sys_fp64, th->sys_lr64);
+            else print_frames(t, th->sys_r7);
         }
     }
 }
@@ -1209,7 +1389,10 @@ void Kernel::bsd(int num, const uint32_t* a) {
                     name_of(table.bsd_names, num), a[0], a[1], a[2], a[3], (long long)r.val, r.err ? " errno=" : "",
                     r.err ? strerror(r.err) : "");
     }
-    if (task().exiting) return;
+    // Exiting task: no result is written back, so the thread must not run on (XNU: it never returns to user space).
+    // exit_task halts every thread, but a syscall that ends between its exiting flag and this thread's halt used to
+    // return into guest code with stale x0 / carry (e.g. thread_selfid -> cerror with no TSD -> SIGSEGV).
+    if (task().exiting) { c.halt(); return; }
 #ifdef IOS_USER_COOPERATIVE
     if (r.err == iosweb::hostio_web::kParkErrno && !current()->kicked) {   // hostio would block: park on its key
         auto p = iosweb::hostio_web::take_park();
@@ -1224,8 +1407,21 @@ void Kernel::bsd(int num, const uint32_t* a) {
             c.set_reg(0, (uint32_t)r.err);
             c.set_carry(true);
         } else {
-            c.set_reg(0, (uint32_t)r.val);
-            if (r.wide) c.set_reg(1, (uint32_t)((uint64_t)r.val >> 32));
+            if (c.is64()) {
+                // One 64-bit register: wide results whole, addresses back into the window, the rest zero-extended
+                // (the high half of a 32-bit value is not looked at by the libsystem stubs, but keep it clean).
+                uint64_t v = r.wide ? (uint64_t)r.val : (uint64_t)(uint32_t)r.val;
+                if (!r.wide && abi64::bsd_returns_addr(num) && (uint32_t)r.val) v = abi64::va((uint32_t)r.val);
+                if (r.wide && abi64::bsd_returns_pair(num)) {   // r0:r1 pair (fork, pipe, gettimeofday): x0, x1
+                    c.set_xreg(0, (uint32_t)v);
+                    c.set_xreg(1, (uint32_t)(v >> 32));
+                } else {
+                    c.set_xreg(0, v);
+                }
+            } else {
+                c.set_reg(0, (uint32_t)r.val);
+                if (r.wide) c.set_reg(1, (uint32_t)((uint64_t)r.val >> 32));
+            }
             c.set_carry(false);
         }
     }
@@ -1261,7 +1457,10 @@ uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, ui
     bool anon = (flags & MAP_ANON_) || gfd < 0;
     int fd = anon ? -1 : t.fds.host(gfd);
     if (!anon && fd < 0) { err = EBADF; return 0; }
-    uint32_t alen = (len + mem::kPageMask) & ~mem::kPageMask;
+    // A 64-bit task's pages are 16K (vm_page_size): lengths round to 16K too (zero past EOF), as libmalloc and
+    // dyld expect. 32-bit: 4K.
+    const uint32_t pmask = m.is64 ? 0x3fffu : mem::kPageMask;
+    uint32_t alen = (uint32_t)(((uint64_t)len + pmask) & ~(uint64_t)pmask);
     uint32_t where;
     bool shared = (flags & MAP_SHARED_) != 0;
     if (alen >= (64u << 20))
@@ -1271,6 +1470,12 @@ uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, ui
         std::lock_guard<std::recursive_mutex> g(m.mu);
         if (flags & MAP_FIXED_) {
             where = addr & ~mem::kPageMask;
+            // A 64-bit fixed map at a 4K (not 16K) address (dyld does these): the 16K-rounded length must not
+            // run into pages already mapped past the 4K-rounded request, or the remap zeroes them
+            // (LaunchServices' guard page mmap(store_end, 0x1000, PROT_NONE, MAP_FIXED) wiped the first page
+            // of the next store copy received by IPC, and every UTType lookup then crashed).
+            const uint32_t alen4 = (uint32_t)(((uint64_t)len + mem::kPageMask) & ~(uint64_t)mem::kPageMask);
+            if (m.is64 && alen > alen4 && !m.range_free(where + alen4, alen - alen4)) alen = alen4;
         } else if (shared) {
             where = m.find_free_aligned(alen, t.mmap_hint);
             if (!where) { err = ENOMEM; return 0; }

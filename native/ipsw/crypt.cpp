@@ -93,6 +93,43 @@ DevPtr open_encrcdsa(DevPtr src, const uint8_t key36[36], std::string* err) {
     return d;
 }
 
+// IMG4 payload (A7+, iOS 7): DER SEQUENCE { IA5String "IM4P", IA5String type, IA5String version, OCTET STRING data,
+// [OCTET STRING kbag] }. The data is AES-CBC encrypted (whole blocks) when a key is given.
+bool im4p_payload(const std::vector<uint8_t>& img, const std::vector<uint8_t>& key, const std::vector<uint8_t>& iv,
+                  std::vector<uint8_t>* out, std::string* err) {
+    size_t p = 0;
+    auto hdr = [&](uint8_t want, size_t& len) {   // tag + DER length at p; leaves p at the contents
+        if (p + 2 > img.size() || img[p] != want) return false;
+        p++;
+        uint8_t l = img[p++];
+        if (l < 0x80) { len = l; }
+        else {
+            int n = l & 0x7f;
+            if (n < 1 || n > 4 || p + n > img.size()) return false;
+            len = 0;
+            for (int i = 0; i < n; i++) len = (len << 8) | img[p++];
+        }
+        return p + len <= img.size();
+    };
+    size_t len = 0;
+    if (!hdr(0x30, len)) { setErr(err, "not IMG4 (no DER sequence)"); return false; }
+    if (!hdr(0x16, len) || len != 4 || memcmp(&img[p], "IM4P", 4) != 0) { setErr(err, "not an IM4P"); return false; }
+    p += len;
+    for (int i = 0; i < 2; i++) { if (!hdr(0x16, len)) { setErr(err, "bad IM4P header"); return false; } p += len; }   // type, version
+    if (!hdr(0x04, len)) { setErr(err, "no IM4P payload"); return false; }
+    const uint8_t* d = &img[p];
+    if (key.empty()) { out->assign(d, d + len); return true; }
+    if (iv.size() != 16 || (key.size() != 16 && key.size() != 24 && key.size() != 32)) { setErr(err, "bad IM4P key/iv size"); return false; }
+    size_t n = len & ~(size_t)15;
+    out->assign(n, 0);
+    size_t moved = 0;
+    if (CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, key.data(), key.size(), iv.data(), d, n, out->data(), n, &moved) != kCCSuccess) {
+        setErr(err, "IM4P decrypt failed"); return false;
+    }
+    out->insert(out->end(), d + n, d + len);
+    return true;
+}
+
 bool img3_payload(const std::vector<uint8_t>& img, const std::vector<uint8_t>& key, const std::vector<uint8_t>& iv,
                   std::vector<uint8_t>* out, std::string* err) {
     // Little-endian tags: "Img3" is stored as bytes "3gmI", tags likewise reversed.

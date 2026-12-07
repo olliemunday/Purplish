@@ -27,6 +27,8 @@
 namespace gfx {
 
 static inline void put32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
+// A guest address in an 8-byte (mach_vm_address_t) slot: va for a 64-bit client (offset + 4 GB, kern/abi64.h).
+static inline void put_addr(uint8_t* p, uint32_t a, bool is64) { uint64_t v = is64 && a ? (1ull << 32) + a : a; memcpy(p, &v, 8); }
 static inline uint32_t get32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 [[maybe_unused]] static constexpr bool kPaceDefault = true;   // P1 deferred scanout; PURPLISH_PACE=0 composes inside SwapEnd
 
@@ -306,8 +308,9 @@ void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
     }
     if (cfg.v6) {
         // iOS 6 IOSurface client reply (client object = reply + 8; getters disassembled from the 10B329 cache).
-        put32(o + 0x00, addr);
-        put32(o + 0x08, state);
+        const bool c64 = host && host->is64;
+        put_addr(o + 0x00, addr, c64);
+        put_addr(o + 0x08, state, c64);
         put32(o + 0x10, s.id);
         put32(o + 0x14, s.allocSize);
         put32(o + 0x18, s.width);
@@ -327,7 +330,7 @@ void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
         for (uint32_t i = 0; i < np; i++) {
             const auto& p = s.planes[i];
             uint8_t* r = o + 0x48 + 40 * i;
-            put32(r + 0x00, state);
+            put_addr(r + 0x00, state, c64);
             put32(r + 0x08, p.width);
             put32(r + 0x0c, p.height);
             put32(r + 0x14, p.offset);
@@ -429,10 +432,13 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
     // named keep their previous surface and rects. Bit 31 = background color specified.
     // iOS 7 (312 bytes): two u64 times, then +24 swap id, +28 four layer ids, +44 src rects, +108 rects,
     // +172 two words per layer, +204 dst rects, +268 mask, +276 bg (read from backboardd's blocks).
+    // iOS 8 (448 bytes): the iOS 7 block from +24 on moved down by 136 (swap id +160, ids +164, src +180,
+    // dst +340, mask +404, bg +412).
     const bool v7 = n >= 312;
-    const uint32_t mask = get32(sw + (v7 ? 268 : cfg.v6 ? 184 : 0x70));
-    const uint32_t idOff = v7 ? 28 : 0x04, srcOff = v7 ? 44 : 0x10, dstOff = v7 ? 204 : cfg.v6 ? 136 : 0x40,
-                   bgOff = v7 ? 276 : cfg.v6 ? 192 : 0x78;
+    const uint32_t d8 = n >= 448 ? 136 : 0;
+    const uint32_t mask = get32(sw + (v7 ? 268 + d8 : cfg.v6 ? 184 : 0x70));
+    const uint32_t idOff = v7 ? 28 + d8 : 0x04, srcOff = v7 ? 44 + d8 : 0x10, dstOff = v7 ? 204 + d8 : cfg.v6 ? 136 : 0x40,
+                   bgOff = v7 ? 276 + d8 : cfg.v6 ? 192 : 0x78;
     if (cfg.trace)
         fprintf(stderr, "[gfx] swap mask 0x%x ids %u %u %u L0 src %d,%d %dx%d dst %d,%d %dx%d bg 0x%x\n", mask, get32(sw + idOff), get32(sw + idOff + 4),
                 get32(sw + idOff + 8), (int)get32(sw + srcOff), (int)get32(sw + srcOff + 4), (int)get32(sw + srcOff + 8), (int)get32(sw + srcOff + 12),

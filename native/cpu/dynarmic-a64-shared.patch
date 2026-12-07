@@ -1,0 +1,626 @@
+Purplish A64 changes on top of dynarmic-shared-jit.patch + dynarmic-a64-frontend.patch (arm64 guests, iPhone 5s):
+- A64 growth chunks: EmitHelpers/EmitChunkHelpers (per-chunk helper copies, as A32), a code pool that is out
+  of memory makes Run() exit with HaltReason::CodeMemoryLow (dispatcher and A64Core) instead of crashing.
+- Shared code space: Jit::SetSharedCodeRange(owner, lo, hi) routes guest PCs in [lo, hi) to the owner Jit's
+  space (A64AddressSpace::Route, tls_private); TPIDR_EL0/TPIDRRO_EL0 pointers live in A64JitState so code is
+  thread-agnostic; UserConfig::processor_id_fn for the exclusive-access trampolines.
+- Per-task code spaces: Jit::SetTaskSpace(owner) puts the code of PCs outside the shared range in the owner's
+  space (threads of one task share it); a per-Jit dispatcher LookupCache (A64JitState::lookup_cache) tagged with
+  the space's lookup generation skips the space lock on hits.
+- Inline page table per Jit state: run_code/step_code load Xpagetable from A64JitState::page_table (set from
+  UserConfig::page_table), so code in a shared space works for every task's page table.
+- LDP/STP of two X registers are one 16-byte access (single-copy atomic on Apple cores; objc_msgSend's
+  method-cache bucket {sel, imp} relies on it).
+Apply: git -C <dynarmic> apply <this file>
+--- a/src/dynarmic/interface/A64/config.h
++++ b/src/dynarmic/interface/A64/config.h
+@@ -139,6 +139,8 @@
+     UserCallbacks* callbacks;
+ 
+     size_t processor_id = 0;
++    /// If set, called by exclusive-access trampolines instead of using processor_id (code space shared by several Jits).
++    size_t (*processor_id_fn)() = nullptr;
+     ExclusiveMonitor* global_monitor = nullptr;
+ 
+     /// This selects other optimizations than can't otherwise be disabled by setting other
+--- a/src/dynarmic/interface/A64/a64.h
++++ b/src/dynarmic/interface/A64/a64.h
+@@ -128,6 +128,20 @@
+      */
+     std::vector<std::string> Disassemble() const;
+ 
++    /**
++     * Guest PCs in [lo, hi) are translated into, and run from, the code space of `owner` (shared by
++     * every Jit pointed at it; owner must outlive them and run nothing itself). The owner's callbacks
++     * must route to the calling thread's Jit, and its processor_id_fn must name that thread's processor.
++     */
++    void SetSharedCodeRange(Jit& owner, std::uint64_t lo, std::uint64_t hi);
++
++    /**
++     * Guest PCs outside the shared code range are translated into, and run from, the code space of `owner`
++     * (one per guest task, shared by its threads; same requirements as SetSharedCodeRange). nullptr: own space.
++     * Cache invalidations of this Jit apply to that space too. ClearCache does not: switch to a fresh owner.
++     */
++    void SetTaskSpace(Jit* owner);
++
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> impl;
+--- a/src/dynarmic/backend/arm64/a64_interface.cpp
++++ b/src/dynarmic/backend/arm64/a64_interface.cpp
+@@ -12,6 +12,7 @@
+ #include <mcl/stdint.hpp>
+ 
+ #include "dynarmic/backend/arm64/a64_address_space.h"
++#include "dynarmic/backend/arm64/address_space.h"
+ #include "dynarmic/backend/arm64/a64_core.h"
+ #include "dynarmic/backend/arm64/a64_jitstate.h"
+ #include "dynarmic/common/atomic.h"
+@@ -26,8 +27,48 @@
+     Impl(Jit*, A64::UserConfig conf)
+             : conf(conf)
+             , current_address_space(conf)
+-            , core(conf) {}
++            , core(conf) {
++        current_state.tpidr_el0 = conf.tpidr_el0;
++        current_state.tpidrro_el0 = conf.tpidrro_el0;
++        current_state.page_table = conf.page_table;
++    }
++
++    // For one Run()/Step(): this thread's own space, whichever space's dispatcher runs (A64AddressSpace::Route).
++    struct CurSpace {
++        explicit CurSpace(AddressSpace* s)
++                : old(AddressSpace::tls_private), old_halt(AddressSpace::tls_halt) {
++            AddressSpace::tls_private = s;
++            AddressSpace::tls_halt = nullptr;
++        }
++        ~CurSpace() {
++            AddressSpace::tls_private = old;
++            AddressSpace::tls_halt = old_halt;
++        }
++        AddressSpace* old;
++        volatile u32* old_halt;
++    };
++
++    ~Impl() {
++        delete current_state.lookup_cache;
++    }
++
++    void SetTaskSpace(Impl* owner) {
++        current_address_space.task64 = owner ? &owner->current_address_space : nullptr;
++        if (owner) {
++            owner->current_address_space.reclaimable = false;
++        }
++        if (current_state.lookup_cache) {
++            current_state.lookup_cache->Flush();
++        }
++    }
+ 
++    void SetSharedCodeRange(Impl& owner, std::uint64_t lo, std::uint64_t hi) {
++        owner.current_address_space.reclaimable = false;
++        current_address_space.sc64 = &owner.current_address_space;
++        current_address_space.sc_lo64 = lo;
++        current_address_space.sc_hi64 = hi;
++    }
++
+     HaltReason Run() {
+         ASSERT(!is_executing);
+         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&halt_reason)));
+@@ -37,6 +78,7 @@
+             is_executing = false;
+         };
+ 
++        CurSpace cur{&current_address_space};
+         HaltReason hr = core.Run(current_address_space, current_state, &halt_reason);
+ 
+         PerformRequestedCacheInvalidation(hr);
+@@ -53,6 +95,7 @@
+             is_executing = false;
+         };
+ 
++        CurSpace cur{&current_address_space};
+         HaltReason hr = core.Step(current_address_space, current_state, &halt_reason);
+ 
+         PerformRequestedCacheInvalidation(hr);
+@@ -73,7 +116,12 @@
+     }
+ 
+     void Reset() {
++        LookupCache* const lc = current_state.lookup_cache;  // owned here, survives the reset
+         current_state = {};
++        current_state.lookup_cache = lc;
++        current_state.tpidr_el0 = conf.tpidr_el0;
++        current_state.tpidrro_el0 = conf.tpidrro_el0;
++        current_state.page_table = conf.page_table;
+     }
+ 
+     void HaltExecution(HaltReason hr) {
+@@ -162,6 +210,9 @@
+             std::unique_lock lock{invalidation_mutex};
+ 
+             ClearHalt(HaltReason::CacheInvalidation);
++            if (current_state.lookup_cache) {
++                current_state.lookup_cache->Flush();
++            }
+ 
+             if (invalidate_entire_cache) {
+                 current_address_space.ClearCache();
+@@ -173,6 +224,9 @@
+ 
+             if (!invalid_cache_ranges.empty()) {
+                 current_address_space.InvalidateCacheRanges(invalid_cache_ranges);
++                if (current_address_space.task64) {
++                    current_address_space.task64->InvalidateCacheRanges(invalid_cache_ranges);
++                }
+ 
+                 invalid_cache_ranges.clear();
+                 return;
+@@ -199,6 +253,14 @@
+ 
+ Jit::~Jit() = default;
+ 
++void Jit::SetTaskSpace(Jit* owner) {
++    impl->SetTaskSpace(owner ? owner->impl.get() : nullptr);
++}
++
++void Jit::SetSharedCodeRange(Jit& owner, std::uint64_t lo, std::uint64_t hi) {
++    impl->SetSharedCodeRange(*owner.impl, lo, hi);
++}
++
+ HaltReason Jit::Run() {
+     return impl->Run();
+ }
+--- a/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -77,7 +77,7 @@
+     oaknut::Label l_addr, l_this;
+ 
+     auto fn = [](const A64::UserConfig& conf, A64::VAddr vaddr) -> T {
+-        return conf.global_monitor->ReadAndMark<T>(conf.processor_id, vaddr, [&]() -> T {
++        return conf.global_monitor->ReadAndMark<T>(conf.processor_id_fn ? conf.processor_id_fn() : conf.processor_id, vaddr, [&]() -> T {
+             return (conf.callbacks->*callback)(vaddr);
+         });
+     };
+@@ -132,7 +132,7 @@
+     oaknut::Label l_addr, l_this;
+ 
+     auto fn = [](const A64::UserConfig& conf, A64::VAddr vaddr, T value) -> u32 {
+-        return conf.global_monitor->DoExclusiveOperation<T>(conf.processor_id, vaddr,
++        return conf.global_monitor->DoExclusiveOperation<T>(conf.processor_id_fn ? conf.processor_id_fn() : conf.processor_id, vaddr,
+                                                             [&](T expected) -> bool {
+                                                                 return (conf.callbacks->*callback)(vaddr, value, expected);
+                                                             })
+@@ -215,7 +215,7 @@
+     oaknut::Label l_addr, l_this;
+ 
+     auto fn = [](const A64::UserConfig& conf, A64::VAddr vaddr) -> Vector {
+-        return conf.global_monitor->ReadAndMark<Vector>(conf.processor_id, vaddr, [&]() -> Vector {
++        return conf.global_monitor->ReadAndMark<Vector>(conf.processor_id_fn ? conf.processor_id_fn() : conf.processor_id, vaddr, [&]() -> Vector {
+             return conf.callbacks->MemoryRead128(vaddr);
+         });
+     };
+@@ -297,7 +297,7 @@
+     oaknut::Label l_addr, l_this;
+ 
+     auto fn = [](const A64::UserConfig& conf, A64::VAddr vaddr, Vector value) -> u32 {
+-        return conf.global_monitor->DoExclusiveOperation<Vector>(conf.processor_id, vaddr,
++        return conf.global_monitor->DoExclusiveOperation<Vector>(conf.processor_id_fn ? conf.processor_id_fn() : conf.processor_id, vaddr,
+                                                                  [&](Vector expected) -> bool {
+                                                                      return conf.callbacks->MemoryWriteExclusive128(vaddr, value, expected);
+                                                                  })
+@@ -348,58 +348,161 @@
+     Optimization::VerificationPass(ir_block);
+ 
+     return ir_block;
++}
++
++CodePtr A64AddressSpace::Route(IR::LocationDescriptor descriptor, LookupCache** cache) {
++    // tls_private: the running Jit's own space (set for each Run/Step), whichever space's dispatcher called.
++    A64AddressSpace* priv = tls_private ? static_cast<A64AddressSpace*>(tls_private) : this;
++    const u64 pc = A64::LocationDescriptor{descriptor}.PC();
++    A64AddressSpace* target = (priv->sc64 && pc >= priv->sc_lo64 && pc < priv->sc_hi64) ? priv->sc64
++                            : priv->task64                                             ? priv->task64
++                                                                                       : priv;
++    // Per-Jit direct-mapped cache in front of GetOrEmit (which takes the space's mutex): every indirect
++    // branch comes here (objc_msgSend ends in BR), and shared spaces are used by many threads.
++    const u64 key = descriptor.Value();
++    LookupCache::Entry* slot = nullptr;
++    if (cache && LookupCacheOn()) {
++        if (!*cache) {
++            *cache = new LookupCache{};
++        }
++        slot = &(*cache)->e[LookupCache::Index(key)];
++        if (slot->desc == key && slot->gen == target->lookup_gen.load(std::memory_order_acquire)) {
++            return slot->ptr;
++        }
++    }
++    u64 gen = 0;
++    CodePtr p = target->GetOrEmit(descriptor, &gen);
++    if (p && slot) {
++        *slot = LookupCache::Entry{key, p, gen};
++    }
++    return p;
+ }
+ 
+ void A64AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {
++    std::lock_guard<std::recursive_mutex> g(space_mutex);  // a task space is shared by several threads
+     InvalidateBasicBlocks(block_ranges.InvalidateRanges(ranges));
+ }
+ 
+-void A64AddressSpace::EmitPrelude() {
++void A64AddressSpace::EmitHelpers(PreludeInfo& pi, oaknut::Label& return_from_run_code) {
+     using namespace oaknut::util;
+ 
+-    UnprotectCodeMemory();
++    pi.read_memory_8 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead8>(code, conf.callbacks);
++    pi.read_memory_16 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead16>(code, conf.callbacks);
++    pi.read_memory_32 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead32>(code, conf.callbacks);
++    pi.read_memory_64 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead64>(code, conf.callbacks);
++    pi.read_memory_128 = EmitRead128CallTrampoline(code, conf.callbacks);
++    pi.wrapped_read_memory_8 = EmitWrappedReadCallTrampoline<&A64::UserCallbacks::MemoryRead8>(code, conf.callbacks);
++    pi.wrapped_read_memory_16 = EmitWrappedReadCallTrampoline<&A64::UserCallbacks::MemoryRead16>(code, conf.callbacks);
++    pi.wrapped_read_memory_32 = EmitWrappedReadCallTrampoline<&A64::UserCallbacks::MemoryRead32>(code, conf.callbacks);
++    pi.wrapped_read_memory_64 = EmitWrappedReadCallTrampoline<&A64::UserCallbacks::MemoryRead64>(code, conf.callbacks);
++    pi.wrapped_read_memory_128 = EmitWrappedRead128CallTrampoline(code, conf.callbacks);
++    pi.exclusive_read_memory_8 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead8, u8>(code, conf);
++    pi.exclusive_read_memory_16 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead16, u16>(code, conf);
++    pi.exclusive_read_memory_32 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead32, u32>(code, conf);
++    pi.exclusive_read_memory_64 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead64, u64>(code, conf);
++    pi.exclusive_read_memory_128 = EmitExclusiveRead128CallTrampoline(code, conf);
++    pi.write_memory_8 = EmitCallTrampoline<&A64::UserCallbacks::MemoryWrite8>(code, conf.callbacks);
++    pi.write_memory_16 = EmitCallTrampoline<&A64::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
++    pi.write_memory_32 = EmitCallTrampoline<&A64::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
++    pi.write_memory_64 = EmitCallTrampoline<&A64::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
++    pi.write_memory_128 = EmitWrite128CallTrampoline(code, conf.callbacks);
++    pi.wrapped_write_memory_8 = EmitWrappedWriteCallTrampoline<&A64::UserCallbacks::MemoryWrite8>(code, conf.callbacks);
++    pi.wrapped_write_memory_16 = EmitWrappedWriteCallTrampoline<&A64::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
++    pi.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A64::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
++    pi.wrapped_write_memory_64 = EmitWrappedWriteCallTrampoline<&A64::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
++    pi.wrapped_write_memory_128 = EmitWrappedWrite128CallTrampoline(code, conf.callbacks);
++    pi.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
++    pi.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
++    pi.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
++    pi.exclusive_write_memory_64 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive64, u64>(code, conf);
++    pi.exclusive_write_memory_128 = EmitExclusiveWrite128CallTrampoline(code, conf);
++    pi.call_svc = EmitCallTrampoline<&A64::UserCallbacks::CallSVC>(code, conf.callbacks);
++    pi.exception_raised = EmitCallTrampoline<&A64::UserCallbacks::ExceptionRaised>(code, conf.callbacks);
++    pi.isb_raised = EmitCallTrampoline<&A64::UserCallbacks::InstructionSynchronizationBarrierRaised>(code, conf.callbacks);
++    pi.ic_raised = EmitCallTrampoline<&A64::UserCallbacks::InstructionCacheOperationRaised>(code, conf.callbacks);
++    pi.dc_raised = EmitCallTrampoline<&A64::UserCallbacks::DataCacheOperationRaised>(code, conf.callbacks);
++    pi.get_cntpct = EmitCallTrampoline<&A64::UserCallbacks::GetCNTPCT>(code, conf.callbacks);
++    pi.add_ticks = EmitCallTrampoline<&A64::UserCallbacks::AddTicks>(code, conf.callbacks);
++    pi.get_ticks_remaining = EmitCallTrampoline<&A64::UserCallbacks::GetTicksRemaining>(code, conf.callbacks);
+ 
+-    prelude_info.read_memory_8 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead8>(code, conf.callbacks);
+-    prelude_info.read_memory_16 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead16>(code, conf.callbacks);
+-    prelude_info.read_memory_32 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead32>(code, conf.callbacks);
+-    prelude_info.read_memory_64 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead64>(code, conf.callbacks);
+-    prelude_info.read_memory_128 = EmitRead128CallTrampoline(code, conf.callbacks);
+-    prelude_info.wrapped_read_memory_8 = EmitWrappedReadCallTrampoline<&A64::UserCallbacks::MemoryRead8>(code, conf.callbacks);
+-    prelude_info.wrapped_read_memory_16 = EmitWrappedReadCallTrampoline<&A64::UserCallbacks::MemoryRead16>(code, conf.callbacks);
+-    prelude_info.wrapped_read_memory_32 = EmitWrappedReadCallTrampoline<&A64::UserCallbacks::MemoryRead32>(code, conf.callbacks);
+-    prelude_info.wrapped_read_memory_64 = EmitWrappedReadCallTrampoline<&A64::UserCallbacks::MemoryRead64>(code, conf.callbacks);
+-    prelude_info.wrapped_read_memory_128 = EmitWrappedRead128CallTrampoline(code, conf.callbacks);
+-    prelude_info.exclusive_read_memory_8 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead8, u8>(code, conf);
+-    prelude_info.exclusive_read_memory_16 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead16, u16>(code, conf);
+-    prelude_info.exclusive_read_memory_32 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead32, u32>(code, conf);
+-    prelude_info.exclusive_read_memory_64 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead64, u64>(code, conf);
+-    prelude_info.exclusive_read_memory_128 = EmitExclusiveRead128CallTrampoline(code, conf);
+-    prelude_info.write_memory_8 = EmitCallTrampoline<&A64::UserCallbacks::MemoryWrite8>(code, conf.callbacks);
+-    prelude_info.write_memory_16 = EmitCallTrampoline<&A64::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
+-    prelude_info.write_memory_32 = EmitCallTrampoline<&A64::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
+-    prelude_info.write_memory_64 = EmitCallTrampoline<&A64::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
+-    prelude_info.write_memory_128 = EmitWrite128CallTrampoline(code, conf.callbacks);
+-    prelude_info.wrapped_write_memory_8 = EmitWrappedWriteCallTrampoline<&A64::UserCallbacks::MemoryWrite8>(code, conf.callbacks);
+-    prelude_info.wrapped_write_memory_16 = EmitWrappedWriteCallTrampoline<&A64::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
+-    prelude_info.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A64::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
+-    prelude_info.wrapped_write_memory_64 = EmitWrappedWriteCallTrampoline<&A64::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
+-    prelude_info.wrapped_write_memory_128 = EmitWrappedWrite128CallTrampoline(code, conf.callbacks);
+-    prelude_info.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
+-    prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
+-    prelude_info.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
+-    prelude_info.exclusive_write_memory_64 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive64, u64>(code, conf);
+-    prelude_info.exclusive_write_memory_128 = EmitExclusiveWrite128CallTrampoline(code, conf);
+-    prelude_info.call_svc = EmitCallTrampoline<&A64::UserCallbacks::CallSVC>(code, conf.callbacks);
+-    prelude_info.exception_raised = EmitCallTrampoline<&A64::UserCallbacks::ExceptionRaised>(code, conf.callbacks);
+-    prelude_info.isb_raised = EmitCallTrampoline<&A64::UserCallbacks::InstructionSynchronizationBarrierRaised>(code, conf.callbacks);
+-    prelude_info.ic_raised = EmitCallTrampoline<&A64::UserCallbacks::InstructionCacheOperationRaised>(code, conf.callbacks);
+-    prelude_info.dc_raised = EmitCallTrampoline<&A64::UserCallbacks::DataCacheOperationRaised>(code, conf.callbacks);
+-    prelude_info.get_cntpct = EmitCallTrampoline<&A64::UserCallbacks::GetCNTPCT>(code, conf.callbacks);
+-    prelude_info.add_ticks = EmitCallTrampoline<&A64::UserCallbacks::AddTicks>(code, conf.callbacks);
+-    prelude_info.get_ticks_remaining = EmitCallTrampoline<&A64::UserCallbacks::GetTicksRemaining>(code, conf.callbacks);
++    pi.return_to_dispatcher = code.xptr<void*>();
++    {
++        oaknut::Label l_this, l_addr;
+ 
++        code.LDAR(Wscratch0, Xhalt);
++        code.CBNZ(Wscratch0, return_from_run_code);
++
++        if (conf.enable_cycle_counting) {
++            code.CMP(Xticks, 0);
++            code.B(LE, return_from_run_code);
++        }
++
++        code.LDR(X0, l_this);
++        code.MOV(X1, Xstate);
++        code.MOV(X2, Xhalt);
++        code.LDR(Xscratch0, l_addr);
++        code.BLR(Xscratch0);
++        code.BR(X0);
++
++        const auto fn = [](A64AddressSpace& self, A64JitState& context, volatile u32* halt) -> CodePtr {
++            if (CodePtr p = self.Route(context.GetLocationDescriptor(), &context.lookup_cache)) {
++                return p;
++            }
++            // Code pool exhausted: leave Run() with CodeMemoryLow (the dispatcher sees the halt word);
++            // the guest PC is untouched, so the next Run() retries this block.
++            __atomic_or_fetch(halt, static_cast<u32>(HaltReason::CodeMemoryLow), __ATOMIC_SEQ_CST);
++            return mcl::bit_cast<CodePtr>(self.prelude_info.return_to_dispatcher);
++        };
++
++        code.align(8);
++        code.l(l_this);
++        code.dx(mcl::bit_cast<u64>(this));
++        code.l(l_addr);
++        code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
++    }
++
++    pi.return_from_run_code = code.xptr<void*>();
++    {
++        code.l(return_from_run_code);
++
++        if (conf.enable_cycle_counting) {
++            code.LDR(X1, SP, offsetof(StackLayout, cycles_to_run));
++            code.SUB(X1, X1, Xticks);
++            code.BL(pi.add_ticks);
++        }
++
++        code.LDR(Wscratch0, SP, offsetof(StackLayout, save_host_fpcr));
++        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++
++        oaknut::Label exit_hr_loop;
++        code.l(exit_hr_loop);
++        code.LDAXR(W0, Xhalt);
++        code.STLXR(Wscratch0, WZR, Xhalt);
++        code.CBNZ(Wscratch0, exit_hr_loop);
++
++        ABI_PopRegisters(code, ABI_CALLEE_SAVE | (1 << 30), sizeof(StackLayout));
++        code.RET();
++    }
++
++}
++
++void A64AddressSpace::EmitChunkHelpers(PreludeInfo& pi) {
++    // Copy of the helpers for a growth chunk (see A32AddressSpace::EmitChunkHelpers).
++    oaknut::Label return_from_run_code;
++    EmitHelpers(pi, return_from_run_code);
++    pi.run_code = prelude_info.run_code;
++    pi.step_code = prelude_info.step_code;
++}
++
++void A64AddressSpace::EmitPrelude() {
++    using namespace oaknut::util;
++
++    UnprotectCodeMemory();
++
+     oaknut::Label return_from_run_code, l_return_to_dispatcher;
+ 
++    EmitHelpers(prelude_info, return_from_run_code);
++
+     prelude_info.run_code = code.xptr<PreludeInfo::RunCodeFuncType>();
+     {
+         ABI_PushRegisters(code, ABI_CALLEE_SAVE | (1 << 30), sizeof(StackLayout));
+@@ -408,7 +511,7 @@
+         code.MOV(Xstate, X1);
+         code.MOV(Xhalt, X2);
+         if (conf.page_table) {
+-            code.MOV(Xpagetable, mcl::bit_cast<u64>(conf.page_table));
++            code.LDR(Xpagetable, Xstate, static_cast<u32>(offsetof(A64JitState, page_table)));
+         }
+         if (conf.fastmem_pointer) {
+             code.MOV(Xfastmem, *conf.fastmem_pointer);
+@@ -446,7 +549,7 @@
+         code.MOV(Xstate, X1);
+         code.MOV(Xhalt, X2);
+         if (conf.page_table) {
+-            code.MOV(Xpagetable, mcl::bit_cast<u64>(conf.page_table));
++            code.LDR(Xpagetable, Xstate, static_cast<u32>(offsetof(A64JitState, page_table)));
+         }
+         if (conf.fastmem_pointer) {
+             code.MOV(Xfastmem, *conf.fastmem_pointer);
+@@ -480,58 +583,6 @@
+         code.BR(X19);
+     }
+ 
+-    prelude_info.return_to_dispatcher = code.xptr<void*>();
+-    {
+-        oaknut::Label l_this, l_addr;
+-
+-        code.LDAR(Wscratch0, Xhalt);
+-        code.CBNZ(Wscratch0, return_from_run_code);
+-
+-        if (conf.enable_cycle_counting) {
+-            code.CMP(Xticks, 0);
+-            code.B(LE, return_from_run_code);
+-        }
+-
+-        code.LDR(X0, l_this);
+-        code.MOV(X1, Xstate);
+-        code.LDR(Xscratch0, l_addr);
+-        code.BLR(Xscratch0);
+-        code.BR(X0);
+-
+-        const auto fn = [](A64AddressSpace& self, A64JitState& context) -> CodePtr {
+-            return self.GetOrEmit(context.GetLocationDescriptor());
+-        };
+-
+-        code.align(8);
+-        code.l(l_this);
+-        code.dx(mcl::bit_cast<u64>(this));
+-        code.l(l_addr);
+-        code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
+-    }
+-
+-    prelude_info.return_from_run_code = code.xptr<void*>();
+-    {
+-        code.l(return_from_run_code);
+-
+-        if (conf.enable_cycle_counting) {
+-            code.LDR(X1, SP, offsetof(StackLayout, cycles_to_run));
+-            code.SUB(X1, X1, Xticks);
+-            code.BL(prelude_info.add_ticks);
+-        }
+-
+-        code.LDR(Wscratch0, SP, offsetof(StackLayout, save_host_fpcr));
+-        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+-
+-        oaknut::Label exit_hr_loop;
+-        code.l(exit_hr_loop);
+-        code.LDAXR(W0, Xhalt);
+-        code.STLXR(Wscratch0, WZR, Xhalt);
+-        code.CBNZ(Wscratch0, exit_hr_loop);
+-
+-        ABI_PopRegisters(code, ABI_CALLEE_SAVE | (1 << 30), sizeof(StackLayout));
+-        code.RET();
+-    }
+-
+     code.align(8);
+     code.l(l_return_to_dispatcher);
+     code.dx(mcl::bit_cast<u64>(prelude_info.return_to_dispatcher));
+--- a/src/dynarmic/backend/arm64/a64_core.h
++++ b/src/dynarmic/backend/arm64/a64_core.h
+@@ -16,13 +16,19 @@
+ 
+     HaltReason Run(A64AddressSpace& process, A64JitState& thread_ctx, volatile u32* halt_reason) {
+         const auto location_descriptor = thread_ctx.GetLocationDescriptor();
+-        const auto entry_point = process.GetOrEmit(location_descriptor);
++        const auto entry_point = process.Route(location_descriptor, &thread_ctx.lookup_cache);
++        if (!entry_point) {
++            return HaltReason::CodeMemoryLow;  // code pool exhausted: the caller waits and retries
++        }
+         return process.prelude_info.run_code(entry_point, &thread_ctx, halt_reason);
+     }
+ 
+     HaltReason Step(A64AddressSpace& process, A64JitState& thread_ctx, volatile u32* halt_reason) {
+         const auto location_descriptor = A64::LocationDescriptor{thread_ctx.GetLocationDescriptor()}.SetSingleStepping(true);
+-        const auto entry_point = process.GetOrEmit(location_descriptor);
++        const auto entry_point = process.Route(location_descriptor, &thread_ctx.lookup_cache);
++        if (!entry_point) {
++            return HaltReason::CodeMemoryLow;
++        }
+         return process.prelude_info.step_code(entry_point, &thread_ctx, halt_reason);
+     }
+ };
+--- a/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a64.cpp
+@@ -495,7 +495,7 @@
+ void EmitIR<IR::Opcode::A64GetTPIDR>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto Xvalue = ctx.reg_alloc.WriteX(inst);
+     RegAlloc::Realize(Xvalue);
+-    code.MOV(Xscratch0, mcl::bit_cast<u64>(ctx.conf.tpidr_el0));
++    code.LDR(Xscratch0, Xstate, offsetof(A64JitState, tpidr_el0));
+     code.LDR(Xvalue, Xscratch0);
+ }
+ 
+@@ -503,7 +503,7 @@
+ void EmitIR<IR::Opcode::A64GetTPIDRRO>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto Xvalue = ctx.reg_alloc.WriteX(inst);
+     RegAlloc::Realize(Xvalue);
+-    code.MOV(Xscratch0, mcl::bit_cast<u64>(ctx.conf.tpidrro_el0));
++    code.LDR(Xscratch0, Xstate, offsetof(A64JitState, tpidrro_el0));
+     code.LDR(Xvalue, Xscratch0);
+ }
+ 
+@@ -512,7 +512,7 @@
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     auto Xvalue = ctx.reg_alloc.ReadX(args[0]);
+     RegAlloc::Realize(Xvalue);
+-    code.MOV(Xscratch0, mcl::bit_cast<u64>(ctx.conf.tpidr_el0));
++    code.LDR(Xscratch0, Xstate, offsetof(A64JitState, tpidr_el0));
+     code.STR(Xvalue, Xscratch0);
+ }
+ 
+--- a/src/dynarmic/backend/arm64/a64_jitstate.h
++++ b/src/dynarmic/backend/arm64/a64_jitstate.h
+@@ -13,6 +13,8 @@
+ 
+ namespace Dynarmic::Backend::Arm64 {
+ 
++struct LookupCache;
++
+ struct A64JitState {
+     std::array<u64, 31> reg{};
+     u64 sp = 0;
+@@ -27,6 +29,17 @@
+     u32 fpsr = 0;
+     u32 fpcr = 0;
+ 
++    // TPIDR_EL0 / TPIDRRO_EL0 storage of this Jit (from its UserConfig): emitted code loads them through the
++    // state, so code is thread-agnostic (shared code space).
++    u64* tpidr_el0 = nullptr;
++    const u64* tpidrro_el0 = nullptr;
++
++    // Guest page table of the running task (loaded into Xpagetable on entry; lets code be shared across tasks).
++    void* page_table = nullptr;
++
++    // Dispatcher lookup cache of this Jit (owned by Jit::Impl; null until the first miss). Emitted code never reads it.
++    LookupCache* lookup_cache = nullptr;
++
+     IR::LocationDescriptor GetLocationDescriptor() const {
+         const u64 fpcr_u64 = static_cast<u64>(fpcr & A64::LocationDescriptor::fpcr_mask) << A64::LocationDescriptor::fpcr_shift;
+         const u64 pc_u64 = pc & A64::LocationDescriptor::pc_mask;
+--- a/src/dynarmic/backend/arm64/a64_address_space.h
++++ b/src/dynarmic/backend/arm64/a64_address_space.h
+@@ -21,10 +21,21 @@
+ 
+     void InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
+ 
++    // Block for `descriptor` from the space that owns its PC (the shared code space for [sc_lo64, sc_hi64), else
++    // the task space if set, else this one), emitted if needed; nullptr when there is no code memory.
++    // cache: the calling Jit's lookup cache slot (A64JitState::lookup_cache), or nullptr.
++    CodePtr Route(IR::LocationDescriptor descriptor, LookupCache** cache = nullptr);
++
++    A64AddressSpace* sc64 = nullptr;
++    u64 sc_lo64 = 0, sc_hi64 = 0;
++    A64AddressSpace* task64 = nullptr;  // code space shared by the threads of one guest task
++
+ protected:
+     friend class A64Core;
+ 
+     void EmitPrelude();
++    void EmitHelpers(PreludeInfo& pi, oaknut::Label& return_from_run_code);
++    void EmitChunkHelpers(PreludeInfo& pi) override;
+     EmitConfig GetEmitConfig() override;
+     void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
+ 
+--- a/src/dynarmic/frontend/A64/translate/impl/load_store_register_pair.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/load_store_register_pair.cpp
+@@ -46,11 +46,28 @@
+     case IR::MemOp::STORE: {
+         const IR::U32U64 data1 = X(datasize, Rt);
+         const IR::U32U64 data2 = X(datasize, Rt2);
++        if (datasize == 64) {
++            // One 16-byte write (Purplish), the store side of the LDP case below: objc fills a method-cache
++            // bucket {sel, imp} with one STP, and readers must never see the new sel with the old imp.
++            const IR::U128 pair = ir.Pack2x64To1x128(IR::U64{data1}, IR::U64{data2});
++            Mem(address, 16, IR::AccType::NORMAL, pair);
++            break;
++        }
+         Mem(address, dbytes, IR::AccType::NORMAL, data1);
+         Mem(ir.Add(address, ir.Imm64(dbytes)), dbytes, IR::AccType::NORMAL, data2);
+         break;
+     }
+     case IR::MemOp::LOAD: {
++        if (datasize == 64 && !signed_) {
++            // One 16-byte read (Purplish): an aligned LDP Xt1, Xt2 is single-copy atomic on Apple cores, and
++            // guest code relies on it (objc_msgSend loads a method-cache bucket {sel, imp} with one LDP while
++            // other threads fill buckets imp-then-sel). Two separate 8-byte reads can be reordered by the host
++            // and pair a new sel with an old imp.
++            const IR::U128 pair = Mem(address, 16, IR::AccType::NORMAL);
++            X(64, Rt, ir.VectorGetElement(64, pair, 0));
++            X(64, Rt2, ir.VectorGetElement(64, pair, 1));
++            break;
++        }
+         const IR::U32U64 data1 = Mem(address, dbytes, IR::AccType::NORMAL);
+         const IR::U32U64 data2 = Mem(ir.Add(address, ir.Imm64(dbytes)), dbytes, IR::AccType::NORMAL);
+         if (signed_) {
