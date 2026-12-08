@@ -313,7 +313,7 @@ static void stats_memscan(kern::Kernel& k, const char* name) {
 extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t* size);   // cpu/dual_map.cpp
 #endif
 
-namespace media { void registerUserClients(std::shared_ptr<gfx::Gfx> g); }
+namespace media { void registerUserClients(std::shared_ptr<gfx::Gfx> g); void registerCamera(std::shared_ptr<gfx::Gfx>); }
 #ifdef __APPLE__
 extern "C" intptr_t _dyld_get_image_vmaddr_slide(uint32_t image_index);   // <mach-o/dyld.h> clashes (see above)
 #endif
@@ -593,6 +593,7 @@ int main(int argc, char** argv) {
         gfx::registerUserClients(gfxDev);
     }
     media::registerUserClients(gfxDev);
+    media::registerCamera(gfxDev);
     // iPhone 5 on iOS 7: the launchd job for this board is the new CommCenter, whose AppleBasebandManager
     // (libBasebandManager TEMSModule::init) asserts fModemController when IOServiceGetMatchingService
     // finds no AppleBaseband; CommCenter then crash-loops and SpringBoard blocks in CoreTelephony's sync

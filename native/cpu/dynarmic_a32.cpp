@@ -411,7 +411,9 @@ public:
             break;
         }
         bool thumb = (jit_->Cpsr() >> 5) & 1;
-        if ((e == A32::Exception::UndefinedInstruction || e == A32::Exception::DecodeError) && emulate_asimd(pc, thumb)) return;
+        // ARM-state VADDHN & co. arrive as Unpredictable (the iOS 6 camera's front-mirror loop).
+        if ((e == A32::Exception::UndefinedInstruction || e == A32::Exception::DecodeError ||
+             e == A32::Exception::UnpredictableInstruction) && emulate_asimd(pc, thumb)) return;
         uint32_t insn = thumb ? (uint32_t)(mem_.r32(pc & ~1u)) : mem_.r32(pc);
         fprintf(stderr, "[cpu] exception %d at pc=0x%08x thumb=%d bytes=%08x lr=0x%08x\n", (int)e, pc, thumb, insn, jit_->Regs()[14]);
         fault_addr = pc;

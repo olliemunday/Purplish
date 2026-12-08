@@ -307,6 +307,11 @@ static void seed_ios1_lockdown(const std::string& overlay) {
     CFRelease(ark);
 }
 
+#ifdef IOS_USER_GUEST_VD
+#include "purplishvd.inc"
+#include "purplishcam.inc"
+#endif
+
 // iPhone OS 1.x-3.x: the guest video decoder plugin (media/guest/purplishvd.c) at the paths VideoToolbox loads
 // decoders from, over Apple's hardware-specific ones. Rewritten whenever it differs, so a new build replaces it.
 static void seed_video_decoders(const std::string& overlay) {
@@ -334,6 +339,73 @@ static void seed_video_decoders(const std::string& overlay) {
     }
 #else
     (void)overlay;
+#endif
+}
+
+// The iPhone 5's gyro video stabilization (a GPU warp in mediaserverd) fails here, and back-camera video mode then
+// restarts the session for ever: an overlay copy of AVCaptureSession.plist says the camera has none.
+static void seed_no_stabilization(const std::string& root, const std::string& overlay) {
+    std::string board = profile::dev().hw_model;
+    if (board.size() > 2) board.resize(board.size() - 2);   // N41AP -> N41
+    const std::string rel = "/System/Library/Frameworks/MediaToolbox.framework/" + board + "/AVCaptureSession.plist";
+    struct stat st;
+    if (!stat((overlay + rel).c_str(), &st)) return;
+    CFPropertyListRef pl = read_plist(root + rel);
+    if (!pl) return;
+    bool changed = false;
+    auto dict = [](const void* v) { return v && CFGetTypeID(v) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)v : nullptr; };
+    auto array = [&](CFDictionaryRef d, CFStringRef key) {
+        const void* v = d ? CFDictionaryGetValue(d, key) : nullptr;
+        return v && CFGetTypeID(v) == CFArrayGetTypeID() ? (CFArrayRef)v : nullptr;
+    };
+    CFArrayRef devs = array(dict(pl), CFSTR("AVCaptureDevices"));
+    for (CFIndex i = 0; devs && i < CFArrayGetCount(devs); i++) {
+        CFMutableDictionaryRef d = dict(CFArrayGetValueAtIndex(devs, i));
+        if (!d || !CFDictionaryContainsKey(d, CFSTR("stabilizationSupported"))) continue;
+        CFDictionarySetValue(d, CFSTR("stabilizationSupported"), kCFBooleanFalse);
+        CFArrayRef formats = array(d, CFSTR("formats"));
+        for (CFIndex j = 0; formats && j < CFArrayGetCount(formats); j++)
+            if (CFMutableDictionaryRef f = dict(CFArrayGetValueAtIndex(formats, j)))
+                CFDictionaryRemoveValue(f, CFSTR("SupportedStabilizationMethod"));
+        changed = true;
+    }
+    if (changed)
+        if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+            for (size_t k = rel.find('/', 1); k != std::string::npos; k = rel.find('/', k + 1))
+                mkdir((overlay + rel.substr(0, k)).c_str(), 0755);
+            if (FILE* o = fopen((overlay + rel).c_str(), "wb")) {
+                fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o);
+                fclose(o);
+            }
+            CFRelease(out);
+        }
+    CFRelease(pl);
+}
+
+// iOS 6 camera: the guest capture plugin (media/guest/purplishcam.c) where Celestial loads the AppleH1CamIn one.
+static void seed_camera_plugin(const std::string& root, const std::string& overlay) {
+#ifdef IOS_USER_GUEST_VD
+    if (!profile::camera_plugin()) return;
+    seed_no_stabilization(root, overlay);
+    std::string dir = overlay;
+    for (const char* d : {"/System", "/System/Library", "/System/Library/MediaCapture"}) {
+        dir = overlay + d;
+        mkdir(dir.c_str(), 0755);
+    }
+    std::string path = dir + "/H1ISP.mediacapture";
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        std::string cur(kPurplishCamSize + 1, '\0');
+        bool same = fread(&cur[0], 1, cur.size(), f) == kPurplishCamSize && !memcmp(cur.data(), kPurplishCam, kPurplishCamSize);
+        fclose(f);
+        if (same) return;
+    }
+    if (FILE* f = fopen(path.c_str(), "wb")) {
+        fwrite(kPurplishCam, 1, kPurplishCamSize, f);
+        fclose(f);
+        chmod(path.c_str(), 0755);
+    }
+#else
+    (void)root, (void)overlay;
 #endif
 }
 
@@ -502,6 +574,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_no_telephony(root, overlay);
     seed_ios2_carrier_label(root, overlay);
     seed_video_decoders(overlay);
+    seed_camera_plugin(root, overlay);
     seed_location(overlay);
     seed_geo_urls(overlay);
     seed_truststore(overlay);

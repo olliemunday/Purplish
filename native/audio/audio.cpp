@@ -523,7 +523,23 @@ bool parse_dsrc(const std::string& f, DataSources& out) {
 }  // namespace
 
 void register_ios6() {
-    kern::iokit::register_service(profile::dev().audio_class, {profile::dev().audio_class, "IOAudio2Device"}, device_props(profile::dev().audio_uid));
+    // iPhone OS 3 VirtualAudio (PV_GetCodecDataSource, VirtualAudio+0x3eb24) picks the codec's input with an 'inpt'
+    // DataSource: 'imic' built-in mic (mhpc), 'emic' headset mic (ttyc / whsc), 'line' line in (lioc). iPhone OS 2.2.1
+    // VirtualAudio (Device_Codec CreatePorts, +0x7b1fc) reads the same list and throws without it (no ports, no sound).
+    DataSources codec_dsrc;
+    if ((profile::os().version[0] == '3' || profile::os().version[0] == '2') && profile::os().version[1] == '.')
+        codec_dsrc.push_back({fourcc("inpt"), false, {fourcc("imic"), fourcc("emic"), fourcc("line")}});
+    // Device::audio_codec_dsrc (the built-in mics, which VirtualAudio's InitializeInputDataSources reads).
+    // iOS 6 video recording asks for the iPhone 4's second mic ('smic'); without it the camera's video mode fails
+    // to start its audio, over and over.
+    if (const char* x = profile::camera_plugin() && !strcmp(profile::dev().id, "n90ap") ? "inpt*=imic/smic" : codec_mics())
+        for (const char* p = x; *p;) {
+            const char* e = p + strcspn(p, " ");
+            parse_dsrc(std::string(p, e), codec_dsrc);
+            p = *e ? e + 1 : e;
+        }
+    kern::iokit::register_service(profile::dev().audio_class, {profile::dev().audio_class, "IOAudio2Device"},
+                                  device_props(profile::dev().audio_uid, kCodecDev, codec_dsrc));
     g_first_id[profile::dev().audio_class] = kCodecDev;
     if (const char* x = profile::dev().audio_extra) {   // "Class:UID[:scope=id/id...]... ..."
         uint32_t first_id = kExtraDev;

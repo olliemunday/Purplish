@@ -11,6 +11,7 @@
 #pragma once
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace kern { struct SyscallTable; }
@@ -129,6 +130,10 @@ inline bool pre3() { const char* v = os().version; return (v[0] == '1' || v[0] =
 inline bool ios8plus() { const char* v = os().version; return v[0] >= '8' && v[0] <= '9' ? v[1] == '.' : v[0] == '1' && v[1] >= '0' && v[1] <= '9'; }
 // iPhone OS 1.x-3.x: VideoToolbox loads decoders from /System/Library/VideoDecoders (media/guest plugin + PurplishVideoDecoder).
 inline bool vt_plugins() { const char* v = os().version; return v[0] >= '1' && v[0] <= '3' && v[1] == '.'; }
+// iOS 6.1.3 on the iPhone 4 and 5: the guest camera capture plugin (media/guest/purplishcam.c) + AppleH1CamIn.
+inline bool camera_plugin() {
+    return os().version[0] == '6' && os().version[1] == '.' && (!strcmp(dev().id, "n90ap") || !strcmp(dev().id, "n41ap"));
+}
 // 64-bit MIG layouts: iOS 6+ (commpage moved off 0x40000000) or Os::mig64.
 inline bool mig64() { return os().comm_base != 0x40000000 || os().mig64; }
 uint32_t ncpu();                 // dev().ncpu, or PURPLISH_NCPU (1..8) to override for tests

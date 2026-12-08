@@ -102,9 +102,20 @@ inline uint32_t get32(const void* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 struct CoreSurfaceClient : UserClient {
     std::shared_ptr<Gfx> g;
     uint32_t boundId = 0;   // iOS 6 IOSurfaceCreateMachPort: the connection is opened with connect_type = surface id
-    CoreSurfaceClient(std::shared_ptr<Gfx> gg, uint32_t type) : g(std::move(gg)), boundId(type) {}
+    // A port client retains its surface (as in the kernel): the creator may release it before the receiver looks
+    // it up (the camera's JPEG).
+    bool retained = false;
+    CoreSurfaceClient(std::shared_ptr<Gfx> gg, uint32_t type) : g(std::move(gg)), boundId(type) {
+        if (!boundId) return;
+        std::lock_guard<std::mutex> lk(g->mu);
+        if (auto s = g->find(boundId)) { s->refs++; retained = true; }
+    }
     ~CoreSurfaceClient() override {
         if (host) g->dropHost(host);  // the connection's UserClientHost dies with the connection
+        if (!retained) return;
+        std::lock_guard<std::mutex> lk(g->mu);
+        auto s = g->find(boundId);
+        if (s && s->id != 1 && --s->refs == 0) g->surfaces.erase(s->id);
     }
     void hostGone(UserClientHost* h) override { g->dropHost(h); }
 

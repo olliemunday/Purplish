@@ -8,6 +8,7 @@
 
 #include "gfx.h"
 #include "host/perf.h"
+#include "profile/profile.h"
 
 namespace gfx {
 
@@ -233,7 +234,13 @@ struct AccelClient : UserClient {
         if (logged++ < 8)
             fprintf(stderr, "[accel] transfer %u (%ux%u fmt %08x bpe %u bpr %u) -> %u (%ux%u fmt %08x bpe %u bpr %u)\n", srcId, s.width,
                     s.height, s.pixelFormat, sb, s.bytesPerRow, dstId, d.width, d.height, d.pixelFormat, db, d.bytesPerRow);
-        if (s.pixelFormat != d.pixelFormat) return false;
+        if (s.pixelFormat != d.pixelFormat) {
+            // iPhone OS 1-3, and the iOS 6 camera (the thumbnail of a still); other releases never asked for it here.
+            bool nv12 = (s.pixelFormat == 0x34323076 || s.pixelFormat == 0x34323066) && s.planes.size() >= 2;
+            bool rgb32 = (d.pixelFormat == 0x42475241 || d.pixelFormat == 0x41524742) && db == 4 && d.planes.size() < 2;
+            if (nv12 && rgb32 && (profile::vt_plugins() || profile::camera_plugin())) return transferCsc(s, d, dstId);
+            return false;
+        }
         if (s.planes.size() >= 2 && d.planes.size() >= 2) return transferPlanar(s, d, dstId);
         if (sb != db) return false;
         if ((uint64_t)s.offset + (uint64_t)s.bytesPerRow * s.height > s.stateOff || s.width * sb > s.bytesPerRow ||
@@ -258,6 +265,107 @@ struct AccelClient : UserClient {
         if (auto pd = g->find(dstId)) { pd->seed++; g->writeState(*pd); }
         return true;
     }
+    // Selector 4, BlitSurface (asked for by the iOS 6 camera preview; other builds keep the plain success). 104-byte
+    // struct: w0 completion callout, w2 its refcon, w4 per-blit argument, w6/w7 source/destination ids, w11 flags
+    // (IOSurface's "Transform" << 1), w12-15 source rect, w16-19 destination rect (x, y, width, height).
+    // 4:2:0 source into 4:2:0 or 32-bit; turned 90 degrees when the two rects differ in orientation.
+    bool biplanar(uint32_t id) {   // only camera pictures are blitted here
+        std::lock_guard<std::mutex> lk(g->mu);
+        auto s = g->find(id);
+        return s && s->planes.size() >= 2;
+    }
+    bool blit(const uint32_t* w) {
+        Surface s, d;
+        {
+            std::lock_guard<std::mutex> lk(g->mu);
+            auto ps = g->find(w[6]);
+            auto pd = g->find(w[7]);
+            if (!ps || !pd) return false;
+            s = *ps;
+            d = *pd;
+        }
+        if (!s.hasHost() || !d.hasHost() || s.planes.size() < 2) return false;
+        bool planar = d.planes.size() >= 2;
+        bool argb = d.pixelFormat == 0x41524742;
+        if (!planar && !argb && d.pixelFormat != 0x42475241) return false;
+        uint32_t flags = w[11];
+        uint32_t sx = w[12], sy = w[13], sw = w[14], sh = w[15], dx = w[16], dy = w[17], dw = w[18], dh = w[19];
+        const auto& Y = s.planes[0];
+        const auto& C = s.planes[1];
+        if (!sw || !sh) { sx = sy = 0; sw = Y.width; sh = Y.height; }
+        if (!dw || !dh) { dx = dy = 0; dw = d.width; dh = d.height; }
+        if ((uint64_t)sx + sw > Y.width || (uint64_t)sy + sh > Y.height || (uint64_t)dx + dw > d.width || (uint64_t)dy + dh > d.height ||
+            Y.width > Y.bytesPerRow || C.bytesPerRow < (Y.width + 1) / 2 * 2 ||
+            (uint64_t)Y.offset + (uint64_t)Y.bytesPerRow * Y.height > s.stateOff ||
+            (uint64_t)C.offset + (uint64_t)C.bytesPerRow * ((Y.height + 1) / 2) > s.stateOff)
+            return false;
+        if (planar) {
+            const auto& D = d.planes[0];
+            const auto& E = d.planes[1];
+            if (d.width > D.bytesPerRow || E.bytesPerRow < (d.width + 1) / 2 * 2 ||
+                (uint64_t)D.offset + (uint64_t)D.bytesPerRow * d.height > d.stateOff ||
+                (uint64_t)E.offset + (uint64_t)E.bytesPerRow * ((d.height + 1) / 2) > d.stateOff)
+                return false;
+        } else if (d.width * 4 > d.bytesPerRow || (uint64_t)d.offset + (uint64_t)d.bytesPerRow * d.height > d.stateOff) {
+            return false;
+        }
+        bool rot = (sw > sh) != (dw > dh), ccw = (flags & 0x18) == 0x08;
+        // The flips are of the source (before the turn); put them on the destination axis that reads it.
+        bool flipX = flags & (rot ? 4 : 2), flipY = flags & (rot ? 2 : 4);
+        // Source column/row for each destination column and row (a turn swaps which one drives which).
+        std::vector<uint32_t> fromX(dw), fromY(dh);
+        uint32_t xspan = rot ? sh : sw, yspan = rot ? sw : sh;
+        for (uint32_t x = 0; x < dw; x++) {
+            uint32_t v = (uint32_t)((uint64_t)x * xspan / dw);
+            if (rot && !ccw) v = xspan - 1 - v;
+            if (flipX) v = xspan - 1 - v;
+            fromX[x] = v + (rot ? sy : sx);
+        }
+        for (uint32_t y = 0; y < dh; y++) {
+            uint32_t v = (uint32_t)((uint64_t)y * yspan / dh);
+            if (rot && ccw) v = yspan - 1 - v;
+            if (flipY) v = yspan - 1 - v;
+            fromY[y] = v + (rot ? sx : sy);
+        }
+        const uint8_t* yp = s.hostBase() + Y.offset;
+        const uint8_t* cp = s.hostBase() + C.offset;
+        bool full = s.pixelFormat == 0x34323066;
+        g->transferBegin(w[7]);
+        for (uint32_t y = 0; y < dh; y++) {
+            for (uint32_t x = 0; x < dw; x++) {
+                uint32_t sc = rot ? fromY[y] : fromX[x], sr = rot ? fromX[x] : fromY[y];
+                const uint8_t* c = cp + (size_t)(sr / 2) * C.bytesPerRow + (size_t)(sc & ~1u);
+                int v = yp[(size_t)sr * Y.bytesPerRow + sc];
+                uint32_t X = dx + x, Yd = dy + y;
+                if (planar) {
+                    const auto& D = d.planes[0];
+                    const auto& E = d.planes[1];
+                    d.hostBase()[D.offset + (size_t)Yd * D.bytesPerRow + X] = (uint8_t)v;
+                    if (!(X & 1) && !(Yd & 1)) memcpy(d.hostBase() + E.offset + (size_t)(Yd / 2) * E.bytesPerRow + X, c, 2);
+                    continue;
+                }
+                int Cb = c[0] - 128, Cr = c[1] - 128, l = full ? v * 256 : (v - 16) * 298, r, gg, b;
+                if (full) { r = l + 359 * Cr; gg = l - 88 * Cb - 183 * Cr; b = l + 454 * Cb; }
+                else { r = l + 409 * Cr; gg = l - 100 * Cb - 208 * Cr; b = l + 516 * Cb; }
+                uint8_t R8 = (uint8_t)std::clamp((r + 128) >> 8, 0, 255), G8 = (uint8_t)std::clamp((gg + 128) >> 8, 0, 255),
+                        B8 = (uint8_t)std::clamp((b + 128) >> 8, 0, 255);
+                uint8_t* o = d.hostBase() + d.offset + (size_t)Yd * d.bytesPerRow + (size_t)X * 4;
+                if (argb) { o[0] = 255; o[1] = R8; o[2] = G8; o[3] = B8; }
+                else { o[0] = B8; o[1] = G8; o[2] = R8; o[3] = 255; }
+            }
+        }
+        g->transferEnd(w[7]);
+        std::lock_guard<std::mutex> lk(g->mu);
+        if (auto pd = g->find(w[7])) { pd->seed++; g->writeState(*pd); }
+        return true;
+    }
+    // The completion the guest waits for: msgh_id 53, {content size, type 150 (async completion), reference[8]
+    // with [1] = callout and [2] = refcon, result, one argument}.
+    void blitDone(const uint32_t* w, int result) {
+        if (!w[0] || notifSet < 0 || !host || !host->send_async) return;
+        uint32_t b[12] = {8, 150, 0, w[0], w[2], 0, 0, 0, 0, 0, (uint32_t)result, w[4]};
+        host->send_async((uint32_t)notifSet, 53, b, sizeof b);
+    }
     int externalMethod(uint32_t sel, const uint64_t* in, uint32_t nin, const void* sin, size_t sinSize, uint64_t* out, uint32_t* nout,
                        void* sout, size_t* soutSize) override {
         int rc = kIOReturnSuccess;
@@ -266,6 +374,13 @@ struct AccelClient : UserClient {
         if (sel == 0 && sin && sinSize >= 32) {
             const uint32_t* w = (const uint32_t*)sin;
             if (!transfer(w[6], w[7])) rc = kIOReturnError;
+        }
+        if (sel == 4 && sin && sinSize >= 80 && profile::camera_plugin() && biplanar(((const uint32_t*)sin)[6])) {
+            const uint32_t* w = (const uint32_t*)sin;
+            bool ok = blit(w);
+            static int logged;
+            if (logged++ < 4) fprintf(stderr, "[accel] blit %u -> %u flags %x %ux%u -> %ux%u: %s\n", w[6], w[7], w[11], w[14], w[15], w[18], w[19], ok ? "ok" : "failed");
+            blitDone(w, ok ? kIOReturnSuccess : kIOReturnError);
         }
         if (soutSize) *soutSize = 0;
         return rc;
