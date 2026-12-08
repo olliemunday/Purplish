@@ -125,6 +125,67 @@ void packedVerify(const uint8_t* sp, uint32_t sw, uint32_t sh, uint32_t sbpr, ui
                     (unsigned long long)bytes.load(), (unsigned long long)bad.load());
 }
 
+// Any turn and flips, from per-axis source tables (TransferSurface with a transform the tiled paths do not
+// cover). Rotated: dst[y][x] = src[fromX[x]][fromY[y]]; otherwise dst[y][x] = src[fromY[y]][fromX[x]].
+template <size_t E>
+void mappedTiled(const uint8_t* sp, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr, bool rot,
+                 const uint32_t* fromX, const uint32_t* fromY) {
+    constexpr uint32_t T = 32;
+    for (uint32_t y0 = 0; y0 < dh; y0 += T) {
+        uint32_t y1 = y0 + T < dh ? y0 + T : dh;
+        for (uint32_t x0 = 0; x0 < dw; x0 += T) {
+            uint32_t x1 = x0 + T < dw ? x0 + T : dw;
+            for (uint32_t y = y0; y < y1; y++) {
+                uint8_t* drow = dp + (size_t)y * dbpr;
+                for (uint32_t x = x0; x < x1; x++) {
+                    size_t r = rot ? fromX[x] : fromY[y], c = rot ? fromY[y] : fromX[x];
+                    memcpy(drow + (size_t)x * E, sp + r * sbpr + c * E, E);
+                }
+            }
+        }
+    }
+}
+
+void mappedCopy(const uint8_t* sp, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr, uint32_t e, bool rot,
+                const uint32_t* fromX, const uint32_t* fromY) {
+    switch (e) {
+    case 1: return mappedTiled<1>(sp, sbpr, dp, dw, dh, dbpr, rot, fromX, fromY);
+    case 2: return mappedTiled<2>(sp, sbpr, dp, dw, dh, dbpr, rot, fromX, fromY);
+    case 4: return mappedTiled<4>(sp, sbpr, dp, dw, dh, dbpr, rot, fromX, fromY);
+    case 8: return mappedTiled<8>(sp, sbpr, dp, dw, dh, dbpr, rot, fromX, fromY);
+    default: break;
+    }
+    for (uint32_t y = 0; y < dh; y++)
+        for (uint32_t x = 0; x < dw; x++) {
+            size_t r = rot ? fromX[x] : fromY[y], c = rot ? fromY[y] : fromX[x];
+            memcpy(dp + (size_t)y * dbpr + (size_t)x * e, sp + r * sbpr + c * e, e);
+        }
+}
+
+// Source tables for a whole-surface copy under an accelerator transform word (IOSurface "Transform" << 1, as in
+// BlitSurface's w11): 2 flip H, 4 flip V, 8 turn 90 counter-clockwise, 0x10 turn 90 clockwise; a turn happens
+// when the source and destination differ in orientation. The flips are of the source, before the turn.
+void transformTables(uint32_t flags, bool rot, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, std::vector<uint32_t>& fromX,
+                     std::vector<uint32_t>& fromY) {
+    bool ccw = (flags & 0x18) == 0x08;
+    bool flipX = flags & (rot ? 4 : 2), flipY = flags & (rot ? 2 : 4);
+    uint32_t xspan = rot ? sh : sw, yspan = rot ? sw : sh;
+    fromX.resize(dw);
+    fromY.resize(dh);
+    for (uint32_t x = 0; x < dw; x++) {
+        uint32_t v = (uint32_t)((uint64_t)x * xspan / dw);
+        if (rot && !ccw) v = xspan - 1 - v;
+        if (flipX) v = xspan - 1 - v;
+        fromX[x] = v;
+    }
+    for (uint32_t y = 0; y < dh; y++) {
+        uint32_t v = (uint32_t)((uint64_t)y * yspan / dh);
+        if (rot && ccw) v = yspan - 1 - v;
+        if (flipY) v = yspan - 1 - v;
+        fromY[y] = v;
+    }
+}
+
 void packedCopy(const uint8_t* sp, uint32_t sw, uint32_t sh, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr,
                 uint32_t sb, uint32_t db, bool rot) {
     switch (scalerFast()) {
@@ -144,11 +205,12 @@ struct AccelClient : UserClient {
     }
     explicit AccelClient(std::shared_ptr<Gfx> gg) : g(std::move(gg)) {}
     // Selector 6: no input, one scalar out = accelerator id. Selector 0: TransferSurface, 56-byte
-    // struct: w0 accelerator id, w6 source surface id, w7 destination surface id, w9 sequence.
+    // struct: w0 accelerator id, w6 source surface id, w7 destination surface id, w9 sequence, w11 transform
+    // (as BlitSurface's: 0x11 movie frames turned clockwise, 0x17 a landscape-left app's GL surface).
     // Whole-surface copy (no rects seen), scaled nearest-neighbour when the sizes differ.
     // Bi-planar 4:2:0 ('420v'/'420f': luma bytes, then interleaved CbCr pairs): each plane on its own,
-    // rotated 90 degrees clockwise like the packed path or scaled nearest-neighbour.
-    bool transferPlanar(const Surface& s, const Surface& d, uint32_t dstId) {
+    // turned and flipped by the transform word like the packed path, or scaled nearest-neighbour.
+    bool transferPlanar(const Surface& s, const Surface& d, uint32_t dstId, uint32_t flags) {
         for (int p = 0; p < 2; p++) {
             const auto& S = s.planes[p];
             const auto& D = d.planes[p];
@@ -160,17 +222,9 @@ struct AccelClient : UserClient {
             const uint8_t* sp = s.hostBase() + S.offset;
             uint8_t* dp = d.hostBase() + D.offset;
             bool rot = D.width == S.height && D.height == S.width && S.width != S.height;
-            for (uint32_t y = 0; y < D.height; y++) {
-                uint8_t* drow = dp + (size_t)y * D.bytesPerRow;
-                for (uint32_t x = 0; x < D.width; x++) {
-                    uint32_t sr, sc;
-                    if (rot) { sr = S.height - 1 - x; sc = y; }
-                    else { sr = (uint32_t)((uint64_t)y * S.height / D.height); sc = (uint32_t)((uint64_t)x * S.width / D.width); }
-                    const uint8_t* src = sp + (size_t)sr * S.bytesPerRow + (size_t)sc * e;
-                    drow[x * e] = src[0];
-                    if (e == 2) drow[x * e + 1] = src[1];
-                }
-            }
+            std::vector<uint32_t> fx, fy;
+            transformTables(flags, rot, S.width, S.height, D.width, D.height, fx, fy);
+            mappedCopy(sp, S.bytesPerRow, dp, D.width, D.height, D.bytesPerRow, e, rot, fx.data(), fy.data());
         }
         std::lock_guard<std::mutex> lk(g->mu);
         if (auto pd = g->find(dstId)) { pd->seed++; g->writeState(*pd); }
@@ -179,7 +233,7 @@ struct AccelClient : UserClient {
     // Colour conversion ("CSC"): bi-planar 4:2:0 ('420v' video range / '420f' full range) into a 32-bit 'BGRA' or
     // 'ARGB' surface, BT.601, rotated or scaled like the copies. iPhone OS 3 mediaserverd sends every movie frame
     // through it (the H.264 output to a BGRA surface).
-    bool transferCsc(const Surface& s, const Surface& d, uint32_t dstId) {
+    bool transferCsc(const Surface& s, const Surface& d, uint32_t dstId, uint32_t flags) {
         const auto& Y = s.planes[0];
         const auto& C = s.planes[1];
         bool full = s.pixelFormat == 0x34323066, argb = d.pixelFormat == 0x41524742;
@@ -194,13 +248,13 @@ struct AccelClient : UserClient {
         const uint8_t* cp = s.hostBase() + C.offset;
         uint8_t* dp = d.hostBase() + d.offset;
         bool rot = d.width == Y.height && d.height == Y.width && Y.width != Y.height;
+        std::vector<uint32_t> fx, fy;
+        transformTables(flags, rot, Y.width, Y.height, d.width, d.height, fx, fy);
         g->transferBegin(dstId);
         for (uint32_t y = 0; y < d.height; y++) {
             uint8_t* drow = dp + (size_t)y * d.bytesPerRow;
             for (uint32_t x = 0; x < d.width; x++) {
-                uint32_t sr, sc;
-                if (rot) { sr = Y.height - 1 - x; sc = y; }
-                else { sr = (uint32_t)((uint64_t)y * Y.height / d.height); sc = (uint32_t)((uint64_t)x * Y.width / d.width); }
+                uint32_t sr = rot ? fx[x] : fy[y], sc = rot ? fy[y] : fx[x];
                 const uint8_t* c = cp + (size_t)(sr / 2) * C.bytesPerRow + (size_t)(sc & ~1u);
                 int Cb = c[0] - 128, Cr = c[1] - 128, v = yp[(size_t)sr * Y.bytesPerRow + sc];
                 int l = full ? v * 256 : (v - 16) * 298, r, gg, b;
@@ -218,7 +272,7 @@ struct AccelClient : UserClient {
         if (auto pd = g->find(dstId)) { pd->seed++; g->writeState(*pd); }
         return true;
     }
-    bool transfer(uint32_t srcId, uint32_t dstId) {
+    bool transfer(uint32_t srcId, uint32_t dstId, uint32_t flags) {
         Surface s, d;
         {
             std::lock_guard<std::mutex> lk(g->mu);
@@ -232,28 +286,37 @@ struct AccelClient : UserClient {
         uint32_t sb = s.bytesPerElement ? s.bytesPerElement : 4, db = d.bytesPerElement ? d.bytesPerElement : 4;
         static int logged = 0;
         if (logged++ < 8)
-            fprintf(stderr, "[accel] transfer %u (%ux%u fmt %08x bpe %u bpr %u) -> %u (%ux%u fmt %08x bpe %u bpr %u)\n", srcId, s.width,
-                    s.height, s.pixelFormat, sb, s.bytesPerRow, dstId, d.width, d.height, d.pixelFormat, db, d.bytesPerRow);
+            fprintf(stderr, "[accel] transfer %u (%ux%u fmt %08x bpe %u bpr %u) -> %u (%ux%u fmt %08x bpe %u bpr %u) transform %x\n", srcId,
+                    s.width, s.height, s.pixelFormat, sb, s.bytesPerRow, dstId, d.width, d.height, d.pixelFormat, db, d.bytesPerRow, flags);
         if (s.pixelFormat != d.pixelFormat) {
             // iPhone OS 1-3, and the iOS 6 camera (the thumbnail of a still); other releases never asked for it here.
             bool nv12 = (s.pixelFormat == 0x34323076 || s.pixelFormat == 0x34323066) && s.planes.size() >= 2;
             bool rgb32 = (d.pixelFormat == 0x42475241 || d.pixelFormat == 0x41524742) && db == 4 && d.planes.size() < 2;
-            if (nv12 && rgb32 && (profile::vt_plugins() || profile::camera_plugin())) return transferCsc(s, d, dstId);
+            if (nv12 && rgb32 && (profile::vt_plugins() || profile::camera_plugin())) return transferCsc(s, d, dstId, flags);
             return false;
         }
-        if (s.planes.size() >= 2 && d.planes.size() >= 2) return transferPlanar(s, d, dstId);
+        if (s.planes.size() >= 2 && d.planes.size() >= 2) return transferPlanar(s, d, dstId, flags);
         if (sb != db) return false;
         if ((uint64_t)s.offset + (uint64_t)s.bytesPerRow * s.height > s.stateOff || s.width * sb > s.bytesPerRow ||
             (uint64_t)d.offset + (uint64_t)d.bytesPerRow * d.height > d.stateOff || d.width * db > d.bytesPerRow)
             return false;  // geometry does not fit the backing store
         const uint8_t* sp = s.hostBase() + s.offset;
         uint8_t* dp = d.hostBase() + d.offset;
-        // Rotate: 90 degrees clockwise (checked against a landscape-right app: text and menu orientation).
+        // Rotate: 90 degrees clockwise unless the transform says otherwise (below).
         // Otherwise scaled nearest-neighbour. Surfaces are contiguous host memory (hostBase()).
         bool rot = d.width == s.height && d.height == s.width && s.width != s.height;
         uint64_t paceT0 = perf::on ? perf::now_ns() : 0;
         g->transferBegin(dstId);   // P1: a deferred scanout of dstId waits for this copy
-        packedCopy(sp, s.width, s.height, s.bytesPerRow, dp, d.width, d.height, d.bytesPerRow, sb, db, rot);
+        // The transform word (w11): a counter-clockwise turn or any flip goes through the source tables. A
+        // landscape-left GL app comes as clockwise + both flips (0x17); drawn clockwise it showed upside down
+        // while UIKit placed its touches the right way up.
+        if ((flags & 6) || (rot && (flags & 0x18) == 0x08)) {
+            std::vector<uint32_t> fx, fy;
+            transformTables(flags, rot, s.width, s.height, d.width, d.height, fx, fy);
+            mappedCopy(sp, s.bytesPerRow, dp, d.width, d.height, d.bytesPerRow, db, rot, fx.data(), fy.data());
+        } else {
+            packedCopy(sp, s.width, s.height, s.bytesPerRow, dp, d.width, d.height, d.bytesPerRow, sb, db, rot);
+        }
         if (perf::on) {   // [pace]: the destination now holds whatever game frame the source held
             uint32_t ser = paceSerial(s);
             perf::pace_tag(dstId, ser);
@@ -373,7 +436,7 @@ struct AccelClient : UserClient {
         else *nout = 0;
         if (sel == 0 && sin && sinSize >= 32) {
             const uint32_t* w = (const uint32_t*)sin;
-            if (!transfer(w[6], w[7])) rc = kIOReturnError;
+            if (!transfer(w[6], w[7], sinSize >= 48 ? w[11] : 0)) rc = kIOReturnError;
         }
         if (sel == 4 && sin && sinSize >= 80 && profile::camera_plugin() && biplanar(((const uint32_t*)sin)[6])) {
             const uint32_t* w = (const uint32_t*)sin;

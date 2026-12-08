@@ -10644,12 +10644,33 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
              */
             fprintf(stderr, "[gles] offscreen fb %u after %u draws -> mean rgba "
                     "%llu,%llu,%llu,%llu  attach=type0x%x obj%d %dx%d "
-                    "viewport=(%d,%d %dx%d)\n", gh.bound_framebuffer,
+                    "viewport=(%d,%d %dx%d) status=0x%x\n", gh.bound_framebuffer,
                     gh.offscreen_draws_here,
                     (unsigned long long)(r / cnt), (unsigned long long)(g / cnt),
                     (unsigned long long)(b / cnt), (unsigned long long)(al / cnt),
                     attach_type, attach_obj, tw, th,
-                    vp[0], vp[1], vp[2], vp[3]);
+                    vp[0], vp[1], vp[2], vp[3],
+                    glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT));
+            {
+                static const GLenum pts[3] = { GL_COLOR_ATTACHMENT0_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_STENCIL_ATTACHMENT_EXT };
+                for (int k = 0; k < 3; k++) {
+                    GLint t = 0, o = 0, w = 0, h = 0, f = 0, prev = 0;
+                    glGetFramebufferAttachmentParameterivEXT(GL_FRAMEBUFFER_EXT, pts[k],
+                        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_EXT, &t);
+                    glGetFramebufferAttachmentParameterivEXT(GL_FRAMEBUFFER_EXT, pts[k],
+                        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_EXT, &o);
+                    if (t == GL_RENDERBUFFER_EXT) {
+                        glGetIntegerv(GL_RENDERBUFFER_BINDING_EXT, &prev);
+                        glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, o);
+                        glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT, 0x8D42 /* WIDTH */, &w);
+                        glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT, 0x8D43 /* HEIGHT */, &h);
+                        glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT, 0x8D44 /* INTERNAL_FORMAT */, &f);
+                        glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, prev);
+                    }
+                    fprintf(stderr, "[gles]   attach 0x%x: type 0x%x obj %d rb %dx%d fmt 0x%x\n",
+                            pts[k], t, o, w, h, f);
+                }
+            }
         }
         gh.offscreen_draws_here = 0;
         gh.bound_framebuffer = a[1];
@@ -10786,12 +10807,16 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             glDeleteRenderbuffersEXT(n, ids);
         } else {
             for (i = 0; i < n; i++) {
-                /* Never let the guest delete gh.fbo out from under the
-                 * present path by deleting the name that stands for it. */
-                if (g_hash_table_remove(gh.fbo_drawable,
-                                        GUINT_TO_POINTER(ids[i]))) {
-                    ids[i] = 0;
-                }
+                /* The name stops meaning the drawable, and the host object of
+                 * that name is deleted too. gh.fbo itself is a private name,
+                 * which gles_guest_names above has already zeroed, so the
+                 * present path keeps it. Keeping the guest's name alive made
+                 * the next glGenFramebuffers return a new one where real GL
+                 * hands the freed name back: Minecraft PE rebuilds its
+                 * framebuffer on rotation and keeps drawing to the old name,
+                 * which then was an orphan with a dead color renderbuffer
+                 * (INCOMPLETE_ATTACHMENT, black screen). */
+                g_hash_table_remove(gh.fbo_drawable, GUINT_TO_POINTER(ids[i]));
                 /* GL: deleting the bound framebuffer binds 0. Left pointing at the
                  * dead name, the next bind's surface sync asked the default
                  * framebuffer for COLOR_ATTACHMENT0 (INVALID_ENUM; 2.x CA's
@@ -11358,11 +11383,14 @@ int64_t gles_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx,
     {
         /* IT_GLES_CALL_TRACE=N: the first N calls, with arguments and result. */
         static long budget = -1;
+        static uint32_t only_ctx;   /* IT_GLES_CALL_CTX=<hex>: trace that guest context only */
         if (budget < 0) {
             const char *e = getenv("IT_GLES_CALL_TRACE");
+            const char *c = getenv("IT_GLES_CALL_CTX");
             budget = e ? atol(e) : 0;
+            only_ctx = c ? (uint32_t)strtoul(c, NULL, 16) : 0;
         }
-        if (budget > 0) {
+        if (budget > 0 && (!only_ctx || ctx == only_ctx)) {
             budget--;
             fprintf(stderr, "[gles-call] %08x %4u(%u)", ctx, slot, argc);
             for (uint32_t i = 0; i < MAX(argc, 4) && i < 10; i++) {
