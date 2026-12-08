@@ -306,6 +306,41 @@ void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
         addr = it == s.maps.end() ? 0 : it->second;
         state = addr ? addr + s.stateOff : 0;
     }
+    if (cfg.v6 && cfg.info_v5) {
+        // iOS 5 (9A334 IOSurfaceClient getters, read from guest code: client object = reply - 8): the iOS 6 block
+        // without its u64 state pointer at +8. +0 address, +8 id, +0xc alloc size, +0x10 width, +0x14 height,
+        // +0x18 bytes per row, +0x1c offset, +0x20 format, +0x28 plane count, +0x30 bpe (u16) / elem w / h,
+        // +0x38 state block, 40-byte plane records from +0x40 in the iOS 6 record order (IOSurfaceClientGet*OfPlane,
+        // 9A334 and 9B206: +0 state, +8 w, +0xc h, +0x14 offset, +0x18 bpr, +0x20 bpe (u16), +0x22 / +0x23 elem w / h).
+        put32(o + 0x00, addr);
+        put32(o + 0x08, s.id);
+        put32(o + 0x0c, s.allocSize);
+        put32(o + 0x10, s.width);
+        put32(o + 0x14, s.height);
+        put32(o + 0x18, s.bytesPerRow);
+        put32(o + 0x1c, s.offset);
+        put32(o + 0x20, s.pixelFormat);
+        uint16_t bpe5 = s.bytesPerElement;
+        memcpy(o + 0x30, &bpe5, 2);
+        o[0x32] = s.elemW;
+        o[0x33] = s.elemH;
+        put32(o + 0x38, state);
+        uint32_t np = (uint32_t)std::min<size_t>(s.planes.size(), 8);
+        put32(o + 0x28, np);
+        for (uint32_t i = 0; i < np; i++) {
+            const auto& p = s.planes[i];
+            uint8_t* r = o + 0x40 + 40 * i;
+            put32(r + 0x00, state);
+            put32(r + 0x08, p.width);
+            put32(r + 0x0c, p.height);
+            put32(r + 0x14, p.offset);
+            put32(r + 0x18, p.bytesPerRow);
+            memcpy(r + 0x20, &p.bytesPerElement, 2);
+            r[0x22] = p.elemW;
+            r[0x23] = p.elemH;
+        }
+        return;
+    }
     if (cfg.v6) {
         // iOS 6 IOSurface client reply (client object = reply + 8; getters disassembled from the 10B329 cache).
         const bool c64 = host && host->is64;
@@ -436,9 +471,10 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
     // dst +340, mask +404, bg +412).
     const bool v7 = n >= 312;
     const uint32_t d8 = n >= 448 ? 136 : 0;
-    const uint32_t mask = get32(sw + (v7 ? 268 + d8 : cfg.v6 ? 184 : 0x70));
-    const uint32_t idOff = v7 ? 28 + d8 : 0x04, srcOff = v7 ? 44 + d8 : 0x10, dstOff = v7 ? 204 + d8 : cfg.v6 ? 136 : 0x40,
-                   bgOff = v7 ? 276 + d8 : cfg.v6 ? 192 : 0x78;
+    const bool sw6 = cfg.v6 || cfg.swap_v6;
+    const uint32_t mask = get32(sw + (v7 ? 268 + d8 : sw6 ? 184 : 0x70));
+    const uint32_t idOff = v7 ? 28 + d8 : 0x04, srcOff = v7 ? 44 + d8 : 0x10, dstOff = v7 ? 204 + d8 : sw6 ? 136 : 0x40,
+                   bgOff = v7 ? 276 + d8 : sw6 ? 192 : 0x78;
     if (cfg.trace)
         fprintf(stderr, "[gfx] swap mask 0x%x ids %u %u %u L0 src %d,%d %dx%d dst %d,%d %dx%d bg 0x%x\n", mask, get32(sw + idOff), get32(sw + idOff + 4),
                 get32(sw + idOff + 8), (int)get32(sw + srcOff), (int)get32(sw + srcOff + 4), (int)get32(sw + srcOff + 8), (int)get32(sw + srcOff + 12),

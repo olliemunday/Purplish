@@ -264,6 +264,11 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
         // iOS 4 layout (from Apple80211's parser): noise 16, rssi 18, beacon 20, cap 22, bssid 24,
         // rate count 30, rates[15] 32, ssid_len 92, ssid 93.
         put16(16, -92); put16(18, -45);                     // noise, rssi (dBm)
+        // iPhone OS 2.x reports RSSI on a positive scale, not dBm: Apple80211 `_addScanResultToList` drops a result
+        // below the caller's minimum (Preferences passes 0, so -45 gave -3), and AirPortSettings
+        // `_scanCompletedWithResults:` lists only RSSI >= SignalStrengthThreshold (default 10); its bars are
+        // <=10 one, <=35 two, else three.
+        if (config().apple80211_v2) put16(18, 60);
         put16(20, 100); put16(22, 0x1);                     // beacon interval, cap ESS (open)
         memcpy(r + 24, kBssid, 6);
         r[30] = 8;
@@ -308,7 +313,7 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
     case 4: w = {1, 1, 6, 0x2 | 0x8 /* 20 MHz, 2.4 GHz */}; break;                              // CHANNEL
     case 5: w = {1, 0}; break;                                                                // POWERSAVE
     case 7: w = {1, 0, 15}; break;                                                            // TXPOWER
-    case 8: w = {1, 1, 54, 0, 0, 0}; break;                                                   // RATE
+    case 8: if (config().apple80211_v2) oval = 54; w = {1, 1, 54, 0, 0, 0}; break;             // RATE
     case 9:                                                                                   // BSSID
         if (len == 6) { raw = true; bytes.assign(kBssid, kBssid + 6); }
         else { w = {1}; bytes.assign(kBssid, kBssid + 6); }
@@ -317,7 +322,11 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
     case 13: oval = associated() ? 4 : 0; w = {1, (uint32_t)oval}; break;                     // STATE: RUN (INIT before associating)
     case 14: w = {1, 0x2 | 0x4 | 0x8 | 0x10, 0x8}; break;                                     // PHY_MODE: a/b/g/n, active g
     case 15: oval = 1; w = {1, 1}; break;                                                     // OP_MODE: STA
-    case 16: w = {1, 1, (uint32_t)-45, 0, 0, 0, (uint32_t)-45, 0}; break;                     // RSSI (dBm)
+    case 16:                                                                                  // RSSI (dBm)
+        // 2.x: {version, num_radios, unit, rssi[4], aggregate, ext[4], ext aggregate}, positive scale
+        if (config().apple80211_v2) w = {1, 1, 0, 60, 0, 0, 0, 60, 0, 0, 0, 0, 0};
+        else w = {1, 1, (uint32_t)-45, 0, 0, 0, (uint32_t)-45, 0};
+        break;
     case 17: w = {1, 1, (uint32_t)-92, 0, 0, 0, (uint32_t)-92, 0}; break;                     // NOISE
     case 19: oval = 1; w = {1, 1, 1, 0, 0, 0}; break;                                         // POWER: on
     case 27: {                                                                                // SUPPORTED_CHANNELS

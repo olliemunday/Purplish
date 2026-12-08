@@ -512,6 +512,10 @@ int main(int argc, char** argv) {
         net::config().status_bitmask = true;
         kern::Vfs::start_bt_uart();
     }
+    if (profile::os().version[0] == '2' && profile::os().version[1] == '.') {   // 2.x Aeropuerto autojoins only with JoinMode too
+        net::config().apple80211_v2 = true;
+        net::config().airport_join_mode = true;
+    }
     net::setup(overlay, root, trace);
     host::DisplayCallbacks dcb;
     dcb.touch = [hidDev](host::TouchPhase p, int x, int y) {
@@ -551,6 +555,8 @@ int main(int argc, char** argv) {
         gfx::Config gc;
         gc.trace = trace || getenv("IOSUSER_GFX_TRACE");
         gc.v6 = profile::os().gfx_v6;
+        gc.info_v5 = profile::os().surface_info_v5;
+        gc.swap_v6 = profile::os().mfb_swap_v6;
         gc.v1 = profile::pre3();   // 2.0 CoreSurface keeps the 1.x selectors (sel 6 create, 4-byte id out)
 #ifdef IOS_USER_GLES
         if (gl && atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_LAZY") ?: "1", "0") != 0)
@@ -593,6 +599,12 @@ int main(int argc, char** argv) {
     // ApplePDPHelperInterface::init finds it; without it the singleton is NULL and the first XPC call that
     // needs it (datamigrator's PerformMigration on a fresh boot) calls through NULL, so CommCenter dies with
     // the call in flight and the first-boot progress bar never finishes.
+    // iPhone 4S on iOS 5 (9A334): locationd's libUSBControl (USBQMIControl.cpp notificationThread) asserts
+    // gConfig.fBasebandController when TelephonyBasebandController finds no AppleBaseband, so locationd
+    // crash-loops and SpringBoard blocks in its com.apple.locationd.synchronous call before it opens the HID
+    // services (touch dead). The same empty entry is enough there.
+    if (profile::dev().abm_baseband && atoi(profile::os().version) == 5)
+        kern::iokit::register_service("AppleBaseband", {"AppleBaseband"}, "<dict></dict>");
     if (profile::dev().abm_baseband && atoi(profile::os().version) >= 7) {
         kern::iokit::register_service("AppleBaseband", {"AppleBaseband"}, "<dict></dict>");
         kern::iokit::register_service("AppleIPAppender", {"AppleIPAppender"}, "<dict></dict>");

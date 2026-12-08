@@ -2,6 +2,7 @@
 // overlay keeps what the guest changed): fake disk nodes, the guest time zone.
 #include "kern/seed.h"
 
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -125,15 +126,16 @@ static void seed_itdbprep(const std::string& root, const std::string& overlay) {
 // with telephony = false makes SBTelephonyManager's cellularRadioCapabilityIsActive NO: the
 // carrier slot shows the model name ("iPhone"), like a Wi-Fi-only device, next to the Wi-Fi bars.
 // any-telephony stays true, so Phone and Messages stay on the Home screen.
-// Written when absent; IOSUSER_TELEPHONY=1 leaves the stock plist.
-static void seed_no_telephony(const std::string& root, const std::string& overlay) {
-    if (getenv("IOSUSER_TELEPHONY") || atoi(profile::os().version) < 4) return;
-    std::string rel = std::string("/System/Library/CoreServices/SpringBoard.app/") + profile::dev().hw_model + ".plist";
-    std::string dir = overlay + "/System/Library/CoreServices/SpringBoard.app", path = overlay + rel;
-    struct stat st;
-    if (stat(path.c_str(), &st) == 0) return;
-    FILE* f = fopen((root + rel).c_str(), "rb");
-    if (!f) return;
+// The same copy drops display-mirroring: N94AP (iPhone 4S) says true, and iOS 5 SpringBoard's
+// -[SBTVOutController addClone:stevenoteAllowed:] then hands CAWindowServer's "TVOut" display to
+// -[CAWindowServerDisplay addClone:options:] unchecked. No TV-out framebuffer is emulated, so that display is nil
+// and SpringBoard faults reading address 4 at launch (fastmem hid it: page 0 shares a host page with the image).
+// SBPlatformController's infoForCapability: only tests for nil, so false would not do: the key goes.
+// iOS 5 only (iOS 6 moved the window server to backboardd; N41AP says true there and boots). Written when absent or
+// when it still has display-mirroring; IOSUSER_TELEPHONY=1 keeps telephony stock.
+static CFPropertyListRef read_plist(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return nullptr;
     std::string buf;
     char tmp[16384];
     for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
@@ -142,11 +144,31 @@ static void seed_no_telephony(const std::string& root, const std::string& overla
     CFPropertyListFormat fmt = kCFPropertyListBinaryFormat_v1_0;
     CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, &fmt, nullptr);
     CFRelease(in);
-    if (!pl) return;
-    CFMutableDictionaryRef caps = CFGetTypeID(pl) == CFDictionaryGetTypeID()
+    return pl;
+}
+static CFMutableDictionaryRef plist_caps(CFPropertyListRef pl) {
+    CFMutableDictionaryRef caps = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()
         ? (CFMutableDictionaryRef)CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("capabilities")) : nullptr;
-    if (caps && CFGetTypeID(caps) == CFDictionaryGetTypeID()) {
-        CFDictionarySetValue(caps, CFSTR("telephony"), kCFBooleanFalse);
+    return caps && CFGetTypeID(caps) == CFDictionaryGetTypeID() ? caps : nullptr;
+}
+static void seed_no_telephony(const std::string& root, const std::string& overlay) {
+    const bool telephony = getenv("IOSUSER_TELEPHONY") != nullptr;
+    const bool no_mirroring = atoi(profile::os().version) == 5;
+    if (atoi(profile::os().version) < 4 || (telephony && !no_mirroring)) return;
+    std::string rel = std::string("/System/Library/CoreServices/SpringBoard.app/") + profile::dev().hw_model + ".plist";
+    std::string dir = overlay + "/System/Library/CoreServices/SpringBoard.app", path = overlay + rel;
+    if (CFPropertyListRef cur = read_plist(path)) {   // overlay copy: keep it unless it still asks for mirroring
+        CFMutableDictionaryRef c = plist_caps(cur);
+        bool ok = !c || !no_mirroring || !CFDictionaryContainsKey(c, CFSTR("display-mirroring"));
+        CFRelease(cur);
+        if (ok) return;
+    }
+    CFPropertyListRef pl = read_plist(root + rel);
+    if (!pl) return;
+    CFMutableDictionaryRef caps = plist_caps(pl);
+    if (caps) {
+        if (!telephony) CFDictionarySetValue(caps, CFSTR("telephony"), kCFBooleanFalse);
+        if (no_mirroring) CFDictionaryRemoveValue(caps, CFSTR("display-mirroring"));
         if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
             for (const char* d : {"/System", "/System/Library", "/System/Library/CoreServices"}) mkdir((overlay + d).c_str(), 0755);
             mkdir(dir.c_str(), 0755);
@@ -155,6 +177,53 @@ static void seed_no_telephony(const std::string& root, const std::string& overla
         }
     }
     CFRelease(pl);
+}
+
+// iPhone OS 2.x has no Wi-Fi-only mode to switch on: SpringBoard's -[SBPlatformController hasCapability:] is only
+// "key present", and without the telephony key the Phone and Text icons go (MobilePhone's SBAppTags = telephony).
+// With telephony and no baseband, CommCenter reports not registered, so the status bar's carrier slot is an
+// SBStatusBarNoServiceView with +displayStringForRegistrationStatus: (Searching… / No Service, SpringBoard.strings
+// keys SEARCHING and NO_SERVICE). An overlay copy of each SpringBoard.strings with both set to "iPhone" makes that
+// slot read like a Wi-Fi-only device (as iOS 6 does here). An empty string would not do: SpringBoard then drops the
+// no-service view and shows the empty-carrier and no-signal ("-----") views instead.
+// Written when absent; IOSUSER_TELEPHONY=1 leaves the stock strings.
+static void seed_ios2_carrier_label(const std::string& root, const std::string& overlay) {
+    if (getenv("IOSUSER_TELEPHONY") || profile::os().version[0] != '2' || profile::os().version[1] != '.') return;
+    const std::string app = "/System/Library/CoreServices/SpringBoard.app";
+    DIR* d = opendir((root + app).c_str());
+    if (!d) return;
+    while (dirent* e = readdir(d)) {
+        size_t n = strlen(e->d_name);
+        if (n < 7 || strcmp(e->d_name + n - 6, ".lproj") != 0) continue;
+        std::string rel = app + "/" + e->d_name + "/SpringBoard.strings", path = overlay + rel;
+        struct stat st;
+        if (stat(path.c_str(), &st) == 0) continue;
+        FILE* f = fopen((root + rel).c_str(), "rb");
+        if (!f) continue;
+        std::string buf;
+        char tmp[16384];
+        for (size_t k; (k = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, k);
+        fclose(f);
+        CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
+        CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, nullptr, nullptr);
+        CFRelease(in);
+        if (!pl) continue;
+        if (CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
+            CFMutableDictionaryRef s = (CFMutableDictionaryRef)pl;
+            bool hit = false;
+            for (CFStringRef k : {CFSTR("NO_SERVICE"), CFSTR("SEARCHING")})
+                if (CFDictionaryContainsKey(s, k)) { CFDictionarySetValue(s, k, CFSTR("iPhone")); hit = true; }
+            if (hit) if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+                for (const char* p : {"/System", "/System/Library", "/System/Library/CoreServices", "/System/Library/CoreServices/SpringBoard.app"})
+                    mkdir((overlay + p).c_str(), 0755);
+                mkdir((overlay + app + "/" + e->d_name).c_str(), 0755);
+                if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+                CFRelease(out);
+            }
+        }
+        CFRelease(pl);
+    }
+    closedir(d);
 }
 
 // iPhone OS 1.x SpringBoard shows "Waiting for AT&T activation" until lockdown has SBLockdownEverRegisteredKey
@@ -195,7 +264,7 @@ static void seed_ios1_lockdown(const std::string& overlay) {
     if ((v != '1' && v != '2' && v != '3') || profile::os().version[1] != '.') return;
     std::string dir = overlay + "/private/var/root/Library/Lockdown", path = dir + "/data_ark.plist";
     for (const char* d : {"/private", "/private/var", "/private/var/root", "/private/var/root/Library", "/private/var/root/Library/Lockdown"}) mkdir((overlay + d).c_str(), 0755);
-    if (v == '1') for (auto [name, pem] : {std::pair<const char*, const char*>{"/device_private_key.pem", kIos1DevicePrivateKey}, {"/device_public_key.pem", kIos1DevicePublicKey}}) {
+    if (v == '1' || v == '2') for (auto [name, pem] : {std::pair<const char*, const char*>{"/device_private_key.pem", kIos1DevicePrivateKey}, {"/device_public_key.pem", kIos1DevicePublicKey}}) {
         std::string kp = dir + name;
         struct stat st;
         if (stat(kp.c_str(), &st) == 0) continue;   // a key lockdownd made on an earlier boot stays
@@ -216,11 +285,15 @@ static void seed_ios1_lockdown(const std::string& overlay) {
     const CFStringRef kAct = CFSTR("com.apple.mobile.lockdown_cache-ActivationState");
     if (ark && CFDictionaryGetValue(ark, CFSTR("-SBLockdownEverRegisteredKey")) == kCFBooleanTrue) {
         CFTypeRef a = CFDictionaryGetValue(ark, kAct);
-        if (a && CFEqual(a, CFSTR("Activated"))) { CFRelease(ark); return; }
+        CFTypeRef b = CFDictionaryGetValue(ark, CFSTR("-BrickState"));
+        // 2.x lockdownd's first boot writes -BrickState true, and SpringBoard then shows "Connect to iTunes".
+        bool brick_ok = v != '2' || (b && CFGetTypeID(b) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)b));
+        if (a && CFEqual(a, CFSTR("Activated")) && brick_ok) { CFRelease(ark); return; }
     }   // false (a first boot's SpringBoard writes it) is put right too
     if (!ark) ark = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFDictionarySetValue(ark, CFSTR("-SBLockdownEverRegisteredKey"), kCFBooleanTrue);
     CFDictionarySetValue(ark, kAct, CFSTR("Activated"));
+    if (v == '2') CFDictionarySetValue(ark, CFSTR("-BrickState"), kCFBooleanFalse);
     if (CFDataRef out = CFPropertyListCreateData(nullptr, ark, kCFPropertyListXMLFormat_v1_0, 0, nullptr)) {
         for (const char* d : {"/private", "/private/var", "/private/var/root", "/private/var/root/Library"}) mkdir((overlay + d).c_str(), 0755);
         mkdir(dir.c_str(), 0755);
@@ -257,6 +330,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_ios1_lockdown(overlay);
     seed_itdbprep(root, overlay);
     seed_no_telephony(root, overlay);
+    seed_ios2_carrier_label(root, overlay);
 }
 
 }  // namespace kern

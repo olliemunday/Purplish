@@ -47,6 +47,10 @@ struct Config {
     bool airport_join_mode = false;
     bool scan_ie_v1 = false;        // iPhone OS 1.x scan record: IE length/pointer at 0x84/0x88 (iOS 3: 0x88/0x8c)
     bool status_bitmask = false;    // iPhone OS 1.x status device: each record is a u16 bitmask, bit n-1 = event n (iOS 3: {u32 type, u32 len, data})
+    // iPhone OS 2.x Apple80211 / AirPortSettings: RSSI is a positive signal value, not dBm (Settings lists only
+    // RSSI >= SignalStrengthThreshold, default 10), and RATE is read as the ioctl value (len 0; Settings draws
+    // the joined network's bars from it: <=10 one, <=35 two, else three).
+    bool apple80211_v2 = false;
     bool trace = false;
 };
 Config& config();

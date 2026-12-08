@@ -72,6 +72,49 @@ static const Firmware kFirmware[] = {
      "f258775d5eddff4adf0e6999bc202f2fb291d7a65770d600befbe46d7640bbc318d8e238",
      "980d2fe4899695ca16028736ad816f2517259c1dcec6f7215e4de68932777f50",
      "b2820454786950e9ff0e348f88a1b113"},
+    // iOS 5.0 on the iPhone 4, bring-up (branch ios-versions; untested: only the 4S IPSW was booted). Keys
+    // "Telluride_9A334_(iPhone3,1)" from api.ipsw.me/v4/keys/ipsw/iPhone3,1/9A334 (RootFS 018-7879-364.dmg); URL, size,
+    // SHA-1 (8f070dc74f5dae469d655d8795fbc7cd13466f01) from api.ipsw.me/v4/ipsw/iPhone3,1/9A334.
+    {"ios5.0", "iPhone3,1", "5.0", "9A334", "n90ap",
+     "https://secure-appldnld.apple.com/iPhone4/041-8358.20111012.FFc34/iPhone3,1_5.0_9A334_Restore.ipsw",
+     "iPhone3,1_5.0_9A334_Restore.ipsw", 811948143ull,
+     "5e5c52fd7e439936d89659b5aa4f79206cd64f09c9961e9d4712a0131075966e2271b354",
+     "0c1e3e471b1cf6633c992f556f93257e6e2c295af77da52522c93b19a3b03f2a",
+     "405679c2f3366b32cce54faf77651611"},
+    // iOS 5.0 on the iPhone 4S, bring-up (branch ios-versions). Keys "Telluride_9A334_(iPhone4,1)" from
+    // api.ipsw.me/v4/keys/ipsw/iPhone4,1/9A334 (RootFS 038-2711-006.dmg); URL, size, SHA-1
+    // (254b52c3404c17b88a3c1f12a6b67426769e0aa6) from api.ipsw.me/v4/ipsw/iPhone4,1/9A334.
+    {"ios5.0", "iPhone4,1", "5.0", "9A334", "n94ap",
+     "https://secure-appldnld.apple.com/iPhone4/041-1317.20111012.UVTgr/iPhone4,1_5.0_9A334_Restore.ipsw",
+     "iPhone4,1_5.0_9A334_Restore.ipsw", 835490060ull,
+     "d40e28ae28f41418e6e1586c4bb575731995e8f873d0b37efa9601f252982ef82961200d",
+     "7b809ade8dbbd5865598f7047af87ea90469a77f137006c3954a549fb4bab083",
+     "79369b6cade94fda78614f83522c5735"},
+    // iOS 5.1.1 on the iPhone 4S, bring-up. Keys "Hoodoo_9B206_(iPhone4,1)" from api.ipsw.me/v4/keys/ipsw/iPhone4,1/9B206
+    // (RootFS 038-4356-009.dmg); URL, size, SHA-1 (ac99928cc52fcb24502959ace3c36a63ba75ab6c) from api.ipsw.me/v4/ipsw/iPhone4,1/9B206.
+    {"ios5.1.1", "iPhone4,1", "5.1.1", "9B206", "n94ap",
+     "https://secure-appldnld.apple.com/iOS5.1.1/041-4346.20120427.1RuDG/iPhone4,1_5.1.1_9B206_Restore.ipsw",
+     "iPhone4,1_5.1.1_9B206_Restore.ipsw", 841767623ull,
+     "812b2ca06fb59273fb15cf7acfaec59b300e103fa8df1987ef99d7b74124e660d7d40fb2",
+     "ad3386987c2600af647827279fa2a484b30d3c51d6be7a61674aed5816842c93",
+     "05015cdfa2d2443ce345b59eab9fb23b"},
+    // iOS 5.1.1 on the iPhone 4, bring-up. Keys "Hoodoo_9B206_(iPhone3,1)" from api.ipsw.me/v4/keys/ipsw/iPhone3,1/9B206
+    // (RootFS 038-4292-008.dmg); URL, size, MD5 (a4f25b2af99580f1e69c8277d0208237) from api.ipsw.me/v4/ipsw/iPhone3,1/9B206
+    // (its SHA-1 field is wrong; the file's SHA-1 is a03a29c4dd2016edb3da72c3e26e30fbf0f42b2f).
+    {"ios5.1.1", "iPhone3,1", "5.1.1", "9B206", "n90ap",
+     "https://secure-appldnld.apple.com/iOS5.1.1/041-4293.20120427.3DRyb/iPhone3,1_5.1.1_9B206_Restore.ipsw",
+     "iPhone3,1_5.1.1_9B206_Restore.ipsw", 821442817ull,
+     "e897c2d0aaaea8f2752ff6e144c6efc3158a5dad13c6b95ebe8b99885fc6ad0f6b5448f7",
+     "2f2cf5c8ee5515b0889d0f1c9a071e353c210f616db22a3389b4bc6c45d1ab00",
+     "863b51688385f28267112e02bb7cf910"},
+    // iOS 5.1.1 on the iPhone 3GS, bring-up. Keys "Hoodoo_9B206_(iPhone2,1)" from api.ipsw.me/v4/keys/ipsw/iPhone2,1/9B206
+    // (RootFS 038-4355-009.dmg); URL, size, SHA-1 (2a35ac00cd00c4bc499a971391b99471bf2fdd05) from api.ipsw.me/v4/ipsw/iPhone2,1/9B206.
+    {"ios5.1.1", "iPhone2,1", "5.1.1", "9B206", "n88ap",
+     "https://secure-appldnld.apple.com/iOS5.1.1/041-4347.20120427.o2yov/iPhone2,1_5.1.1_9B206_Restore.ipsw",
+     "iPhone2,1_5.1.1_9B206_Restore.ipsw", 720391327ull,
+     "c936f013db5f0e70d8f662fd717bc2e3a208e043afa004fc61e2719720d04906679fbd58",
+     "071152f5f0c474793411d5930535032767d070693f4d2a20fa844c1598f3c466",
+     "43ccae6d2e8b96ed20a956d784cf5421"},
     // iOS 4.2.1 on the iPhone 4, bring-up (branch ios-versions). Keys "Jasper_8C148_(iPhone3,1)" from
     // api.ipsw.me/v4/keys/ipsw/iPhone3,1/8C148; URL, size, SHA-1 (b8b485c111fc25515487dbada0f2e630b66ccdb1)
     // from api.ipsw.me/v4/ipsw/iPhone3,1/8C148.
@@ -81,6 +124,24 @@ static const Firmware kFirmware[] = {
      "b2ee5018ef7d02e45ef67449d9e2ed5f876efae949de64a9a93dbcf7ff9ed84e041e9167",
      "91fb8c543820ad313578a175d28e74caac973759a766167e423d872dae361ca7",
      "ea8153bd8ef0b7965e1855959f8706ed"},
+    // iOS 4.3.5 on the iPhone 4, bring-up (branch ios-versions). Keys "Durango_8L1_(iPhone3,1)" from
+    // api.ipsw.me/v4/keys/ipsw/iPhone3,1/8L1 (RootFS 038-2288-002.dmg); URL, size, SHA-1
+    // (7099307319c669356955e9aff11a3129d6b8d8b4, checked on the download) from api.ipsw.me/v4/ipsw/iPhone3,1/8L1.
+    {"ios4.3.5", "iPhone3,1", "4.3.5", "8L1", "n90ap",
+     "https://secure-appldnld.apple.com/iPhone4/041-1966.20110721.V3Ufe/iPhone3,1_4.3.5_8L1_Restore.ipsw",
+     "iPhone3,1_4.3.5_8L1_Restore.ipsw", 698976299ull,
+     "e5e061077217c4937e14d9c4ae1eeb8d69827aa4838168033dd5f1806ab485306a8aa3cf",
+     "6e5c635103889247829075ded26d2f60a1d44caba3f23a9c55e97dfdc52883ae",
+     "1d4ef80ab147f5bce75d73c49f82e932"},
+    // iOS 4.3.5 on the iPhone 3GS, bring-up. Keys "Durango_8L1_(iPhone2,1)" from api.ipsw.me/v4/keys/ipsw/iPhone2,1/8L1
+    // (RootFS 038-2287-002.dmg); URL, size, SHA-1 (80119c009590066dc093ccaeafc9056c05fb73ff, checked on the download)
+    // from api.ipsw.me/v4/ipsw/iPhone2,1/8L1.
+    {"ios4.3.5", "iPhone2,1", "4.3.5", "8L1", "n88ap",
+     "https://secure-appldnld.apple.com/iPhone4/041-1965.20110721.gxUB5/iPhone2,1_4.3.5_8L1_Restore.ipsw",
+     "iPhone2,1_4.3.5_8L1_Restore.ipsw", 440577895ull,
+     "8b04eb7e4c4c3bea36693fee2369d48c667083ae79ddea8c02f5ce9da30a74cb20707328",
+     "deb9a15d51db86b7da30f4049185538550f6ed7f81b6bb5131d212e925d99385",
+     "4312d896a5dc92b382e7ec0e377eafb3"},
     // iOS 3.1.3 on the iPhone 3GS, bring-up (branch ios-versions). Keys "SUNorthstarTwo_7E18_(iPhone2,1)" from
     // api.ipsw.me/v4/keys/ipsw/iPhone2,1/7E18; URL, size, SHA-1 (8cb3775e62c6f72059a962bf891b4e145b965052)
     // from api.ipsw.me/v4/ipsw/iPhone2,1/7E18.
@@ -105,6 +166,14 @@ static const Firmware kFirmware[] = {
      "iPhone1,2_2.0_5A347_Restore.ipsw", 235957125ull,
      "2cfca55aabb22fde7746e6a034f738b7795458be9902726002a8341995558990f41e3755",
      "b166c4676bf65ffcaab58b5f0b78fe7d", "f801d9f5a539a4cff9a2346593cc0e94"},
+    // iPhone OS 2.2.1 on the iPhone 3G, bring-up (branch ios-versions). Keys from api.ipsw.me/v4/keys/ipsw/iPhone1,2/5H11
+    // (RootFS 018-4451-16.dmg; DeviceTree.n82ap.img3 AES-128); URL, size, SHA-1 (e0098e6fab5c90b59e067e03ae3ccd4a7cd0f39c)
+    // from api.ipsw.me/v4/ipsw/iPhone1,2/5H11.
+    {"ios2.2.1", "iPhone1,2", "2.2.1", "5H11", "n82ap",
+     "https://secure-appldnld.apple.com/iPhone/061-5828.20090127.aQLi8/iPhone1,2_2.2.1_5H11_Restore.ipsw",
+     "iPhone1,2_2.2.1_5H11_Restore.ipsw", 258359073ull,
+     "ee4eeeb62240c1378c739696dff9fef2c88834e98877f55a29c147e7d5b137967197392a",
+     "f60dc6fbebd1c95dbbed418a427a8175", "8271a7a08c5f50369bbad5345dcf9311"},
 };
 
 // "<os>" = the OS's first row (iPhone 4); "<os>:<board>" = that board's row.
@@ -116,12 +185,15 @@ const Firmware* known_firmware(const std::string& profile) {
     return nullptr;
 }
 
+// "6" for most rows; the full version ("2.2.1") when an earlier row has the same major but another version, so two
+// firmwares of one major (ios2.0, ios2.2.1) keep separate packages.
 std::string package_os_tag(const Firmware* fw) {
     if (!fw) return "6";
-    const std::string major(fw->version, strcspn(fw->version, "."));
+    std::string major(fw->version, strcspn(fw->version, "."));
     for (auto& f : kFirmware) {
         if (&f == fw) break;
-        if (strcmp(f.board, fw->board) == 0 && std::string(f.version, strcspn(f.version, ".")) == major) return fw->version;
+        if (strcmp(f.version, fw->version) != 0 && std::string(f.version, strcspn(f.version, ".")) == major)
+            return fw->version;
     }
     return major;
 }

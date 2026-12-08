@@ -32,7 +32,7 @@ enum class Button { Home, Power, VolumeUp, VolumeDown, Ringer };   // Ringer: th
 
 // ---- wire formats (event.cpp) -----------------------------------------------------------------
 constexpr uint32_t kQueueDataSize = 0x1000;  // IODataQueue data area; mapping = 12 + this = 0x100c
-// iPhone OS 1 touch entries are ~2 KB each (see encodeDigitizer), so its queue data area is 64 KB.
+// iPhone OS 1 touch entries are ~2 KB each (see encodeDigitizer), so its queue data area is 64 KB; 2.x as well (event.cpp).
 uint32_t queueDataSize();
 constexpr uint32_t kQueueHeaderSize = 12;
 

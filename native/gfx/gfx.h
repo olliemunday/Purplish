@@ -19,7 +19,7 @@
 
 namespace gfx {
 
-// iPhone OS 1.x backlight: SpringBoard sets DisplayBrightnessFactor 0 on its HID services when it turns the
+// iPhone OS 1.x/2.x backlight: SpringBoard sets DisplayBrightnessFactor 0 on its HID services when it turns the
 // screen off (the lock screen then ignores touches until Home wakes it). Composes black while set.
 extern std::atomic<bool> display_dark;
 
@@ -89,6 +89,8 @@ struct Config {
     uint32_t width = kScreenW, height = kScreenH;   // framebuffer size (device profile)
     bool trace = false;     // log every selector to stderr
     bool v6 = false;        // iOS 6 layouts: IOSurface client info block, 216-byte swap block
+    bool info_v5 = false;
+    bool swap_v6 = false;   // the 216-byte swap block alone (v6 implies it; iOS 4.3)   // with v6: iOS 5 info block (the iOS 6 one without the u64 state pointer at +8; 1344 bytes)
     bool v1 = false;        // iPhone OS 1.x CoreSurface protocol (IOCSBuffer* keys, 424-byte lock info; coresurface.cpp)
     // Swap: write the guest address's GL-rendered pixels into memory first (GL lazy flush, iOS 7). Null = off.
     std::function<void(uint32_t address)> sync_surface;

@@ -33,6 +33,12 @@ struct State {
     std::vector<Client*> clients;
     Stats stats;
     bool trace = false;
+    // Ring/silent switch level (true = ring). iPhone OS 1.x/2.x SpringBoard never polls it: it keeps
+    // com.apple.springboard.ringerstate at 0 (silent, so mediaserverd drops every system sound) until the
+    // buttons service reports the switch, which the real driver does when the event system opens it.
+    bool ringer = true;
+    std::function<uint64_t()> clock;
+    bool v6 = false;
 };
 
 class Client final : public kern::iokit::UserClient {
@@ -54,7 +60,10 @@ public:
         std::lock_guard<std::mutex> g(st_->m);
         if (st_->trace) fprintf(stderr, "[hid] %s sel %u (%u scalars)\n", name(), sel, nsin);
         switch (sel) {
-            case 0: open_ = true; return kIOReturnSuccess;    // open(options)
+            case 0:                                           // open(options)
+                open_ = true;
+                if (kind_ == Kind::Buttons && profile::pre3()) ringerPending_ = true, reportRinger();
+                return kIOReturnSuccess;
             case 1: open_ = false; return kIOReturnSuccess;   // close(options)
             case 2: return kIOReturnError;                    // copyEvent: no polled state
             case 3: return kIOReturnSuccess;                  // setElementValue(page, usage, value)
@@ -75,12 +84,22 @@ public:
         *addr = queue_;
         *size = kQueueHeaderSize + queueDataSize();
         if (st_->trace) fprintf(stderr, "[hid] %s queue at 0x%08x\n", name(), queue_);
+        reportRinger();
         return kIOReturnSuccess;
     }
 
     void setNotificationPort(uint32_t type) override {
         std::lock_guard<std::mutex> g(st_->m);
         if (type == 0) notify_ = true;
+        reportRinger();
+    }
+
+    // Called with st_->m held: the switch level once the client is open and can be woken (see State::ringer).
+    void reportRinger() {
+        if (ringerPending_ && deliver(encodeKeyboard(st_->clock(), 0x0B, 0x2E, st_->ringer, st_->v6))) {
+            ringerPending_ = false;
+            if (st_->trace) fprintf(stderr, "[hid] %s ringer %d at open\n", name(), st_->ringer);
+        }
     }
 
     // Called with st_->m held.
@@ -113,7 +132,7 @@ private:
     std::shared_ptr<State> st_;
     Kind kind_;
     uint32_t queue_ = 0;
-    bool open_ = false, notify_ = false;
+    bool open_ = false, notify_ = false, ringerPending_ = false;
 };
 
 class HidImpl final : public Hid {
@@ -121,6 +140,8 @@ public:
     explicit HidImpl(Config c) : cfg_(std::move(c)), st_(std::make_shared<State>()) {
         st_->trace = cfg_.trace;
         if (!cfg_.clock) cfg_.clock = [] { return mach_absolute_time(); };
+        st_->clock = cfg_.clock;
+        st_->v6 = cfg_.v6;
     }
 
     void touch(Phase ph, int x, int y) override { touches({Contact{0, ph, (float)x, (float)y}}); }
@@ -151,6 +172,7 @@ public:
             uint16_t page, usage;
             buttonUsage(b, &page, &usage);
             std::lock_guard<std::mutex> g(st_->m);
+            if (b == Button::Ringer) st_->ringer = down;
             broadcast(Kind::Buttons, encodeKeyboard(cfg_.clock(), page, usage, down, cfg_.v6));
         });
     }

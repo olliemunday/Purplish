@@ -662,10 +662,11 @@ void Registry::load_device_tree(const std::string& path) {
         c->classes = chain({"IOService"});
         // iBoot also fills chosen/display-scale (u32; 0 in the decrypted DeviceTree.bin). iOS 6
         // backboardd (BKDisplayStartWindowServer) divides every touch location by it, so 0 made each
-        // touch point inf/NaN and contextIdAtPosition: never found a context. Gated to iOS 6 to keep
-        // the 3.x/4.x boots byte-identical; real iBoot sets it on every version.
+        // touch point inf/NaN and contextIdAtPosition: never found a context. iOS 4.3 GraphicsServices takes
+        // the main screen scale from it (0: scale 1, a 640-point screen, so UIKit picked the iPad idiom and
+        // ~ipad artwork). Gated to iOS 4.3+ to keep the 3.x/4.2.1 boots byte-identical; real iBoot sets it on every version.
         const Value* ds = c->props.get("display-scale");
-        if (profile::os().gfx_v6 && ds && ds->str.size() >= 4 && !memcmp(ds->str.data(), "\0\0\0\0", 4)) {
+        if ((profile::os().gfx_v6 || profile::os().mfb_swap_v6) && ds && ds->str.size() >= 4 && !memcmp(ds->str.data(), "\0\0\0\0", 4)) {
             uint32_t sc = profile::dev().screen_w >= 640 ? 2 : 1;
             c->set("display-scale", Value::d(std::string((const char*)&sc, 4)));
         }
@@ -682,6 +683,9 @@ void Registry::load_device_tree(const std::string& path) {
     }
     clcd->id = next_id_++;
     clcd->user_client = "AppleCLCDUserClient";
+    // IOMobileFramebuffer::init publishes swap_notify_trace (9A334 kernelcache); iOS 5 IOMobileFramebufferOpen
+    // CFReleases the value unchecked (CF HALT, bkpt 0xcf, in SpringBoard when it is missing).
+    if (profile::os().mfb_swap_notify_trace) clcd->set("swap_notify_trace", Value::boolean(false));
     pe->children.push_back(std::move(clcd));
     auto cs = std::make_unique<Entry>();
     cs->parent = root_.get();
@@ -947,8 +951,12 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
     if (k_.trace || k_.task().pid == trace_pid)
         fprintf(stderr, "[iokit] %d id %d %s on %s\n", k_.task().pid, m.id, k_.mig_name(m.id), target ? target->name.c_str() : it ? "iterator" : conn ? "connect" : "main");
     perf::set_call_key(perf::kKeyMig | ((uint32_t)m.id & 0xffffffu));   // the mach_msg in progress is this routine
+    // xnu-1878 (iOS 5) has no io_connect_method_var_output: its 2872/2873 are io_service_get_matching_service(_ool),
+    // one below the numbers here (9A334 kernelcache iokit subsystem 2800..2873). Replies keep m.id.
+    int mid = m.id;
+    if (profile::os().iokit_no_var_output && (mid == 2872 || mid == 2873)) mid++;
 
-    switch (m.id) {
+    switch (mid) {
     case 2800: {  // io_object_get_class -> className
         std::string c = target ? target->classes[0] : it ? "OSIterator" : conn ? (conn->service->user_client.empty() ? "IOUserClient" : conn->service->user_client) : "IOMasterPort";
         Reply r(m); r.ndr(); r.u32(0); r.cstr(c);
@@ -987,14 +995,14 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
     case 2873:    // io_service_get_matching_service(matching) -> service (first match, or the null port)
     case 2874: {  // ..._ool(matching OOL) -> service, result (iOS 6 IOServiceGetMatchingService)
         std::string text;
-        if (m.id == 2873) text = q.cstr(0);
+        if (mid == 2873) text = q.cstr(0);
         else if (Desc* d = q.desc(0)) text.assign(d->ool.begin(), d->ool.end());
         ValueRef md = parse_xml(text.c_str());
         std::vector<Entry*> found = md ? match(*md) : std::vector<Entry*>{};
         if (k_.trace || found.empty()) fprintf(stderr, "[iokit] get_matching_service %s -> %zu\n", text.c_str(), found.size());
         Reply r(m);
         if (found.empty()) r.port(Right{}); else r.port(send(port_of(found[0])));
-        if (m.id == 2874) { r.ndr(); r.u32(0); }
+        if (mid == 2874) { r.ndr(); r.u32(0); }
         rep = r.build();
         break;
     }
@@ -1063,7 +1071,29 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         break;
     }
     case 2812:    // io_registry_create_iterator(plane, options) on the main port
-    case 2835: {  // io_registry_entry_create_iterator(plane, options)
+    case 2835: {  // io_registry_entry_create_iterator(plane, options); on the main port, io_make_matching (below)
+        if (!target && !it && !conn) {
+        // io_make_matching(of_type, options, input inband) -> result, matching (io_string_t): xnu-1504/1878 MIG 2835
+        // (a skip from xnu-2050 on).
+        // xnu IOUserClient.cpp is_io_make_matching: kIOBSDNameMatching (101) = IOService::bsdNameMatching(input),
+        // {"BSD Name": input}, serialized. iOS 5.1 IOBSDNameMatching goes through it (9B206 wifid adds en0 by BSD name;
+        // without it "No Matching Service Found" and Settings shows No Wi-Fi). kIOOFPathMatching (102) not done.
+        uint32_t off = q.args_off(), type = m.u32(off), n = std::min<uint32_t>(m.u32(off + 8), 4096);
+        std::string in;
+        if (off + 12 + n <= m.data.size()) in.assign((const char*)m.data.data() + off + 12, n);
+        in = in.c_str();   // up to the NUL
+        if (type != 101) {
+            fprintf(stderr, "[iokit] io_make_matching(type %u, \"%s\") -> unsupported\n", type, in.c_str());
+            Reply r(m); r.ndr(); r.u32(0xe00002c7); r.cstr(""); rep = r.build(); break;
+        }
+        std::string esc;
+        for (char c : in) esc += c == '&' ? "&amp;" : c == '<' ? "&lt;" : c == '>' ? "&gt;" : std::string(1, c);
+        std::string x = "<dict><key>BSD Name</key><string>" + esc + "</string></dict>";
+        fprintf(stderr, "[iokit] io_make_matching(BSD name \"%s\") -> %s\n", in.c_str(), x.c_str());
+        Reply r(m); r.ndr(); r.u32(0); r.cstr(x);
+        rep = r.build();
+        break;
+        }
         int nx = 0;
         std::string plane = q.cstr(0, &nx);
         uint32_t options = q.arg(nx);
@@ -1095,9 +1125,8 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         if (ValueRef v = parse_xml(text.c_str()); v && target)
             for (auto& [k, x] : v->dict) {
                 target->set(k, x);
-                // iPhone OS 1.x SpringBoard -setBacklightFactor: (0x3b1ec, IOHIDEventSystemSetProperty): 0 = off.
-                if (k == "DisplayBrightnessFactor" && profile::os().version[0] == '1' && profile::os().version[1] == '.' &&
-                    target->name == "CMHIDTouchscreen" && x)
+                // iPhone OS 1.x/2.x SpringBoard -setBacklightFactor: (1.0 0x3b1ec, IOHIDEventSystemSetProperty): 0 = off.
+                if (k == "DisplayBrightnessFactor" && profile::pre3() && target->name == "CMHIDTouchscreen" && x)
                     gfx::display_dark.store(x->kind == Value::Number && x->num == 0, std::memory_order_relaxed);
             }
         Reply r(m); r.ndr(); r.u32(0); r.u32(0);
@@ -1202,12 +1231,16 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         if (off + nbin <= m.data.size()) memcpy(bin.data(), m.data.data() + off, nbin);
         off += (nbin + 3) & ~3u;
         // iOS 6 (xnu-2107): ool_input, ool_input_size, ool_output, ool_output_size are 64-bit (two words each).
-        const bool w64 = profile::os().comm_base != 0x40000000;
+        // iOS 4.3 (xnu-1735, Os::iokit_inband_first): still 32-bit, but already the iOS 6 order (inband count
+        // before scalar count, and inband output before scalar output in the reply).
+        const bool w64 = profile::mig64();
+        const bool ib1 = w64 || profile::os().iokit_inband_first;
+        const uint32_t step = w64 ? 8 : 4;
         uint32_t ool_in, ool_in_size, nsout, nbout, ool_out, ool_out_size;
-        if (w64) {
-            ool_in = rd(off); ool_in_size = rd(off + 8);
-            nbout = std::min<uint32_t>(rd(off + 16), 4096); nsout = std::min<uint32_t>(rd(off + 20), 16);   // inband count first
-            ool_out = rd(off + 24); ool_out_size = rd(off + 32);
+        if (ib1) {
+            ool_in = rd(off); ool_in_size = rd(off + step);
+            nbout = std::min<uint32_t>(rd(off + 2 * step), 4096); nsout = std::min<uint32_t>(rd(off + 2 * step + 4), 16);
+            ool_out = rd(off + 2 * step + 8); ool_out_size = rd(off + 2 * step + 8 + step);
         } else {
             ool_in = rd(off); ool_in_size = rd(off + 4);
             nsout = std::min<uint32_t>(rd(off + 8), 16); nbout = std::min<uint32_t>(rd(off + 12), 4096);
@@ -1243,7 +1276,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         if (kr) { simple(kr); break; }
         if (bout_size > bout.size()) bout_size = bout.size();
         Reply r(m); r.ndr(); r.u32(0);
-        if (w64) {   // iOS 6 reply order: inband_output, scalar_output, u64 ool_output_size
+        if (ib1) {   // iOS 6 reply order: inband_output, scalar_output, ool_output_size (u64 on iOS 6)
             if (big) {
                 sender.mem->write(ool_out, bout.data(), bout_size);
                 r.u32(0);
@@ -1252,7 +1285,8 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
             }
             r.u32(nsout);
             for (uint32_t i = 0; i < nsout; i++) r.u64(sout[i]);
-            r.u32(big ? (uint32_t)bout_size : 0); r.u32(0);
+            r.u32(big ? (uint32_t)bout_size : 0);
+            if (w64) r.u32(0);
         } else {
             r.u32(nsout);
             for (uint32_t i = 0; i < nsout; i++) r.u64(sout[i]);

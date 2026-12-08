@@ -95,7 +95,7 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
     w32(0x20, 0x0000 | (1 << 9) | (1 << 8));  // _COMM_PAGE_CPU_CAPABILITIES: kHasNeon|kHasVfp-ish
     *(g_commpage + 0x22) = ncpu;  // _COMM_PAGE_NCPUS (also kNumCPUs, bits 16-23 of the capabilities word)
     w16(0x26, 64);          // _COMM_PAGE_CACHE_LINESIZE
-    if (profile::os().comm_base != 0x40000000) {
+    if (profile::mig64()) {   // iOS 5+ (the iOS 5 commpage is still at 0x40000000)
         // iOS 5+ libdispatch sizes its allocator from these (zero made vm_map(size 0) and a crash).
         *(g_commpage + 0x34) = ncpu;   // _COMM_PAGE_ACTIVE_CPUS
         *(g_commpage + 0x35) = ncpu;   // _COMM_PAGE_PHYSICAL_CPUS
@@ -300,6 +300,22 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
         m.w32(0xa0a8, 0x059f5344u);
         if (trace) fprintf(stderr, "[kern] lockdownd 1A543a: no activation record -> Activated\n");
     }
+    // iPhone OS 2.2.1 (5H11) lockdownd: no hw.model DEV short-cut and no activation record, so its state function
+    // answers "Unactivated" (lock screen "Connect to iTunes"). Its literal pool at 0xc908 holds the CFString
+    // pointer of "Unactivated" (0x90700); the neighbour 0xc90c is "FactoryActivated" (0x90a70), which SpringBoard
+    // treats as activated. Swap the pool word. Checked against the original words; IOSUSER_NO_HACTIVATE=1 turns it off.
+    if (!strcmp(profile::os().build, "5H11") && guest == "/usr/libexec/lockdownd" && !getenv("IOSUSER_NO_HACTIVATE") &&
+        m.r32(0xc908) == 0x90700u && m.r32(0xc90c) == 0x90a70u && m.r32(0xc6c0) == 0xe3a05001u &&
+        m.r32(0xc564) == 0xe3560000u) {
+        m.w32(0xc908, 0x90a70u);
+        // r6 = "enable the brick state" for an unactivated phone: `cmp r6, #0` -> `movs r6, #0` takes the
+        // "Disabling the brick state" branch (BrickState false).
+        m.w32(0xc564, 0xe3b06000u);
+        // The same function compares the state with that literal at 0xc6a0 and enables lockdown's "brick state"
+        // (SpringBoard: lock screen "Connect to iTunes") on a match: `mov r5, #1` -> `mov r5, #0`.
+        m.w32(0xc6c0, 0xe3a05000u);
+        if (trace) fprintf(stderr, "[kern] lockdownd 5H11: Unactivated -> FactoryActivated\n");
+    }
     const uint32_t stack_top = profile::os().usrstack, stack_size = 1 << 20;
     // apple[0] is the bare executable path as given to exec.
     uint32_t sp = loader::build_stack(m, stack_top, stack_size, main_img.mach_header, argv, envp, {path});
@@ -427,8 +443,8 @@ void Kernel::wire_cpu(Thread* raw, cpu::Cpu* c) {
                 return;
             }
         }
-        fprintf(stderr, "ios-user: [%d %s] guest fault (%s) at pc=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x lr=%08x tid=%llu\n", task().pid,
-                task().exe.c_str(), what, pc, cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), cp->reg(14),
+        fprintf(stderr, "ios-user: [%d %s] guest fault (%s) at pc=0x%08x addr=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x lr=%08x tid=%llu\n", task().pid,
+                task().exe.c_str(), what, pc, cp->fault_addr, cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), cp->reg(14),
                 (unsigned long long)current()->tid);
         if (cp->is64()) {
             fprintf(stderr, "[regs64]");

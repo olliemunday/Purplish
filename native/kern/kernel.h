@@ -44,6 +44,8 @@ const SyscallTable& ios4_table();   // xnu-1504 base table (ios6_table builds on
 const SyscallTable& ios1_table();   // ios4_table + xnu-933 deltas (kern/syscalls_ios4.cpp)
 const SyscallTable& ios2_table();   // ios1_table + xnu-1228 deltas (kern/syscalls_ios4.cpp)
 const SyscallTable& ios3_table();   // ios4_table + xnu-1357 deltas (kern/syscalls_ios4.cpp)
+const SyscallTable& ios43_table();  // ios4_table + xnu-1735 428..437 (kern/syscalls_ios6.cpp)
+const SyscallTable& ios5_table();  // ios6_table minus the xnu-2107-only calls (xnu-1878; kern/syscalls_ios6.cpp)
 const SyscallTable& ios6_table();   // ios4_table + xnu-2107 deltas (kern/syscalls_ios6.cpp)
 const SyscallTable& ios7_table();   // ios6_table + xnu-2423 deltas (kern/syscalls_ios7.cpp)
 const SyscallTable& ios8_table();   // ios7_table + xnu-2782 deltas (kern/syscalls_ios8.cpp)

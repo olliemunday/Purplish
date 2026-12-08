@@ -13,8 +13,8 @@ namespace {
 constexpr uint32_t kTypeKeyboard = 3, kTypeTranslation = 4, kTypeGyro = 20;
 // iPhone OS 1.0 has one event type fewer below them (1A543a IOKit: IOHIDEventCreateDigitizerEvent type 10,
 // IOHIDEventCreateAccelerometerEvent type 12); SpringBoard reads fingers as type-10 children.
-// Evaluated on first use: the profile is chosen after static initialisation.
-bool ios1() { static const bool b = profile::os().version[0] == '1'; return b; }
+// Read on every call, never cached: the app boots several profiles in one process.
+bool ios1() { return profile::os().version[0] == '1'; }
 uint32_t typeDigitizer() { return ios1() ? 10 : 11; }
 uint32_t typeAccel() { return ios1() ? 12 : 13; }
 constexpr uint32_t kOptAbsolute = 0x1, kOptRange = 0x10000, kOptTouch = 0x20000;
@@ -45,10 +45,19 @@ constexpr Layout kV70{0x24, 0x10, 0x18, 0x58, 0x24, true, true};
 // twist and auxPressure trade places (+0x28/+0x2c), both 0 here. Header and other events as 7.1.
 constexpr Layout kV8{0x1c, 0x10, 0x18, 0x5c, 0x24, true, true};
 
+// iOS 5 (9A334 IOKit _IOHIDEventCreateWithData 0x34c92504): the iOS 4 header (0x18, count at +0x14, at least
+// 0x18 bytes), events at header + running offset with the iOS 6 depth byte but no trailing 8 bytes: base 0x18
+// {size, type, u64 ts, options, u8 depth, 3 reserved}; an event shorter than its type's minimum (digitizer 0x60,
+// keyboard 0x20, motion 0x2c) is rejected.
+constexpr Layout kV5{0x18, 0x18, 0x20, 0x60, 0x2c, true, false};
+
+
 // v6: the iOS 6 family layout, which iOS 7 changed (profile version 7+).
 const Layout& layout(bool v6) {
-    static const bool ios7 = atoi(profile::os().version) >= 7;
-    static const bool ios70 = strncmp(profile::os().version, "7.0", 3) == 0;
+    const bool ios7 = atoi(profile::os().version) >= 7;   // not static: see ios1()
+    const bool ios70 = strncmp(profile::os().version, "7.0", 3) == 0;
+    // iOS 4.3 (8L1 IOKit _IOHIDEventCreateWithData 0x3050fe44) already parses the iOS 5 layout: depth at +0x14.
+    if (atoi(profile::os().version) == 5 || !strncmp(profile::os().version, "4.3", 3)) return kV5;
     return !v6 ? kV4 : ios70 ? kV70 : profile::ios8plus() ? kV8 : ios7 ? kV7 : kV6;
 }
 
@@ -62,7 +71,7 @@ void header(const Layout& L, std::vector<uint8_t>& out, uint64_t ts, uint32_t co
     put64(&out[0x00], ts);
     if (L.v7) {
         put32(&out[L.header - 4], count);   // senderID, options, attribute length: 0
-    } else if (L.v6) {
+    } else if (L.header == 0x10) {   // iOS 6 (iOS 5 has the depth byte but the iOS 4 header)
         put32(&out[0x08], 0);  // options
         put32(&out[0x0c], count);
     } else {
@@ -173,7 +182,11 @@ std::vector<uint8_t> encodeKeyboard(uint64_t ts, uint16_t usagePage, uint16_t us
     // backboardd (10B329 0xbea8: IOHIDEventGetIntegerValueWithOptions(e, usage, 1)) post the power
     // button as GSEvent 0x3fe/0x3ff instead of 0x3f2/0x3f3, and SpringBoard then locks from source 1,
     // which skips the lock sound.
-    uint8_t* p = base(L, out, L.keyboard, kTypeKeyboard, ts, v6 ? 0 : kOptAbsolute, 0);
+    // iOS 4.x too (4.2.1 and 4.3.5): with option bit 0 the power button locked the device without the lock
+    // sound (no audio I/O at all on the press; unlock and Settings previews played). iOS 1-3 keep the bit
+    // (3.1.3 plays its lock sound with it).
+    const bool no_opts = v6 || profile::os().version[0] == '4';
+    uint8_t* p = base(L, out, L.keyboard, kTypeKeyboard, ts, no_opts ? 0 : kOptAbsolute, 0);
     put16(p + L.base + 0x0, usagePage);
     put16(p + L.base + 0x2, usage);
     put32(p + L.base + 0x4, down ? 1 : 0);
@@ -194,9 +207,10 @@ std::vector<uint8_t> encodeMotion(uint64_t ts, Sensor s, float x, float y, float
     return out;
 }
 
+// iPhone OS 2.x too: its software-rendered SpringBoard drains slowly on an iPhone host, and a 120 Hz finger
+// fills 4 KB (~14 touch entries) in a tenth of a second; dropped entries lose lifts and taps.
 uint32_t queueDataSize() {
-    static const uint32_t n = profile::os().version[0] == '1' ? 0x10000 : kQueueDataSize;
-    return n;
+    return profile::pre3() ? 0x10000 : kQueueDataSize;   // not static: see ios1()
 }
 
 void buttonUsage(Button b, uint16_t* page, uint16_t* usage) {

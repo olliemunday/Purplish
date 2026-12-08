@@ -83,6 +83,24 @@ struct Os {
     // Main thread stack top, also sysctl kern.usrstack (just below dyld's __TEXT: iOS 6 dyld at 0x2fe00000;
     // iOS 7 dyld at 0x2be00000, and its 194 MB shared cache covers 0x2c000000-0x38266000).
     uint32_t usrstack = 0x2fe00000;
+    // mach_port_get_context / set_context carry a 32-bit context (iOS 5 libsystem: mach_port_context_t is
+    // vm_offset_t; its libxpc calls them for every connection). Others: 64-bit.
+    bool port_context32 = false;
+    // IOKit MIG without io_connect_method_var_output (xnu-1878): 2872/2873 are io_service_get_matching_service(_ool).
+    bool iokit_no_var_output = false;
+    // AppleCLCD publishes swap_notify_trace (iOS 5 IOMobileFramebufferOpen CFReleases it unchecked).
+    bool mfb_swap_notify_trace = false;
+    // 64-bit MIG layouts (mach_vm_* addresses/sizes, io_connect_method OOL fields) although the commpage is
+    // still at 0x40000000 (iOS 5, xnu-1878). Read through profile::mig64().
+    bool mig64 = false;
+    // With gfx_v6: the iOS 5 IOSurface client info block (gfx/surface.cpp fillInfo).
+    bool surface_info_v5 = false;
+    // io_connect_method in the iOS 6 field order (inband output count before scalar output count, inband output
+    // first in the reply) with 32-bit OOL fields (xnu-1735, iOS 4.3). Implied by mig64().
+    bool iokit_inband_first = false;
+    // The 216-byte iOS 6 IOMobileFramebuffer swap block without gfx_v6's IOSurface info block (iOS 4.3: 8L1
+    // IOSurfaceClient getters read the iOS 4 block, IOMobileFramebuffer sends 216 bytes).
+    bool mfb_swap_v6 = false;
 };
 
 struct Profile {
@@ -104,6 +122,8 @@ inline const Device& dev() { return *current().dev; }
 inline bool pre3() { const char* v = os().version; return (v[0] == '1' || v[0] == '2') && v[1] == '.'; }
 // iOS 8 or later (xnu-2782+): Mach message vouchers, ...
 inline bool ios8plus() { const char* v = os().version; return v[0] >= '8' && v[0] <= '9' ? v[1] == '.' : v[0] == '1' && v[1] >= '0' && v[1] <= '9'; }
+// 64-bit MIG layouts: iOS 6+ (commpage moved off 0x40000000) or Os::mig64.
+inline bool mig64() { return os().comm_base != 0x40000000 || os().mig64; }
 uint32_t ncpu();                 // dev().ncpu, or PURPLISH_NCPU (1..8) to override for tests
 uint32_t physmem_mb();           // dev().physmem_mb, or PURPLISH_PHYSMEM_MB (128..4096) to override for tests
 void list(FILE* f);

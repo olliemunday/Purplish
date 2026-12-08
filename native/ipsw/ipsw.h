@@ -108,6 +108,7 @@ struct Firmware {
 bool launchd_overrides(const std::string& rootfs, const std::string& ov, std::string* err);
 std::string package_os_tag(const Firmware* fw);
 const Firmware* known_firmware(const std::string& profile);   // "ios6.1.3" (iPhone 4) or "ios6.1.3:n41ap"; nullptr if unknown
+std::string package_os_tag(const Firmware* fw);   // "6", "2.2.1": the <tag> of the app's ios<tag>-ipsw package dir
 struct PackageOptions {
     std::string ipsw, pkgdir, board;   // ipsw: local path or URL
     Keys keys;

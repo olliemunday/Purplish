@@ -417,10 +417,12 @@ void Kernel::mach_trap(int num) {
     case -93: ret = timers->arm(t, r0, c.is64() ? c.xreg(1) : ((uint64_t)c.reg(1) | ((uint64_t)c.reg(2) << 32))); break;   // mk_timer_arm(name, u64; A64: in x1)
     case -94: ret = timers->cancel(t, r0, c.reg(1)); break;                                                 // mk_timer_cancel(name, *u64)
     case -10: case -12: case -14: case -16: case -17: case -18: case -19: case -20: case -21: case -22: case -23:
-    case -15: case -24: case -25: case -41: case -42:
+    case -15: case -24: case -25: case -41: case -42: case -11: case -13:
         // iOS 6 _kernelrpc_mach_vm_* / mach_port_* traps: libsystem_kernel falls back to the MIG call
         // on MACH_SEND_INVALID_DEST (the 8C148 libSystem never issues these). iOS 7 (xnu-2423) adds
         // vm_map (-15), port_construct/destruct (-24/-25), port_guard/unguard (-41/-42), same fallback.
+        // iOS 5 (xnu-1878, 9A334 mach_trap_table) also has the 32-bit _kernelrpc_vm_allocate/deallocate/protect
+        // traps at -11/-13/-15 (kern_invalid in 2050/2107).
         ret = (int32_t)0x10000003;
         break;
     default: {
@@ -507,7 +509,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     // two words each) where iOS 4 sent 32-bit ones; those get their own handlers (id + 100000).
     int mid = m.id;
     // 4811 (map), 4813 (remap), 4817 (make_memory_entry) pick the layout themselves.
-    if (profile::os().comm_base != 0x40000000 &&
+    if (profile::mig64() &&
         (mid <= 4810 ? mid >= 4800 : (mid == 4815 || mid == 4816 || mid == 4818)))
         mid += 100000;
     switch (mid) {
@@ -888,15 +890,17 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         rep = r.build();
         break;
     }
-    case 3228: {  // mach_port_get_context(name) -> context (u64)
+    case 3228: {  // mach_port_get_context(name) -> context (u64; u32 with Os::port_context32)
         Entry* e = tt.space.find(q.arg(0));
-        Reply r(m); r.ndr(); r.u32(e ? 0 : KERN_INVALID_NAME); r.u64(e && e->port ? e->port->context : 0);
+        Reply r(m); r.ndr(); r.u32(e ? 0 : KERN_INVALID_NAME);
+        uint64_t ctx = e && e->port ? e->port->context : 0;
+        if (profile::os().port_context32) r.u32((uint32_t)ctx); else r.u64(ctx);
         rep = r.build();
         break;
     }
-    case 3229: {  // mach_port_set_context(name, u64)
+    case 3229: {  // mach_port_set_context(name, u64; u32 with Os::port_context32)
         Entry* e = tt.space.find(q.arg(0));
-        if (e && e->port) e->port->context = q.arg64(1);
+        if (e && e->port) e->port->context = profile::os().port_context32 ? q.arg(1) : q.arg64(1);
         simple(e ? 0 : KERN_INVALID_NAME);
         break;
     }
@@ -1402,7 +1406,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         // iOS 6 mach_vm_remap (4813) has 64-bit target_address / size / mask / src_address (two words
         // each) and a 64-bit address in the reply; vm_remap (3814) is 32-bit. CoreAnimation's render
         // server maps every client CA::Render::Shmem (layer backing stores) this way.
-        const bool w64 = m.id == 4813 && profile::os().comm_base != 0x40000000;
+        const bool w64 = m.id == 4813 && profile::mig64();
         uint32_t taddr = q.arg(0), size = w64 ? q.arg(2) : q.arg(1), mask = w64 ? q.arg(4) : q.arg(2),
                  flags = w64 ? q.arg(6) : q.arg(3), saddr = w64 ? q.arg(7) : q.arg(4), copy = w64 ? q.arg(9) : q.arg(5);
         Desc* d = q.desc(0);
@@ -1466,10 +1470,16 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4802:  // mach_vm_protect(address, size, set_maximum, new_protection)
         simple(vm_protect_range(tt, q.arg(0), q.arg(1), q.arg(2) != 0, q.arg(3)));
         break;
+    case 3804: {  // vm_inherit(address, size, new_inheritance), 32-bit layout (iOS 5 libSystem)
+        uint32_t a = q.arg(0), sz = q.arg(1), v = q.arg(2);
+        if ((uint64_t)a + sz > 0xffffffffull || v > 3) { simple(KERN_INVALID_ARGUMENT); break; }
+        simple(range_mapped(tt, a, sz) ? KERN_SUCCESS : KERN_INVALID_ADDRESS);
+        break;
+    }
     case 3812:    // vm_map (iOS 6; same 32-bit layout as mach_vm_map)
     case 4811: {  // mach_vm_map(inout address, size, mask, flags, object; offset, copy, cur, max, inherit): anonymous or a memory entry
         // iOS 6 mach_vm_map (4811) has mach_vm_address_t / size / mask as two words each; vm_map (3812) is 32-bit.
-        const bool w64 = m.id == 4811 && profile::os().comm_base != 0x40000000;
+        const bool w64 = m.id == 4811 && profile::mig64();
         uint32_t addr = q.arg(0), size = w64 ? q.arg(2) : q.arg(1), mask = w64 ? q.arg(4) : q.arg(2), flags = w64 ? q.arg(6) : q.arg(3);
         Desc* d = q.desc(0);
         const uint8_t* copy_src = nullptr;   // copy = TRUE: private copy of the entry's bytes

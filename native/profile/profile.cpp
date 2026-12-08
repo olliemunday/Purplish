@@ -99,6 +99,40 @@ static const Os kOses[] = {
     // iOS 4.2.1 (xnu-1504), the first bring-up target; back in bring-up on branch ios-versions (untested).
     {"ios4.2.1", "8C148", "4.2.1", "10.4.0", 199506, "xnu-1504.58.28~3", &kern::ios4_table,
      2, 1, 1, true, true, 108037ull * 8192, false, false, 0x40000000, false, false, true},
+    // iOS 4.3.5 (build 8L1, xnu-1735.47, Darwin 11.0.0 like iOS 5), bring-up on branch ios-versions (iPhone 4, iPhone 3GS).
+    // Starts from the 4.2.1 row; kern::ios43_table is the iOS 4 table with 428..437 renumbered as in xnu-1878 (from the
+    // 8L1 kernelcache syscallnames[]). Rootfs volume size comes from the mounted image (root_disk_bytes 0). Halfway to
+    // iOS 5 in userland: io_connect_method in the iOS 6 field order (32-bit), the 216-byte swap block with the iOS 4
+    // IOSurface info block, the iOS 5 IOHIDEvent layout (hid/event.cpp), and chosen/display-scale (registry.cpp).
+    {"ios4.3.5", "8L1", "4.3.5", "11.0.0", 199506, "xnu-1735.47~1", &kern::ios43_table,
+     // 0/0/1: 8L1 libSystem picks the MP lock code (ldrex/strex, dmb) by commpage caps; only OSMemoryBarrier's UP stub.
+     0, 0, 1, true, true, 0, false, false, 0x40000000, false, false, true, nullptr, nullptr, 0x2fe00000,
+     false,   // port_context32
+     false,   // iokit_no_var_output
+     false,   // mfb_swap_notify_trace
+     false,   // mig64 (mach_vm_* and the commpage stay 32-bit: with it launchd's first fork hangs)
+     false,   // surface_info_v5
+     true,    // iokit_inband_first (else GetDisplaySize reads 0 scalars out: IOSurface creates of width 0)
+     true},   // mfb_swap_v6 (216-byte swap block; the IOSurface info block stays the iOS 4 one)
+    // iOS 5.0 (build 9A334, xnu-1878.4.43, Darwin 11.0.0), bring-up on branch ios-versions (iPhone 4S; the same build
+    // runs on the iPhone 4). The 9A334 kernelcache syscallnames[] number everything like xnu-2107 (psynch, kevent64,
+    // fileport/pid_* at 430..436, shared_region_map_and_slide_np 438), so kern::ios5_table is the iOS 6 table minus the
+    // 2107-only calls. ARM commpage still at 0x40000000 (A5 kexts read cpufamily at 0x40000080).
+    {"ios5.0", "9A334", "5.0", "11.0.0", 199506, "xnu-1878.4.43~2", &kern::ios5_table,
+     0, 0, 0, true, true, 0, false, false, 0x40000000, true, false, true, nullptr, nullptr, 0x2fe00000,
+     true,    // port_context32 (libxpc: "Could not get context from Mach port" with a 64-bit reply)
+     true,    // iokit_no_var_output
+     true,    // mfb_swap_notify_trace
+     true,    // mig64 (9A334 mach_vm_allocate reply is 44 bytes; io_connect_method output counts read as 0 otherwise)
+     true},   // surface_info_v5
+    // iOS 5.1.1 (build 9B206, xnu-1878.11.10), bring-up: starts from the 5.0 row (same kernel family and syscall table); commpage moved to 0xffff1000 (dyld reads it).
+    {"ios5.1.1", "9B206", "5.1.1", "11.0.0", 199506, "xnu-1878.11.10~1", &kern::ios5_table,
+     0, 0, 0, true, true, 0, false, false, 0xffff1000, true, false, true, nullptr, nullptr, 0x2fe00000,
+     true,    // port_context32 (libxpc: "Could not get context from Mach port" with a 64-bit reply)
+     true,    // iokit_no_var_output
+     true,    // mfb_swap_notify_trace
+     true,    // mig64 (9A334 mach_vm_allocate reply is 44 bytes; io_connect_method output counts read as 0 otherwise)
+     true},   // surface_info_v5
     // iOS 3.1.3 (xnu-1357), bring-up on branch ios-versions (iPhone 3GS). Same syscall numbers as the iOS 4 table for everything it calls so far;
     // threads come from Mach thread_create_running, not bsdthread_create; no libdispatch.
     {"ios3.1.3", "7E18", "3.1.3", "10.0.0d3", 199506, "xnu-1357.5.30~6", &kern::ios3_table,
@@ -112,6 +146,10 @@ static const Os kOses[] = {
     // shared cache (it came with 3.0). Kernel string from the 5A347 kernelcache ("Darwin Kernel Version 9.3.1").
     {"ios2.0", "5A347", "2.0", "9.3.1", 199506, "xnu-1228.6.76~45", &kern::ios2_table,
      2, 1, 0, true, false, 0, true, true, 0x40000000, false, false, true},   // 2/1/0: libSystem SWP sites (patch_swp)
+    // iPhone OS 2.2.1 (build 5H11), bring-up on branch ios-versions (iPhone 3G). Same kernel family as 2.0 (xnu-1228,
+    // ios2_table) and the 2.0 row's flags; kernel strings are a guess until read from the 5H11 kernelcache.
+    {"ios2.2.1", "5H11", "2.2.1", "9.4.1", 199506, "xnu-1228.7.37~4", &kern::ios2_table,
+     2, 1, 0, true, false, 0, true, true, 0x40000000, false, false, true},
 };
 
 static Profile g_cur;
@@ -199,11 +237,11 @@ bool select(const std::string& spec, const std::string& root, const std::string&
             const Device* d2g = find_dev("m68ap");   // iPhone OS 1.0 was brought up on the iPhone 2G
             const Device* d3g = find_dev("n82ap");   // iPhone OS 2.0 was brought up on the iPhone 3G
             d = !strcmp(o->build, "7E18") && d3gs ? d3gs : !strcmp(o->build, "1A543a") && d2g ? d2g
-                : !strcmp(o->build, "5A347") && d3g ? d3g : &kDevices[0];
+                : (!strcmp(o->build, "5A347") || !strcmp(o->build, "5H11")) && d3g ? d3g : &kDevices[0];
             if (!compat.empty()) fprintf(stderr, "ios-user: DeviceTree \"%s\" has no device profile; using %s\n", compat.c_str(), d->id);
         }
     }
-    if (o->version[0] == '1' || o->version[0] == '2' || o->version[0] == '3' || o->version[0] == '4')
+    if (o->version[0] == '1' || o->version[0] == '2' || o->version[0] == '3' || o->version[0] == '4' || o->version[0] == '5')
         fprintf(stderr, "ios-user: WARNING: profile %s is in bring-up and untested; iOS 6.1.3 is the supported target.\n", o->id);
     g_cur.os = o;
     g_cur.dev = d;
