@@ -51,6 +51,11 @@ struct Device {
                                                // looks up "WM8758 Output Device audio0"; later releases use "Codec")
     bool abm_baseband = false;                 // CommCenter uses AppleBasebandManager (iPhone 5): iOS 7+ gets an
                                                // AppleBaseband IOKit entry (main.cpp), or CommCenter asserts
+    const char* audio_codec_dsrc = nullptr;    // DataSource selectors on the audio_class device itself, "scope=id/id..."
+                                               // (space separated; same syntax as audio_extra's), or nullptr: the built-in
+                                               // mics from the DT audio-codec mic*-intmic keys. iOS 4+ only (audio.cpp):
+                                               // without an input DataSource mediaserverd reports no audio input device
+                                               // and SpringBoard never opens Voice Control or Siri on a Home hold.
     bool arm64 = false;                        // 64-bit device (A7+): launchd and the system run arm64 (A64 JIT,
                                                // 64-bit ABI, kern/abi64.cpp); 32-bit apps still use the A32 path
 };

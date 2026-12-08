@@ -17,17 +17,34 @@ namespace profile {
 static const Device kDevices[] = {
     // iPhone 4 (GSM), 16 GB black. 640x960 retina, 512 MB, A4.
     {"n90ap", "N90AP", "iPhone3,1", "N90AP", "N90DEV", "MC603", "B", "s5l8930x", "RELEASE_ARM_S5L8930X",
-     640, 960, 512, 524288, "AppleD1815PMUPowerSource", 1420, nullptr},
+     640, 960, 512, 524288, "AppleD1815PMUPowerSource", 1420, nullptr,
+     "armv7", 9, 0x0f8fbc06, 0, "AppleCS42L61Audio", "AppleVXD375", nullptr, 1, "Codec", false,
+     "inpt=imic"},   // DT audio-codec mic3-intmic (built-in mic)
     // iPhone 5 (GSM), 16 GB black. 640x1136 retina, 1 GB, A6 (Swift, armv7s, 2 cores). Class names from the
     // 10B329 n41 kernelcache. Video decoder: AppleVXD390 (media/vxd.cpp).
     {"n41ap", "N41AP", "iPhone5,1", "N41AP", "N41DEV", "MD297", "B", "s5l8950x", "RELEASE_ARM_S5L8950X",
      640, 1136, 1024, 1048576, "AppleD1972PMUPowerSource", 1440, nullptr,
      "armv7s", 11, 0x1e2d6381, 1300000000, "AppleCS42L65Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
-     "AppleCS42L65Audio:Reference:glob=ap2x", 2, "Codec", true},
+     "AppleCS42L65Audio:Reference:glob=ap2x", 2, "Codec", true,
+     // DT spi3/audio-codec: mic3a-intmic 'imic' (bottom), mic4a-intmic 'smic', mic4b-intmic 'fmic'.
+     // Multi-select: Siri (AVVoiceController) selects the smic + fmic pair at once ("!siz" from the HAL on a single-selector).
+     "inpt*=imic/smic/fmic", false, true},
+    // iPhone 4S (GSM/CDMA), 16 GB black (iOS 5.0 bring-up, branch ios-versions). 640x960 retina, 512 MB, A5 (S5L8940X,
+    // dual Cortex-A9, armv7, 800 MHz, 1 MB L2 PL310). From the 9A334 n94ap DeviceTree (pmu,d1881, audio-control,cs42l63,
+    // vxd,s5l8940x) and kernelcache (AppleD1881PMUPowerSource, AppleCS42L63Audio, AppleVXD390). hw.cpufamily
+    // CPUFAMILY_ARM_14 0x96077ef1: the 9A334 kernelcache cpuid code (file offset 0x7e65a) maps MIDR part 0xC09
+    // (Cortex-A9) to it. abm_baseband: AppleBaseband entry for locationd's QMI control (main.cpp).
+    {"n94ap", "N94AP", "iPhone4,1", "N94AP", "N94DEV", "MD239", "B", "s5l8940x", "RELEASE_ARM_S5L8940X",
+     640, 960, 512, 1048576, "AppleD1881PMUPowerSource", 1432, nullptr,
+     "armv7", 9, 0x96077ef1, 800000000, "AppleCS42L63Audio", "AppleVXD390",
+     "AppleSecondaryAudio:Voice:glob=ap2v/ap2d", 2, "Codec", true,
+     "inpt=imic"},   // DT audio-codec mic3-intmic (built-in mic)
     // iPhone 3GS (iOS 3.1.3 bring-up, branch ios-versions), 16 GB black. 320x480, 256 MB, S5L8920 (Cortex-A8), PMU D1755.
     {"n88ap", "N88AP", "iPhone2,1", "N88AP", "N88DEV", "MC131", "B", "s5l8920x", "RELEASE_ARM_S5L8920X",
-     320, 480, 256, 262144, "AppleD1755PMUPowerSource", 1219, "AppleM2CLCD"},
+     320, 480, 256, 262144, "AppleD1755PMUPowerSource", 1219, "AppleM2CLCD",
+     "armv7", 9, 0x0f8fbc06, 0, "AppleCS42L61Audio", "AppleVXD375", nullptr, 1, "Codec", false,
+     "inpt=imic"},   // built-in mic (iOS 4+; iPhone OS 3 has its own 'inpt' list, audio.cpp)
     // iPhone 2G (iOS 1.0 bring-up, branch ios-versions), 8 GB. 320x480, 128 MB, S5L8900 (ARM1176JZF-S, ARMv6, 412 MHz),
     // 1A543a DeviceTree: compatible M68AP, pmu,pcf50635, audio-control,wm8758 (Wolfson codec), clcd,s5l8900x, mbx,s5l8900x.
     // The IOKit class names below follow those nodes but are not yet checked against the kernelcache (8900 + compressed).

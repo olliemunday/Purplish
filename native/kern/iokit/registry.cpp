@@ -1192,6 +1192,11 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
             c->host.set_property_held = [se](const std::string& key, const std::string& xml) {
                 if (ValueRef v = parse_xml(xml)) se->set(key, v);
             };
+            c->host.get_property_held = [se](const std::string& key) -> const Value* {
+                for (Entry* e = se; e; e = e->parent)
+                    if (const Value* v = e->props.get(key)) return v;
+                return nullptr;
+            };
         }
         c->client->host = &c->host;
         fprintf(stderr, "[iokit] service_open_extended(%s, type %u) -> %s handler\n", target->name.c_str(), type, f ? "registered" : "stub");

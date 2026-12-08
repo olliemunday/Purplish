@@ -99,6 +99,7 @@ ios_user_target(ios-user
     audio/amc.cpp
     audio/aac_host.cpp
     audio/host_out.cpp
+    audio/host_in.mm
 )
 target_include_directories(ios-user PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(ios-user PRIVATE dynarmic)
@@ -115,7 +116,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
         configure_file("${_mac_sdk}/usr/include/${_h}" "${CMAKE_BINARY_DIR}/procinfo/${_h}" COPYONLY)
     endforeach()
     set_source_files_properties(kern/host_sockinfo.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/procinfo")
-    set(_ui_fw "-framework UIKit")
+    set(_ui_fw "-framework UIKit" "-framework AVFoundation")   # AVFoundation: audio/host_in.mm session
 else()
     set(_ui_fw "-framework AppKit")
 endif()
@@ -128,7 +129,8 @@ endif()
 target_link_libraries(ios-user PRIVATE ${_ui_fw} "-framework QuartzCore" "-framework ImageIO"
                       "-framework CoreGraphics" "-framework UniformTypeIdentifiers"
                       "-framework AudioToolbox" "-framework CoreAudio"
-                      "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
+                      "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo"
+                      "-framework AVFoundation" "-framework Speech")   # net/siri.mm: host speech to text
 
 # OpenGL ES host (gles/). GPL-2.0-or-later (QEMU-derived): linking it makes ios-user a GPL-2
 # combined work. -DIOS_USER_GLES=OFF builds without it (software CoreAnimation only).

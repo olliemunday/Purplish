@@ -16,6 +16,8 @@ namespace mem { class MemObject; }
 
 namespace kern::iokit {
 
+struct Value;
+
 constexpr int kIOReturnSuccess = 0;
 constexpr int kIOReturnUnsupported = (int)0xe00002c7;
 
@@ -46,6 +48,9 @@ struct UserClientHost {
     std::function<void(const std::string& key, const std::string& value_xml)> set_property;
     // The same, for use inside a handler call (Ipc::mu already held by the caller).
     std::function<void(const std::string& key, const std::string& value_xml)> set_property_held;
+    // A registry property of the opened service, else of its provider (parent); null when neither has it.
+    // Inside a handler call only (Ipc::mu held). The value stays valid until the property is next set.
+    std::function<const Value*(const std::string& key)> get_property_held;
 };
 
 struct UserClient {
