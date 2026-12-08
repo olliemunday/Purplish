@@ -72,7 +72,13 @@ static void LOG(const char* fmt, ...) {
     g_ui_status = buf;
 }
 
-extern "C" void purplish_start(void) { g_start_picked = true; }
+extern "C" void purplish_start(void) {
+    g_start_picked = true;
+    // Report the boot at once: the UI sets .booting itself on the tap, and a poll before the wait loop sees the pick
+    // (up to 50 ms) read READY/OFF and dropped the boot logo for a tick (black flash on the 3D phone).
+    int ph = UI_READY;
+    if (!g_ui_phase.compare_exchange_strong(ph, UI_BOOTING)) { ph = UI_OFF; g_ui_phase.compare_exchange_strong(ph, UI_BOOTING); }
+}
 extern "C" int purplish_ui_poll(char* buf, size_t n) {
     std::lock_guard<std::mutex> lk(g_ui_mu);
     strlcpy(buf, g_ui_status.c_str(), n);
@@ -183,7 +189,7 @@ static bool build_ipsw_package(void) {
     else LOG("warning: no guest OpenGLES override in the app (GL off in the guest)");
     // GSCapabilities-<board>.plist (iPhone 5: n41ap) when bundled, else the iPhone 4 one.
     NSString* gsdev = [NSString stringWithFormat:@"GSCapabilities-%s", fw->board];
-    if (strcmp(fw->version, "6") < 0 || strcmp(fw->version, "7") >= 0) {}   // iOS 6 data (as apprt/ios/main.mm)
+    if (strcmp(fw->version, "5") < 0 || strcmp(fw->version, "7") >= 0) {}   // iOS 5/6 data (as apprt/ios/main.mm)
     else if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
     double t0 = now_s(), last_log = 0;
     po.progress = [&](const char* st, uint64_t d, uint64_t t) {

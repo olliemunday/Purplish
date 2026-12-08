@@ -3,6 +3,7 @@
 // its window; Display::create() then binds to that view. Headless mode never touches UIKit.
 #import <CoreMotion/CoreMotion.h>
 #import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -50,6 +51,10 @@ extern "C" UIView* purplish_make_screen_view(void) {
     return g_view;
 }
 
+// false while the 3D phone shows the screen (purplish_set_screen_shown): the hidden 2D view is not drawn, which keeps
+// that work off the main thread (touch input). File scope: the UI may set it before the display exists.
+static std::atomic<bool> g_screenShown{true};
+
 namespace host {
 
 class DisplayImpl final : public Display {
@@ -65,6 +70,17 @@ public:
 
     DisplayImpl(int ww, int hh, DisplayCallbacks c, bool hl)
         : w(ww), h(hh), cb(std::move(c)), headless(hl), frame((size_t)ww * hh, 0xff000000u) {}
+
+    // The 3D phone: the latest frame into a BGRA texture of the frame's size, only if newer than *serial.
+    bool copyToTexture(id<MTLTexture> t, uint64_t* serial) {
+        uint64_t f = frames.load(std::memory_order_acquire);
+        if (f == *serial) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        if ((int)t.width != w || (int)t.height != h) return false;
+        [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:frame.data() bytesPerRow:(NSUInteger)w * 4];
+        *serial = f;
+        return true;
+    }
 
     CGImageRef makeImage() {
         std::lock_guard<std::mutex> lk(mu);
@@ -95,7 +111,12 @@ public:
         }
         if (perf::on) perf::present_copied_slow(perf::now_ns() - t0);
         if (frames++ == 0 && purplish_on_first_frame) purplish_on_first_frame();
-        if (headless || updatePending.exchange(true)) return;
+        schedule();
+    }
+
+    // Draws `frame` on the 2D view on the main thread (one pending update at a time).
+    void schedule() {
+        if (headless || !g_screenShown.load(std::memory_order_relaxed) || updatePending.exchange(true)) return;
         if (perf::on) enqueuedAt.store(perf::now_ns(), std::memory_order_relaxed);
         dispatch_async(dispatch_get_main_queue(), ^{
             uint64_t tq = enqueuedAt.load(std::memory_order_relaxed);   // before a new present can re-enqueue
@@ -332,6 +353,21 @@ extern "C" bool purplish_frame_lit(void) {   // a non-black frame has been prese
 // maps it onto the model's display.
 extern "C" CGImageRef purplish_copy_frame_image(void) {
     return host::g_display ? host::g_display->makeImage() : nullptr;
+}
+// 3D phone, per rendered frame: copies the latest frame into `tex` (id<MTLTexture>, BGRA8, frame-sized) if it is
+// newer than *serial; true if copied. No CGImage, no per-frame texture upload by SceneKit.
+extern "C" bool purplish_frame_to_texture(void* tex, uint64_t* serial) {
+    return host::g_display && tex && serial && host::g_display->copyToTexture((__bridge id<MTLTexture>)tex, serial);
+}
+extern "C" bool purplish_frame_size(int* w, int* h) {
+    if (!host::g_display) return false;
+    *w = host::g_display->w; *h = host::g_display->h;
+    return true;
+}
+// false while the 3D phone covers the 2D screen view: skip drawing it. true draws the latest frame at once.
+extern "C" void purplish_set_screen_shown(bool on) {
+    g_screenShown.store(on, std::memory_order_relaxed);
+    if (on && host::g_display) host::g_display->schedule();
 }
 // One-finger touch in screen pixels: phase 0 began, 1 moved, 2 ended (the 3D phone's display).
 extern "C" void purplish_touch(int phase, int x, int y) {

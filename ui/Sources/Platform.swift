@@ -65,8 +65,9 @@ extension Image {
 }
 
 enum Haptic {
-    static func light() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-    static func medium() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+    // Button presses: medium at full strength (light felt too faint on the Home button).
+    static func light() { UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 1.0) }
+    static func medium() { UIImpactFeedbackGenerator(style: .heavy).impactOccurred() }   // ring switch: a step above buttons
 }
 
 enum PlatformInfo {

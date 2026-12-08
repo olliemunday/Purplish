@@ -11,6 +11,11 @@ void purplish_set_upscale(int mode, float stops); // native/host/upscale.mm: 0 s
 uint64_t purplish_frames_presented(void);
 bool purplish_frame_lit(void);                  // native/host/display_ios.mm: first non-black frame presented
 CGImageRef purplish_copy_frame_image(void) CF_RETURNS_RETAINED; // latest frame (3D phone), NULL before a display
+bool purplish_frame_to_texture(void* tex, uint64_t* serial); // latest frame into an id<MTLTexture> (BGRA8, frame size) if newer
+bool purplish_frame_size(int* w, int* h);       // guest screen size in pixels; false before a display
+void purplish_set_screen_shown(bool on);        // false: 2D screen view hidden under the 3D phone, not drawn
+bool purplish_package_dir(const char* profile, char* buf, int n);   // a profile's iOS package dir (may not exist)
+int purplish_delete_package(const char* profile, bool user_only);   // another (not picked) iOS: user data or all; 1 = done
 void purplish_touch(int phase, int x, int y);   // one finger, screen pixels: 0 began, 1 moved, 2 ended
 typedef struct { uint64_t id; int32_t phase, x, y; } PurplishTouch;   // one finger; id stable while it is down
 void purplish_touches(const PurplishTouch* t, int n);   // multitouch: the changed fingers of one event, one HID frame

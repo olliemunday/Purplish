@@ -20,8 +20,8 @@ set(ROOTFS_TOOL "$ENV{HOME}/Developer/ios-device-rootfs/tools/rootfs_tool.c" CAC
 file(GLOB UI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/Sources/*.swift")
 # ui/boot.jpeg, ui/boot7.png: the Apple logo the phone screen shows while iOS boots (PhoneView.bootImage; boot7 = iOS 7 flat).
 set(UI_BOOT_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot.jpeg" "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot7.png")
-# 3d/iphone4/iphone4.usdz, 3d/iphone5/iphone5.usdz, 3d/iphone3gs/iphone3gs.usdz, 3d/iphone3g/iphone3g.usdz, 3d/iphone2g/iphone2g.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
-set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4/iphone4.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5/iphone5.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3gs/iphone3gs.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3g/iphone3g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone2g/iphone2g.usdz")
+# 3d/iphone4{,s}_{black,white}/*.usdz (colourways), 3d/iphone5_{slate,white}/*.usdz, 3d/iphone5s_{spacegray,silver,gold}/*.usdz (colourways), 3d/iphone3gs/iphone3gs.usdz, 3d/iphone3g/iphone3g.usdz, 3d/iphone2g/iphone2g.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
+set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_black/iphone4_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_white/iphone4_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_black/iphone4s_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_white/iphone4s_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_slate/iphone5_slate.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_white/iphone5_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_spacegray/iphone5s_spacegray.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_silver/iphone5s_silver.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_gold/iphone5s_gold.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3gs/iphone3gs.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3g/iphone3g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone2g/iphone2g.usdz")
 # native/ipsw: the app builds its iOS package from Apple's IPSW (main.mm ensure_rootfs). Resources it seeds the
 # overlay with: the guest OpenGLES override (gles-public build, native/gles/README.md; not in git, so a path) and
 # the iOS 6 GSCapabilities plist.
@@ -36,6 +36,11 @@ else()
     set(GLES_OVERRIDE_DEFAULT "$ENV{HOME}/Developer/ios-web-assets/OpenGLES")
 endif()
 set(GLES_OVERRIDE "${GLES_OVERRIDE_DEFAULT}" CACHE FILEPATH "guest OpenGLES override (fat armv6+armv7[+arm64])")
+# A build dir configured before the arm64 build existed cached the armv6+armv7 fallback: move it to the arm64 one
+# (without it the 5S's arm64 SpringBoard gets no guest GL). An explicit other path is kept.
+if(GLES_OVERRIDE STREQUAL "$ENV{HOME}/Developer/ios-web-assets/OpenGLES" AND EXISTS "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES")
+    set(GLES_OVERRIDE "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES" CACHE FILEPATH "guest OpenGLES override (fat armv6+armv7[+arm64])" FORCE)
+endif()
 set(GSCAP_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities.plist")
 set(GSCAP_N41_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-n41ap.plist")
 set(PKG_RESOURCES "${GSCAP_PLIST}" "${GSCAP_N41_PLIST}")

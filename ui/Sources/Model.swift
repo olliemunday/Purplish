@@ -1,9 +1,10 @@
 import SwiftUI
+import Metal
 #if os(iOS)
 import os
 #endif
 
-enum Route: Hashable { case graphics }
+enum Route: Hashable { case graphics, jit, storage }
 
 /// How the running phone is shown. real: the 3D model at real size, resting at the bottom (as the drawn phone was);
 /// free: the 3D model centred, turned and zoomed by hand; adaptive: the screen fills the width (2D, no model).
@@ -24,8 +25,18 @@ struct DeviceDef: Identifiable, Hashable {
     let spec: PhoneSpec     // sizes (ui/Sources/Phone.swift)
     var extraFirmwares: [FirmwareDef] = []
     var beta = false        // the default firmware is in bring-up too (shown as beta)
+    /// Colourways (3D model per colour; the first is the default). Empty: one look, `model`. Picked per device
+    /// (EmuModel.model(for:), UserDefaults "color.<id>").
+    var colors: [DeviceColor] = []
     /// Firmwares the device can run; the first is the default. Each has its own iOS package (main.mm ipsw_pkg_dir).
     var firmwares: [FirmwareDef] { [FirmwareDef(os: os, profile: profile, beta: beta)] + extraFirmwares }
+}
+/// One colourway of a device: its name, 3D model (Resources/<model>.usdz) and the swatch the picker shows.
+struct DeviceColor: Hashable {
+    let name: String
+    let model: String
+    let swatch: UInt32      // 0xRRGGBB (body metal, the colour you see first)
+    var front: UInt32 = 0   // 0xRRGGBB, front glass: drawn as the swatch's inner dot
 }
 /// One iOS build for a device: its version and ios-user --profile. beta: bring-up, shown as such in the picker.
 struct FirmwareDef: Hashable {
@@ -70,20 +81,28 @@ enum Phase: Int {
 }
 
 /// Hardware buttons (native/host/display_ios.mm purplish_button ids).
-enum HWButton: Int { case home = 0, power = 1, volUp = 2, volDown = 3, ringer = 4 }   // ringer: down = ring, up = silent
+// ringer: down = ring, up = silent. home is a touch on the button: on Touch ID phones the core decides from the guest's
+// sensor state whether it is a finger on the sensor or a press (native/bio/mesa.h home_touch); homePress is a press
+// with no finger (⌥-click on the Mac).
+enum HWButton: Int { case home = 0, power = 1, volUp = 2, volDown = 3, ringer = 4, homePress = 5 }
 
 /// The seam to the emulator. iPhone: apprt/ios/Bridge.swift. Mac: apprt/mac/MacApp.swift. Simulator: ui/Sim/SimApp.swift (mock).
 protocol EmulatorBackend: AnyObject {
     func screenView() -> PlatformView
     func button(_ b: HWButton, down: Bool)
     func openJITHelper()
+    func builtInJIT() -> BuiltInJITState      // built-in StikJIT (apprt/ios/BuiltInJIT.swift)
+    func startBuiltInJIT() -> Bool           // start the built-in JIT helper; false = could not
+    func connectLocalDevVPN()                // open LocalDevVPN to turn it on (it comes back to Purplish)
+    func importPairingFile(_ url: URL) -> String?   // copy a picked pairing file for built-in JIT; nil = done, else why not
     func start()        // boot iOS (phase .ready waits for it)
     func setProfile(_ p: String) -> Bool   // device picked (--profile, e.g. ios6.1.3:n41ap), before boot only; false = refused
     func buildRootfs()  // get iOS from Apple's IPSW (phase .needRootfs waits for it)
     func rootfsProgress() -> Double   // 0...1 while .installing
     func eraseDevice() -> Bool   // deletes the downloaded iOS (phase goes .needRootfs); true = iOS was running and powers off first
     func eraseIOS() -> Bool   // fresh iOS install (Setup.app at the next start), never boots; true = iOS was running and powers off
-    func installIPA(path: String) -> Bool   // queue an IPA for iOS (the file at path is moved)
+    func installIPA(path: String) -> Bool   // hand an IPA to the running iOS (the file at path is moved); false = refused
+    func installRefusal() -> String   // why the last installIPA said no ("" = no reason given), e.g. MinimumOSVersion too high
     func installPoll() -> (waiting: Int, status: String)   // status: "<state>\t<percent>\t<file>\t<detail>" or ""
     func poll() -> (phase: Int, status: String, frames: UInt64)
     func jailbreak()    // Cydia bootstrap into iOS's data (download, then iOS restarts for it if it runs)
@@ -97,6 +116,26 @@ protocol EmulatorBackend: AnyObject {
     func frameImage() -> CGImage?   // latest guest frame (3D phone)
     func touch(phase: Int, x: Int, y: Int)   // one finger in guest screen pixels: 0 began, 1 moved, 2 ended
     func touches(_ t: [ScreenTouch])          // multitouch: the fingers that changed in one host event (3D phone)
+    // Declared here (not only in the extension below) so calls through `any EmulatorBackend` reach the backend's own
+    // versions; the extension gives the defaults for backends without them (the Simulator mock).
+    func frameToTexture(_ tex: MTLTexture, serial: inout UInt64) -> Bool
+    func frameSize() -> CGSize?
+    func setScreenShown(_ on: Bool)
+    func packageDir(_ profile: String) -> URL?
+    func deletePackage(_ profile: String, userOnly: Bool) -> Bool
+}
+extension EmulatorBackend {
+    /// 3D phone: latest frame into `tex` (BGRA8, frameSize) if newer than `serial`. false: use frameImage().
+    func frameToTexture(_ tex: MTLTexture, serial: inout UInt64) -> Bool { false }
+    func frameSize() -> CGSize? { nil }
+    /// false while the 3D phone covers the 2D screen view: it is not drawn then.
+    func setScreenShown(_ on: Bool) {}
+    /// Settings > Storage: a profile's iOS package dir (may not exist); nil = unknown or not available.
+    func packageDir(_ profile: String) -> URL? { nil }
+    /// Another (not picked) iOS: deletes its user data (userOnly) or the whole package. false = refused.
+    func deletePackage(_ profile: String, userOnly: Bool) -> Bool { false }
+    /// Touch ID: whether the finger on the Home button is an enrolled one (false: every match fails).
+    func setFingerKnown(_ known: Bool) {}
 }
 
 /// One guest finger in screen pixels; id stays the same while the finger is down (UITouch pointer, 0 for the mouse).
@@ -123,7 +162,16 @@ extension EmulatorBackend {
     func setPrecompile(_ on: Bool) {}
     func precompileInfo() -> (bytes: Int64, state: Int) { (0, 0) }
     func resetPrecompile() {}
+    func installRefusal() -> String { "" }
+    func builtInJIT() -> BuiltInJITState { BuiltInJITState() }
+    func startBuiltInJIT() -> Bool { false }
+    func connectLocalDevVPN() {}
+    func importPairingFile(_ url: URL) -> String? { "Pairing files are for iPhone only." }
 }
+
+/// Built-in StikJIT: supported = this iPhone can use it (iOS 17.4+, not LiveContainer); hasPairing = a pairing file
+/// is imported; running = the helper is attaching; failed = the last try did not enable JIT.
+struct BuiltInJITState: Equatable { var supported = false, hasPairing = false, running = false, failed = false }
 
 /// Settings > Jailbreak (apprt/ios/main.mm purplish_jailbreak_poll). done = Cydia is in iOS's data (Erase removes it).
 enum JailbreakState: Int { case failed = -1, none = 0, downloading = 1, pending = 2, installing = 3, done = 4 }
@@ -138,28 +186,72 @@ final class EmuModel: ObservableObject {
     /// Phone screen vs startup page. Showing the phone always lands in Real Size (the 3D model glides down from the
     /// picker); Free and Adaptive are picked afterwards from the corner menu.
     @Published var showPhone = false {
-        didSet { if showPhone && !oldValue && Phone3DController.available { displayMode = .real } }
+        didSet { if showPhone && !oldValue && Phone3DController.available { displayMode = startView } }
+    }
+    /// The view a booted phone opens in (Settings > Graphics > Start In), for every device: Real Size or Adaptive.
+    @Published var startView: DisplayMode = DisplayMode(rawValue: UserDefaults.standard.string(forKey: "startView") ?? "") == .adaptive ? .adaptive : .real {
+        didSet { UserDefaults.standard.set(startView.rawValue, forKey: "startView") }
     }
     @Published var showSettings = false    // startup page as a sheet over the phone
     @Published var path: [Route] = []
     @Published var tab: Tab = .devices { didSet { if tab != oldValue { path = [] } } }
     /// The host waits for the JIT debugger forever (main.mm); after this long in the foreground the UI calls it an error.
     @Published var jitStuck = false
+    /// Always use the StikDebug app, never the pairing file (BuiltInJIT.useStikDebugKey).
+    @Published var jitUseStikDebug = UserDefaults.standard.bool(forKey: "jitUseStikDebug") {
+        didSet { UserDefaults.standard.set(jitUseStikDebug, forKey: "jitUseStikDebug") }
+    }
+    @Published var builtIn = BuiltInJITState()
+    /// JIT is not on and nothing is enabling it: ask (Use StikDebug / Use Pairing File).
+    var jitNeedsChoice: Bool {
+        phase == .jit && !builtIn.running
+            && (jitStuck || builtIn.failed || (!jitUseStikDebug && !(builtIn.supported && builtIn.hasPairing)))
+    }
+    func useStikDebug() { jitWait = 0; jitStuck = false; backend.openJITHelper() }
+    /// Connect LocalDevVPN, then try the pairing file again once Purplish is back in front.
+    private var vpnPending = false
+    func connectVPN() { vpnPending = true; backend.connectLocalDevVPN() }
+    /// Pairing file there: start the built-in helper. false = no pairing file yet (pick one).
+    func usePairing() -> Bool {
+        guard builtIn.hasPairing, backend.startBuiltInJIT() else { return false }
+        jitWait = 0; jitStuck = false
+        builtIn = backend.builtInJIT()
+        return true
+    }
+    /// Pairing file picked; nil = imported, else why not.
+    func importPairing(_ url: URL) -> String? {
+        let e = backend.importPairingFile(url)
+        builtIn = backend.builtInJIT()
+        return e
+    }
     private var jitWait = 0.0
 
     // Saved to Documents/purplish.env, read by the app at launch (main.mm): apply next start.
-    @Published var graphics: Bool { didSet { setEnv("PURPLISH_GL", graphics ? nil : "off") } }
     @Published var perfLog: Bool { didSet { setEnv("PURPLISH_PERF", perfLog ? "1" : nil) } }
     /// JIT cache (code pool) in MB, 0 = Automatic (JitCache.auto). iPhone only: the Mac has no pool.
     @Published var jitCacheMB: Int { didSet { setEnv("PURPLISH_POOL_MB", jitCacheMB > 0 ? String(jitCacheMB) : nil) } }
-    /// Precompiled system code (iOS 8+). Saved to purplish.env for later launches; the running app uses it from the
-    /// next iOS start.
-    @Published var precompile: Bool {
-        didSet { writeEnv("PURPLISH_PCACHE", precompile ? nil : "0"); backend.setPrecompile(precompile) }
+    /// Precompiled system code (native/cpu/jit_pcache.cpp). Settings > JIT holds the default (off unless turned on);
+    /// the device section in Settings overrides it per device and iOS version (profile). Both live in UserDefaults; the
+    /// value for the picked profile goes to purplish.env (PURPLISH_PCACHE=1) and the host, used from the next iOS start.
+    /// Touch ID phones: the finger touching the Home button is an enrolled one. Off tests failed matches. Not saved.
+    @Published var fingerKnown = true { didSet { backend.setFingerKnown(fingerKnown) } }
+    var touchID: Bool { profile.hasSuffix(":n51ap") }
+    @Published var precompileDefault: Bool {
+        didSet { UserDefaults.standard.set(precompileDefault, forKey: "pcacheDefault"); applyPrecompile() }
     }
+    @Published private var precompileOverride: [String: Bool]
+    var precompile: Bool {
+        get { precompileOverride[profile] ?? precompileDefault }
+        set {
+            precompileOverride[profile] = newValue == precompileDefault ? nil : newValue   // same as the default: follow it
+            UserDefaults.standard.set(precompileOverride, forKey: "pcacheOverride")
+            applyPrecompile()
+        }
+    }
+    private func applyPrecompile() { writeEnv("PURPLISH_PCACHE", precompile ? "1" : nil); backend.setPrecompile(precompile) }
     @Published var precompileBytes: Int64 = 0
     @Published var precompileState = 0   // 0 none, 1 ready, 2 recording now
-    var precompileAvailable: Bool { backend.hasPrecompile && (Int(osVersion.split(separator: ".").first ?? "") ?? 0) >= 8 }
+    var precompileAvailable: Bool { backend.hasPrecompile }
     func refreshPrecompile() {
         let i = backend.precompileInfo()
         if i.bytes != precompileBytes { precompileBytes = i.bytes }
@@ -211,25 +303,48 @@ final class EmuModel: ObservableObject {
     let devices = [
         // iPhone (2007, a.k.a. iPhone 2G): iOS 1.0 only (bring-up).
         DeviceDef(id: "m68ap", name: "iPhone", os: "1.0", model: "iphone2g", profile: "ios1.0:m68ap", spec: .iphone2g),
-        // iPhone 3G: iOS 2.0 only (bring-up). Same shell as the 3GS: own model (3d/iphone3g, grey back print), 3GS sizes.
-        DeviceDef(id: "n82ap", name: "iPhone 3G", os: "2.0", model: "iphone3g", profile: "ios2.0:n82ap", spec: .iphone3gs),
-        // iPhone 3GS: iOS 3.1.3 only (bring-up).
-        DeviceDef(id: "n88ap", name: "iPhone 3GS", os: "3.1.3", model: "iphone3gs", profile: "ios3.1.3:n88ap", spec: .iphone3gs),
-        DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4", profile: "ios6.1.3", spec: .iphone4,
+        // iPhone 3G: iOS 2.0 and 2.2.1 (bring-up). Same shell as the 3GS: own model (3d/iphone3g, grey back print), 3GS sizes.
+        DeviceDef(id: "n82ap", name: "iPhone 3G", os: "2.0", model: "iphone3g", profile: "ios2.0:n82ap", spec: .iphone3gs,
+                  extraFirmwares: [FirmwareDef(os: "2.2.1", profile: "ios2.2.1:n82ap", beta: true)]),
+        // iPhone 3GS: iOS 3.1.3, 4.3.5 and 5.1.1 (bring-up).
+        DeviceDef(id: "n88ap", name: "iPhone 3GS", os: "3.1.3", model: "iphone3gs", profile: "ios3.1.3:n88ap", spec: .iphone3gs,
+                  extraFirmwares: [FirmwareDef(os: "4.3.5", profile: "ios4.3.5:n88ap", beta: true),
+                                   FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n88ap", beta: true)]),
+        // iPhone 4 (GSM shell): black and white (3d/iphone4_black, 3d/iphone4_white; built from 3d/iphone4-4s/iphone4.blend).
+        DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4_black", profile: "ios6.1.3", spec: .iphone4,
                   extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2", beta: true),
-                                   FirmwareDef(os: "4.2.1", profile: "ios4.2.1", beta: true)]),
-        DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5", profile: "ios6.1.3:n41ap", spec: .iphone5,
-                  extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2:n41ap", beta: true)]),
-        // iPhone 5s: iOS 7.1.2 and 7.0.1 (A7 / arm64 bring-up). No 5s 3D model yet: the iPhone 5 one, same sizes.
-        DeviceDef(id: "n51ap", name: "iPhone 5s", os: "7.1.2", model: "iphone5", profile: "ios7.1.2:n51ap", spec: .iphone5,
+                                   FirmwareDef(os: "4.2.1", profile: "ios4.2.1", beta: true),
+                                   FirmwareDef(os: "4.3.5", profile: "ios4.3.5:n90ap", beta: true),
+                                   FirmwareDef(os: "5.0", profile: "ios5.0", beta: true),
+                                   FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n90ap", beta: true)],
+                  colors: [DeviceColor(name: "Black", model: "iphone4_black", swatch: 0x1a1a1a, front: 0x0a0a0a),
+                           DeviceColor(name: "White", model: "iphone4_white", swatch: 0xe6e6e6, front: 0xf4f4f4)]),
+        // iPhone 4S: iOS 5.0 and 5.1.1 (bring-up). Own models (3d/iphone4s_*, from 3d/iphone4-4s/iphone4s.blend: band gaps,
+        // mute, screws differ), same sizes as the 4.
+        DeviceDef(id: "n94ap", name: "iPhone 4S", os: "5.0", model: "iphone4s_black", profile: "ios5.0:n94ap", spec: .iphone4,
+                  extraFirmwares: [FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n94ap", beta: true)],
+                  colors: [DeviceColor(name: "Black", model: "iphone4s_black", swatch: 0x1a1a1a, front: 0x0a0a0a),
+                           DeviceColor(name: "White", model: "iphone4s_white", swatch: 0xe6e6e6, front: 0xf4f4f4)]),
+        // iPhone 5: two colourways (3d/iphone5_slate, 3d/iphone5_white; built from 3d/iphone5-5s/iphone5.blend).
+        DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5_slate", profile: "ios6.1.3:n41ap", spec: .iphone5,
+                  extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2:n41ap", beta: true)],
+                  colors: [DeviceColor(name: "Black & Slate", model: "iphone5_slate", swatch: 0x3a3f45, front: 0x0a0a0a),
+                           DeviceColor(name: "White & Silver", model: "iphone5_white", swatch: 0xd6d8d9, front: 0xf4f4f5)]),
+        // iPhone 5s: iOS 7.1.2 and 7.0.1 (A7 / arm64 bring-up). Own models (3d/iphone5s_*, from 3d/iphone5-5s/iphone5s.blend),
+        // same sizes as the 5.
+        DeviceDef(id: "n51ap", name: "iPhone 5s", os: "7.1.2", model: "iphone5s_spacegray", profile: "ios7.1.2:n51ap", spec: .iphone5,
                   extraFirmwares: [FirmwareDef(os: "7.0.1", profile: "ios7.0.1:n51ap", beta: true),
-                                   FirmwareDef(os: "8.0", profile: "ios8.0:n51ap", beta: true)], beta: true),
+                                   FirmwareDef(os: "8.0", profile: "ios8.0:n51ap", beta: true)], beta: true,
+                  colors: [DeviceColor(name: "Space Gray", model: "iphone5s_spacegray", swatch: 0x86878b, front: 0x0a0a0a),
+                           DeviceColor(name: "Silver", model: "iphone5s_silver", swatch: 0xd8d9d8, front: 0xf4f4f5),
+                           DeviceColor(name: "Gold", model: "iphone5s_gold", swatch: 0xdcc6aa, front: 0xf4f4f5)]),
     ]
     let defaultProfile = "ios6.1.3"
     /// The picked device. Switching works while iOS is not running (canSwitchDevice: before the first boot or powered
     /// off; the host then starts a fresh run for it). The host checks that device's iOS package (phase .ready or .needRootfs). Saved in purplish.env (PURPLISH_PROFILE) for the next launch.
     @Published var deviceIndex = 0 {
         didSet {
+            headingOffset = 0
             guard deviceIndex != oldValue else { return }
             let fw = firmwareIndex
             firmwareIndex = min(EmuModel.savedFirmware(device.id), device.firmwares.count - 1)
@@ -237,9 +352,21 @@ final class EmuModel: ObservableObject {
             PhoneSpec.current = device.spec
             PhoneSpec.setFirmware(profile)
             saveProfile()
+            applyPrecompile()
         }
     }
     var device: DeviceDef { devices[deviceIndex] }
+    /// Carousel: the device the row is heading to (offset from deviceIndex), set while it still moves, so the picker
+    /// panel's name and version follow the swipe at once instead of after the glide (Phone3DController.onHeading).
+    @Published var headingOffset = 0
+    func headDevice(by k: Int) { let v = canSwitchDevice ? k : 0; if v != headingOffset { headingOffset = v } }
+    var panelDevice: DeviceDef { devices[(deviceIndex + headingOffset % devices.count + devices.count) % devices.count] }
+    /// The panel device's version: the picked one, or that device's saved choice while heading to it.
+    var panelFirmware: FirmwareDef {
+        guard headingOffset != 0 else { return firmware }
+        let d = panelDevice
+        return d.firmwares[min(max(EmuModel.savedFirmware(d.id), 0), d.firmwares.count - 1)]
+    }
     /// The picked firmware of the picked device (index into device.firmwares), switched like the device (canSwitchDevice).
     /// Remembered per device (UserDefaults) and, for the current one, in purplish.env (PURPLISH_PROFILE).
     @Published private(set) var firmwareIndex = 0
@@ -253,8 +380,23 @@ final class EmuModel: ObservableObject {
         PhoneSpec.setFirmware(profile)
         UserDefaults.standard.set(i, forKey: "firmware." + device.id)
         saveProfile()
+        applyPrecompile()
     }
     private static func savedFirmware(_ id: String) -> Int { UserDefaults.standard.integer(forKey: "firmware." + id) }
+    /// Picked colourway per device (index into DeviceDef.colors), saved in UserDefaults "color.<id>". Only looks:
+    /// switching swaps the 3D model live, nothing else changes.
+    @Published private(set) var colorChoice: [String: Int] = [:]
+    func colorIndex(_ d: DeviceDef) -> Int {
+        guard !d.colors.isEmpty else { return 0 }
+        return min(max(colorChoice[d.id] ?? UserDefaults.standard.integer(forKey: "color." + d.id), 0), d.colors.count - 1)
+    }
+    func selectColor(_ i: Int, of d: DeviceDef) {
+        guard i >= 0, i < d.colors.count, i != colorIndex(d) else { return }
+        colorChoice[d.id] = i
+        UserDefaults.standard.set(i, forKey: "color." + d.id)
+    }
+    /// The 3D model to show for `d`: its picked colourway, else its one model.
+    func model(for d: DeviceDef) -> String { d.colors.isEmpty ? d.model : d.colors[colorIndex(d)].model }
     private func saveProfile() { writeEnv("PURPLISH_PROFILE", profile == defaultProfile ? nil : profile) }
     /// Picker swipe: next (+1) or previous (-1) device, wrapping.
     func switchDevice(by d: Int) {
@@ -274,8 +416,20 @@ final class EmuModel: ObservableObject {
     @Published var install = InstallState()
     @Published var installError: String?
 
-    /// File picked in Files: copy it into the app (off the main thread: IPAs can be large), then queue it for iOS.
+    /// An IPA is being copied in, handed to iOS, or installing: Install App is off until it is done or failed.
+    @Published private(set) var installAdding = false
+    var installBusy: Bool { installAdding || install.kind == .installing || install.kind == .waiting }
+    /// One app at a time, and only while iOS runs (nothing queues).
+    var canInstall: Bool { phase == .running && !installBusy }
+
+    /// File picked in Files: copy it into the app (off the main thread: IPAs can be large), then hand it to iOS.
     func installIPA(from url: URL) {
+        guard canInstall else {
+            installError = phase != .running ? "Start iOS first, then install \(url.lastPathComponent)."
+                : "Another app is installing. Try \(url.lastPathComponent) again when it is done."
+            return
+        }
+        installAdding = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -287,9 +441,15 @@ final class EmuModel: ObservableObject {
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                if err == nil && !self.backend.installIPA(path: tmp.path) { err = "Could not add \(url.lastPathComponent)." }
+                if err == nil && !self.backend.installIPA(path: tmp.path) {
+                    let why = self.backend.installRefusal()
+                    err = why.isEmpty ? "Could not install \(url.lastPathComponent): iOS is not running or another app is installing."
+                                      : "Could not install \(url.lastPathComponent). \(why)"
+                }
+                if err != nil { try? FileManager.default.removeItem(at: tmp) }
                 if let err { self.installError = err }
                 self.tick()
+                self.installAdding = false
             }
         }
     }
@@ -302,16 +462,19 @@ final class EmuModel: ObservableObject {
     private var timer: Timer?
     private var autoShown = false
     private var restoring = false     // a restore ran: its first boot shows the phone at once (Real Size)
+    /// The restore just finished: its screen stays up a moment with the bar full (the last poll saw ~98%).
+    @Published private(set) var restoreFull = false
+    private var restoreHeld = false
     private let envURL: URL
 
     init(backend: EmulatorBackend) {
         self.backend = backend
         envURL = PlatformInfo.documentsURL.appendingPathComponent("purplish.env")
         let env = EmuModel.readEnv(envURL)
-        graphics = env["PURPLISH_GL"] != "off"
         perfLog = (Int(env["PURPLISH_PERF"] ?? "0") ?? 0) != 0
         jitCacheMB = Int(env["PURPLISH_POOL_MB"] ?? "") ?? 0
-        precompile = env["PURPLISH_PCACHE"] != "0"
+        precompileDefault = UserDefaults.standard.bool(forKey: "pcacheDefault")
+        precompileOverride = UserDefaults.standard.dictionary(forKey: "pcacheOverride") as? [String: Bool] ?? [:]
         // The device the host boots: launch env (tests) wins over purplish.env, as in the host.
         let prof = ProcessInfo.processInfo.environment["PURPLISH_PROFILE"] ?? env["PURPLISH_PROFILE"] ?? defaultProfile
         let known = devices.contains { $0.firmwares.contains { $0.profile == prof } }
@@ -323,6 +486,9 @@ final class EmuModel: ObservableObject {
             PhoneSpec.setFirmware(want)
         }
         applyUpscale()   // didSet does not run for the saved values
+        applyPrecompile()
+        // The Graphics (GPU) switch is gone (GL always on): drop a saved PURPLISH_GL=off. Launch env (run.sh) still works.
+        if env["PURPLISH_GL"] != nil { writeEnv("PURPLISH_GL", nil) }
         // The Pushed Package switch is gone: drop a saved PURPLISH_ROOTFS so the app boots the IPSW build again.
         // (Testing with the pushed package: launch env from apprt/ios/run.sh, which purplish.env does not touch.)
         if env["PURPLISH_ROOTFS"] != nil, let s = try? String(contentsOf: envURL, encoding: .utf8) {
@@ -333,6 +499,11 @@ final class EmuModel: ObservableObject {
         NotificationCenter.default.addObserver(forName: PlatformInfo.didBecomeActive, object: nil, queue: .main) { [weak self] _ in
             self?.jitWait = 0
             self?.jitStuck = false
+            if let m = self { m.builtIn = m.backend.builtInJIT() }   // a pairing file dropped in with Files
+            if let m = self, m.vpnPending {   // back from LocalDevVPN: give the tunnel a moment, then try again
+                m.vpnPending = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if m.phase == .jit { _ = m.usePairing() } }
+            }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
         tick()
@@ -349,8 +520,17 @@ final class EmuModel: ObservableObject {
             withAnimation(.easeInOut(duration: 0.4)) { showPhone = false }
         }
         if ph != phase { phase = ph }
-        if ph == .installing || ph == .priming { restoring = true }
-        if restoring && (ph == .booting || ph == .running) {
+        if ph == .installing || ph == .priming { restoring = true; restoreHeld = false }
+        else if restoring && !restoreHeld && ph != .needRootfs && ph != .failed {
+            // Done: show 100% before the phone comes up.
+            restoreHeld = true
+            rootfsProgress = 1
+            restoreFull = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in self?.restoreFull = false }
+        }
+        if restoreFull {
+            // holding the full bar: the phone comes up on a later tick
+        } else if restoring && (ph == .booting || ph == .running) {
             restoring = false
             autoShown = true
             withAnimation(.easeInOut(duration: 0.4)) { showPhone = true }
@@ -359,6 +539,8 @@ final class EmuModel: ObservableObject {
         if ph == .jit {
             if PlatformInfo.isActive { jitWait += 0.25 }
         } else { jitWait = 0 }
+        // Built-in helper still working (first use downloads the Developer Disk Image): not stuck yet.
+        if ph == .jit { let b = backend.builtInJIT(); if b != builtIn { builtIn = b } }
         let stuck = jitWait >= 10
         if stuck != jitStuck { jitStuck = stuck }
         if ph == .installing || ph == .priming {

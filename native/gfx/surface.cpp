@@ -592,7 +592,14 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
     uint32_t paceMax = 0;   // [pace]: newest game frame among the composed layers
     static const Layer kNone[3] = {};
     if (display_dark.load(std::memory_order_relaxed)) cur = kNone, bg = 0xff000000u;
-    std::vector<uint32_t> out(cfg.width * cfg.height, bg);
+    // Reuse the previous frame's buffer (2.4 MB at 640x960): a fresh vector every compose was a large
+    // allocation plus zero-filled page faults 60 times a second.
+    std::vector<uint32_t> out;
+    {
+        std::lock_guard<std::mutex> lk(screenMu);
+        out.swap(composeSpare_);
+    }
+    out.assign((size_t)cfg.width * cfg.height, bg);
     std::vector<uint8_t> row;
     std::vector<uint32_t> conv;
     // Z order 0, 2, 1: during a movie the render server puts the video on layer 2 and the UI (movie
@@ -695,8 +702,9 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
     std::lock_guard<std::mutex> lk(screenMu);
     // The 1.x scanout thread composes every refresh: an unchanged frame is not presented again (on the
     // iPhone host each present cost a main-queue copy and upload, 60 times a second while idle).
-    if (!timed && cfg.v1 && out == screen) return;
+    if (!timed && cfg.v1 && out == screen) { composeSpare_.swap(out); return; }
     screen.swap(out);
+    composeSpare_.swap(out);
     frames++;
     if (cfg.present) cfg.present(screen.data(), cfg.width, cfg.height);
     if (timed) perf::swap_presented();

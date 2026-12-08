@@ -14,8 +14,15 @@ xcrun swiftc -swift-version 5 -O -parse-as-library \
 cp "$HERE/Info.plist" "$APP/Info.plist"
 cp "$HERE/boot.jpeg" "$APP/boot.jpeg"
 cp "$HERE/boot7.png" "$APP/boot7.png"
-cp "$HERE/../3d/iphone4/iphone4.usdz" "$APP/iphone4.usdz"   # 3D phones
-cp "$HERE/../3d/iphone5/iphone5.usdz" "$APP/iphone5.usdz"
+cp "$HERE/../3d/iphone4_black/iphone4_black.usdz" "$APP/iphone4_black.usdz"   # 3D phones
+cp "$HERE/../3d/iphone4_white/iphone4_white.usdz" "$APP/iphone4_white.usdz"
+cp "$HERE/../3d/iphone4s_black/iphone4s_black.usdz" "$APP/iphone4s_black.usdz"
+cp "$HERE/../3d/iphone4s_white/iphone4s_white.usdz" "$APP/iphone4s_white.usdz"
+cp "$HERE/../3d/iphone5_slate/iphone5_slate.usdz" "$APP/iphone5_slate.usdz"
+cp "$HERE/../3d/iphone5_white/iphone5_white.usdz" "$APP/iphone5_white.usdz"
+cp "$HERE/../3d/iphone5s_spacegray/iphone5s_spacegray.usdz" "$APP/iphone5s_spacegray.usdz"
+cp "$HERE/../3d/iphone5s_silver/iphone5s_silver.usdz" "$APP/iphone5s_silver.usdz"
+cp "$HERE/../3d/iphone5s_gold/iphone5s_gold.usdz" "$APP/iphone5s_gold.usdz"
 cp "$HERE/../3d/iphone3gs/iphone3gs.usdz" "$APP/iphone3gs.usdz"
 cp "$HERE/../3d/iphone3g/iphone3g.usdz" "$APP/iphone3g.usdz"
 cp "$HERE/../3d/iphone2g/iphone2g.usdz" "$APP/iphone2g.usdz"

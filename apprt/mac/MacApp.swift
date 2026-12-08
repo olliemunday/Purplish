@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Metal
 import UniformTypeIdentifiers
 
 // Purplish for Mac: the shared SwiftUI layer (ui/Sources) over the emulator host in host.mm.
@@ -12,6 +13,19 @@ final class MacBackend: EmulatorBackend {
     func button(_ b: HWButton, down: Bool) { purplish_button(Int32(b.rawValue), down) }
     func setFingerKnown(_ known: Bool) { purplish_touch_id_known(known) }
     func frameImage() -> CGImage? { purplish_copy_frame_image() }
+    func frameToTexture(_ tex: MTLTexture, serial: inout UInt64) -> Bool {
+        purplish_frame_to_texture(Unmanaged.passUnretained(tex as AnyObject).toOpaque(), &serial)
+    }
+    func frameSize() -> CGSize? {
+        var w: Int32 = 0, h: Int32 = 0
+        return purplish_frame_size(&w, &h) ? CGSize(width: Int(w), height: Int(h)) : nil
+    }
+    func setScreenShown(_ on: Bool) { purplish_set_screen_shown(on) }
+    func packageDir(_ profile: String) -> URL? {
+        var buf = [CChar](repeating: 0, count: 1024)
+        return purplish_package_dir(profile, &buf, Int32(buf.count)) ? URL(fileURLWithPath: String(cString: buf)) : nil
+    }
+    func deletePackage(_ profile: String, userOnly: Bool) -> Bool { purplish_delete_package(profile, userOnly) != 0 }
     func touch(phase: Int, x: Int, y: Int) { purplish_touch(Int32(phase), Int32(x), Int32(y)) }
     func setUpscale(mode: Int, stops: Float) { purplish_set_upscale(Int32(mode), stops) }
     func openJITHelper() { purplish_open_jit_helper() }

@@ -13,14 +13,21 @@ struct RootView: View {
         ZStack {
             PhoneView()
             if Phone3DController.available {
-                if !m.showPhone || !m.adaptive {
-                    Stage3DView().transition(.opacity)
-                }
+                // Always in the tree (hidden and paused under Adaptive): coming back needs no reload, so no black gap.
+                let on = !m.showPhone || !m.adaptive
+                Stage3DView(active: on)
+                    .opacity(on ? 1 : 0)
+                    .allowsHitTesting(on)
+                    .accessibilityHidden(!on)
             } else if !m.showPhone {
                 StartNav().transition(.move(edge: .leading))
             }
         }
         .phoneChrome(hidden: m.showPhone)
+        // The 2D screen view is only drawn while it is seen (Adaptive, or no 3D model): under the 3D phone it is not.
+        .onChange(of: !Phone3DController.available || (m.showPhone && m.adaptive), initial: true) { _, on in
+            m.backend.setScreenShown(on)
+        }
         .sheet(isPresented: $m.showSettings) { StartNav(inSheet: true).environmentObject(m).sheetFrame() }
     }
 }
@@ -40,17 +47,21 @@ struct PhoneSpec: Hashable {
     var maxTrim: CGFloat { PlatformInfo.isMac ? 0 : 5.0 }
     var maxTrimChin: CGFloat { PlatformInfo.isMac ? 0 : 3.0 }
 
-    /// iPhone 4: Apple spec (body 58.66 x 115.2, 3.5" 3:2 display); the rest measured on a front drawing.
-    static let iphone4 = PhoneSpec(bodyW: 58.66, bodyH: 115.2, corner: 8.8,
-                                   screenW: 49.31, screenH: 73.97, screenTop: 20.0, homeD: 10.7, homeY: 105.0,
-                                   earY: 10.3, earW: 9.9, earH: 1.3, camDX: -10.1, camDY: 0, camD: 2.3, band: 0.75,
-                                   screenPx: CGSize(width: 640, height: 960), bodyUnits: 4.8603, bodyMidY: -0.01725)
-    /// iPhone 5: Apple spec (body 58.6 x 123.8, 4" 640x1136); screen and Home measured on 3d/iphone5/iphone5.usdz
-    /// (1 unit = 23.70 mm): display 50.3 x 88.3 at 17.8 from the top, Home 11.2 at 114.7. Camera above the earpiece.
-    static let iphone5 = PhoneSpec(bodyW: 58.6, bodyH: 123.8, corner: 9.0,
-                                   screenW: 50.29, screenH: 88.31, screenTop: 17.83, homeD: 11.16, homeY: 114.73,
-                                   earY: 9.4, earW: 9.9, earH: 1.3, camDX: 0, camDY: -4.0, camD: 2.3, band: 0.75,
-                                   screenPx: CGSize(width: 640, height: 1136), bodyUnits: 5.2232, bodyMidY: 0)
+    /// iPhone 4 and 4S (same shell): Apple MFi drawing, as built in the 3d/iphone4_* / iphone4s_* models
+    /// (3d/iphone4-4s/NOTES.md; 1 unit = 23.71 mm): body 58.55 x 115.15, corner R8.3, display 49.92 x 74.88 at 20.13 from
+    /// the top, Home 11.0 (hole 11.20) at 104.79, receiver 9.70 x 1.30 at 10.35, front camera 2.7 at 10.0 left of it.
+    /// band: steel 0.60 + rim seen from the front.
+    static let iphone4 = PhoneSpec(bodyW: 58.55, bodyH: 115.15, corner: 8.3,
+                                   screenW: 49.92, screenH: 74.88, screenTop: 20.13, homeD: 11.0, homeY: 104.79,
+                                   earY: 10.35, earW: 9.70, earH: 1.30, camDX: -10.0, camDY: 0, camD: 2.7, band: 0.88,
+                                   screenPx: CGSize(width: 640, height: 960), bodyUnits: 4.8566, bodyMidY: 0)
+    /// iPhone 5 and 5s (same shell): measured on the 3d/iphone5_* / iphone5s_* models (3d/iphone5-5s/NOTES.md; 1 unit =
+    /// 23.71 mm): body 58.57 x 123.83, display 49.87 x 88.52 at 17.655 from the top, Home 10.70 at 114.68, earpiece
+    /// 10.80 x 2.30 at 10.75, front camera 2.1 above it. band: chamfer 0.63 + gasket 0.30 seen from the front.
+    static let iphone5 = PhoneSpec(bodyW: 58.57, bodyH: 123.83, corner: 9.0,
+                                   screenW: 49.87, screenH: 88.52, screenTop: 17.655, homeD: 10.70, homeY: 114.68,
+                                   earY: 10.75, earW: 10.80, earH: 2.30, camDX: 0, camDY: -4.68, camD: 2.1, band: 0.93,
+                                   screenPx: CGSize(width: 640, height: 1136), bodyUnits: 5.2226, bodyMidY: 0)
     /// iPhone 3GS: Apple spec (body 62.1 x 115.5, 3.5" 320x480); screen and Home measured on 3d/iphone3gs/iphone3gs.usdz:
     /// display 49.87 x 74.79 (320x480 at 163 ppi) centred (20.36 from the top), Home 11.2 at 104.2, receiver 11.2 wide at
     /// 11.3. No front camera.
@@ -143,12 +154,23 @@ struct PhoneView: View {
                 }
                 .frame(width: L.sw, height: L.sh)
                 .position(x: cx, y: L.sy)
-                HomeButton(size: L.home) { down in m.backend.button(.home, down: down) }
+                HomeButton(size: L.home) { down, bare in m.backend.button(bare ? .homePress : .home, down: down) }
                     .position(x: cx, y: L.hy)
-                CornerMenu(open: $menuOpen)
-                    .padding(.trailing, 22)
-                    .padding(.top, PlatformInfo.isMac ? 8 : ins.top > 40 ? 16 : ins.top + 8)
-                    .frame(width: W, height: H, alignment: .topTrailing)
+                HStack(spacing: 10) {
+                    if m.adaptive {
+                        // no drawn side buttons in adaptive mode: volume on the left, Sleep/Wake on the right
+                        HoldGlassButton(symbol: "minus", width: 22, label: "Volume Down") { m.backend.button(.volDown, down: $0) }
+                        HoldGlassButton(symbol: "plus", width: 22, label: "Volume Up") { m.backend.button(.volUp, down: $0) }
+                    }
+                    Spacer(minLength: 0)
+                    CornerMenu(open: $menuOpen)
+                    if m.adaptive {
+                        HoldGlassButton(symbol: "power", width: 46, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
+                    }
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, PhoneView.barTop(ins, adaptive: m.adaptive))
+                .frame(width: W, height: H, alignment: .top)
             }
             .frame(width: W, height: H)
             .ignoresSafeArea()
@@ -157,11 +179,18 @@ struct PhoneView: View {
         .phoneScreenChrome()
     }
 
+    /// Top of the top-bar buttons. Real Size: the corner menu alone, at the right, beside the notch. Adaptive: the
+    /// row spans the width (volume, menu, Sleep/Wake), so on a notch or Dynamic Island phone it starts below it.
+    static func barTop(_ ins: EdgeInsets, adaptive: Bool) -> CGFloat {
+        PlatformInfo.isMac ? 8 : ins.top > 40 ? (adaptive ? ins.top : 16) : ins.top + 8
+    }
+
     /// Adaptive: the iOS screen (device aspect) takes the full width, the Home button centred below it. No drawn body
-    /// or side buttons (Mac: Device menu; corner menu: Sleep/Wake). Short host: the screen shrinks to fit.
+    /// or side buttons (top bar: volume and Sleep/Wake buttons). Short host: the screen shrinks to fit.
     private func adaptiveLayout(W: CGFloat, H: CGFloat, ins: EdgeInsets) -> Layout {
         // Bottom-aligned: Home button just above the host's home indicator, screen just above it with a small gap.
-        let topGap = PlatformInfo.isMac ? 46 : ins.top
+        // below the top bar (volume, menu, Sleep/Wake: glass buttons ~36 pt tall), so it never covers the status bar
+        let topGap = PlatformInfo.isMac ? 46 : PhoneView.barTop(ins, adaptive: true) + 44
         let bottomGap = PlatformInfo.isMac ? 10 : ins.bottom > 0 ? max(ins.bottom - 12, 8) : 8   // indicator is ~13 pt tall from the edge
         let gap: CGFloat = 12
         let home = min(64, max(44, W * 0.15))
@@ -397,8 +426,9 @@ private struct FrontCamera: View {
 /// rounded-square glyph. Real down/up, so double-click (multitasking) and hold work as on the device.
 struct HomeButton: View {
     let size: CGFloat
-    let press: (Bool) -> Void
+    let press: (_ down: Bool, _ bare: Bool) -> Void   // bare: a press with no finger on Touch ID (⌥-click on the Mac)
     @GestureState private var down = false   // resets on cancel too, so the guest never sees a stuck button
+    @State private var bare = false
 
     var body: some View {
         ZStack {
@@ -421,12 +451,46 @@ struct HomeButton: View {
         .contentShape(Circle())
         .gesture(DragGesture(minimumDistance: 0).updating($down) { _, s, _ in s = true })
         .onChange(of: down) { d in
+            if d {
+                Haptic.light()
+#if os(macOS)
+                bare = NSEvent.modifierFlags.contains(.option)
+#endif
+            }
+            press(d, bare)
+        }
+        .onDisappear { if down { press(false, bare) } }   // view gone mid-press: release, never leave the key held
+        .accessibilityLabel("Home")
+        .accessibilityAddTraits(.isButton)
+    }
+}
+
+/// Glass top-bar button that acts as a hardware key: down while the finger is on it, up on release, so a hold
+/// works (hold Sleep/Wake for the power-off slider, hold volume to ramp). Same look and height as the corner menu.
+struct HoldGlassButton: View {
+    let symbol: String
+    let width: CGFloat
+    let label: String
+    let press: (Bool) -> Void
+    @GestureState private var down = false
+
+    var body: some View {
+        Button {} label: {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: width, height: 22)
+        }
+        .buttonBorderShape(.capsule)
+        .glassAction()
+        .tint(.white)
+        .environment(\.colorScheme, .dark)
+        .simultaneousGesture(DragGesture(minimumDistance: 0).updating($down) { _, s, _ in s = true })
+        .onChange(of: down) { d in
             if d { Haptic.light() }
             press(d)
         }
         .onDisappear { if down { press(false) } }   // view gone mid-press: release, never leave the key held
-        .accessibilityLabel("Home")
-        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(label)
     }
 }
 
@@ -443,7 +507,10 @@ struct CornerMenu: View {
 
     var body: some View {
         Menu {
-            Button { picking = true } label: { Label("Install App…", systemImage: "square.and.arrow.down") }
+            Button { picking = true } label: {
+                Label(m.installBusy ? "Installing App…" : "Install App…", systemImage: "square.and.arrow.down")
+            }
+            .disabled(!m.canInstall)
             // Free and Real Size need the 3D model.
             Picker("Display", selection: displayMode) {
                 ForEach(DisplayMode.allCases.filter { $0 == .adaptive || Phone3DController.available }, id: \.self) { mode in
@@ -457,13 +524,6 @@ struct CornerMenu: View {
                     Button { m.toggleRinger() } label: {
                         Label(m.silent ? "Ring" : "Silent", systemImage: m.silent ? "bell" : "bell.slash")
                     }
-                }
-                if m.adaptive {
-                    // no side buttons in adaptive mode: Sleep/Wake lives here
-                    Button {
-                        m.backend.button(.power, down: true)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { m.backend.button(.power, down: false) }
-                    } label: { Label("Sleep/Wake", systemImage: "power") }
                 }
             }
             Button {
@@ -481,8 +541,8 @@ struct CornerMenu: View {
         .tint(.white)
         .environment(\.colorScheme, .dark)
         .accessibilityLabel("Menu")
-        .fileImporter(isPresented: $picking, allowedContentTypes: ipaTypes, allowsMultipleSelection: true) { r in
-            if case .success(let urls) = r { urls.forEach(m.installIPA(from:)) }
+        .fileImporter(isPresented: $picking, allowedContentTypes: ipaTypes, allowsMultipleSelection: false) { r in
+            if case .success(let urls) = r, let u = urls.first { m.installIPA(from: u) }
         }
         .alert("Install App", isPresented: Binding(get: { m.installError != nil && !m.showSettings },
                                                    set: { if !$0 { m.installError = nil } })) {

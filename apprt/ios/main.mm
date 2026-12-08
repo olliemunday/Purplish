@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <crt_externs.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
@@ -103,7 +104,13 @@ enum { UI_FAILED = -1, UI_STARTING = 0, UI_JIT = 1, UI_PREPARING = 2, UI_BOOTING
 // UI_PRIMING: first boot of a new iOS install, run hidden behind the startup page (see prime_thread).
 static std::atomic<int> g_ui_phase{UI_STARTING};
 static std::atomic<bool> g_start_picked{false};
-extern "C" void purplish_start(void) { g_start_picked = true; }
+extern "C" void purplish_start(void) {
+    g_start_picked = true;
+    // Report the boot at once: the UI sets .booting itself on the tap, and a poll before the wait loop sees the pick
+    // (up to 50 ms) read READY/OFF and dropped the boot logo for a tick (black flash on the 3D phone).
+    int ph = UI_READY;
+    if (!g_ui_phase.compare_exchange_strong(ph, UI_BOOTING)) { ph = UI_OFF; g_ui_phase.compare_exchange_strong(ph, UI_BOOTING); }
+}
 static std::mutex g_ui_mu;
 static std::string g_ui_status;
 extern "C" int purplish_ui_poll(char* buf, size_t n) {
@@ -187,6 +194,12 @@ static bool rootfs_pushed(void) { return env_or("PURPLISH_ROOTFS", "ipsw") == "p
 // unwrapped once into Library/Caches/purplish-guest (again when the bundle copy changes), or the bundle file itself
 // when it has no header (older builds). Empty when the resource is missing.
 static const char kGuestMagic[16] = {'P', 'U', 'R', 'P', 'L', 'I', 'S', 'H', '-', 'G', 'U', 'E', 'S', 'T', '1', '\n'};
+static bool same_file_bytes(const std::string& a, const std::string& b) {
+    std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+    if (!fa || !fb) return false;
+    std::string da((std::istreambuf_iterator<char>(fa)), {}), db((std::istreambuf_iterator<char>(fb)), {});
+    return da == db;
+}
 static std::string guest_resource(NSString* name) {
     NSString* p = [NSBundle.mainBundle pathForResource:name ofType:@"guest"];
     if (!p) return "";
@@ -322,7 +335,7 @@ static bool build_ipsw_package(void) {
     else LOG("warning: no guest OpenGLES override in the app (GL off in the guest)");
     // GSCapabilities-<board>.plist (iPhone 5: n41ap) when bundled, else the iPhone 4 one.
     NSString* gsdev = [NSString stringWithFormat:@"GSCapabilities-%s", fw->board];
-    if (!is_ios6()) {}   // iOS 6 data: iOS 7 boots without it
+    if (!is_ios6() && os_major() != "5") {}   // iOS 5/6 data: iOS 7 boots without it
     else if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
     // Stage weights for one progress bar: unzip (download / read) 75%, extract 23%, rest 2%.
     double t0 = now_s(), last_log = 0;
@@ -775,10 +788,22 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
             unlink(erase_flag().c_str());
             LOG("erased: fresh iOS install");
         }
+        const std::string rel = "/System/Library/Frameworks/OpenGLES.framework/OpenGLES";
+        // A package built by an older app keeps that app's GL override (e.g. armv7 only, so arm64 SpringBoard on the
+        // 5S gets the cached OpenGLES and dies in libRIP with no context): bring overlay-base and overlay up to the
+        // app's copy. Only where the override is already there (its absence is how a package has GL off).
+        if (std::string g = guest_resource(@"OpenGLES"); !g.empty()) {
+            for (const std::string& b : {pkg + "/overlay-base" + rel, ovp + rel}) {
+                if (access(b.c_str(), F_OK) != 0 || same_file_bytes(g, b)) continue;
+                std::error_code ec;
+                std::filesystem::copy_file(g, b, std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec) LOG("overlay: GL override update failed (%s): %s", b.c_str(), ec.message().c_str());
+                else { ::chmod(b.c_str(), 0755); LOG("overlay: GL override updated from the app (%s)", b.c_str()); }
+            }
+        }
         if ([fm fileExistsAtPath:ov]) {
             clean_overlay(ovp);
             // A half-erased overlay (older builds) lost the GL override: put it back from overlay-base.
-            const std::string rel = "/System/Library/Frameworks/OpenGLES.framework/OpenGLES";
             const std::string bin = ovp + rel, src = pkg + "/overlay-base" + rel;
             std::error_code ec;
             if (access(bin.c_str(), F_OK) != 0 && access(src.c_str(), R_OK) == 0) {

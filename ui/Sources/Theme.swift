@@ -32,6 +32,11 @@ extension View {
     }
 
     /// Round icon buttons (the corner menu, the picker's Options / Install / Settings).
+    /// circleAction's style without forcing the circle (the caller sets the border shape).
+    @ViewBuilder func glassAction() -> some View {
+        if #available(iOS 26, macOS 26, *) { buttonStyle(.glass) } else { buttonStyle(.bordered) }
+    }
+
     @ViewBuilder func circleAction() -> some View {
         if #available(iOS 26, macOS 26, *) {
             buttonStyle(.glass).buttonBorderShape(.circle)

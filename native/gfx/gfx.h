@@ -128,6 +128,7 @@ public:
     void dropHost(UserClientHost* host);
     std::mutex screenMu;           // guards screen and serialises present()
     std::vector<uint32_t> screen;  // last composed frame
+    std::vector<uint32_t> composeSpare_;  // (screenMu) the frame before it: composeLayers reuses its memory
     std::atomic<uint64_t> frames{0};
 
     std::pair<uint64_t, uint64_t> now();
