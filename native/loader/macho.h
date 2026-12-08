@@ -17,7 +17,7 @@ struct Image {
     uint32_t end = 0;           // highest mapped address
     uint32_t all_image_info = 0, all_image_info_size = 0;   // dyld's __DATA,__all_image_info (xnu note_all_image_info_section)
     bool is64 = false;          // arm64 image: addresses above are offsets in the 4 GB window (kern/abi64.h)
-    uint32_t text_lo = 0, text_hi = 0;   // arm64: the executable segment (window offsets); 0 = none
+    uint32_t text_lo = 0, text_hi = 0;   // first executable segment (arm64: window offsets); 0 = none
 };
 
 // Load a Mach-O file (host path) at its preferred address. Returns false + err on failure.

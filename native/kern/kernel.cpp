@@ -226,9 +226,13 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
     const bool want64 = profile::dev().arm64 && !getenv("PURPLISH_FORCE32") && loader::has_arm64_slice(vfs.resolve(guest));
     if (want64) return load_image64(m, guest, path, argv, envp, ctx, err, exe_out);
     m.is64 = false;
-    if (!loader::load_macho(m, vfs.resolve(guest), main_img, err)) return false;
+    m.host_loading = true;   // the loader's writes of dyld's text are not a guest store into shared code
+    const bool main_ok = loader::load_macho(m, vfs.resolve(guest), main_img, err);
+    const bool dyld_ok = main_ok && !main_img.dylinker.empty() && loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err);
+    m.host_loading = false;
+    if (!main_ok) return false;
     if (main_img.dylinker.empty()) { err = "static executables not supported"; return false; }
-    if (!loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err)) { err = "dyld: " + err; return false; }
+    if (!dyld_ok) { err = "dyld: " + err; return false; }
     if (dyld_img.all_image_info) { dyld_info_addr = dyld_img.all_image_info; dyld_info_size = dyld_img.all_image_info_size; }
     {
         static std::mutex cmu;
@@ -238,14 +242,50 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
             std::string e2;
             // 64-bit device: 32-bit processes use the armv7s cache next to the arm64 one.
             const char* arch = profile::dev().arm64 ? "armv7s" : profile::dev().cache_arch;
-            uint32_t b = loader::map_shared_cache(*cache_template, vfs.resolve(std::string("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_") + arch), e2, &cache_hi);
+            std::string cache_path = vfs.resolve(std::string("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_") + arch);
+            uint32_t b = loader::map_shared_cache(*cache_template, cache_path, e2, &cache_hi);
             if (!b) fprintf(stderr, "ios-user: shared cache not mapped (%s); dyld will load dylibs itself\n", e2.c_str());
             cache_lo = b;
             shared_cache_base = b;
-            if (b) cpu::set_shared_code_range(cache_lo, cache_hi);
+            if (b) {
+                static std::string last_cache;   // per process: the host apps boot another firmware without restarting
+                if (!last_cache.empty() && last_cache != cache_path) cpu::reset_shared_code();
+                last_cache = cache_path;
+                cpu::set_shared_code_range(cache_lo, cache_hi);
+            }
             if (b) patch_swp(*cache_template, cache_lo, cache_hi);
             if (b && !getenv("IOSUSER_REAL_MIS")) patch_mis(*cache_template);
             cache_template->sc_private = false;   // host patches: every task gets them (not a guest store)
+        }
+    }
+    {
+        // dyld's code is translated once for every 32-bit task, in the cross-task space with the shared cache
+        // (in a 60 s iOS 6 boot ~40% of all translations were dyld, recompiled in each task), as load_image64 does
+        // for arm64 dyld. Only while every task maps the same dyld text at the same place; a task with another dyld
+        // runs all shared code privately (sc_private). Re-recorded when the shared cache changes (firmware switch).
+        // IOSUSER_JIT_SHARE_DYLD=0: off.
+        static const bool on = [] { const char* e = getenv("IOSUSER_JIT_SHARE_DYLD"); return !e || atoi(e) != 0; }();
+        static std::mutex dmu;
+        static std::string dyld_path, dyld_cache;
+        static uint32_t dyld_lo = 0, dyld_hi = 0;
+        static off_t dyld_size = 0;
+        static time_t dyld_mtime = 0;
+        std::lock_guard<std::mutex> g(dmu);
+        struct stat st = {};
+        const std::string hp = vfs.resolve(main_img.dylinker);
+        const std::string cache_id = cache_lo ? std::to_string(cache_lo) + ":" + std::to_string(cache_hi) + ":" + profile::os().version : "";
+        const bool ok = on && cache_lo && dyld_img.text_hi && stat(hp.c_str(), &st) == 0;
+        if (ok && (dyld_path.empty() || dyld_cache != cache_id)) {
+            dyld_path = hp; dyld_cache = cache_id; dyld_lo = dyld_img.text_lo; dyld_hi = dyld_img.text_hi;
+            dyld_size = st.st_size; dyld_mtime = st.st_mtime;
+            mem::GuestMem::dl32_text_lo = dyld_lo;
+            mem::GuestMem::dl32_text_hi = dyld_hi;
+            cpu::set_shared_dyld_range(dyld_lo, dyld_hi);
+            fprintf(stderr, "[jit] dyld text 0x%08x-0x%08x shared across tasks\n", dyld_lo, dyld_hi);
+        } else if (!dyld_path.empty() && (!ok || hp != dyld_path || dyld_img.text_lo != dyld_lo || dyld_img.text_hi != dyld_hi ||
+                                          st.st_size != dyld_size || st.st_mtime != dyld_mtime)) {
+            fprintf(stderr, "[jit] %s: another dyld (%s): shared code translated privately\n", guest.c_str(), hp.c_str());
+            m.sc_private = true;
         }
     }
     if (cache_lo) m.cow_copy_from(*cache_template, cache_lo, cache_hi - cache_lo);

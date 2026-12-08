@@ -1,0 +1,193 @@
+Purplish: persistent JIT block cache (pcache) for the A32 frontend, on top of dynarmic-a64-pcache.patch.
+A32AddressSpace gets role 3, GuestHash (FNV over the guest words + config) and RegisterCachedBlock;
+coprocessor emits that bake host pointers clear pcache_ok. Applies in page-table mode only (fastmem
+blocks are never cached).
+
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -158,6 +158,7 @@
+ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+         : AddressSpace(conf.code_cache_size)
+         , conf(conf) {
++    role32 = 3;  // Purplish pcache (pcache.h): A32 spaces may record / install cached blocks
+     EmitPrelude();
+     RegisterSpace();
+ }
+@@ -453,6 +454,50 @@
+     };
+ }
+ 
++// Purplish pcache: FNV-1a over the aligned guest words covering [pc, end] (Thumb: halfword PCs), the descriptor and
++// the parts of this space's config that change emitted code. The cache file is tied to the host build only, so a
++// file recorded under another config (IOSUSER_PT, IOSUSER_STATS, ...) misses instead of installing foreign code.
++// Seeded apart from A64AddressSpace::GuestHash, so A32 and A64 records never match each other. Only the code words
++// are hashed: valid while IsReadOnlyMemory stays false (A32ConstantMemoryReads would fold data from outside them).
++u64 A32AddressSpace::GuestHash(u64 desc, u64 end_desc) {
++    const u32 pc = A32::LocationDescriptor{IR::LocationDescriptor{desc}}.PC();
++    const u32 end = A32::LocationDescriptor{IR::LocationDescriptor{end_desc}}.PC();
++    if (end < pc || end - pc > (1u << 16)) {
++        return 0;
++    }
++    u64 h = 0xcbf29ce484222325ull ^ 0xa32a32a32a32a32aull;
++    const auto mix = [&h](u64 v) { h = (h ^ v) * 0x100000001b3ull; };
++    mix(desc);
++    mix(static_cast<u64>(conf.arch_version));
++    mix(static_cast<u64>(GetEmitConfig().optimizations));
++    mix((conf.page_table ? 1u : 0u) | (conf.absolute_offset_page_table ? 2u : 0u) | (conf.fastmem_pointer ? 4u : 0u) |
++        (conf.recompile_on_fastmem_failure ? 8u : 0u) | (conf.only_detect_misalignment_via_page_table_on_page_boundary ? 16u : 0u) |
++        (conf.enable_cycle_counting ? 32u : 0u) | (conf.check_halt_on_memory_access ? 64u : 0u) |
++        (conf.define_unpredictable_behaviour ? 128u : 0u) | (conf.hook_hint_instructions ? 256u : 0u) |
++        (conf.hook_isb ? 512u : 0u) | (conf.wall_clock_cntpct ? 1024u : 0u) | (conf.always_little_endian ? 2048u : 0u) |
++        (conf.fastmem_exclusive_access ? 4096u : 0u) | (conf.very_verbose_debugging_output ? 8192u : 0u));
++    mix(static_cast<u64>(conf.page_table_pointer_mask_bits) | (static_cast<u64>(conf.detect_misaligned_access_via_page_table) << 32));
++    for (u32 a = pc & ~3u; a <= (end & ~3u); a += 4) {
++        const auto w = conf.callbacks->MemoryReadCode(a);
++        if (!w) {
++            if (a + 4 <= end) {
++                return 0;
++            }
++            mix(0x1'0000'0000ull);
++        } else {
++            mix(*w);
++        }
++    }
++    return h | 1;  // never 0
++}
++
++void A32AddressSpace::RegisterCachedBlock(u64 desc, u64 end_desc) {
++    const A32::LocationDescriptor descriptor{IR::LocationDescriptor{desc}};
++    const A32::LocationDescriptor end_location{IR::LocationDescriptor{end_desc}};
++    const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_location.PC() - 1);
++    block_ranges.AddRange(range, descriptor);
++}
++
+ void A32AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo&) {
+     const A32::LocationDescriptor descriptor{block.Location()};
+     const A32::LocationDescriptor end_location{block.EndLocation()};
+--- a/src/dynarmic/backend/arm64/a32_address_space.h
++++ b/src/dynarmic/backend/arm64/a32_address_space.h
+@@ -31,6 +31,8 @@
+     EmitConfig GetEmitConfig() override;
+     void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
+     void OnReclaim() override { block_ranges.ClearCache(); }
++    u64 GuestHash(u64 desc, u64 end_desc) override;
++    void RegisterCachedBlock(u64 desc, u64 end_desc) override;
+ 
+     const A32::UserConfig conf;
+     BlockRangeInformation<u32> block_ranges;
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -361,7 +361,7 @@
+         return block_entry;
+     }
+ 
+-    if (dynarmic_pcache_find && role64) {
++    if (dynarmic_pcache_find && PcacheRole()) {
+         if (CodePtr p = InstallCached(descriptor)) {
+             if (gen_out) {
+                 *gen_out = lookup_gen.load(std::memory_order_relaxed);
+@@ -694,9 +694,10 @@
+ 
+     UnprotectCodeMemory();
+ 
+-    if (role64) {
++    if (role64 || (role32 && (dynarmic_pcache_record || dynarmic_pcache_find))) {
+         // Purplish pcache: A64 code-space blocks start 16-byte aligned, so a cached block (emission depends on the
+         // entry address mod 8, MoveToScratch1 literals) always matches and verifies against a fresh translation.
++        // A32 spaces pad only while the cache is on, so their code layout is unchanged without it.
+         while (code.xptr<std::uintptr_t>() & 15) {
+             code.NOP();
+         }
+@@ -742,7 +743,7 @@
+ 
+     RegisterNewBasicBlock(block, block_info);
+ 
+-    if (auto* const rec = dynarmic_pcache_record; rec && role64 && block_info.pcache_ok && !pc_interp && block_info.fastmem_patch_info.empty()) {
++    if (auto* const rec = dynarmic_pcache_record; rec && PcacheRole() && block_info.pcache_ok && !pc_interp && block_info.fastmem_patch_info.empty()) {
+         // Purplish pcache: offer the block (bytes as linked; the loader re-links every relocation and link site).
+         if (const u64 h = GuestHash(pc_desc, pc_end_desc)) {
+             std::vector<DynarmicPcacheReloc> rel;
+@@ -758,7 +759,7 @@
+             const DynarmicPcacheBlock b{pc_desc, pc_end_desc, h, reinterpret_cast<const uint8_t*>(block_info.entry_point),
+                                         static_cast<u32>(block_info.size), static_cast<u32>(reinterpret_cast<u64>(block_info.entry_point) & 15),
+                                         rel.data(), static_cast<u32>(rel.size()), lnk.data(), static_cast<u32>(lnk.size())};
+-            rec(role64, &b);
++            rec(PcacheRole(), &b);
+         }
+     }
+ 
+@@ -786,7 +787,7 @@
+ // alignment mod 16 and linked like a fresh one. nullptr: none, or no code memory (the caller translates).
+ CodePtr AddressSpace::InstallCached(IR::LocationDescriptor descriptor) {
+     const DynarmicPcacheBlock* b = dynarmic_pcache_find(
+-        role64, descriptor.Value(),
++        PcacheRole(), descriptor.Value(),
+         [](void* ctx, uint64_t d, uint64_t e) -> uint64_t { return static_cast<AddressSpace*>(ctx)->GuestHash(d, e); }, this);
+     if (!b || (b->code_size & 3) || b->align >= 16 || (b->align & 3)) {
+         return nullptr;
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -87,6 +87,10 @@
+     // point into this space) are scrubbed on unpark if the space was emptied meanwhile.
+     bool reclaimable = true;  // false for the cross-task shared-cache space
+     unsigned char role64 = 0;  // A64 (stats only): 0 per-thread, 1 shared-cache space, 2 per-task space
++    // Purplish pcache role of an A32 space (pcache.h): 3 for every A32 space (A32AddressSpace sets it), 0 = never cached.
++    unsigned char role32 = 0;
++    // pcache.h role: the A64 role, else the A32 one; 0 = this space neither records nor installs cached blocks.
++    int PcacheRole() const { return role64 ? role64 : role32; }
+     std::atomic<int> active_threads{0};
+     std::atomic<bool> reclaiming{false};
+     std::atomic<u64> reclaim_gen{0};
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
+@@ -31,6 +31,7 @@
+ 
+ static void CallCoprocCallback(oaknut::CodeGenerator& code, EmitContext& ctx, A32::Coprocessor::Callback callback, IR::Inst* inst = nullptr, std::optional<Argument::copyable_reference> arg0 = {}, std::optional<Argument::copyable_reference> arg1 = {}) {
+     ctx.reg_alloc.PrepareForCall({}, arg0, arg1);
++    ctx.ebi.pcache_ok = false;  // Purplish: absolute host callback and argument addresses in the code
+ 
+     if (callback.user_arg) {
+         code.MOV(X0, reinterpret_cast<u64>(*callback.user_arg));
+@@ -106,6 +107,7 @@
+         if (reinterpret_cast<u64>(*destination_ptr) < 16) {
+             code.STR(Wvalue, Xstate, Cp15StateOffset(reinterpret_cast<u64>(*destination_ptr)));
+         } else {
++            ctx.ebi.pcache_ok = false;  // Purplish: absolute host address in the code
+             code.MOV(Xscratch0, reinterpret_cast<u64>(*destination_ptr));
+             code.STR(Wvalue, Xscratch0);
+         }
+@@ -149,6 +151,7 @@
+         auto Wvalue2 = ctx.reg_alloc.ReadW(args[2]);
+         RegAlloc::Realize(Wvalue1, Wvalue2);
+ 
++        ctx.ebi.pcache_ok = false;  // Purplish: absolute host address in the code
+         code.MOV(Xscratch0, reinterpret_cast<u64>((*destination_ptrs)[0]));
+         code.MOV(Xscratch1, reinterpret_cast<u64>((*destination_ptrs)[1]));
+         code.STR(Wvalue1, Xscratch0);
+@@ -196,6 +199,7 @@
+         if (reinterpret_cast<u64>(*source_ptr) < 16) {
+             code.LDR(Wvalue, Xstate, Cp15StateOffset(reinterpret_cast<u64>(*source_ptr)));
+         } else {
++            ctx.ebi.pcache_ok = false;  // Purplish: absolute host address in the code
+             code.MOV(Xscratch0, reinterpret_cast<u64>(*source_ptr));
+             code.LDR(Wvalue, Xscratch0);
+         }
+@@ -236,6 +240,7 @@
+         auto Xvalue = ctx.reg_alloc.WriteX(inst);
+         RegAlloc::Realize(Xvalue);
+ 
++        ctx.ebi.pcache_ok = false;  // Purplish: absolute host address in the code
+         code.MOV(Xscratch0, reinterpret_cast<u64>((*source_ptrs)[0]));
+         code.MOV(Xscratch1, reinterpret_cast<u64>((*source_ptrs)[1]));
+         code.LDR(Xvalue, Xscratch0);
+--- a/src/dynarmic/backend/arm64/pcache.h
++++ b/src/dynarmic/backend/arm64/pcache.h
+@@ -27,7 +27,7 @@
+     uint32_t n_links;
+ };
+ typedef uint64_t (*dynarmic_pcache_hash_fn)(void* ctx, uint64_t desc, uint64_t end_desc);
+-// Both null = off. record: a block of an A64 shared (role 1) or task (role 2) space was just emitted and linked.
++// Both null = off. record: a block of an A64 shared (role 1) or task (role 2) space, or of an A32 space (role 3), was just emitted and linked.
+ // find: a cached block for desc whose guest_hash equals hash(ctx, desc, its end_desc), or null; the result
+ // is only used until the hook is called again on this thread. Both are called under the space mutex.
+ extern void (*dynarmic_pcache_record)(int role, const DynarmicPcacheBlock* b);

@@ -108,6 +108,10 @@ static void install_sigill_handler() {}
 
 static std::atomic<uint32_t> g_sc_lo{0}, g_sc_hi{0};
 void set_shared_code_range(uint32_t lo, uint32_t hi) { g_sc_lo = lo; g_sc_hi = hi; }
+static std::atomic<uint32_t> g_dl_lo{0}, g_dl_hi{0};
+void set_shared_dyld_range(uint32_t lo, uint32_t hi) { g_dl_lo = lo; g_dl_hi = hi; }
+static std::atomic<uint32_t> g_sc_gen{0};
+void reset_shared_code() { g_sc_gen++; }
 
 static GuestServiceFn g_guest_service = nullptr;
 void set_guest_service(GuestServiceFn fn) { g_guest_service = fn; }
@@ -280,7 +284,7 @@ public:
         jit_->ClearCache(); jit_->ClearExclusiveState();
         // exec in place: the new image has unpatched shared-cache code again (GuestMem::clear).
         if (sc_space_ && !sc_on_ && !mem_.sc_private.load()) {
-            jit_->SetSharedCodeRange(sc_space_, g_sc_lo, g_sc_hi);
+            jit_->SetSharedCodeRange(sc_space_, g_sc_lo, g_sc_hi, g_dl_lo, g_dl_hi);
             sc_on_ = true;
         }
     }
@@ -657,7 +661,19 @@ void DynarmicA32::setup(mem::GuestMem& m) {
         static std::unique_ptr<A32::Jit> sc_jit;
         static TaskShared sc_cb;
         static std::shared_ptr<Cp15> sc_cp15 = std::make_shared<Cp15>();
+        static uint32_t sc_gen = 0;
         std::lock_guard<std::mutex> g2(sc_mu);
+        if (sc_space && sc_gen != g_sc_gen.load()) {
+            // Another shared cache since this space was filled (firmware switch): its blocks are another build's code,
+            // and its config holds the previous boot's page table. The previous boot's tasks are gone, so nothing runs
+            // in it now: drop it and build a new one below. (Jit::ClearCache would only take effect in sc_jit's own
+            // Run, which never happens.)
+            g_sc_jit_stats.store(nullptr, std::memory_order_release);
+            sc_space.reset();
+            sc_jit.reset();
+            fprintf(stderr, "[jit] shared-cache JIT space dropped (new shared cache)\n");
+        }
+        sc_gen = g_sc_gen.load();
         if (!sc_space) {
             A32::UserConfig c = cfg;
             c.callbacks = &sc_cb;
@@ -676,7 +692,7 @@ void DynarmicA32::setup(mem::GuestMem& m) {
         }
         sc_space_ = sc_space;
         if (!m.sc_private.load()) {   // else: a fork child of a task that patched shared-cache code
-            jit_->SetSharedCodeRange(sc_space, g_sc_lo, g_sc_hi);
+            jit_->SetSharedCodeRange(sc_space, g_sc_lo, g_sc_hi, g_dl_lo, g_dl_hi);
             sc_on_ = true;
         }
         if (getenv("IOSUSER_JIT_STATS")) { auto s = sc_jit->CodeStats(); fprintf(stderr, "[jit] new cpu; SC space %zu KB, %zu blocks\n", s.first >> 10, s.second); }

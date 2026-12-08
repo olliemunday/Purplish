@@ -453,13 +453,13 @@ extern "C" int purplish_erase_ios(void) {
 // Running: iOS is powered off first (the reboot hook wipes it). Off, ready or waiting: wiped now. Not while installing.
 static std::atomic<bool> g_wipe_rootfs{false};
 
-// ---- Precompiled system code (native/cpu/jit_pcache.cpp), Settings > Graphics ----
+// ---- Precompiled system code (native/cpu/jit_pcache.cpp), Settings > JIT (default) and device section ----
 namespace cpu { bool jit_pcache_recording(); void jit_pcache_discard(); }
 static const bool g_pcache_user_env = getenv("IOSUSER_JIT_PCACHE") != nullptr;   // set by hand: left alone
 static std::atomic<int> g_pcache_on{-1};   // -1 = from purplish.env at launch
 static bool pcache_enabled() {
     int v = g_pcache_on.load();
-    return v >= 0 ? v != 0 : env_or("PURPLISH_PCACHE", "1") != "0";
+    return v >= 0 ? v != 0 : env_or("PURPLISH_PCACHE", "0") != "0";
 }
 static int os_major_num() { return atoi(os_major().c_str()); }
 // Applies at the next iOS start (the UI also saves it to purplish.env for later launches).
@@ -1134,13 +1134,13 @@ static void* boot_thread(void*) {
         std::string pkg, ovp;
         if (!prepare_package(pkg, ovp)) { g_ui_phase = UI_FAILED; return nullptr; }
         g_boot_pkg = pkg; g_boot_ov = ovp;
-        // Precompiled system code (native/cpu/jit_pcache.cpp; the core uses it on iOS 8+ only). The first boot of a
+        // Precompiled system code (native/cpu/jit_pcache.cpp; A32 and A64, every iOS version). The first boot of a
         // restored package records it (system daemons, shared cache, dyld; not apps) into the package directory;
         // later boots install those blocks instead of translating them. A new app build re-records on its next boot.
-        // Erase Device deletes it with the package. Settings > Graphics turns it off (PURPLISH_PCACHE=0, read again at
+        // Erase Device deletes it with the package. Off unless Settings turns it on (PURPLISH_PCACHE=1 for the picked device, read again at
         // every boot) and resets it (purplish_pcache_reset).
         if (!g_pcache_user_env) {
-            if (pcache_enabled() && os_major_num() >= 8) {
+            if (pcache_enabled()) {
                 const std::string pc = pkg + "/jit.pcache";
                 setenv("IOSUSER_JIT_PCACHE", pc.c_str(), 1);
                 LOG("Precompiled system code: %s", access(pc.c_str(), R_OK) == 0 ? "present (used if made by this build)" : "none yet (this boot records it)");

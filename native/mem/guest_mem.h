@@ -171,6 +171,8 @@ public:
     // arm64 dyld's text (the same file at the same address in every 64-bit task): translated once for all tasks too,
     // in the same cross-task space (kern/kernel.cpp load_image64), so a store into it also sets sc_private.
     static inline std::atomic<uint32_t> dl_text_lo{0}, dl_text_hi{0};
+    // armv7 dyld's text, the same for 32-bit tasks (kern/kernel.cpp load_image): shared like dl_text_*.
+    static inline std::atomic<uint32_t> dl32_text_lo{0}, dl32_text_hi{0};
     std::atomic<bool> sc_private{false};
     bool host_loading = false;   // the loader writes an image (load_image64): its stores are not guest stores into shared code
 

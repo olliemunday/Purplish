@@ -144,6 +144,7 @@ bool load_macho(mem::GuestMem& m, const std::string& path, Image& out, std::stri
                 }
                 if (fileoff == 0 && filesize) out.mach_header = vmaddr;
                 out.end = std::max(out.end, vmaddr + vmsize);
+                if ((initprot & 4) && !out.text_hi) { out.text_lo = vmaddr; out.text_hi = vmaddr + vmsize; }
             }
             if (!strcmp(name, "__DATA")) {   // section_32: sectname[16] segname[16] addr size ...
                 uint32_t nsects = le32(lc + 48);

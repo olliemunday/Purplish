@@ -507,7 +507,14 @@ extern "C" int ios_user_reboot_hook(int howto) {
         if (g_wipe_rootfs.exchange(false)) wipe_rootfs_now();   // Erase Device: the loop below restarts the run, asking for iOS again
         g_ui_phase = UI_OFF;
         // PURPLISH_AUTOSTART=1 (tests): the device is picked again after 5 s, as a click on it would.
-        if (env_or("PURPLISH_AUTOSTART", "0") == "1") std::thread([] { sleep(5); g_start_picked = true; }).detach();
+        if (env_or("PURPLISH_AUTOSTART", "0") == "1") std::thread([] {
+            sleep(5);
+            // PURPLISH_SWITCH_TO (tests, once): pick that device instead, as the picker would.
+            static bool used = false;
+            std::string to = env_or("PURPLISH_SWITCH_TO", "");
+            if (!used && !to.empty() && purplish_set_profile(to.c_str())) { used = true; return; }
+            g_start_picked = true;
+        }).detach();
         for (;;) {
             while (!g_start_picked && !g_profile_changed) usleep(50000);
             if (g_profile_changed) switch_device();

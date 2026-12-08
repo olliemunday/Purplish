@@ -39,5 +39,11 @@ void set_pool_victim(PoolVictimFn fn);
 void code_memory_wait(unsigned& n, int64_t& since_ticks, const char* what);
 // Guest PCs in [lo,hi) hold identical code in every task (dyld shared cache): translate once, share (needs the dual-map JIT).
 void set_shared_code_range(uint32_t lo, uint32_t hi);
+// armv7 dyld's text: translated in the same cross-task space as the shared cache (kern/kernel.cpp load_image).
+void set_shared_dyld_range(uint32_t lo, uint32_t hi);
+// A boot mapped a different shared cache (another OS build or device, booted in the same process: the iPhone and Mac
+// apps switch firmware without restarting). The cross-task shared-cache JIT space still holds code translated from the
+// previous cache at the same guest addresses: it is cleared before the next CPU uses it.
+void reset_shared_code();
 
 }  // namespace cpu

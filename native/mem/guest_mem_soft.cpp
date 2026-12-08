@@ -367,7 +367,8 @@ bool GuestMem::write_fault(uint32_t a) {
     if (!(e & F_NOWRITE)) return true;
     pf.hit = true;
     if (!host_loading && ((a >= sc_text_lo.load(std::memory_order_relaxed) && a < sc_text_hi.load(std::memory_order_relaxed)) ||
-         (a >= dl_text_lo.load(std::memory_order_relaxed) && a < dl_text_hi.load(std::memory_order_relaxed))) &&
+         (is64 ? (a >= dl_text_lo.load(std::memory_order_relaxed) && a < dl_text_hi.load(std::memory_order_relaxed))
+               : (a >= dl32_text_lo.load(std::memory_order_relaxed) && a < dl32_text_hi.load(std::memory_order_relaxed)))) &&
         !sc_private.exchange(true))
         fprintf(stderr, "[jit] tag %llx: store into shared-cache code at 0x%08x: this task leaves the shared JIT space\n",
                 tag_hook ? (unsigned long long)tag_hook() : 0ull, a);

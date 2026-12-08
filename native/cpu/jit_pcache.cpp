@@ -1,5 +1,7 @@
-// Persistent JIT block cache for 64-bit (A64) guests: dynarmic hooks in external-sources/dynarmic
-// src/dynarmic/backend/arm64/pcache.h (patch native/cpu/dynarmic-a64-pcache.patch).
+// Persistent JIT block cache for A64 and A32 guests: dynarmic hooks in external-sources/dynarmic
+// src/dynarmic/backend/arm64/pcache.h (patches native/cpu/dynarmic-a64-pcache.patch, dynarmic-a32-pcache.patch).
+// A32 blocks only come from page-table mode (the phone, or IOSUSER_PT=1 on the Mac): fastmem blocks carry patch
+// sites with host addresses and are never recorded.
 //
 // One file per iOS package (IOSUSER_JIT_PCACHE=<path>). With no valid file, the boot records: every block
 // the shared-cache/dyld space or a system task's space emits (apps under /Applications and /var excluded) is
