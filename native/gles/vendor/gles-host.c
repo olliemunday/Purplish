@@ -4452,6 +4452,10 @@ static void gles_present_verify(uint32_t w, uint32_t h)
  * nowhere, and silently returning 0 would make a black screen look like a
  * successful present.
  */
+#ifdef GLES_HOST_EAGL2
+static int gles_present_staged(CPUState *cpu, uint32_t base, uint32_t stride, uint32_t rw, uint32_t rh);
+#endif
+
 static int gles_present_to_surface(CPUState *cpu, uint32_t base, uint32_t stride,
                                    uint32_t width, uint32_t height,
                                    uint32_t format)
@@ -4625,6 +4629,28 @@ static int gles_present_to_surface(CPUState *cpu, uint32_t base, uint32_t stride
                 return 0;
             }
         }
+
+#ifdef GLES_HOST_EAGL2
+        /* An RGB drawable (kEAGLColorFormatRGB565: Unity games) has no IOSurface of its own (the A18
+         * refuses GL_RGB on a 'BGRA' surface, and RGBA storage would give GL_DST_ALPHA the wrong value),
+         * so it goes through the writeback staging surface on the GPU instead of glReadPixels. */
+        if (gh.drawable_rgb && bpp == 4 && bgra && !gles_swizzle) {
+            int staged = gles_present_staged(cpu, base, stride, rw, rh);
+
+            if (staged != 0) {
+                glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, gles_host_fbo(gh.bound_framebuffer));
+                if (staged < 0) {
+                    return -1;
+                }
+                gh.presents++;
+                gles_frame_end();
+                gles_note_scene();
+                gles_note_frame_gap();
+                gles_report_progress();
+                return 0;
+            }
+        }
+#endif
 
         /* Same as the panel present above: read the drawable, not whichever
          * offscreen target the guest left bound. */
@@ -6884,6 +6910,83 @@ static bool gles_wb_ios_copy(GLESSurface *s)
         return false;
     }
     return true;
+}
+
+/*
+ * Present of an RGB drawable (gles_present_to_surface): the drawable is blitted on the GPU into the
+ * writeback staging IOSurface (RGB to RGBA, so alpha is 1.0, what the readback gave), then its rows go
+ * to the guest surface, flipped. One GPU wait and a row copy instead of glFinish + glReadPixels
+ * (~18 ms a 640x1136 frame on the A18). 1 = presented, 0 = unavailable (the caller reads back),
+ * -1 = the guest write failed. PURPLISH_GL_PRESENT=2: the first 40 also read back and compare.
+ */
+static int gles_present_staged(CPUState *cpu, uint32_t base, uint32_t stride, uint32_t rw, uint32_t rh)
+{
+    GLESSurface tmp;
+    const uint8_t *frame;
+    uint64_t t0;
+    uint32_t y;
+    bool check;
+
+    if (gles_present_mode_get() <= 0) {
+        return 0;
+    }
+    memset(&tmp, 0, sizeof tmp);
+    tmp.format = GLES_SURFACE_BGRA32;
+    tmp.width = rw;
+    tmp.height = rh;
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, gh.fbo);
+    if (!gles_wb_ios_copy(&tmp)) {
+        return 0;
+    }
+    t0 = GP_T0();
+    glFinish();
+    GP_ADD(GP_PRES_FIN, t0);
+    check = gles_present_mode == 2 && gles_present_verified < 40 &&
+            gles_read_pixels(0, 0, rw, rh, GL_BGRA, GLES_BGRA_READ_TYPE, 4, 1, gh.readback, gh.readback_size);
+    t0 = GP_T0();
+    frame = gles_eagl2_iosurface_lock(gh.wb_ios, true);
+    GP_ADD(GP_PRES_LOCK, t0);
+    if (!frame) {
+        return 0;
+    }
+    if (gp_on > 0) {
+        gp_cnt[GP_PRES_FAST]++;
+    }
+    if (check) {
+        size_t bad = 0, row = (size_t)rw * 4;
+
+        gles_present_verified++;
+        for (y = 0; y < rh; y++) {
+            if (memcmp(frame + (size_t)y * gh.wb_stride, gh.readback + (size_t)y * row, row)) {
+                const uint8_t *a = frame + (size_t)y * gh.wb_stride, *b = gh.readback + (size_t)y * row;
+                size_t i;
+
+                for (i = 0; i < row; i++) {
+                    bad += a[i] != b[i];
+                }
+            }
+        }
+        fprintf(stderr, "[gles-present] verify staged %u: %ux%u RGB drawable: %zu bytes differ\n",
+                gles_present_verified, rw, rh, bad);
+    }
+    t0 = GP_T0();
+    for (y = 0; y < rh; y++) {
+        /* GL's origin is bottom-left, the surface's is top-left. */
+        const uint8_t *src = frame + (size_t)(rh - 1 - y) * gh.wb_stride;
+
+        if (gles_guest_rw(cpu, base + (hwaddr)y * stride, (void *)src, rw * 4, 1) != 0) {
+            if (!gles_guest_fault_pending() && gles_refuse("present:write")) {
+                fprintf(stderr, "[gles] present-surface: write failed at row %u (guest 0x%08x)\n",
+                        y, base + y * stride);
+            }
+            gles_eagl2_iosurface_unlock(gh.wb_ios, true);
+            return -1;
+        }
+    }
+    GP_ADD(GP_PRES_COPY, t0);
+    gles_dump_frame(frame, gh.wb_stride, rw, rh, true);
+    gles_eagl2_iosurface_unlock(gh.wb_ios, true);
+    return 1;
 }
 
 /* PURPLISH_GL_IOS=2: the staging IOSurface's rows against the readback's (`pixels`, tight), the first 40. */
