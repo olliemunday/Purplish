@@ -81,6 +81,7 @@ ios_user_target(ios-user
     net/net.cpp
     net/wifi.cpp
     net/prefs.cpp
+    net/weather.mm net/stocks.mm net/maps.mm net/places.mm net/knowledge.mm net/siri.mm
     # display (gfx/, host/) and input (hid/)
     gfx/surface.cpp
     gfx/clcd.cpp
@@ -102,9 +103,66 @@ ios_user_target(ios-user
     audio/host_in.mm
 )
 target_include_directories(ios-user PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(ios-user PRIVATE dynarmic)
+
+# Guest video decoder plugin for iPhone OS 1.x-3.x (media/guest), embedded in the binary; kern/seed.cpp writes it to
+# the overlay. Needs Xcode's iphoneos clang; set IOS_USER_GUEST_VD=OFF to build without it (no video on those versions).
+option(IOS_USER_GUEST_VD "embed the iPhone OS 1-3 guest video decoder plugin (media/guest)" ON)
+if (IOS_USER_GUEST_VD)
+    set(PVD_INC ${CMAKE_CURRENT_BINARY_DIR}/guest/purplishvd.inc)
+    add_custom_command(OUTPUT ${PVD_INC}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/guest
+        COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/media/guest/build.sh ${PVD_INC}
+        DEPENDS media/guest/purplishvd.c media/guest/stub.s media/guest/fixup.py media/guest/build.sh media/guest/libSystem.tbd
+        COMMENT "Guest video decoder plugin (media/guest)")
+    # The iOS 6 camera capture plugin, built and seeded the same way.
+    set(PCAM_INC ${CMAKE_CURRENT_BINARY_DIR}/guest/purplishcam.inc)
+    add_custom_command(OUTPUT ${PCAM_INC}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/guest
+        COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/media/guest/build-cam.sh ${PCAM_INC}
+        DEPENDS media/guest/purplishcam.c media/guest/fixup.py media/guest/build-cam.sh media/guest/libSystem.tbd
+        COMMENT "Guest camera plugin (media/guest)")
+    target_sources(ios-user PRIVATE ${PVD_INC} ${PCAM_INC})
+    target_include_directories(ios-user PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/guest)
+    target_compile_definitions(ios-user PRIVATE IOS_USER_GUEST_VD=1)
+endif()
+# iOS 6 root certificates (tools/truststore): Apple's current root list, embedded; kern/seed.cpp merges it into the
+# guest's trust settings store (/var/Keychains/TrustStore.sqlite3) with libsqlite3. Needs python3 at build time; the
+# apps link -lsqlite3 (apprt/mac/build.sh, apprt/ios/CMakeLists.txt).
+option(IOS_USER_ROOTCA "merge an up-to-date root certificate list into the iOS 6 trust store (tools/truststore)" ON)
+if (IOS_USER_ROOTCA)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(TS_INC ${CMAKE_CURRENT_BINARY_DIR}/guest/truststore.inc)
+    add_custom_command(OUTPUT ${TS_INC}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/guest
+        COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/truststore/make_truststore.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/truststore/roots.pem ${TS_INC}
+        DEPENDS tools/truststore/make_truststore.py tools/truststore/roots.pem
+        COMMENT "iOS 6 trust store (tools/truststore)")
+    target_sources(ios-user PRIVATE ${TS_INC})
+    target_include_directories(ios-user PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/guest)
+    target_compile_definitions(ios-user PRIVATE IOS_USER_ROOTCA=1)
+    target_link_libraries(ios-user PRIVATE sqlite3)
+endif()
+target_link_libraries(ios-user PRIVATE dynarmic z)   # z: net/siri.mm (ACE streams)
+# Speex decoder for the Siri stand-in (net/siri.mm: iOS 5 / 6 assistantd sends Speex_WB_Quality8): libspeex 1.2.1
+# (BSD, github.com/xiph/speex) in external-sources/speex, not in git. Without it Siri answers only typed requests.
+set(SPEEX_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../external-sources/speex" CACHE PATH "libspeex tree")
+if (EXISTS "${SPEEX_SRC}/libspeex/speex.c")
+    set(_spx bits cb_search exc_10_16_table exc_10_32_table exc_20_32_table exc_5_256_table exc_5_64_table exc_8_128_table
+        filters gain_table gain_table_lbr hexc_10_32_table hexc_table high_lsp_tables lpc lsp lsp_tables_nb ltp modes
+        modes_wb nb_celp quant_lsp sb_celp speex speex_callbacks stereo vbr vq window)
+    list(TRANSFORM _spx PREPEND "${SPEEX_SRC}/libspeex/")
+    list(TRANSFORM _spx APPEND ".c")
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/speex/speex/speex_config_types.h
+        "#ifndef __SPEEX_TYPES_H__\n#define __SPEEX_TYPES_H__\n#include <stdint.h>\ntypedef int16_t spx_int16_t;\n"
+        "typedef uint16_t spx_uint16_t;\ntypedef int32_t spx_int32_t;\ntypedef uint32_t spx_uint32_t;\n#endif\n")
+    target_sources(ios-user PRIVATE ${_spx})
+    set_source_files_properties(${_spx} PROPERTIES COMPILE_DEFINITIONS "FLOATING_POINT;EXPORT=" COMPILE_OPTIONS "-w")
+    target_include_directories(ios-user PRIVATE "${SPEEX_SRC}/include" ${CMAKE_CURRENT_BINARY_DIR}/speex)
+    target_compile_definitions(ios-user PRIVATE IOS_USER_SPEEX=1)
+endif()
 target_compile_options(ios-user PRIVATE -Wall -Wno-unused-parameter -Wno-unused-function)
-set_source_files_properties(host/display.mm host/display_ios.mm host/display_macapp.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+set_source_files_properties(host/display.mm host/display_ios.mm host/display_macapp.mm audio/host_in.mm media/camera_host.mm net/weather.mm net/stocks.mm net/maps.mm net/places.mm net/knowledge.mm net/siri.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS_USER_HOST_APP)
     set_source_files_properties(main.cpp PROPERTIES COMPILE_DEFINITIONS "main=ios_user_main")
 endif()
@@ -126,7 +184,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS_USER_HOST_APP)
     set_source_files_properties(host/upscale.mm host/location.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(ios-user PRIVATE "-framework Metal" "-framework CoreLocation")
 endif()
-target_link_libraries(ios-user PRIVATE ${_ui_fw} "-framework QuartzCore" "-framework ImageIO"
+target_link_libraries(ios-user PRIVATE ${_ui_fw} "-framework QuartzCore" "-framework ImageIO" "-framework CoreText"
                       "-framework CoreGraphics" "-framework UniformTypeIdentifiers"
                       "-framework AudioToolbox" "-framework CoreAudio"
                       "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo"

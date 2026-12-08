@@ -11,6 +11,7 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <vector>
 
 #include <CoreFoundation/CoreFoundation.h>
 #ifdef IOS_USER_ROOTCA
@@ -488,6 +489,70 @@ static void seed_geo_urls(const std::string& overlay) {
     CFRelease(d);
 }
 
+// iOS 5 / 6 Siri: point assistantd at the ACE stand-in (net/siri.h). Mobile's com.apple.assistant domain
+// (AssistantServices ADPreferences) holds "Server Override" (iOS 6: the ACE base URL instead of
+// https://guzzoni.apple.com; assistantd only accepts hosts under apple.com, so the name stays and its DNS answer
+// is rewritten) and "Authentication Disabled" (skip the session certificate / validation handshake the real
+// server ran). Per account ("Accounts" -> id -> dict) the same flag, and on iOS 5, which has no Server Override,
+// the account's "Hostname". Written every boot; PURPLISH_SIRI=0 / IOSUSER_SIRI=0 leaves the domain alone.
+static void seed_assistant(const std::string& overlay) {
+    const char v = profile::os().version[0];
+    if ((v != '5' && v != '6') || profile::os().version[1] != '.') return;
+    for (const char* e : {"PURPLISH_SIRI", "IOSUSER_SIRI"})
+        if (const char* x = getenv(e); x && !strcmp(x, "0")) return;
+    const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.assistant.plist";
+    CFPropertyListRef pl = read_plist(path);
+    CFMutableDictionaryRef d = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)pl : nullptr;
+    if (!d) {
+        if (pl) CFRelease(pl);
+        d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+    static const CFStringRef kUrl = CFSTR("http://guzzoni.apple.com:4443");
+    bool changed = false;
+    auto set = [&](CFMutableDictionaryRef m, CFStringRef k, CFTypeRef val) {
+        CFTypeRef cur = CFDictionaryGetValue(m, k);
+        if (!cur || !CFEqual(cur, val)) { CFDictionarySetValue(m, k, val); changed = true; }
+    };
+    set(d, CFSTR("Authentication Disabled"), kCFBooleanTrue);
+    if (v == '6') set(d, CFSTR("Server Override"), kUrl);
+    CFTypeRef accts = CFDictionaryGetValue(d, CFSTR("Accounts"));
+    if (v == '5' && (!accts || CFGetTypeID(accts) != CFDictionaryGetTypeID() || !CFDictionaryGetCount((CFDictionaryRef)accts))) {
+        // iOS 5 keeps the account in memory (Hostname defaulting to https://guzzoni.apple.com, TLS) until a session
+        // succeeds: start it with one that has our Hostname. assistantd creates the assistant (CreateAssistant).
+        static const CFStringRef kId = CFSTR("5C1D0000-5A5E-4D1D-9A11-000000000001");
+        CFMutableDictionaryRef a = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(a, CFSTR("Hostname"), kUrl);
+        CFDictionarySetValue(a, CFSTR("Authentication Disabled"), kCFBooleanTrue);
+        CFMutableDictionaryRef m = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(m, kId, a);
+        CFDictionarySetValue(d, CFSTR("Accounts"), m);
+        CFDictionarySetValue(d, CFSTR("Active Account"), kId);
+        CFRelease(a);
+        CFRelease(m);
+        changed = true;
+        accts = nullptr;
+    }
+    if (accts && CFGetTypeID(accts) == CFDictionaryGetTypeID()) {
+        CFIndex n = CFDictionaryGetCount((CFDictionaryRef)accts);
+        std::vector<const void*> keys(n), vals(n);
+        CFDictionaryGetKeysAndValues((CFDictionaryRef)accts, keys.data(), vals.data());
+        for (CFIndex i = 0; i < n; i++)
+            if (vals[i] && CFGetTypeID(vals[i]) == CFDictionaryGetTypeID()) {
+                CFMutableDictionaryRef a = (CFMutableDictionaryRef)vals[i];   // mutable: read with MutableContainers
+                set(a, CFSTR("Authentication Disabled"), kCFBooleanTrue);
+                if (v == '5') set(a, CFSTR("Hostname"), kUrl);
+            }
+    }
+    if (changed)
+        if (CFDataRef out = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+            for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
+            mkdir(dir.c_str(), 0755);
+            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+            CFRelease(out);
+        }
+    CFRelease(d);
+}
+
 #ifdef IOS_USER_ROOTCA
 #include "truststore.inc"
 #endif
@@ -577,6 +642,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_camera_plugin(root, overlay);
     seed_location(overlay);
     seed_geo_urls(overlay);
+    seed_assistant(overlay);
     seed_truststore(overlay);
 }
 

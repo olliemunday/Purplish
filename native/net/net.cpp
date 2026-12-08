@@ -1,6 +1,7 @@
 // Guest networking glue (see net.h). Guest layouts are xnu-1504 armv7 (ILP32), little endian.
 #include "net/net.h"
 #include "net/weather.h"
+#include "net/siri.h"
 #include "kern/abi64.h"
 
 #include <fcntl.h>
@@ -741,6 +742,21 @@ void rewrite_connect(void* sa, unsigned len) {
     uint32_t be;
     memcpy(&be, p + 4, 4);
     if (ntohl(be) == config().addr) { be = htonl(0x7f000001); memcpy(p + 4, &be, 4); }
+    else if (ntohl(be) == weather::kAddr) {   // Weather's YQL host -> the stand-in server (weather.h)
+        uint16_t port = weather::port();
+        if (!port) return;
+        be = htonl(0x7f000001);
+        memcpy(p + 4, &be, 4);
+        p[2] = (uint8_t)(port >> 8);
+        p[3] = (uint8_t)port;
+    } else if (ntohl(be) == siri::kAddr) {   // Siri's ACE host -> the stand-in server (siri.h), any port
+        uint16_t port = siri::port();
+        if (!port) return;
+        be = htonl(0x7f000001);
+        memcpy(p + 4, &be, 4);
+        p[2] = (uint8_t)(port >> 8);
+        p[3] = (uint8_t)port;
+    }
 }
 
 void rewrite_local(void* sa, unsigned len) {
@@ -826,12 +842,42 @@ size_t dns_name(const uint8_t* p, size_t n, size_t off, std::string* out) {
 }
 }  // namespace
 
-size_t dns_reply(int pid, uint8_t* p, size_t n, const void* from, unsigned fromlen) {
+namespace weather {
+bool is_host(const std::string& n) {
+    static const bool stocks = env_flag("PURPLISH_STOCKS", "IOSUSER_STOCKS", true);
+    static const bool maps = env_flag("PURPLISH_MAPS", "IOSUSER_MAPS", true);
+    return n == "apple-mobile.query.yahooapis.com" || (stocks && n == "iphone-wu.apple.com") ||   // Weather YQL, Stocks dgw
+           (maps && n == "gspa21.ls.apple.com");                                                  // Maps manifest + tiles
+}
+bool enabled() {
+    static const bool on = env_flag("PURPLISH_WEATHER", "IOSUSER_WEATHER", true);
+    return on;
+}
+#if !defined(__APPLE__)
+uint16_t port() {   // no in-process server off Apple hosts (weather.mm): only an external one
+    const char* e = getenv("PURPLISH_WEATHER_PORT");
+    return e ? (uint16_t)atoi(e) : 0;
+}
+#endif
+}  // namespace weather
+
+namespace siri {
+bool is_host(const std::string& n) { return n == "guzzoni.apple.com"; }
+bool enabled() {
+    static const bool on = env_flag("PURPLISH_SIRI", "IOSUSER_SIRI", true);
+    return on;
+}
+#if !defined(__APPLE__)
+uint16_t port() { return 0; }   // no in-process server off Apple hosts (siri.mm)
+#endif
+}  // namespace siri
+
+size_t dns_reply(int pid, uint8_t* p, size_t n, size_t cap, const void* from, unsigned fromlen) {
     if (!enabled() || !from || fromlen < 8 || n < 12) return n;
     const uint8_t* sa = (const uint8_t*)from;
     if ((sa[1] != AF_INET && sa[1] != AF_INET6) || be16(sa + 2) != 53) return n;
-    const bool lg = log_on(), blk = block_updates();
-    if (!lg && !blk) return n;
+    const bool lg = log_on(), blk = block_updates(), wx = weather::enabled(), sr = siri::enabled();
+    if (!lg && !blk && !wx && !sr) return n;
     if (!(p[2] & 0x80) || be16(p + 4) != 1) return n;   // an answer with one question
     std::string name;
     size_t q = dns_name(p, n, 12, &name);
@@ -845,6 +891,30 @@ size_t dns_reply(int pid, uint8_t* p, size_t n, const void* from, unsigned froml
         uint64_t c = ++g_dns_blocked;
         if (lg || c <= 3) fprintf(stderr, "[net] dns %d %s type %u -> NXDOMAIN (update host blocked, %llu so far)\n", pid, name.c_str(), qtype, (unsigned long long)c);
         return qend;
+    }
+    // Dead hosts with a stand-in: Weather's YQL (and Stocks, Maps), Siri's ACE host.
+    uint32_t standin = 0;
+    const char* what = nullptr;
+    if ((qtype == 1 || qtype == 28) && be16(p + q + 2) == 1) {
+        if (wx && weather::is_host(name) && weather::port()) standin = weather::kAddr, what = "weather";
+        else if (sr && siri::is_host(name) && siri::port()) standin = siri::kAddr, what = "siri";
+    }
+    if (standin) {
+        // A -> the stand-in address, AAAA -> no records (NOERROR), whatever the real server said (NXDOMAIN
+        // today). Header flags kept, counts and records replaced.
+        const size_t need = qend + (qtype == 1 ? 16 : 0);
+        if (need > cap) return n;
+        p[2] = (uint8_t)(0x80 | (p[2] & 0x79));
+        p[3] = (uint8_t)(p[3] & 0x80);            // RCODE 0
+        memset(p + 6, 0, 6);
+        if (qtype == 1) {
+            p[7] = 1;                             // ANCOUNT 1
+            const uint8_t rr[16] = {0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4,
+                                    (uint8_t)(standin >> 24), (uint8_t)(standin >> 16), (uint8_t)(standin >> 8), (uint8_t)standin};
+            memcpy(p + qend, rr, sizeof rr);
+        }
+        fprintf(stderr, "[net] dns %d %s type %u -> %s stand-in %s\n", pid, name.c_str(), qtype, what, qtype == 1 ? ip(standin).c_str() : "(no AAAA)");
+        return need;
     }
     if (!lg) return n;
     std::string ips;
