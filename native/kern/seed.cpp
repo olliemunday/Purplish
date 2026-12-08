@@ -13,6 +13,9 @@
 #include <string>
 
 #include <CoreFoundation/CoreFoundation.h>
+#ifdef IOS_USER_ROOTCA
+#include <sqlite3.h>
+#endif
 
 #include "hid/gps.h"
 #include "kern/vfs.h"
@@ -413,6 +416,63 @@ static void seed_geo_urls(const std::string& overlay) {
     CFRelease(d);
 }
 
+#ifdef IOS_USER_ROOTCA
+#include "truststore.inc"
+#endif
+
+// iOS 6: the roots securityd trusts are built into its binary (183 of them, from early 2013): most have expired or
+// been distrusted since, and the roots today's servers chain to (ISRG Root X1, DigiCert Global Root G2, ...) are
+// missing. securityd also trusts the certificates in its trust settings store, /var/Keychains/TrustStore.sqlite3
+// (where configuration profiles put their roots); a row with an empty settings array is an anchor for every policy.
+// Apple's current root list (tools/truststore) is merged into that store every boot: rows already there (by sha1)
+// are kept, so the user's own roots stay. The built-in roots stay trusted too (they cannot be removed from here).
+// PURPLISH_ROOTCA=0 / IOSUSER_ROOTCA=0 skips the merge (rows added before stay).
+static void seed_truststore(const std::string& overlay) {
+#ifdef IOS_USER_ROOTCA
+    if (profile::os().version[0] != '6') return;
+    for (const char* e : {"PURPLISH_ROOTCA", "IOSUSER_ROOTCA"})
+        if (const char* v = getenv(e); v && !strcmp(v, "0")) return;
+    for (const char* d : {"/private", "/private/var"}) mkdir((overlay + d).c_str(), 0755);
+    const std::string dir = overlay + "/private/var/Keychains", path = dir + "/TrustStore.sqlite3";
+    mkdir(dir.c_str(), 0755);
+    struct stat st;
+    const bool existed = stat(path.c_str(), &st) == 0;
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
+        fprintf(stderr, "[seed] TrustStore: open failed: %s\n", db ? sqlite3_errmsg(db) : "?");
+        sqlite3_close(db);
+        return;
+    }
+    if (!existed) chmod(path.c_str(), 0600);
+    // securityd's own schema (SecTrustStoreServer), so it accepts a store it did not create.
+    sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS tsettings(sha1 BLOB NOT NULL DEFAULT '',subj BLOB NOT NULL DEFAULT '',"
+                     "tset BLOB,data BLOB,PRIMARY KEY(sha1));CREATE INDEX IF NOT EXISTS isubj ON tsettings(subj);",
+                 nullptr, nullptr, nullptr);
+    static const char kTset[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<array/>\n</plist>\n";
+    sqlite3_stmt* ins = nullptr;
+    int added = 0;
+    if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO tsettings(sha1,subj,tset,data) VALUES(?,?,?,?)", -1, &ins, nullptr) == SQLITE_OK) {
+        sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr);
+        for (const RootCa& r : kRootCAs) {
+            sqlite3_bind_blob(ins, 1, r.sha1, 20, SQLITE_STATIC);
+            sqlite3_bind_blob(ins, 2, r.subj, (int)r.subj_len, SQLITE_STATIC);
+            sqlite3_bind_blob(ins, 3, kTset, (int)sizeof(kTset) - 1, SQLITE_STATIC);
+            sqlite3_bind_blob(ins, 4, r.der, (int)r.der_len, SQLITE_STATIC);
+            if (sqlite3_step(ins) == SQLITE_DONE) added += sqlite3_changes(db);
+            sqlite3_reset(ins);
+        }
+        sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
+        sqlite3_finalize(ins);
+    }
+    if (added) fprintf(stderr, "[seed] TrustStore: %d root certificates added\n", added);
+    sqlite3_close(db);
+#else
+    (void)overlay;
+#endif
+}
+
 void seed_overlay(const std::string& root, const std::string& overlay) {
     if (overlay.empty()) return;
     seed_disks(overlay);
@@ -444,6 +504,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_video_decoders(overlay);
     seed_location(overlay);
     seed_geo_urls(overlay);
+    seed_truststore(overlay);
 }
 
 }  // namespace kern

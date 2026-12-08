@@ -41,8 +41,8 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -target "arm64-apple-macos$MI
   "$OBJ/host.o" "$OBJ/ipa_server.o" "$CORE/libios-user.a" "${GLES_LIB[@]}" "$IPSWB/libpurplish_ipsw.a" \
   "$CORE/dynarmic/src/dynarmic/libdynarmic.a" "$CORE/dynarmic/externals/fmt/libfmt.a" \
   "$CORE/dynarmic/externals/mcl/src/libmcl.a" \
-  -lc++ -lz -lbz2 \
-  -framework AppKit -framework SceneKit -framework Metal -framework QuartzCore -framework ImageIO -framework CoreGraphics \
+  -lc++ -lz -lbz2 -lsqlite3 \
+  -framework AppKit -framework SceneKit -framework Metal -framework QuartzCore -framework ImageIO -framework CoreText -framework CoreGraphics \
   -framework UniformTypeIdentifiers -framework AudioToolbox -framework CoreAudio \
   -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework CoreLocation \
   -framework AVFoundation -framework Speech \

@@ -85,8 +85,8 @@ target_link_libraries(Purplish PRIVATE
     "${EMU_BUILD}/dynarmic/src/dynarmic/libdynarmic.a"
     "${EMU_BUILD}/dynarmic/externals/fmt/libfmt.a"
     "${EMU_BUILD}/dynarmic/externals/mcl/src/libmcl.a"
-    c++ z bz2
-    "-framework UIKit" "-framework QuartzCore" "-framework ImageIO" "-framework CoreGraphics"
+    c++ z bz2 sqlite3   # sqlite3: native kern/seed.cpp (iOS 6 trust store)
+    "-framework UIKit" "-framework QuartzCore" "-framework ImageIO" "-framework CoreText" "-framework CoreGraphics"
     "-framework UniformTypeIdentifiers" "-framework AudioToolbox" "-framework CoreAudio"
     "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreMotion" "-framework CoreLocation" "-framework Metal" "-framework SceneKit"
     "-framework AVFoundation"   # AVFoundation: native/audio/host_in.mm (AVAudioSession)
