@@ -29,18 +29,27 @@ Not every app works yet, but most do. Each update makes it more stable.
 Pick a phone in the device carousel, then its iOS version. Each phone has its
 own 3D model, in its original colours.
 
-| Device | iOS versions | Status |
-| --- | --- | --- |
-| iPhone 4 | **6.1.3**, 4.2.1, 4.3.5, 5.0, 5.1.1, 7.1.2 | 6.1.3 is the main target; the others are beta |
-| iPhone 5 | **6.1.3**, 7.1.2 | Beta |
-| iPhone 4S | **5.0**, 5.1.1 | Beta |
-| iPhone 3GS | **3.1.3**, 4.3.5, 5.1.1 | Beta |
-| iPhone 3G | **2.0**, 2.2.1 | Beta |
-| iPhone (2007) | **1.0** | Beta |
-| iPhone 5s | **7.1.2**, 7.0.1, 8.0 | Beta (64-bit) |
+### Stable
 
-Beta versions boot to the Home screen and most built-in apps open, but expect
-more broken apps than on iOS 6.1.3. Bold is the version each phone starts with.
+| Device | iOS version |
+| --- | --- |
+| iPhone 4 | 6.1.3 |
+| iPhone 5 | 6.1.3 |
+
+### Beta
+
+These boot to the Home screen and most built-in apps open, but expect more
+broken apps than on iOS 6.1.3.
+
+| Device | iOS versions |
+| --- | --- |
+| iPhone (2007) | 1.0 |
+| iPhone 3G | 2.0, 2.2.1 |
+| iPhone 3GS | 3.1.3, 4.3.5, 5.1.1 |
+| iPhone 4 | 4.2.1, 4.3.5, 5.0, 5.1.1, 7.1.2 |
+| iPhone 4S | 5.0, 5.1.1 |
+| iPhone 5 | 7.1.2 |
+| iPhone 5s | 7.0.1, 7.1.2, 8.0 (64-bit) |
 
 ## What works
 
