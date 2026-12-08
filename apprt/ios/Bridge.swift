@@ -76,6 +76,7 @@ final class DeviceBackend: EmulatorBackend {
         let s = purplish_jailbreak_poll(&p, &buf, buf.count)
         return (Int(s), p, String(cString: buf))
     }
+    func frameCounts() -> (screen: UInt64, gl: UInt64) { (purplish_frames_presented(), purplish_gl_frames()) }
     func poll() -> (phase: Int, status: String, frames: UInt64) {
         var buf = [CChar](repeating: 0, count: 512)
         let ph = purplish_ui_poll(&buf, buf.count)

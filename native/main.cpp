@@ -319,6 +319,14 @@ namespace media { void registerUserClients(std::shared_ptr<gfx::Gfx> g); void re
 #ifdef __APPLE__
 extern "C" intptr_t _dyld_get_image_vmaddr_slide(uint32_t image_index);   // <mach-o/dyld.h> clashes (see above)
 #endif
+// Guest GL frames presented (gles/src/host.cpp; weak 0 in host/perf.cpp), for the [stats] line.
+#ifndef IOS_USER_COOPERATIVE
+extern "C" uint64_t gles_present_frames;
+static uint64_t gl_frames() { return __atomic_load_n(&gles_present_frames, __ATOMIC_RELAXED); }
+#else
+static uint64_t gl_frames() { return 0; }
+#endif
+
 int main(int argc, char** argv) {
 #ifdef __APPLE__
     // Host crash triage: dynarmic's "Unhandled EXC_BAD_ACCESS at pc X" names a host pc; X - slide = the
@@ -696,11 +704,11 @@ int main(int argc, char** argv) {
         }
         fprintf(stderr, "[stats] %s %s wall=%.2f hostcpu=%.2f insns=%llu threads_live=%zu threads_peak=%zu tasks=%zu svc=%llu svc_all=%llu "
                 "frames=%llu codewords=%llu threads_created=%zu tasks_created=%zu guest_mapped_4k=%llu footprint_mb=%.1f resident_mb=%.1f "
-                "rootfs_bytes=%llu rootfs_mmap_bytes=%llu rootfs_distinct=%llu rootfs_distinct_nommap=%llu rootfs_reads=%llu rootfs_files=%zu statthread_cpu=%.2f\n",
+                "rootfs_bytes=%llu rootfs_mmap_bytes=%llu rootfs_distinct=%llu rootfs_distinct_nommap=%llu rootfs_reads=%llu rootfs_files=%zu statthread_cpu=%.2f glframes=%llu\n",
                 kind, name.c_str(), wall, cpu, (unsigned long long)ins, lth, threads_peak.load(), lt, (unsigned long long)sv, (unsigned long long)svall,
                 (unsigned long long)gfxDev->frames.load(), (unsigned long long)cr, k.all_threads.size(), k.tasks.size(), (unsigned long long)mapped,
                 fp / 1048576.0, rs / 1048576.0, (unsigned long long)rb, (unsigned long long)rm, (unsigned long long)rd, (unsigned long long)rdn,
-                (unsigned long long)rn, nf, self);
+                (unsigned long long)rn, nf, self, (unsigned long long)gl_frames());
     };
     std::string stats_dir = png_dir.empty() ? std::string(start_cwd) : png_dir;
     auto stats_exit = [&]() {

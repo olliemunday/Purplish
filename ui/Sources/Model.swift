@@ -121,6 +121,7 @@ protocol EmulatorBackend: AnyObject {
     func frameToTexture(_ tex: MTLTexture, serial: inout UInt64) -> Bool
     func frameSize() -> CGSize?
     func setScreenShown(_ on: Bool)
+    func frameCounts() -> (screen: UInt64, gl: UInt64)
     func packageDir(_ profile: String) -> URL?
     func deletePackage(_ profile: String, userOnly: Bool) -> Bool
 }
@@ -130,6 +131,8 @@ extension EmulatorBackend {
     func frameSize() -> CGSize? { nil }
     /// false while the 3D phone covers the 2D screen view: it is not drawn then.
     func setScreenShown(_ on: Bool) {}
+    /// Show FPS: frames presented to the screen and guest GL frames presented, since start.
+    func frameCounts() -> (screen: UInt64, gl: UInt64) { (0, 0) }
     /// Settings > Storage: a profile's iOS package dir (may not exist); nil = unknown or not available.
     func packageDir(_ profile: String) -> URL? { nil }
     /// Another (not picked) iOS: deletes its user data (userOnly) or the whole package. false = refused.
@@ -228,6 +231,14 @@ final class EmuModel: ObservableObject {
 
     // Saved to Documents/purplish.env, read by the app at launch (main.mm): apply next start.
     @Published var perfLog: Bool { didSet { setEnv("PURPLISH_PERF", perfLog ? "1" : nil) } }
+    /// Settings > Graphics > Show FPS (debug, off by default): GL and screen frame rates over the phone. Saved in
+    /// UserDefaults, applies at once.
+    @Published var showFPS: Bool = UserDefaults.standard.bool(forKey: "showFPS") {
+        didSet { UserDefaults.standard.set(showFPS, forKey: "showFPS"); fps = nil; fpsLast = nil }
+    }
+    /// Last whole second: guest GL frames and frames presented to the screen. nil while off or before a second.
+    @Published private(set) var fps: (gl: Int, screen: Int)?
+    private var fpsLast: (t: Double, screen: UInt64, gl: UInt64)?
     /// JIT cache (code pool) in MB, 0 = Automatic (JitCache.auto). iPhone only: the Mac has no pool.
     @Published var jitCacheMB: Int { didSet { setEnv("PURPLISH_POOL_MB", jitCacheMB > 0 ? String(jitCacheMB) : nil) } }
     /// Precompiled system code (native/cpu/jit_pcache.cpp). Settings > JIT holds the default (off unless turned on);
@@ -509,10 +520,21 @@ final class EmuModel: ObservableObject {
         tick()
     }
 
+    /// Show FPS: frame-count deltas over about one second (tick runs every 0.25 s).
+    private func sampleFPS() {
+        let c = backend.frameCounts(), t = ProcessInfo.processInfo.systemUptime
+        guard let l = fpsLast, c.screen >= l.screen, c.gl >= l.gl else { fpsLast = (t, c.screen, c.gl); return }
+        let dt = t - l.t
+        guard dt >= 0.95 else { return }
+        fps = (Int((Double(c.gl - l.gl) / dt).rounded()), Int((Double(c.screen - l.screen) / dt).rounded()))
+        fpsLast = (t, c.screen, c.gl)
+    }
+
     private func tick() {
         let p = backend.poll()
         var ph = Phase(rawValue: p.phase) ?? .starting
         if p.frames > 0 && ph == .booting { ph = .running }   // only a boot in progress (no stale frames on the startup page)
+        if showFPS { sampleFPS() }
         if ph == .off && phase != .off {   // powered off: back to the startup page; the next boot shows the phone again
             autoShown = false
             showSettings = false

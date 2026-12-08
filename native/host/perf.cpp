@@ -43,6 +43,8 @@
 extern "C" {
 __attribute__((weak)) void (*gles_perf_hook)(uint64_t ns, int present, uint32_t slot) = nullptr;
 __attribute__((weak)) void (*gles_pace_hook)(uint32_t base, uint32_t w, uint32_t h) = nullptr;
+// Guest GL frames presented (gles/src/host.cpp holds the strong one): 0 without the GL host.
+__attribute__((weak)) uint64_t gles_present_frames = 0;
 // GL slot name (gles-host.c defines the strong one; this weak default keeps builds without the GL host linking).
 __attribute__((weak)) const char* gles_perf_slot_name(unsigned, char*) { return nullptr; }
 // dynarmic (external-sources/dynarmic .../arm64/address_space.cpp, local patch): JIT work, see kinds there.

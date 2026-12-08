@@ -626,6 +626,9 @@ struct GraphicsPage: View {
                     .labelsHidden()
                 }
             }
+            Section("Debug") {
+                Toggle("Show FPS", isOn: $m.showFPS)
+            }
         }
         .formStyle(.grouped)
         .navigationTitle("Graphics")

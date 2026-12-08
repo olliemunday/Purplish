@@ -23,12 +23,30 @@ struct RootView: View {
                 StartNav().transition(.move(edge: .leading))
             }
         }
+        .overlay(alignment: .topLeading) {
+            if m.showFPS && m.showPhone, let f = m.fps { FPSBadge(gl: f.gl, screen: f.screen) }
+        }
         .phoneChrome(hidden: m.showPhone)
         // The 2D screen view is only drawn while it is seen (Adaptive, or no 3D model): under the 3D phone it is not.
         .onChange(of: !Phone3DController.available || (m.showPhone && m.adaptive), initial: true) { _, on in
             m.backend.setScreenShown(on)
         }
         .sheet(isPresented: $m.showSettings) { StartNav(inSheet: true).environmentObject(m).sheetFrame() }
+    }
+}
+
+/// Settings > Graphics > Show FPS: guest GL and screen frames per second, top left over everything.
+private struct FPSBadge: View {
+    let gl: Int, screen: Int
+    var body: some View {
+        Text("GL \(gl)  Screen \(screen)")
+            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
+            .padding(6)
+            .allowsHitTesting(false)
+            .accessibilityLabel("\(gl) GL frames per second, \(screen) screen frames per second")
     }
 }
 

@@ -229,6 +229,9 @@ extern "C" void purplish_button(int b, bool down) {
     if (host::g_display && host::g_display->cb.button) host::g_display->cb.button((host::Button)b, down);
 }
 extern "C" uint64_t purplish_frames_presented(void) { return host::g_display ? host::g_display->framesPresented() : 0; }
+// Show FPS: guest GL frames presented (gles/src/host.cpp; 0 without the GL host).
+extern "C" uint64_t gles_present_frames;
+extern "C" uint64_t purplish_gl_frames(void) { return __atomic_load_n(&gles_present_frames, __ATOMIC_RELAXED); }
 extern "C" void purplish_frame_unlit(void) {   // warm reboot: the boot logo covers the screen again until a lit frame
     if (host::g_display) host::g_display->lit.store(false, std::memory_order_relaxed);
 }

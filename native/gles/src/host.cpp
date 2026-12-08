@@ -29,6 +29,9 @@ void (*gles_present_hook)(void) = nullptr;
 // [pace] (native/host/perf.cpp sets it with the logger on; weak copy there): after a GLES_OP_PRESENT_SURFACE
 // that succeeded, the destination surface's guest address and size, on the presenting thread.
 void (*gles_pace_hook)(uint32_t base, uint32_t w, uint32_t h) = nullptr;
+// Guest GL frames: every GLES_OP_PRESENT / GLES_OP_PRESENT_SURFACE that succeeded, perf on or off (one relaxed add
+// per frame). The apps' Show FPS reads it (purplish_gl_frames, native/host/display_*.mm); weak copy in host/perf.cpp.
+uint64_t gles_present_frames = 0;
 }
 
 namespace gles {
@@ -114,6 +117,11 @@ bool Host::handle_call(const GuestMemory& mem, uint32_t guest_call) {
         }
         CPUState cpu{mem.opaque, mem.rw, mem.translate};
         retval = gles_ios_call(&cpu, q + 4);
+        {
+            uint32_t op;
+            memcpy(&op, q + 4, 4);
+            if ((op == 0x1000 || op == 0x1001) && retval == 0) __atomic_fetch_add(&gles_present_frames, 1, __ATOMIC_RELAXED);
+        }
         if (auto* pc = gles_pace_hook) {
             uint32_t op, spill, a[4];
             memcpy(&op, q + 4, 4);

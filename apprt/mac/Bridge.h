@@ -10,6 +10,7 @@ void purplish_button(int b, bool down);         // 0 home, 1 power, 2 vol+, 3 vo
 void purplish_touch_id_known(bool known);   // Touch ID: the finger on the sensor is an enrolled one (native/bio/mesa.h)
 void purplish_set_upscale(int mode, float stops); // native/host/upscale.mm: 0 smooth, 1 FSR; stops 0 = sharpest
 uint64_t purplish_frames_presented(void);
+uint64_t purplish_gl_frames(void);              // native/host/display_*.mm: guest GL frames presented (Show FPS)
 bool purplish_frame_lit(void);                  // first non-black frame presented
 CGImageRef purplish_copy_frame_image(void) CF_RETURNS_RETAINED; // latest frame (3D phone), NULL before a display
 bool purplish_frame_to_texture(void* tex, uint64_t* serial); // latest frame into an id<MTLTexture> (BGRA8, frame size) if newer
