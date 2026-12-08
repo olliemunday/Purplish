@@ -88,7 +88,9 @@ target_link_libraries(Purplish PRIVATE
     c++ z bz2
     "-framework UIKit" "-framework QuartzCore" "-framework ImageIO" "-framework CoreGraphics"
     "-framework UniformTypeIdentifiers" "-framework AudioToolbox" "-framework CoreAudio"
-    "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreMotion" "-framework Metal" "-framework SceneKit")
+    "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreMotion" "-framework CoreLocation" "-framework Metal" "-framework SceneKit"
+    "-framework AVFoundation"   # AVFoundation: native/audio/host_in.mm (AVAudioSession)
+    "-framework Speech")        # Speech: native/net/siri.mm (Siri speech to text)
 
 # GL host (native/gles for iphoneos in ${EMU_BUILD}/gles, EAGL backend): linked when present. It is there when the
 # emulator was configured with -DIOS_USER_GLES=ON (libios-user.a then needs it: hardware GL in the guest), or when

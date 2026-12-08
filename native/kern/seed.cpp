@@ -14,6 +14,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 
+#include "hid/gps.h"
 #include "kern/vfs.h"
 #include "profile/profile.h"
 
@@ -333,6 +334,43 @@ static void seed_video_decoders(const std::string& overlay) {
 #endif
 }
 
+// iOS 6: locationd's NMEA provider reads the host location from gps::kDevice (hid/gps.h). Its preferences are in
+// mobile's com.apple.locationd domain (locationd writes LastSystemVersion there): NmeaDeviceName is set every boot,
+// LocationServicesEnabled (the Settings > Privacy switch, normally turned on in Setup, which NOSETUP skips) only
+// when absent, so a user's "off" stays; CompassIgnoreCalibration every boot. IOSUSER_NO_GPS=1 leaves the domain alone.
+static void seed_location(const std::string& overlay) {
+    if (getenv("IOSUSER_NO_GPS") || profile::os().version[0] != '6') return;
+    const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.locationd.plist";
+    CFPropertyListRef pl = read_plist(path);
+    CFMutableDictionaryRef d = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)pl : nullptr;
+    if (!d) {
+        if (pl) CFRelease(pl);
+        d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+    CFStringRef dev = CFStringCreateWithCString(nullptr, gps::kDevice, kCFStringEncodingUTF8);
+    CFTypeRef cur = CFDictionaryGetValue(d, CFSTR("NmeaDeviceName"));
+    CFTypeRef ign = CFDictionaryGetValue(d, CFSTR("CompassIgnoreCalibration"));
+    bool changed = !cur || !CFEqual(cur, dev) || !CFDictionaryContainsKey(d, CFSTR("LocationServicesEnabled")) ||
+                   ign != kCFBooleanTrue;
+    if (changed) {
+        CFDictionarySetValue(d, CFSTR("NmeaDeviceName"), dev);
+        // The compass service (hid/, CMHIDCompass) gets the host's field already calibrated by its CoreMotion, so
+        // locationd's own calibrator (which wants a figure-eight first and shows "Compass Interference" until then)
+        // is skipped.
+        CFDictionarySetValue(d, CFSTR("CompassIgnoreCalibration"), kCFBooleanTrue);
+        if (!CFDictionaryContainsKey(d, CFSTR("LocationServicesEnabled")))
+            CFDictionarySetValue(d, CFSTR("LocationServicesEnabled"), kCFBooleanTrue);
+        if (CFDataRef out = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+            for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
+            mkdir(dir.c_str(), 0755);
+            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+            CFRelease(out);
+        }
+    }
+    CFRelease(dev);
+    CFRelease(d);
+}
+
 void seed_overlay(const std::string& root, const std::string& overlay) {
     if (overlay.empty()) return;
     seed_disks(overlay);
@@ -362,6 +400,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_no_telephony(root, overlay);
     seed_ios2_carrier_label(root, overlay);
     seed_video_decoders(overlay);
+    seed_location(overlay);
 }
 
 }  // namespace kern

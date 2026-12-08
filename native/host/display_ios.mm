@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "display.h"
+#include "hid/gps.h"
 #include "perf.h"
 #import "upscale.h"
 
@@ -183,6 +184,7 @@ static DisplayImpl* g_display = nullptr;
 std::unique_ptr<Display> Display::create(int width, int height, const std::string&, DisplayCallbacks cb, bool headless) {
     auto d = std::make_unique<DisplayImpl>(width, height, std::move(cb), headless);
     if (!headless) g_display = d.get();
+    if (!headless) gps::set_host_start(start_location);   // host CoreLocation for the guest's GPS (host/location.mm)
     const char* hv = getenv("PURPLISH_HOSTVSYNC");
     g_hostVsync = !hv || atoi(hv) != 0;
     // A host app that switches devices creates a new display in the same process (main.cpp runs again): the

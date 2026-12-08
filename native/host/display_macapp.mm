@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "display.h"
+#include "hid/gps.h"
 #import "upscale.h"
 
 namespace host { class DisplayImpl; }
@@ -181,6 +182,7 @@ static DisplayImpl* g_display = nullptr;
 std::unique_ptr<Display> Display::create(int width, int height, const std::string&, DisplayCallbacks cb, bool headless) {
     auto d = std::make_unique<DisplayImpl>(width, height, std::move(cb), headless);
     if (!headless) g_display = d.get();
+    if (!headless) gps::set_host_start(start_location);   // host CoreLocation for the guest's GPS (host/location.mm)
     return d;
 }
 

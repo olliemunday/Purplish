@@ -29,6 +29,7 @@
 #endif
 
 #include "kern/abi64.h"
+#include "hid/gps.h"
 #include "kern/kernel.h"
 #include "net/net.h"
 #include "kern/stats.h"
@@ -364,6 +365,7 @@ Ret sys_open(Kernel& k, const uint32_t* a) {
     if (Ret r; fsevents_open(k, g, flags, r)) return r;
     if (Ret r; pf_open(k, g, flags, r)) return r;
     if (Ret r; pty::open_hook(k, g, flags, r)) return r;   // /dev/ptmx, /dev/ttysNNN, /dev/tty (kern/pty.cpp)
+    if (Ret r; gps::open_hook(k, g, flags, r)) return r;   // host location as NMEA for locationd (hid/gps.h)
     bool wr = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
     bool nofollow = flags & O_NOFOLLOW;
     std::string h = wr ? open_write_path(k, g, k.task().cwd, flags) : k.vfs.resolve(g, k.task().cwd, !nofollow);

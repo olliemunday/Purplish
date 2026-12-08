@@ -60,4 +60,7 @@ public:
     virtual uint64_t framesShown() const = 0;  // frames that reached the window's layer (main thread)
 };
 
+// Host apps (iPhone, Mac): CoreLocation -> gps::set_fix (host/location.mm).
+void start_location();
+
 }  // namespace host
