@@ -95,8 +95,9 @@ void rewrite_local(void* sockaddr, unsigned len);      // host local address -> 
 
 // A datagram the guest received (recvfrom/recvmsg) from `from`: a DNS answer (source port 53) for an
 // Apple OTA / asset host becomes NXDOMAIN (PURPLISH_NET_BLOCK_UPDATES, default on), and answers are
-// logged with PURPLISH_NET_LOG. Edits p in place; returns the new length (<= n).
-size_t dns_reply(int pid, uint8_t* p, size_t n, const void* from, unsigned fromlen);
+// logged with PURPLISH_NET_LOG. An A query for a weather host (weather.h) is answered with the stand-in
+// server's address. Edits p in place (up to cap bytes); returns the new length.
+size_t dns_reply(int pid, uint8_t* p, size_t n, size_t cap, const void* from, unsigned fromlen);
 // Outbound connect (after the host call): logged with PURPLISH_NET_LOG, with the name the address was resolved from.
 void log_connect(int pid, const void* sockaddr, unsigned len, int r, int err);
 

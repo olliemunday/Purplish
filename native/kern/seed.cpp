@@ -371,6 +371,48 @@ static void seed_location(const std::string& overlay) {
     CFRelease(d);
 }
 
+// iOS 6 GeoServices picks each service URL from a built-in pair by MobileGestalt InternalBuild (ReleaseType in
+// SystemVersion.plist): internal builds use Apple's test hosts (https://gsp17-3-ssl.apple.com, NXDOMAIN now). The
+// iPhone/Mac apps mark the overlay internal for unsigned App Store bags (apprt/shared/ipa_server.cpp), so geod asked
+// for japan-s3-resources there and never reached the Maps stand-in (net/maps.h). The com.apple.GEO user default of the
+// same key wins over both ([GEOConfiguration defaultForKey:defaultValue:]); it is set to the production URL, which is
+// what a non-internal build uses anyway. Written every boot; PURPLISH_MAPS=0 / IOSUSER_MAPS=0 leaves it alone.
+static void seed_geo_urls(const std::string& overlay) {
+    if (profile::os().version[0] != '6') return;
+    for (const char* e : {"PURPLISH_MAPS", "IOSUSER_MAPS"})
+        if (const char* v = getenv(e); v && !strcmp(v, "0")) return;
+    const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.GEO.plist";
+    CFPropertyListRef pl = read_plist(path);
+    CFMutableDictionaryRef d = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)pl : nullptr;
+    if (!d) {
+        if (pl) CFRelease(pl);
+        d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+    bool changed = false;
+    auto set = [&](CFStringRef k, CFStringRef v) {
+        CFTypeRef cur = CFDictionaryGetValue(d, k);
+        if (!cur || !CFEqual(cur, v)) { CFDictionarySetValue(d, k, v); changed = true; }
+    };
+    set(CFSTR("GEOVoltaireResourceManifestURL"), CFSTR("http://gspa21.ls.apple.com/config/prod-resources-%@%@-20"));
+    set(CFSTR("GEOVoltaireSearchAttributionManifestURL"), CFSTR("http://gspa21.ls.apple.com/config/search-attribution-1"));
+    set(CFSTR("GEOLocalizedCategoriesURL"), CFSTR("http://gspa21.ls.apple.com/config/com.apple.GEO.BusinessLocalizedCategories-1.plist"));
+    // Search, completions and geocoding are protobuf POSTs (PBRequester) to https://gsp-ssl.ls.apple.com, which the
+    // guest cannot trust any more; the stand-in answers them over plain HTTP (net/maps.h).
+    set(CFSTR("GEOVoltaireSearchURL"), CFSTR("http://gspa21.ls.apple.com/search.arpc"));
+    set(CFSTR("GEOVoltaireCompletionsURL"), CFSTR("http://gspa21.ls.apple.com/auto_complete.arpc"));
+    set(CFSTR("GEOForwardGeocoderURL"), CFSTR("http://gspa21.ls.apple.com/fwdgeo.arpc"));
+    set(CFSTR("GEOReverseGeocoderURL"), CFSTR("http://gspa21.ls.apple.com/revgeo.arpc"));
+    set(CFSTR("GEONetworkDefaultsURL"), CFSTR("https://configuration.apple.com/configurations/pep/config/geo/networkDefaults-5.plist"));
+    if (changed)
+        if (CFDataRef out = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+            for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
+            mkdir(dir.c_str(), 0755);
+            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+            CFRelease(out);
+        }
+    CFRelease(d);
+}
+
 void seed_overlay(const std::string& root, const std::string& overlay) {
     if (overlay.empty()) return;
     seed_disks(overlay);
@@ -401,6 +443,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_ios2_carrier_label(root, overlay);
     seed_video_decoders(overlay);
     seed_location(overlay);
+    seed_geo_urls(overlay);
 }
 
 }  // namespace kern

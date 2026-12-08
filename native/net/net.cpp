@@ -1,5 +1,6 @@
 // Guest networking glue (see net.h). Guest layouts are xnu-1504 armv7 (ILP32), little endian.
 #include "net/net.h"
+#include "net/weather.h"
 #include "kern/abi64.h"
 
 #include <fcntl.h>
