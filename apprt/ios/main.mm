@@ -512,6 +512,22 @@ static std::string ipa_queue_dir(void) { return std::string(NSHomeDirectory().UT
 // App compat (apprt/ios/guest/appcompat.c): per-app fixes for app bugs that would break them on a real iOS 6 device
 // too. Seeded to /usr/lib/purplish/appcompat.dylib every boot and inserted into user apps through the kernel's
 // IOSUSER_EXEC_ENV (appended to any value from purplish.env). Each fix checks for its exact binary first.
+// The insert rule is process-wide env: set or cleared on every boot. A rule left from an iOS 6 boot made every app
+// of a later boot in the same process (device switch, e.g. to iOS 3.1.3) die in dyld: "could not load inserted library".
+static void set_app_compat_env(bool on) {
+    static const std::string rule = "/mobile/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/appcompat.dylib";
+    const char* cur = getenv("IOSUSER_EXEC_ENV");
+    std::string v;
+    for (std::string s = cur ? cur : ""; !s.empty();) {
+        size_t semi = s.find(';');
+        std::string part = s.substr(0, semi);
+        if (!part.empty() && part != rule) v += (v.empty() ? "" : ";") + part;
+        s = semi == std::string::npos ? "" : s.substr(semi + 1);
+    }
+    if (on) v += (v.empty() ? "" : ";") + rule;
+    if (v.empty()) unsetenv("IOSUSER_EXEC_ENV");
+    else setenv("IOSUSER_EXEC_ENV", v.c_str(), 1);
+}
 static void seed_app_compat(const std::string& ov) {
     std::string dylib = guest_resource(@"appcompat");
     if (dylib.empty()) { LOG("no appcompat.dylib in this build (apprt/ios/guest not built): app fixes are off"); return; }
@@ -522,20 +538,19 @@ static void seed_app_compat(const std::string& ov) {
         LOG("appcompat: seed failed (%s)", ec.message().c_str());
         return;
     }
-    static bool env_set;
-    if (env_set) return;
-    env_set = true;
-    std::string rule = "/mobile/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/appcompat.dylib";
-    const char* cur = getenv("IOSUSER_EXEC_ENV");
-    std::string v = cur && *cur ? std::string(cur) + ";" + rule : rule;
-    setenv("IOSUSER_EXEC_ENV", v.c_str(), 1);
+    set_app_compat_env(true);
 }
 
 static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
-    // The guest helpers are built and tested against iOS 6 only: iOS 7 (bring-up) boots without them.
-    if (!is_ios6()) { LOG("iOS %s: app installs and app fixes are off (iOS 6 only for now)", os_major().c_str()); return false; }
-    seed_app_compat(ov);
-    std::string inst = guest_resource(@"appinstalld"), wrap = guest_resource(@"syslogd-wrap");
+    // App installs (appinstalld + the App Store path) are tested on iOS 3, 4, 5 and 6; other versions boot without them.
+    // The per-app fixes (appcompat.dylib) are iOS 6 only.
+    set_app_compat_env(false);   // seed_app_compat turns it back on (iOS 6)
+    std::string om = os_major();
+    if (om != "2"&& om != "3" && om != "4" && om != "5" && !is_ios6()) { LOG("iOS %s: app installs and app fixes are off (iOS 2-6 only for now)", om.c_str()); return false; }
+    if (is_ios6()) seed_app_compat(ov);
+    // iPhone OS 1/2 (armv6): the armv6 builds (armv6fix.py).
+    bool v6 = om == "1" || om == "2";
+    std::string inst = guest_resource(v6 ? @"appinstalld-armv6" : @"appinstalld"), wrap = guest_resource(v6 ? @"syslogd-wrap-armv6" : @"syslogd-wrap");
     if (inst.empty() || wrap.empty()) { LOG("no IPA installer in this build (apprt/ios/guest not built): app installs are off"); return false; }
     std::string real = ov + "/usr/sbin/syslogd.real", rootsl = pkg + "/rootfs/usr/sbin/syslogd";
     std::error_code ec;
@@ -564,40 +579,82 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     return true;
 }
 
-// Queued IPAs -> overlay inbox (as .<name>.part, then <name>: the watcher skips dot files). Caller holds g_ipa_mu.
-static void flush_ipa_queue_locked(void) {
-    if (g_overlay.empty()) return;
+// One app install at a time, and only while iOS runs: nothing queues. Any IPA left over from an earlier run (the
+// host queue, the overlay's inbox or the watcher's work dir) is dropped at boot, so a boot never starts a pile of
+// installs. Caller holds g_ipa_mu.
+static void drop_ipa_leftovers_locked(const std::string& ov) {
     std::error_code ec;
     namespace fs = std::filesystem;
-    std::string inbox = g_overlay + kIpaMedia + "/inbox";
-    fs::create_directories(inbox, ec);
-    for (auto it = fs::directory_iterator(ipa_queue_dir(), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-        std::string n = it->path().filename().string();
-        if (n.empty() || n[0] == '.' || it->path().extension() != ".ipa") continue;
-        std::string part = inbox + "/." + n + ".part", dst = inbox + "/" + n;
-        if (rename(it->path().c_str(), part.c_str()) == 0 && rename(part.c_str(), dst.c_str()) == 0) LOG("IPA queued for iOS: %s", n.c_str());
-        else LOG("IPA %s: could not move it to iOS (%s)", n.c_str(), strerror(errno));
+    std::vector<std::string> dirs = {ipa_queue_dir()};
+    if (!ov.empty()) { dirs.push_back(ov + kIpaMedia + "/inbox"); dirs.push_back(ov + kIpaMedia + "/work"); }
+    for (const std::string& d : dirs) {
+        std::vector<fs::path> gone;
+        for (auto it = fs::directory_iterator(d, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+            if (it->path().extension() == ".ipa" || it->path().extension() == ".part") gone.push_back(it->path());
+        ec.clear();
+        for (const fs::path& f : gone) { LOG("IPA %s: dropped (left over from an earlier run)", f.filename().c_str()); fs::remove(f, ec); }
     }
 }
 
-// UI: the IPA at path (already copied into the app container by the caller) is moved into the queue and handed to
-// iOS when it runs. Name clashes get a number. Returns false if it could not be moved.
+// An install is in progress: an IPA handed to iOS that the watcher has not finished (inbox or work dir), or its
+// status line says installing. Caller holds g_ipa_mu.
+static bool ipa_busy_locked(void) {
+    if (g_overlay.empty()) return false;
+    std::error_code ec;
+    namespace fs = std::filesystem;
+    for (const char* sub : {"/inbox", "/work"}) {
+        for (auto it = fs::directory_iterator(g_overlay + kIpaMedia + sub, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            std::string f = it->path().filename().string();
+            if (it->path().extension() == ".part" || (it->path().extension() == ".ipa" && !(f.size() > 5 && f.compare(0, 5, ".try-") == 0)))
+                return true;
+        }
+        ec.clear();
+    }
+    char st[32] = "";
+    if (FILE* f = fopen((g_overlay + kIpaMedia + "/status").c_str(), "r")) { if (!fgets(st, sizeof st, f)) st[0] = 0; fclose(f); }
+    return strncmp(st, "installing", 10) == 0;
+}
+
+// UI: hand the IPA at path (a copy the app made; it is moved or deleted) straight to the running iOS. Refused (false)
+// while iOS is not running or another install is in progress: the UI only offers Install App when neither holds.
+// Why the last purplish_install_ipa said no, for the UI (empty: it did not, or no reason to give).
+static std::string g_install_refusal;
+extern "C" bool purplish_install_refusal(char* buf, size_t n) {
+    std::lock_guard<std::mutex> lk(g_ipa_mu);
+    snprintf(buf, n, "%s", g_install_refusal.c_str());
+    return !g_install_refusal.empty();
+}
+
 extern "C" bool purplish_install_ipa(const char* path) {
     namespace fs = std::filesystem;
     std::error_code ec;
     std::lock_guard<std::mutex> lk(g_ipa_mu);
-    std::string q = ipa_queue_dir();
-    fs::create_directories(q, ec);
     fs::path src(path);
-    std::string stem = src.stem().string(), dst = q + "/" + stem + ".ipa";
-    for (int i = 2; access(dst.c_str(), F_OK) == 0 || (!g_overlay.empty() && access((g_overlay + kIpaMedia + "/inbox/" + stem + ".ipa").c_str(), F_OK) == 0); i++)
-        dst = q + "/" + stem + " " + std::to_string(i) + ".ipa";
-    if (rename(path, dst.c_str()) != 0 && !(fs::copy_file(src, dst, ec) && (fs::remove(src, ec), true))) {
-        LOG("IPA %s: %s", src.filename().c_str(), strerror(errno));
+    g_install_refusal.clear();
+    if (g_overlay.empty() || ipa_busy_locked()) {
+        LOG("IPA %s: refused (%s)", src.filename().c_str(), g_overlay.empty() ? "iOS is not running" : "another app is installing");
+        g_install_refusal = g_overlay.empty() ? "Start iOS first." : "Another app is installing. Try again when it is done.";
+        fs::remove(src, ec);
         return false;
     }
-    LOG("IPA added: %s", fs::path(dst).filename().c_str());
-    flush_ipa_queue_locked();
+    // MinimumOSVersion above this iOS: refuse here, before iOS starts an install it would only fail.
+    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
+    if (std::string why = ipa_check_min_os(path, fw ? fw->version : ""); !why.empty()) {
+        LOG("IPA %s: refused (%s)", src.filename().c_str(), why.c_str());
+        g_install_refusal = why;
+        fs::remove(src, ec);
+        return false;
+    }
+    std::string inbox = g_overlay + kIpaMedia + "/inbox";
+    fs::create_directories(inbox, ec);
+    std::string n = src.stem().string() + ".ipa", part = inbox + "/." + n + ".part", dst = inbox + "/" + n;
+    if (rename(path, part.c_str()) != 0 && !(fs::copy_file(src, part, fs::copy_options::overwrite_existing, ec) && (fs::remove(src, ec), true))) {
+        LOG("IPA %s: %s", src.filename().c_str(), strerror(errno));
+        fs::remove(src, ec);
+        return false;
+    }
+    if (rename(part.c_str(), dst.c_str()) != 0) { LOG("IPA %s: %s", n.c_str(), strerror(errno)); fs::remove(part, ec); return false; }
+    LOG("IPA handed to iOS: %s", n.c_str());
     return true;
 }
 
@@ -907,7 +964,7 @@ extern "C" int ios_user_reboot_hook(int howto) {
         if (seed_app_installer(g_boot_pkg, g_boot_ov)) {
             std::lock_guard<std::mutex> lk(g_ipa_mu);
             g_overlay = g_boot_ov;
-            flush_ipa_queue_locked();
+            drop_ipa_leftovers_locked(g_overlay);
         }
     }
     g_ui_phase = UI_BOOTING;
@@ -1152,7 +1209,7 @@ static void* boot_thread(void*) {
         if (seed_app_installer(pkg, ovp)) {
             std::lock_guard<std::mutex> lk(g_ipa_mu);
             g_overlay = ovp;
-            flush_ipa_queue_locked();
+            drop_ipa_leftovers_locked(g_overlay);
         }
         args = {"ios-user", "--root", pkg + "/rootfs", "--overlay", ovp, "--devicetree", pkg + "/DeviceTree.bin",
                 "--profile", profile_name(), "--net", env_or("PURPLISH_NET", "on"),

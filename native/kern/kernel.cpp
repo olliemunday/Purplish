@@ -7,6 +7,8 @@
 
 #include <sys/mman.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <cstring>
 
 #include <cerrno>
 #include <chrono>
@@ -25,6 +27,7 @@ namespace gfx { void y420_shadow(uint32_t id); }   // gfx/surface.cpp
 #include <signal.h>
 #include <pthread.h>
 #include <algorithm>
+#include <array>
 
 namespace kern {
 
@@ -256,7 +259,7 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
                 cpu::set_shared_code_range(cache_lo, cache_hi);
             }
             if (b) patch_swp(*cache_template, cache_lo, cache_hi);
-            if (b && !getenv("IOSUSER_REAL_MIS")) patch_mis(*cache_template);
+            if (b && !getenv("IOSUSER_REAL_MIS")) patch_mis(*cache_template, cache_path);
             cache_template->sc_private = false;   // host patches: every task gets them (not a guest store)
         }
     }
@@ -873,23 +876,125 @@ constexpr uint32_t kSvcSwap = 0x5a;
 constexpr uint32_t kSvcUnlock = 0x5b;
 constexpr uint32_t kSvcFence = 0x5c;   // OSMemoryBarrier: host fence, then return to lr
 constexpr uint32_t kSvcYuvShadow = 0x5d;   // r0 = CoreSurface id: refresh its BGRA copy (patch_quartzcore2, gfx::y420_shadow)
+// Address of an exported symbol of one image (path ends in image) in a 32-bit dyld shared cache file, or 0. Reads
+// the image's LC_SYMTAB, whose offsets are cache file offsets (pre-iOS 8 cache layout). Thumb bit not set.
+static uint32_t cache_export(const std::string& path, const char* image, const char* sym) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return 0;
+    auto rd = [&](uint64_t off, void* p, size_t n) { return pread(fd, p, n, (off_t)off) == (ssize_t)n; };
+    uint32_t found = 0, hdr[4];
+    struct Map { uint64_t addr, size, fileoff; uint32_t maxp, initp; };
+    std::vector<Map> maps;
+    if (rd(16, hdr, 16) && hdr[1] > 0 && hdr[1] < 16) {
+        maps.resize(hdr[1]);
+        if (!rd(hdr[0], maps.data(), maps.size() * sizeof(Map))) maps.clear();
+    }
+    auto off = [&](uint64_t a) -> int64_t {
+        for (const Map& m : maps) if (a >= m.addr && a < m.addr + m.size) return (int64_t)(a - m.addr + m.fileoff);
+        return -1;
+    };
+    const size_t il = strlen(image), sl = strlen(sym);
+    for (uint32_t i = 0; !maps.empty() && !found && i < hdr[3] && i < 4096; i++) {
+        struct { uint64_t addr, mtime, inode; uint32_t pathoff, pad; } info;
+        char name[512] = {};
+        if (!rd(hdr[2] + 32ull * i, &info, sizeof info) || pread(fd, name, sizeof name - 1, info.pathoff) <= 0) break;
+        size_t nl = strlen(name);
+        if (nl < il || strcmp(name + nl - il, image) != 0) continue;
+        int64_t h = off(info.addr);
+        uint32_t mh[7];
+        if (h < 0 || !rd((uint64_t)h, mh, sizeof mh) || mh[0] != 0xfeedfaceu) break;
+        uint64_t p = (uint64_t)h + 28;
+        for (uint32_t c = 0; c < mh[4] && !found; c++) {
+            uint32_t lc[6];
+            if (!rd(p, lc, sizeof lc) || lc[1] < 8) break;
+            if (lc[0] == 2 /* LC_SYMTAB */ && lc[3] < 1000000) {
+                std::vector<uint8_t> nl_(lc[3] * 12ull);
+                if (!rd(lc[2], nl_.data(), nl_.size())) break;
+                for (uint32_t k = 0; k < lc[3] && !found; k++) {
+                    const uint8_t* e = &nl_[k * 12ull];
+                    uint32_t strx, val; uint8_t type = e[4];
+                    memcpy(&strx, e, 4); memcpy(&val, e + 8, 4);
+                    if ((type & 0xe0) || (type & 0x0e) != 0x0e || !val) continue;   // defined, not debug
+                    char s[128] = {};
+                    if (pread(fd, s, std::min(sl + 1, sizeof s - 1), (off_t)lc[4] + strx) <= 0) continue;
+                    if (memcmp(s, sym, sl + 1) == 0) found = val & ~1u;
+                }
+            }
+            p += lc[1];
+        }
+        break;
+    }
+    close(fd);
+    return found;
+}
 // No code signing here: libmis' _MISValidateSignatureAndCopyInfo (installd's signature check for
-// IPA installs) becomes `movs r0,#0; str r0,[r2]; bx lr` (success, no info dict; installd copes with
-// NULL info). Address is per OS build and cache arch, checked against the original prologue. IOSUSER_REAL_MIS=1 skips.
-void Kernel::patch_mis(mem::GuestMem& m) {
+// IPA installs) becomes `movs r0,#0; cbz r2,1f; str r0,[r2]; 1: bx lr` (success, no info dict; installd copes with
+// NULL info). The info pointer itself may be NULL: MISValidateSignature (what iOS 3's installd calls) passes NULL. The address is looked up in the cache's libmis export table (every OS build and device cache has its
+// own); the old per-build table is the fallback. Either way the original prologue is checked first. IOSUSER_REAL_MIS=1 skips.
+void Kernel::patch_mis(mem::GuestMem& m, const std::string& cache_path) {
     struct Site { const char* os; const char* arch; uint32_t addr; };
     static const Site sites[] = { {"4.2.1", "armv7", 0x314533c4}, {"6.1.3", "armv7", 0x38d8b704}, {"6.1.3", "armv7s", 0x38e28788} };
-    for (const Site& s : sites) {
-        if (strcmp(s.arch, profile::dev().cache_arch) != 0) continue;   // another cache's address
+    std::vector<uint32_t> cand;
+    if (uint32_t a = cache_export(cache_path, "/libmis.dylib", "_MISValidateSignatureAndCopyInfo")) cand.push_back(a);
+    for (const Site& s : sites)
+        if (!strcmp(s.arch, profile::dev().cache_arch) && !strcmp(s.os, profile::os().version)) cand.push_back(s.addr);
+    for (uint32_t addr : cand) {
         uint32_t w[2] = {0, 0};
-        if (!m.read(s.addr, w, 8)) continue;
+        if (!m.read(addr, w, 8)) continue;
         // thumb: push {r4-r7,lr}; add r7,sp,#12; push.w {r8,r10,r11}
         if (w[0] != 0xAF03B5F0u || w[1] != 0x0D00E92Du) continue;
-        m.w32(s.addr, 0x60102000u);
-        m.w32(s.addr + 4, 0x0D004770u);
-        if (trace) fprintf(stderr, "[kern] libmis MISValidateSignatureAndCopyInfo stubbed (%s)\n", s.os);
+        m.w32(addr, 0xB1022000u);       // movs r0,#0; cbz r2,+0 (to bx lr)
+        m.w32(addr + 4, 0x47706010u);   // str r0,[r2]; bx lr
+        if (trace) fprintf(stderr, "[kern] libmis MISValidateSignatureAndCopyInfo stubbed at 0x%08x (%s)\n", addr, profile::os().version);
         return;
     }
+    if (trace) fprintf(stderr, "[kern] libmis MISValidateSignatureAndCopyInfo not stubbed (%s): installd checks signatures\n", profile::os().version);
+}
+// No shared cache (iPhone OS 1/2: libmis.dylib is mapped from its file, and MobileInstallation checks signatures in
+// the installing process): the same stub, in Thumb-1 (armv6 has no cbz): movs r0,#0; cmp r2,#0; beq 1f; str r0,[r2];
+// 1: bx lr. The address comes from the file's symbol table; the original Thumb-1 prologue is checked first.
+void Kernel::patch_mis_file(mem::GuestMem& m, int hfd, uint32_t at, uint64_t file_off, uint32_t size) {
+    if (getenv("IOSUSER_REAL_MIS")) return;
+    uint8_t h[28];
+    if (hostio::pread(hfd, h, 28, 0) != 28 || *(uint32_t*)h != 0xfeedfaceu) return;
+    uint32_t ncmds = *(uint32_t*)(h + 16), sizeofcmds = *(uint32_t*)(h + 20);
+    if (sizeofcmds > 65536) return;
+    std::vector<uint8_t> lc(sizeofcmds);
+    if (hostio::pread(hfd, lc.data(), sizeofcmds, 28) != (ssize_t)sizeofcmds) return;
+    uint32_t symoff = 0, nsyms = 0, stroff = 0, strsize = 0;
+    std::vector<std::array<uint32_t, 3>> segs;   // vmaddr, vmsize, fileoff
+    for (uint32_t i = 0, o = 0; i < ncmds && o + 8 <= sizeofcmds; i++) {
+        uint32_t cmd = *(uint32_t*)&lc[o], sz = *(uint32_t*)&lc[o + 4];
+        if (cmd == 1 && o + 40 <= sizeofcmds) segs.push_back({*(uint32_t*)&lc[o + 24], *(uint32_t*)&lc[o + 28], *(uint32_t*)&lc[o + 32]});
+        if (cmd == 2 && o + 24 <= sizeofcmds) { symoff = *(uint32_t*)&lc[o + 8]; nsyms = *(uint32_t*)&lc[o + 12]; stroff = *(uint32_t*)&lc[o + 16]; strsize = *(uint32_t*)&lc[o + 20]; }
+        if (!sz) break;
+        o += sz;
+    }
+    if (!nsyms || nsyms > 100000 || strsize > (8u << 20)) return;
+    std::vector<uint8_t> sy(nsyms * 12), st(strsize);
+    if (hostio::pread(hfd, sy.data(), sy.size(), symoff) != (ssize_t)sy.size() || hostio::pread(hfd, st.data(), st.size(), stroff) != (ssize_t)st.size()) return;
+    static const char kName[] = "_MISValidateSignatureAndCopyInfo";
+    uint32_t vm = 0;
+    for (uint32_t i = 0; i < nsyms && !vm; i++) {
+        uint32_t nx = *(uint32_t*)&sy[i * 12];
+        if (nx + sizeof kName <= strsize && !memcmp(&st[nx], kName, sizeof kName)) vm = *(uint32_t*)&sy[i * 12 + 8] & ~1u;
+    }
+    uint64_t fo = 0;   // the symbol's file offset, then its address in this mapping
+    bool found = false;
+    for (auto& s : segs)
+        if (vm && vm >= s[0] && vm < s[0] + s[1]) { fo = (uint64_t)(vm - s[0]) + s[2]; found = true; break; }
+    if (!found || fo < file_off || fo + 10 > file_off + size) return;
+    uint32_t addr = at + (uint32_t)(fo - file_off);
+    uint16_t w[5];
+    // push {r4-r7,lr}; mov r6,r11; mov r5,r10; mov r4,r8; push {r4-r6}
+    static const uint16_t kOrig[5] = {0xb5f0, 0x465e, 0x4655, 0x4644, 0xb470};
+    if (!m.read(addr, w, 10) || memcmp(w, kOrig, 10) != 0) {
+        if (trace) fprintf(stderr, "[kern] libmis MISValidateSignatureAndCopyInfo at 0x%08x: unknown prologue, not stubbed\n", addr);
+        return;
+    }
+    static const uint16_t kStub[5] = {0x2000, 0x2a00, 0xd000, 0x6010, 0x4770};
+    m.write(addr, kStub, 10);
+    if (trace) fprintf(stderr, "[kern] libmis MISValidateSignatureAndCopyInfo stubbed at 0x%08x (file)\n", addr);
 }
 // iPhone OS 1.0 (1A543a) LayerKit renders with the MBX 2D unit (mbx2DInitialize), which is not emulated: the
 // display then falls back to the software bitmap renderer (render_for_time: LKRenderBitmapRender into the

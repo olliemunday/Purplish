@@ -64,6 +64,8 @@ else echo "warning: no guest OpenGLES override at $GLES_OVERRIDE: packages built
 if command -v ldid >/dev/null && "$ROOT/apprt/ios/guest/build.sh" "$GUEST"; then
   cp "$GUEST/appinstalld" "$R/appinstalld.guest"
   cp "$GUEST/syslogd-wrap" "$R/syslogd-wrap.guest"
+  cp "$GUEST/appinstalld.armv6" "$R/appinstalld-armv6.guest"     # iPhone OS 1/2
+  cp "$GUEST/syslogd-wrap.armv6" "$R/syslogd-wrap-armv6.guest"
   cp "$GUEST/appcompat.dylib" "$R/appcompat.guest"
 else
   echo "warning: guest helpers not built (needs ldid): the app is built without IPA installs" >&2

@@ -22,6 +22,10 @@ final class DeviceBackend: EmulatorBackend {
     func eraseDevice() -> Bool { purplish_erase_device() != 0 }
     func rootfsProgress() -> Double { purplish_rootfs_progress() }
     func installIPA(path: String) -> Bool { purplish_install_ipa(path) }
+    func installRefusal() -> String {
+        var buf = [CChar](repeating: 0, count: 512)
+        return purplish_install_refusal(&buf, buf.count) ? String(cString: buf) : ""
+    }
     func installPoll() -> (waiting: Int, status: String) {
         var buf = [CChar](repeating: 0, count: 768)
         let n = purplish_install_poll(&buf, buf.count)

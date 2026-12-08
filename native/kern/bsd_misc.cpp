@@ -54,6 +54,11 @@ Ret sys_mmap(Kernel& k, const uint32_t* a) {
             k.patch_swp(k.mem(), r, r + a[1]);
             k.invalidate(k.task(), r, a[1], Kernel::Inval::Mmap);
         }
+        static const std::string mis = "/usr/lib/libmis.dylib";   // signature check stub (Kernel::patch_mis_file)
+        if (f && f->gpath.size() >= mis.size() && f->gpath.compare(f->gpath.size() - mis.size(), mis.size(), mis) == 0) {
+            k.patch_mis_file(k.mem(), k.hfd((int)a[4]), r, (uint64_t)off, a[1]);
+            k.invalidate(k.task(), r, a[1], Kernel::Inval::Mmap);
+        }
     }
     return err ? Ret::fail(err) : Ret::ok(r);
 }
@@ -200,6 +205,9 @@ static Ret map_file_tiger(Kernel& k, const uint32_t* a, uint32_t slide_p) {
             static const std::string lk = "/LayerKit.framework/LayerKit";
             if (f && f->gpath.size() >= lk.size() && f->gpath.compare(f->gpath.size() - lk.size(), lk.size(), lk) == 0)
                 k.patch_layerkit1(k.mem(), at, at + m.size);
+            static const std::string mis = "/usr/lib/libmis.dylib";
+            if (f && f->gpath.size() >= mis.size() && f->gpath.compare(f->gpath.size() - mis.size(), mis.size(), mis) == 0)
+                k.patch_mis_file(k.mem(), hfd, at, (uint64_t)m.off, m.size);
             static const std::string qc = "/QuartzCore.framework/QuartzCore";
             if (f && f->gpath.size() >= qc.size() && f->gpath.compare(f->gpath.size() - qc.size(), qc.size(), qc) == 0)
                 k.patch_quartzcore2(k.mem(), at, at + m.size);

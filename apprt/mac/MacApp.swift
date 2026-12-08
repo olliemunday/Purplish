@@ -21,6 +21,10 @@ final class MacBackend: EmulatorBackend {
     func eraseDevice() -> Bool { purplish_erase_device() != 0 }
     func rootfsProgress() -> Double { purplish_rootfs_progress() }
     func installIPA(path: String) -> Bool { purplish_install_ipa(path) }
+    func installRefusal() -> String {
+        var buf = [CChar](repeating: 0, count: 512)
+        return purplish_install_refusal(&buf, buf.count) ? String(cString: buf) : ""
+    }
     func installPoll() -> (waiting: Int, status: String) {
         var buf = [CChar](repeating: 0, count: 768)
         let n = purplish_install_poll(&buf, buf.count)
@@ -49,12 +53,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // .ipa opened from Finder (Info.plist CFBundleDocumentTypes) or dropped on the Dock icon.
     func application(_ application: NSApplication, open urls: [URL]) {
         let ipas = urls.filter { $0.pathExtension.lowercased() == "ipa" }
-        if let m = AppDelegate.model { ipas.forEach(m.installIPA(from:)) } else { pendingIPAs += ipas }
+        // One at a time: the first one; installIPA explains a refusal (iOS not running, another app installing).
+        guard let first = ipas.first else { return }
+        if let m = AppDelegate.model { m.installIPA(from: first) } else { pendingIPAs = [first] }
     }
 
     func flushPending() {
         guard let m = AppDelegate.model else { return }
-        pendingIPAs.forEach(m.installIPA(from:))
+        if let u = pendingIPAs.first { m.installIPA(from: u) }
         pendingIPAs = []
     }
 }
@@ -97,6 +103,7 @@ struct DeviceCommands: Commands {
         }
         CommandGroup(replacing: .newItem) {
             Button("Install App…") { pickIPA() }.keyboardShortcut("o", modifiers: .command)
+                .disabled(!m.canInstall)
         }
         CommandGroup(after: .saveItem) {
             Button("Save Screenshot") { screenshot() }.keyboardShortcut("s", modifiers: .command).disabled(!up)
@@ -136,11 +143,11 @@ struct DeviceCommands: Commands {
 
     private func pickIPA() {
         let p = NSOpenPanel()
-        p.allowsMultipleSelection = true
+        p.allowsMultipleSelection = false
         p.canChooseDirectories = false
         p.allowedContentTypes = ipaTypes
-        p.message = "Choose iOS apps (.ipa) to install"
-        if p.runModal() == .OK { p.urls.forEach(m.installIPA(from:)) }
+        p.message = "Choose an iOS app (.ipa) to install"
+        if p.runModal() == .OK, let u = p.urls.first { m.installIPA(from: u) }
     }
 
     private func screenshot() {

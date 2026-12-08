@@ -16,13 +16,13 @@ struct dirent { unsigned long long d_ino, d_seekoff; unsigned short d_reclen, d_
 int open(const char*, int, ...); int close(int); long write(int, const void*, unsigned long);
 int rename(const char*, const char*); int link(const char*, const char*); int unlink(const char*); int mkdir(const char*, unsigned short); int chmod(const char*, unsigned short);
 DIR* opendir(const char*); struct dirent* readdir(DIR*); int closedir(DIR*);
-unsigned long strlen(const char*); int strcmp(const char*, const char*);
+unsigned long strlen(const char*); int strcmp(const char*, const char*); int memcmp(const void*, const void*, unsigned long);
 int snprintf(char*, unsigned long, const char*, ...); int usleep(unsigned); int getpid(void); int kill(int, int);
 long read(int, void*, unsigned long);
 void* dlopen(const char*, int); void* dlsym(void*, const char*);
-long time(long*); int stat64(const char*, void*); int notify_post(const char*);
+long time(long*); int notify_post(const char*);
 void* objc_getClass(const char*); void* sel_registerName(const char*); void* objc_msgSend(void*, void*, ...);
-void* objc_autoreleasePoolPush(void); void objc_autoreleasePoolPop(void*);
+
 
 #define DIRP "/private/var/mobile/Media/Purplish"
 #define O_WRONLY 1
@@ -32,6 +32,7 @@ void* objc_autoreleasePoolPush(void); void objc_autoreleasePoolPop(void*);
 #define O_APPEND 8
 
 static void* cf;
+static CFTypeRef plist_any(CFAllocatorRef, CFTypeRef, unsigned long, long*, void*);
 static CFStringRef (*mkstr)(CFAllocatorRef, const char*, unsigned);
 static CFTypeRef (*dget)(CFDictionaryRef, const void*);
 static int (*sget)(CFStringRef, char*, long, unsigned);
@@ -114,13 +115,131 @@ static long installed_ctime(CFStringRef bid) {
         unsigned long l = strlen(path);
         snprintf(path + l, sizeof path - l, "/Info.plist");
         unsigned char st[160];
-        if (stat64(path, st) == 0) t = *(long*)(st + 44);
+        // stat64 is not exported before iOS 4.3; there plain stat is already the stat64 syscall (338), same layout.
+        static int (*st64)(const char*, void*);
+        if (!st64) { void* ls = dlopen("/usr/lib/libSystem.B.dylib", 1); st64 = dlsym(ls, "stat64"); if (!st64) st64 = dlsym(ls, "stat"); }
+        if (st64 && st64(path, st) == 0) t = *(long*)(st + 44);
     }
     void (*rel)(CFTypeRef) = dlsym(cf, "CFRelease");
     rel(all);
     return t;
 }
 
+// itunesstored's own record of a download (Media/Downloads/downloads.<n>.sqlitedb): 1 finished, -1 failed (err gets
+// installd's error name when there is one), 0 still going or unknown. appinstalld runs no run loop, so SSDownloadQueue's
+// client-side objects never update; the database is what itunesstored itself writes.
+// iOS 4 keeps no database: Media/Downloads/manifest.plist holds each download as a keyed archive (class Download,
+// "failed" set when it gave up, e.g. installd's DeviceOSVersionTooLow). Failed entries stay there (cancelDownload:
+// does not drop them), so only more failed entries for bid than when it was queued (manifest_base) count. Returns the
+// number of failed entries for bid; err is set when that is past manifest_base. No error name there.
+static int manifest_base = -1;
+static int manifest_failed(const char* bid, char* err, long errn) {
+    static unsigned char buf[512 << 10];
+    int fd = open("/private/var/mobile/Media/Downloads/manifest.plist", 0);
+    if (fd < 0) return 0;
+    long n = 0;
+    for (long k; n < (long)sizeof buf && (k = read(fd, buf + n, sizeof buf - n)) > 0;) n += k;
+    close(fd);
+    CFTypeRef (*mkdata)(CFAllocatorRef, const void*, long) = dlsym(cf, "CFDataCreate");
+    CFTypeRef (*plist)(CFAllocatorRef, CFTypeRef, unsigned long, long*, void*) = plist_any;
+    CFTypeRef (*aget)(CFTypeRef, long) = dlsym(cf, "CFArrayGetValueAtIndex");
+    long (*acount)(CFTypeRef) = dlsym(cf, "CFArrayGetCount");
+    CFTypeID (*dtid)(void) = dlsym(cf, "CFDictionaryGetTypeID");
+    CFTypeID (*atid)(void) = dlsym(cf, "CFArrayGetTypeID");
+    void (*rel)(CFTypeRef) = dlsym(cf, "CFRelease");
+    const CFTypeRef* yes = dlsym(cf, "kCFBooleanTrue");
+    if (n <= 0 || !mkdata || !plist || !aget || !acount || !dtid || !atid || !rel || !yes) return 0;
+    CFTypeRef data = mkdata(0, buf, n);
+    CFTypeRef root = data ? plist(0, data, 0, 0, 0) : 0;
+    CFTypeRef reps = root && typeid_of(root) == dtid() ? dget(root, mkstr(0, "representations", 0x08000100)) : 0;
+    int r = 0;
+    for (long i = 0; reps && typeid_of(reps) == atid() && i < acount(reps); i++) {
+        CFTypeRef one = plist(0, aget(reps, i), 0, 0, 0);
+        CFTypeRef objs = one && typeid_of(one) == dtid() ? dget(one, mkstr(0, "$objects", 0x08000100)) : 0;
+        int mine = 0, failed = 0;
+        for (long j = 0; objs && typeid_of(objs) == atid() && j < acount(objs); j++) {
+            CFTypeRef o = aget(objs, j);
+            char t[300];
+            if (typeid_of(o) == str_tid) { if (cfstr(o, t, sizeof t) && !strcmp(t, bid)) mine = 1; }
+            else if (typeid_of(o) == dtid() && dget(o, mkstr(0, "failed", 0x08000100)) == *yes) failed = 1;
+        }
+        if (mine && failed) r++;
+        if (one) rel(one);
+    }
+    if (root) rel(root);
+    if (data) rel(data);
+    if (err && manifest_base >= 0 && r > manifest_base) snprintf(err, errn, "%s", "iOS could not install it");
+    return r;
+}
+
+static int store_phase(const char* bid, char* err, long errn) {
+    static void* sq;
+    static int (*sq_open)(const char*, void**, int, const char*);
+    static int (*sq_prep)(void*, const char*, int, void**, const char**);
+    static int (*sq_bind)(void*, int, const char*, int, void*);
+    static int (*sq_step)(void*);
+    static const char* (*sq_text)(void*, int);
+    static const void* (*sq_blob)(void*, int);
+    static int (*sq_bytes)(void*, int);
+    static int (*sq_fin)(void*);
+    static int (*sq_close)(void*);
+    err[0] = 0;
+    if (!sq) {
+        if (!(sq = dlopen("/usr/lib/libsqlite3.dylib", 1))) return 0;
+        sq_open = dlsym(sq, "sqlite3_open_v2"); sq_prep = dlsym(sq, "sqlite3_prepare_v2"); sq_bind = dlsym(sq, "sqlite3_bind_text");
+        sq_step = dlsym(sq, "sqlite3_step"); sq_text = dlsym(sq, "sqlite3_column_text"); sq_blob = dlsym(sq, "sqlite3_column_blob");
+        sq_bytes = dlsym(sq, "sqlite3_column_bytes"); sq_fin = dlsym(sq, "sqlite3_finalize"); sq_close = dlsym(sq, "sqlite3_close");
+    }
+    if (!sq_open || !sq_prep || !sq_bind || !sq_step || !sq_text || !sq_blob || !sq_bytes || !sq_fin || !sq_close) return 0;
+    char db[400] = "";
+    DIR* d = opendir("/private/var/mobile/Media/Downloads");
+    if (!d) return 0;
+    for (struct dirent* e; (e = readdir(d));)
+        if (!memcmp(e->d_name, "downloads.", 10) && ends_with(e->d_name, ".sqlitedb")) {
+            snprintf(db, sizeof db, "/private/var/mobile/Media/Downloads/%s", e->d_name);
+            break;
+        }
+    closedir(d);
+    if (!db[0]) return manifest_base >= 0 && manifest_failed(bid, err, errn) > manifest_base ? -1 : 0;
+    void* h = 0; void* st = 0;
+    int r = 0;
+    if (sq_open(db, &h, 1 /* SQLITE_OPEN_READONLY */, 0) == 0 &&
+        sq_prep(h, "SELECT s.phase, s.download_error FROM download d JOIN download_state s ON s.download_id = d.pid "
+                   "WHERE d.bundle_id = ? ORDER BY d.ROWID DESC LIMIT 1", -1, &st, 0) == 0 &&
+        sq_bind(st, 1, bid, -1, (void*)-1 /* SQLITE_TRANSIENT */) == 0 && sq_step(st) == 100 /* SQLITE_ROW */) {
+        const char* ph = sq_text(st, 0);
+        if (ph && !strcmp(ph, "SSDownloadPhaseFinished")) r = 1;
+        else if (ph && !strcmp(ph, "SSDownloadPhaseFailed")) {
+            r = -1;
+            // download_error: a binary plist {0: code, 1: domain, 2: {SSErrorInstallErrorNameKey: <installd error>}}
+            CFTypeRef (*mkdata)(CFAllocatorRef, const void*, long) = dlsym(cf, "CFDataCreate");
+            CFTypeRef (*plist)(CFAllocatorRef, CFTypeRef, unsigned long, long*, void*) = plist_any;
+            void (*rel)(CFTypeRef) = dlsym(cf, "CFRelease");
+            CFTypeID (*dtid)(void) = dlsym(cf, "CFDictionaryGetTypeID");
+            int n = sq_bytes(st, 1);
+            const void* b = sq_blob(st, 1);
+            CFTypeRef data = b && n > 0 && mkdata ? mkdata(0, b, n) : 0;
+            CFTypeRef root = data && plist ? plist(0, data, 0, 0, 0) : 0;
+            if (root && dtid && typeid_of(root) == dtid()) {
+                CFTypeRef info = dget(root, mkstr(0, "2", 0x08000100));
+                if (info && typeid_of(info) == dtid()) cfstr(dget(info, mkstr(0, "SSErrorInstallErrorNameKey", 0x08000100)), err, errn);
+            }
+            if (root) rel(root);
+            if (data) rel(data);
+        }
+    }
+    if (st) sq_fin(st);
+    if (h) sq_close(h);
+    return r;
+}
+
+// CFPropertyListCreateWithData is iOS 4+; iOS 3 has only CFPropertyListCreateFromXMLData (reads binary plists too).
+static CFTypeRef plist_any(CFAllocatorRef a, CFTypeRef d, unsigned long o, long* fmt, void* err) {
+    static CFTypeRef (*w)(CFAllocatorRef, CFTypeRef, unsigned long, long*, void*);
+    static CFTypeRef (*x)(CFAllocatorRef, CFTypeRef, unsigned long, void*);
+    if (!w && !x) { w = dlsym(cf, "CFPropertyListCreateWithData"); if (!w) x = dlsym(cf, "CFPropertyListCreateFromXMLData"); }
+    return w ? w(a, d, o, fmt, err) : x ? x(a, d, o, 0) : 0;
+}
 static void* msg0(void* o, const char* sel) { return ((void* (*)(void*, void*))objc_msgSend)(o, sel_registerName(sel)); }
 static void* msg1(void* o, const char* sel, const void* a) { return ((void* (*)(void*, void*, const void*))objc_msgSend)(o, sel_registerName(sel), a); }
 
@@ -128,6 +247,34 @@ static void* msg1(void* o, const char* sel, const void* a) { return ((void* (*)(
 // The download is built here from the server's manifest item and queued with SSDownloadQueue under an explicit "prod"
 // bag-type policy, so it uses the bag the host pre-seeded into itunesstored's cache (ipa_server_seed_prefs) instead of
 // Apple's signed bag, which iOS 6 cannot verify.
+static int proc_pid(const char* comm);
+// installd is unpacking a package: it stages in /var/tmp/install_staging.XXXXXX.
+static int install_staging(void) {
+    DIR* d = opendir("/private/var/tmp");
+    if (!d) return 0;
+    int r = 0;
+    for (struct dirent* e; !r && (e = readdir(d));) r = !memcmp(e->d_name, "install_staging.", 16);
+    closedir(d);
+    return r;
+}
+// Total size of the files itunesstored downloads into (Media/Downloads, manifest excluded): -1 if it cannot tell.
+static long long downloads_bytes(void) {
+    DIR* d = opendir("/private/var/mobile/Media/Downloads");
+    if (!d) return -1;
+    long long n = 0;
+    char p[600];
+    unsigned char st[160];   // stat64 layout (armv7): st_size at 60
+    static int (*st64)(const char*, void*);
+    if (!st64) { void* ls = dlopen("/usr/lib/libSystem.B.dylib", 1); st64 = dlsym(ls, "stat64"); if (!st64) st64 = dlsym(ls, "stat"); }
+    for (struct dirent* e; st64 && (e = readdir(d));) {
+        if (e->d_name[0] == '.' || !strcmp(e->d_name, "manifest.plist")) continue;
+        snprintf(p, sizeof p, "/private/var/mobile/Media/Downloads/%s", e->d_name);
+        if (st64(p, st) == 0) n += *(long long*)(st + 60);
+    }
+    closedir(d);
+    return n;
+}
+
 static int store_install(const char* name) {
     char base[200], url[1400], enc[1100], side[600], info[600], bid[300] = "";
     if (!read_small(DIRP "/server", base, sizeof base)) return 0;
@@ -138,9 +285,19 @@ static int store_install(const char* name) {
     void* c_md = ss ? objc_getClass("SSDownloadMetadata") : 0;
     void* c_dl = ss ? objc_getClass("SSDownload") : 0;
     void* c_q = ss ? objc_getClass("SSDownloadQueue") : 0;
+    // iOS 3 has no StoreServices: the same queue lives in iTunesStore.framework (ISDownloadQueue, ISDownload,
+    // ISMutableDownloadMetadata, ISAsset), with int asset types.
+    int ios3 = 0;
+    if (!c_md || !c_dl || !c_q) {
+        void* its = dlopen("/System/Library/PrivateFrameworks/iTunesStore.framework/iTunesStore", 1);
+        c_md = its ? objc_getClass("ISMutableDownloadMetadata") : 0;
+        c_dl = its ? objc_getClass("ISDownload") : 0;
+        c_q = its ? objc_getClass("ISDownloadQueue") : 0;
+        ios3 = c_md && c_dl && c_q && objc_getClass("ISAsset");
+    }
     void* c_url = fw ? objc_getClass("NSURL") : 0;
     void* c_data = fw ? objc_getClass("NSData") : 0;
-    CFTypeRef (*plist)(CFAllocatorRef, CFTypeRef, unsigned long, long*, void*) = dlsym(cf, "CFPropertyListCreateWithData");
+    CFTypeRef (*plist)(CFAllocatorRef, CFTypeRef, unsigned long, long*, void*) = plist_any;
     CFTypeRef (*aget)(CFTypeRef, long) = dlsym(cf, "CFArrayGetValueAtIndex");
     long (*acount)(CFTypeRef) = dlsym(cf, "CFArrayGetCount");
     CFTypeRef (*amake)(CFAllocatorRef, const void**, long, const void*) = dlsym(cf, "CFArrayCreate");
@@ -154,7 +311,8 @@ static int store_install(const char* name) {
     pct_enc(name, enc, sizeof enc);
     snprintf(url, sizeof url, "%s/m/%s", base, enc);
 
-    void* pool = objc_autoreleasePoolPush();
+    // NSAutoreleasePool, not objc_autoreleasePoolPush/Pop: iOS 4's libobjc has no such functions.
+    void* pool = msg0(msg0(objc_getClass("NSAutoreleasePool"), "alloc"), "init");
     void* q = 0; void* dl = 0;
     const char* why = 0;
     void* u = msg1(c_url, "URLWithString:", mkstr(0, url, 0x08000100));
@@ -173,17 +331,69 @@ static int store_install(const char* name) {
         if (!strcmp(k, "software-package")) pkg = dget(a, mkstr(0, "url", 0x08000100));
         else if (!strcmp(k, "display-image")) img = dget(a, mkstr(0, "url", 0x08000100));
     }
-    void* md = meta && pkg ? msg1(msg0(c_md, "alloc"), "initWithKind:", mkstr(0, "software", 0x08000100)) : 0;
+    void* md = 0;
+    if (meta && pkg && ios3) {
+        void* (*dmake)(const void*, long, const void*, const void*) = dlsym(cf, "CFDictionaryCreateMutable");
+        md = dmake ? msg1(msg0(c_md, "alloc"), "initWithDictionary:", dmake(0, 0, dlsym(cf, "kCFTypeDictionaryKeyCallBacks"),
+                                                                         dlsym(cf, "kCFTypeDictionaryValueCallBacks"))) : 0;
+    } else if (meta && pkg) md = msg1(msg0(c_md, "alloc"), "initWithKind:", mkstr(0, "software", 0x08000100));
     if (!md) why = data ? "bad manifest" : "manifest not served";
-    else {
-        msg1(md, "setPrimaryAssetURL:", msg1(c_url, "URLWithString:", pkg));
+    else if (ios3) {
+        // iOS 3 (iTunesStore.framework): ISAsset type 4 = software (ISAssetTypeForDownloadKind); the download is
+        // alloc/init + setAssets:/setMetadata:; the queue takes an asset-type mask.
+        msg1(md, "setKind:", mkstr(0, "software", 0x08000100));
+        if (img) msg1(md, "setDisplayableArtworkURL:", msg1(c_url, "URLWithString:", img));
+        CFTypeRef v;
+        if ((v = dget(meta, mkstr(0, "title", 0x08000100)))) msg1(md, "setTitle:", v);
+        if ((v = dget(meta, mkstr(0, "bundle-identifier", 0x08000100)))) { msg1(md, "setBundleID:", v); cfstr(v, bid, sizeof bid); }
+        if ((v = dget(meta, mkstr(0, "bundle-version", 0x08000100))))
+            ((void (*)(void*, void*, const void*, const void*))objc_msgSend)(md, sel_registerName("setValue:forMetadataKey:"), v, mkstr(0, "bundleVersion", 0x08000100));
+        void* as = ((void* (*)(void*, void*, void*, int))objc_msgSend)(objc_getClass("ISAsset"),
+            sel_registerName("externalAssetWithURL:type:"), msg1(c_url, "URLWithString:", pkg), 4);
+        dl = as ? msg0(msg0(c_dl, "alloc"), "init") : 0;
+        if (dl) {
+            const void* one[1] = { as };
+            msg1(dl, "setAssets:", amake(0, one, 1, acb));
+            msg1(dl, "setMetadata:", md);
+        }
+        int pid = proc_pid("itunesstored");   // same stale-daemon "Waiting..." as iOS 4
+        if (pid > 0) {
+            kill(pid, 15);
+            for (int k = 0; k < 50 && proc_pid("itunesstored") > 0; k++) usleep(100000);
+        }
+        q = ((void* (*)(void*, void*, int))objc_msgSend)(msg0(c_q, "alloc"), sel_registerName("initWithAssetTypes:"), 4);
+        char e0[8];
+        manifest_base = -1;
+        manifest_base = bid[0] ? manifest_failed(bid, e0, sizeof e0) : -1;
+        if (!dl || !q) why = "no ISDownload";
+        else {
+            msg1(q, "addDownload:", dl);
+            msg0(c_q, "postTriggerDownloadNotifications");
+        }
+    } else {
+        // iOS 5+: the metadata names the package and SSDownload is built from it. iOS 4 has neither
+        // setPrimaryAssetURL: nor initWithDownloadMetadata:: the package is an SSDownloadAsset (software) and
+        // the download is initWithAssets:metadata:.
+        void* c_as = objc_getClass("SSDownloadAsset");
+        int ios4 = !(((int (*)(void*, void*, void*))objc_msgSend)(c_dl, sel_registerName("instancesRespondToSelector:"),
+                                                                  sel_registerName("initWithDownloadMetadata:")) & 0xff);
+        if (!ios4) msg1(md, "setPrimaryAssetURL:", msg1(c_url, "URLWithString:", pkg));
         if (img) msg1(md, "setThumbnailImageURL:", msg1(c_url, "URLWithString:", img));
         CFTypeRef v;
         if ((v = dget(meta, mkstr(0, "title", 0x08000100)))) msg1(md, "setTitle:", v);
         if ((v = dget(meta, mkstr(0, "bundle-identifier", 0x08000100)))) { msg1(md, "setBundleIdentifier:", v); cfstr(v, bid, sizeof bid); }
         if ((v = dget(meta, mkstr(0, "bundle-version", 0x08000100))))
             ((void (*)(void*, void*, const void*, const void*))objc_msgSend)(md, sel_registerName("setValue:forMetadataKey:"), v, mkstr(0, "bundleVersion", 0x08000100));
-        dl = msg1(msg0(c_dl, "alloc"), "initWithDownloadMetadata:", md);
+        if (!ios4) dl = msg1(msg0(c_dl, "alloc"), "initWithDownloadMetadata:", md);
+        else if (c_as) {
+            // iOS 4's asset type is an int (StoreServices' SSDownloadKindForAssetType table): 9 = software. Any
+            // other value makes itunesstored finish it as media (iTunes DB import) and delete the IPA.
+            void* as = ((void* (*)(void*, void*, void*, int))objc_msgSend)(c_as, sel_registerName("assetWithURL:type:"),
+                msg1(c_url, "URLWithString:", pkg), 9);
+            const void* one[1] = { as };
+            dl = as ? ((void* (*)(void*, void*, CFTypeRef, void*))objc_msgSend)(msg0(c_dl, "alloc"),
+                sel_registerName("initWithAssets:metadata:"), amake(0, one, 1, acb), md) : 0;
+        }
         // Pin the download to the "prod" URL bag: the host pre-seeds itunesstored's cache with that bag (see
         // ipa_server_seed_prefs), and the download's network constraints then come from it. Left unset (or
         // initWithNetworkConstraints:) the policy defaults to the "external-prod" bag type, which has no cached bag,
@@ -193,13 +403,26 @@ static int store_install(const char* name) {
             msg0(c_pol, "alloc"), sel_registerName("initWithDownloadKind:URLBagType:"),
             mkstr(0, "software", 0x08000100), mkstr(0, "prod", 0x08000100)) : 0;
         if (dl && pol) msg1(dl, "setDownloadPolicy:", pol);
+        // iOS 4: an itunesstored that is already running (it starts at boot and loads the bag) takes the download
+        // (fetches the icon) but never starts it; SpringBoard shows "Waiting..." for good. One that launchd starts for
+        // this add starts it at once. So stop the running one first (launchd starts it again on our message).
+        if (ios4) {
+            int pid = proc_pid("itunesstored");
+            if (pid > 0) {
+                kill(pid, 15);
+                for (int k = 0; k < 50 && proc_pid("itunesstored") > 0; k++) usleep(100000);
+            }
+        }
         const void* kinds[1] = { mkstr(0, "software", 0x08000100) };
         q = msg1(msg0(c_q, "alloc"), "initWithDownloadKinds:", amake(0, kinds, 1, acb));
+        char e0[8];
+        manifest_base = -1;
+        manifest_base = bid[0] ? manifest_failed(bid, e0, sizeof e0) : -1;   // iOS 4: failures from before this install
         if (!dl || !q) why = "no SSDownload";
         else if (!(((int (*)(void*, void*, void*))objc_msgSend)(q, sel_registerName("addDownload:"), dl) & 0xff)) why = "addDownload refused";
     }
     if (why) {
-        objc_autoreleasePoolPop(pool);
+        msg0(pool, "drain");
         char m[160]; snprintf(m, sizeof m, "App Store queue: %s: direct install", why);
         put_status("installing", 0, cur, m);
         return 0;
@@ -216,9 +439,9 @@ static int store_install(const char* name) {
         usleep(250000);
     }
     if (!fetched) {
-        msg1(q, "cancelDownload:", dl);
+        msg1(q, ios3 ? "removeDownload:" : "cancelDownload:", dl);
         usleep(2000000);
-        objc_autoreleasePoolPop(pool);
+        msg0(pool, "drain");
         put_status("installing", 0, cur, "App Store download did not start: direct install");
         return 0;
     }
@@ -227,21 +450,64 @@ static int store_install(const char* name) {
     CFStringRef bs = bid[0] ? mkstr(0, bid, 0x08000100) : 0;
     put_status("installing", 10, cur, "Downloading (App Store)");
     int ok = 0, said = 0;
-    long t1 = time(0);
+    char serr[200] = "";
+    long t1 = time(0), busy = t1;
+    long long dsize = -1;
     while (bs && time(0) - t1 < 1800) {   // 30 min: a big game unpacks slowly under emulation
         if (installed_ctime(bs) >= t0 - 2) { ok = 1; break; }
+        // iOS 3: a download itunesstored gives up on (e.g. "transient error") is not marked failed in the manifest, and
+        // it never retries. Activity = the bytes under Media/Downloads change, or installd is unpacking it (a staging
+        // directory exists; installd itself stays up while we poll MobileInstallationLookup). None for 2 min = stalled.
+        if (ios3) {
+            long long sz = downloads_bytes();
+            if (sz != dsize || install_staging()) { dsize = sz; busy = time(0); }
+            else if (time(0) - busy > 120) { ok = -2; break; }
+        }
+        // itunesstored gave up (e.g. installd's DeviceOSVersionTooLow): cancel it so the placeholder goes, and say why.
+        if (store_phase(bid, serr, sizeof serr) < 0) {
+            msg1(q, ios3 ? "removeDownload:" : "cancelDownload:", dl);
+            ok = -1;
+            break;
+        }
         if (!said && time(0) - t1 > 5) { put_status("installing", 50, cur, "Installing (App Store)"); said = 1; }
         usleep(1000000);
     }
-    objc_autoreleasePoolPop(pool);   // q and dl stay alive (not released): itunesstored owns the download now
+    if (ok == -2) {   // iOS 3 stall: drop it from the queue (the placeholder goes) and install directly
+        msg1(q, "removeDownload:", dl);
+        usleep(2000000);
+        msg0(pool, "drain");
+        unlink(side);
+        unlink(info);
+        put_status("installing", 0, cur, "App Store download stalled: direct install");
+        return 0;
+    }
+    msg0(pool, "drain");   // q and dl stay alive (not released): itunesstored owns the download now
     unlink(side);
     unlink(info);
-    if (ok) put_status("done", 100, cur, "Installed");
+    if (ok > 0) put_status("done", 100, cur, "Installed");
+    else if (ok < 0) put_status("failed", 0, cur, serr[0] ? serr : "App Store install failed");
     else put_status("failed", 0, cur, bs ? "itunesstored did not finish the install" : "no bundle id from the IPA server");
     return 1;
 }
 
 
+
+// pid of a process by name (p_comm), 0 if none: sysctl {CTL_KERN, KERN_PROC, KERN_PROC_ALL}, struct kinfo_proc
+// (armv7: 492 bytes, p_pid at 24, p_comm at 163). -1 if it cannot tell.
+static int proc_pid(const char* comm) {
+    static int (*sc)(int*, unsigned, void*, unsigned long*, void*, unsigned long);
+    static unsigned char buf[256 * 492];
+    if (!sc) { void* ls = dlopen("/usr/lib/libSystem.B.dylib", 1); sc = ls ? dlsym(ls, "sysctl") : 0; }
+    if (!sc) return -1;
+    int mib[3] = {1, 14, 0};
+    unsigned long n = sizeof buf;
+    if (sc(mib, 3, buf, &n, 0, 0) != 0) return -1;
+    unsigned long l = strlen(comm) + 1;
+    for (unsigned long o = 0; o + 492 <= n; o += 492)
+        if (!memcmp(buf + o + 163, comm, l)) return *(int*)(buf + o + 24);
+    return 0;
+}
+static int springboard_running(void) { return proc_pid("SpringBoard") != 0; }   // -1 (cannot tell): do not hold installs back
 
 int main(void) {
     mkdir(DIRP, 0755); mkdir(DIRP "/inbox", 0777); mkdir(DIRP "/work", 0755);
@@ -304,9 +570,15 @@ int main(void) {
         closedir(w);
     }
     // Let boot settle first: installd asked ~3 s into boot (before SpringBoard) failed some runs with
-    // IncorrectArchitecture; after boot it works every time. IPAs dropped meanwhile wait in the inbox.
+    // IncorrectArchitecture; after boot it works every time. So wait for SpringBoard, then a few seconds more for it
+    // (and itunesstored) to come up, instead of a fixed minute; 60 s at most. IPAs dropped meanwhile wait in the inbox.
     put_status("idle", 0, "", "starting");
-    usleep(60u * 1000000u);
+    long tb = time(0), seen = 0;
+    while (time(0) - tb < 60) {
+        if (!seen && springboard_running()) seen = time(0);
+        if (seen && time(0) - seen >= 8) break;
+        usleep(500000);
+    }
     put_status("idle", 0, "", "ready");
 
     for (;;) {

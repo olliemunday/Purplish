@@ -27,3 +27,8 @@ void ipa_server_seed_prefs(const std::string& overlay, const std::string& base);
 // an internal build and itunesstored accepts the unsigned bag from ipa_server_seed_prefs. Device-independent. Call
 // before iOS boots.
 void ipa_server_seed_internal_build(const std::string& overlay, const std::string& rootfs);
+
+// MinimumOSVersion check before an IPA is handed to iOS: "" when it fits os_version (or the IPA names none, or cannot be
+// read: iOS then decides), else a message for the user ("<App> needs iOS 6.0 or later. This iPhone runs iOS 5.1.1.").
+std::string ipa_check_min_os(const std::string& path, const std::string& os_version);
+

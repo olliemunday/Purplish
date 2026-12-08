@@ -24,6 +24,7 @@ int purplish_erase_ios(void);                   // fresh iOS overlay, never boot
 bool purplish_set_profile(const char* profile);  // device picked (ios6.1.3:n41ap), before boot only; false = refused
 void purplish_start(void);                      // boot iOS (phase 5 = waiting for this)
 bool purplish_install_ipa(const char* path);    // queue an IPA (moved from path) for guest installd
+bool purplish_install_refusal(char* buf, size_t n); // why the last purplish_install_ipa said no (false: no reason)
 void purplish_jailbreak(void);                  // Settings > Jailbreak (Cydia bootstrap into the overlay)
 int purplish_jailbreak_poll(double* progress, char* buf, size_t n);
 int purplish_install_poll(char* buf, size_t n); // IPAs waiting; buf = guest status line

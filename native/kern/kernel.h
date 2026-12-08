@@ -82,8 +82,10 @@ public:
     // notify the parent (SIGCHLD, EVFILT_PROC). Ipc::mu held.
     void task_died(Task& t);
     void patch_swp(mem::GuestMem& m, uint32_t lo, uint32_t hi);
-    void patch_layerkit1(mem::GuestMem& m, uint32_t lo, uint32_t hi);   // 1A543a LayerKit: software render-client fallback
-    void patch_mis(mem::GuestMem& m);   // libmis signature check -> success (IOSUSER_REAL_MIS=1 keeps it)
+    void patch_layerkit1(mem::GuestMem& m, uint32_t lo, uint32_t hi);
+    void patch_quartzcore2(mem::GuestMem& m, uint32_t lo, uint32_t hi);   // 5A347/5H11 QuartzCore: CoreSurface contents in the sw renderer   // 1A543a LayerKit: software render-client fallback
+    void patch_mis(mem::GuestMem& m, const std::string& cache_path);
+    void patch_mis_file(mem::GuestMem& m, int hfd, uint32_t at, uint64_t file_off, uint32_t size);   // same, libmis mapped from its file (no shared cache: iPhone OS 1/2)   // libmis signature check -> success (IOSUSER_REAL_MIS=1 keeps it)
     void arm_breakpoints(Task& t);   // debug: IOSUSER_BKPT (kernel.cpp)
     void arm_one(Task& t, uint32_t addr, bool thumb);
     void rearm_breakpoints(Task& t, uint32_t lo, uint32_t hi);   // after a file mapping over [lo, hi)

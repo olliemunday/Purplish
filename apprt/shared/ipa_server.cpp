@@ -98,7 +98,7 @@ void reply(int fd, int code, const char* status, const std::string& type, const 
 
 // ---- IPA metadata ----
 struct IpaInfo {
-    std::string bundle_id, version, title;
+    std::string bundle_id, version, title, min_os;
     std::vector<uint8_t> icon;
 };
 
@@ -155,6 +155,7 @@ bool read_ipa(const std::string& path, IpaInfo* info, bool want_icon) {
     if (info->version.empty()) info->version = "1.0";
     info->title = cfstr(dget(p, "CFBundleDisplayName"));
     if (info->title.empty()) info->title = cfstr(dget(p, "CFBundleName"));
+    info->min_os = cfstr(dget(p, "MinimumOSVersion"));
     std::vector<std::string> icons;
     add_names(dget(dget(dget(p, "CFBundleIcons"), "CFBundlePrimaryIcon"), "CFBundleIconFiles"), icons);
     add_names(dget(p, "CFBundleIconFiles"), icons);
@@ -226,6 +227,16 @@ std::string url_bag() {
         "<key>size-limits</key><dict><key>WiFi</key><integer>0</integer><key>4G</key><integer>0</integer>"
         "<key>3G</key><integer>0</integer><key>2G</key><integer>0</integer></dict>\n"
         "</dict></array>\n"
+        // iOS 4 reads per-kind cellular limits instead (ITEM_TOO_BIG_FOR_NETWORK past them): 1 TB = none.
+        "<key>software-download-size-limit-in-bytes</key><integer>1099511627776</integer>\n"
+        "<key>eBook-download-size-limit-in-bytes</key><integer>1099511627776</integer>\n"
+        // iOS 3 (ISNetworkConfigurationStore): one config per network type; a download needs a network type at least
+        // the first one whose config allows it, and with no configs that is none ("too big for network"). Limit 0 = none.
+        "<key>mobile-connection-type-allows</key><dict>\n"
+        "<key>2G</key><dict><key>p2-software-store-available</key><true/><key>software-download-size-limit-in-bytes</key><integer>0</integer></dict>\n"
+        "<key>3G</key><dict><key>p2-software-store-available</key><true/><key>software-download-size-limit-in-bytes</key><integer>0</integer></dict>\n"
+        "<key>WiFi</key><dict><key>p2-software-store-available</key><true/><key>software-download-size-limit-in-bytes</key><integer>0</integer></dict>\n"
+        "</dict>\n"
         "</dict></plist>\n";
     CFDataRef d = CFDataCreate(nullptr, (const UInt8*)inner.data(), (CFIndex)inner.size());
     CFStringRef k = CFSTR("bag");
@@ -489,3 +500,25 @@ void ipa_server_seed_internal_build(const std::string& overlay, const std::strin
     }
     CFRelease(x);
 }
+
+// "4.3" vs "4.2.1": compares dotted numbers field by field (missing fields are 0). <0, 0, >0.
+static int version_cmp(const std::string& a, const std::string& b) {
+    size_t i = 0, j = 0;
+    while (i < a.size() || j < b.size()) {
+        long x = 0, y = 0;
+        while (i < a.size() && a[i] != '.') { if (isdigit((unsigned char)a[i])) x = x * 10 + (a[i] - '0'); i++; }
+        while (j < b.size() && b[j] != '.') { if (isdigit((unsigned char)b[j])) y = y * 10 + (b[j] - '0'); j++; }
+        if (x != y) return x < y ? -1 : 1;
+        i++; j++;
+    }
+    return 0;
+}
+
+std::string ipa_check_min_os(const std::string& path, const std::string& os_version) {
+    IpaInfo info;
+    if (os_version.empty() || !read_ipa(path, &info, false) || info.min_os.empty()) return "";   // cannot tell: let iOS decide
+    if (version_cmp(os_version, info.min_os) >= 0) return "";
+    std::string name = info.title.empty() ? info.bundle_id : info.title;
+    return name + " needs iOS " + info.min_os + " or later. This iPhone runs iOS " + os_version + ".";
+}
+
