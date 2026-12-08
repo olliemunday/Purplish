@@ -36,7 +36,7 @@ static std::string props(int page, int usage, const char* product, bool display 
     return x;
 }
 
-void registerUserClients(std::shared_ptr<Hid> h, bool sensors) {
+void registerUserClients(std::shared_ptr<Hid> h, bool sensors, bool compass) {
     using kern::iokit::register_user_client;
     using kern::iokit::register_service;
     register_service(kTouchscreenClass, {kTouchscreenClass, "IOHIDEventService"}, props(0x0d, 0x0c, "Multitouch", true));
@@ -48,6 +48,16 @@ void registerUserClients(std::shared_ptr<Hid> h, bool sensors) {
         register_service(kGyroClass, {kGyroClass, "IOHIDEventService"}, props(0xff00, 9, "Gyro"));
         register_user_client(kAccelClass, [h](const std::string&, uint32_t) { return makeSensorClient(h, Sensor::Accel); });
         register_user_client(kGyroClass, [h](const std::string&, uint32_t) { return makeSensorClient(h, Sensor::Gyro); });
+    }
+    if (compass) {   // iOS 6 locationd: CLMagnetometer (0xFF00/10, event type 21), heading for Maps and Compass
+        register_service(kCompassClass, {kCompassClass, "IOHIDEventService"}, props(0xff00, 10, "Compass"));
+        register_user_client(kCompassClass, [h](const std::string&, uint32_t) { return makeSensorClient(h, Sensor::Compass); });
+    }
+    // Touch ID: MobileGestalt's Mesa answer (key "askfjhasfk", which Settings' PSSupportsMesa asks) is whether the
+    // event system has a service with DeviceUsagePage 0x20 (sensor) / DeviceUsage 0x10 (biometric), libMobileGestalt 11D257.
+    if (profile::dev().touch_id) {
+        register_service(kMesaClass, {kMesaClass, "IOHIDEventService"}, props(0x20, 0x10, "Mesa"));
+        register_user_client(kMesaClass, [h](const std::string&, uint32_t) { return makeMesaClient(h); });
     }
 }
 

@@ -27,7 +27,7 @@ struct Contact {
     Phase phase = Phase::Began;
     float x = 0, y = 0;   // pixels for touches(), normalized 0..1 for touchesNormalized()
 };
-enum class Sensor { Accel, Gyro };   // IOHIDEvent types 13 and 20
+enum class Sensor { Accel, Gyro, Compass };   // IOHIDEvent types 13, 20 and 21
 enum class Button { Home, Power, VolumeUp, VolumeDown, Ringer };   // Ringer: the ring/silent switch (a level, not a press)
 
 // ---- wire formats (event.cpp) -----------------------------------------------------------------
@@ -54,7 +54,8 @@ std::vector<uint8_t> encodeDigitizer(uint64_t timestamp, uint32_t parentMask, bo
 std::vector<uint8_t> encodeKeyboard(uint64_t timestamp, uint16_t usagePage, uint16_t usage, bool down,
                                     bool v6 = false);
 void buttonUsage(Button b, uint16_t* page, uint16_t* usage);
-// Accelerometer (type 13, g) / gyro (type 20, deg/s: CoreMotion reports it / 57.3 as rad/s) event: x, y, z IOFixed at data +0x0/+0x4/+0x8, then
+// Accelerometer (type 13, g) / gyro (type 20, deg/s: CoreMotion reports it / 57.3 as rad/s) / compass (type 21,
+// microtesla, minimum size 0x30) event: x, y, z IOFixed at data +0x0/+0x4/+0x8, then
 // motion type and subtype (u32). v6 size 0x34 (IOKit 10B329 _IOHIDEventCreate 0x31d214f8 minimum for 13/20;
 // getters _IOHIDEventGetIntegerValueWithOptions 0x31d22466.. read +0x40/+0x44/+0x48/+0x4c/+0x50 of the
 // object, i.e. event +0x20..+0x30). v4 is the same with the 0x14 base.
@@ -96,7 +97,7 @@ public:
     virtual void touches(const std::vector<Contact>& changes) = 0;
     virtual void touchesNormalized(std::vector<Contact> changes) = 0;
     virtual void button(Button which, bool down) = 0;
-    // One motion sample in the device frame (accel in g, gyro in rad/s, converted to the HID deg/s), sent to every open client of that
+    // One motion sample in the device frame (accel in g, gyro in rad/s, converted to the HID deg/s, compass in µT), sent to every open client of that
     // sensor's service. The host paces it (CoreMotion at 100 Hz on the iPhone). Thread safe.
     virtual void motion(Sensor which, float x, float y, float z) = 0;
     // The guest's ReportInterval for that service in microseconds (IOHIDServiceSetProperty; backboardd sets
@@ -112,6 +113,6 @@ std::unique_ptr<kern::iokit::UserClient> makeButtonsClient(const std::shared_ptr
 std::unique_ptr<kern::iokit::UserClient> makeSensorClient(const std::shared_ptr<Hid>& h, Sensor s);
 
 // Main build only (register.cpp, needs kern/iokit/registry.cpp): register both factories.
-void registerUserClients(std::shared_ptr<Hid> h, bool sensors = false);   // sensors: accel + gyro services
+void registerUserClients(std::shared_ptr<Hid> h, bool sensors = false, bool compass = false);   // sensors: accel + gyro; compass: magnetometer
 
 }  // namespace hid

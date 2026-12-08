@@ -226,8 +226,31 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
                     m.gx = (float)g.rotationRate.x, m.gy = (float)g.rotationRate.y, m.gz = (float)g.rotationRate.z;
                     motion(m);
                 }];
-            fprintf(stderr, "[host] motion: accelerometer %s, gyro %s (100 Hz)\n", mm.accelerometerAvailable ? "on" : "absent",
-                    mm.gyroAvailable ? "on" : "absent");
+            // Magnetometer -> guest compass (locationd computes the heading). CoreMotion's calibrated field
+            // (device motion, host hard-iron bias removed) once it has one, else the raw magnetometer: the guest's
+            // own calibrator then has to learn the host's bias (figure-eight motion).
+            if (mm.magnetometerAvailable) {
+                mm.magnetometerUpdateInterval = 0.02;
+                [mm startMagnetometerUpdates];
+                mm.deviceMotionUpdateInterval = 0.02;
+                [mm startDeviceMotionUpdatesUsingReferenceFrame:CMAttitudeReferenceFrameXArbitraryCorrectedZVertical toQueue:q
+                                                    withHandler:^(CMDeviceMotion* dm, NSError*) {
+                    MotionSample m;
+                    CMCalibratedMagneticField f = dm ? dm.magneticField : CMCalibratedMagneticField{};
+                    if (dm && f.accuracy != CMMagneticFieldCalibrationAccuracyUncalibrated) {
+                        m.mx = (float)f.field.x, m.my = (float)f.field.y, m.mz = (float)f.field.z;
+                    } else if (CMMagnetometerData* r = mm.magnetometerData) {
+                        m.mx = (float)r.magneticField.x, m.my = (float)r.magneticField.y, m.mz = (float)r.magneticField.z;
+                    } else {
+                        return;
+                    }
+                    m.hasMag = true;
+                    motion(m);
+                }];
+            }
+            fprintf(stderr, "[host] motion: accelerometer %s, gyro %s (100 Hz), magnetometer %s (50 Hz)\n",
+                    mm.accelerometerAvailable ? "on" : "absent", mm.gyroAvailable ? "on" : "absent",
+                    mm.magnetometerAvailable ? "on" : "absent");
         });
     }
     // Device battery -> guest IOPMPowerSource (status bar level and charging bolt). The Simulator

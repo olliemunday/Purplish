@@ -178,7 +178,7 @@ public:
     }
 
     void motion(Sensor which, float x, float y, float z) override {
-        int i = which == Sensor::Gyro ? 1 : 0;
+        int i = (int)which;
         uint32_t us = interval_[i].load(std::memory_order_relaxed);
         if (!us) return;
         auto now = std::chrono::steady_clock::now();
@@ -194,14 +194,14 @@ public:
         }
         run([this, which, x, y, z] {
             std::lock_guard<std::mutex> g(st_->m);
-            broadcast(which == Sensor::Gyro ? Kind::Gyro : Kind::Accel, encodeMotion(cfg_.clock(), which, x, y, z, cfg_.v6));
+            broadcast(kindOf(which), encodeMotion(cfg_.clock(), which, x, y, z, cfg_.v6));
         });
     }
 
     void setReportInterval(Sensor which, uint32_t us) override {
-        int i = which == Sensor::Gyro ? 1 : 0;
+        int i = (int)which;
         if (interval_[i].exchange(us) != us && cfg_.trace)
-            fprintf(stderr, "[hid] %s ReportInterval %u us\n", which == Sensor::Gyro ? kGyroClass : kAccelClass, us);
+            fprintf(stderr, "[hid] %s ReportInterval %u us\n", kindClass(kindOf(which)), us);
     }
 
     Stats stats() const override {
@@ -221,7 +221,7 @@ private:
         for (Client* c : st_->clients)
             if (c->kind() == k) any |= c->deliver(ev);
         if (!any) st_->stats.noClient++;
-        bool motion = k == Kind::Accel || k == Kind::Gyro;
+        bool motion = k == Kind::Accel || k == Kind::Gyro || k == Kind::Compass;
         if (st_->trace && (!motion || motionTraced_++ < 8))
             fprintf(stderr, "[hid] %s event %zu bytes%s\n", kindClass(k), ev.size(), any ? "" : " (no open client)");
     }
@@ -307,9 +307,9 @@ private:
     std::shared_ptr<State> st_;
     Slot slots_[kMaxFingers];
     unsigned motionTraced_ = 0;
-    std::atomic<uint32_t> interval_[2] = {0, 0};   // accel, gyro: guest ReportInterval (us)
+    std::atomic<uint32_t> interval_[3] = {0, 0, 0};   // accel, gyro, compass: guest ReportInterval (us)
     std::mutex motionMu_;
-    std::chrono::steady_clock::time_point lastMotion_[2];
+    std::chrono::steady_clock::time_point lastMotion_[3];
 };
 
 std::shared_ptr<State> stateOf(const std::shared_ptr<Hid>& h) {

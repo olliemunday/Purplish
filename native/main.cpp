@@ -499,7 +499,7 @@ int main(int argc, char** argv) {
         hidDev = hid::Hid::create(hc);
         // Also publishes CMHIDTouchscreen / CMHIDButtons, and on iOS 4+ CMHIDAccelerometer / CMHIDGyro
         // (motion events use each version's IOHIDEvent layout; iOS 3 has no gyro and stays without).
-        hid::registerUserClients(hidDev, motion_sensors());
+        hid::registerUserClients(hidDev, motion_sensors(), profile::os().version[0] == '6');
     }
     // Networking (net/): en0 Wi-Fi over host sockets; seeds the overlay's network preferences and
     // publishes the Wi-Fi IOKit entries (before load_device_tree). --net off: lo0 only.
@@ -536,6 +536,7 @@ int main(int argc, char** argv) {
     dcb.motion = [hidDev](const host::MotionSample& m) {   // iPhone app: CoreMotion, device frame
         if (m.hasAccel) hidDev->motion(hid::Sensor::Accel, m.ax, m.ay, m.az);
         if (m.hasGyro) hidDev->motion(hid::Sensor::Gyro, m.gx, m.gy, m.gz);
+        if (m.hasMag) hidDev->motion(hid::Sensor::Compass, m.mx, m.my, m.mz);
     };
     dcb.battery = [](int pct, bool charging, bool external) {   // iPhone app: UIDevice battery
         kern::iokit::set_host_battery(pct, charging, external);
@@ -926,7 +927,7 @@ int main(int argc, char** argv) {
         auto touch = [&](hid::Phase p, int x, int y) { hidDev->touch(p, x, y); };
         unsigned intervalTick = 0;
         bool motionOn = false;   // script `motion`: resend the held sample every glue tick (50 Hz)
-        float motionV[6] = {};
+        float motionV[9] = {};
         // N fingers moving together from (x0,y0) to (x1,y1) each over ms: one HID frame per step.
         struct Path { int x0, y0, x1, y1; };
         auto multi = [&](const std::vector<Path>& ps, int ms) {
@@ -956,16 +957,17 @@ int main(int argc, char** argv) {
                     kern::iokit::Entry* e = st.back();
                     st.pop_back();
                     for (auto& c : e->children) st.push_back(c.get());
-                    bool acc = e->name == hid::kAccelClass, gyr = e->name == hid::kGyroClass;
-                    if (!acc && !gyr) continue;
+                    bool acc = e->name == hid::kAccelClass, gyr = e->name == hid::kGyroClass, mag = e->name == hid::kCompassClass;
+                    if (!acc && !gyr && !mag) continue;
                     const kern::iokit::Value* v = e->props.get("ReportInterval");
-                    hidDev->setReportInterval(gyr ? hid::Sensor::Gyro : hid::Sensor::Accel,
+                    hidDev->setReportInterval(gyr ? hid::Sensor::Gyro : mag ? hid::Sensor::Compass : hid::Sensor::Accel,
                                               v && v->kind == kern::iokit::Value::Number ? (uint32_t)v->num : 0);
                 }
             }
             if (motionOn) {
                 hidDev->motion(hid::Sensor::Accel, motionV[0], motionV[1], motionV[2]);
                 hidDev->motion(hid::Sensor::Gyro, motionV[3], motionV[4], motionV[5]);
+                hidDev->motion(hid::Sensor::Compass, motionV[6], motionV[7], motionV[8]);
             }
             // Debug (IOSUSER_SCRIPT_LIVE=<file>): lines appended to that file ("cmd args", no time) run at once.
             static const char* live = getenv("IOSUSER_SCRIPT_LIVE");
@@ -1024,9 +1026,9 @@ int main(int argc, char** argv) {
                           num(9, 400));
                 } else if (w[0] == "tap2" && w.size() >= 5) {   // tap2 ax ay bx by: two-finger tap
                     multi({{num(1, 0), num(2, 0), num(1, 0), num(2, 0)}, {num(3, 0), num(4, 0), num(3, 0), num(4, 0)}}, 50);
-                } else if (w[0] == "motion") {   // motion AX AY AZ [GX GY GZ] (g, rad/s; device frame) | motion off
+                } else if (w[0] == "motion") {   // motion AX AY AZ [GX GY GZ [MX MY MZ]] (g, rad/s, µT; device frame) | motion off
                     motionOn = !(w.size() > 1 && w[1] == "off");
-                    for (int i = 0; i < 6; i++) motionV[i] = (size_t)(i + 1) < w.size() ? (float)atof(w[i + 1].c_str()) : 0;
+                    for (int i = 0; i < 9; i++) motionV[i] = (size_t)(i + 1) < w.size() ? (float)atof(w[i + 1].c_str()) : 0;
                 } else if (w[0] == "battery" && w.size() > 1) {   // battery PCT [unplugged|charging|full]
                     std::string st = w.size() > 2 ? w[2] : "unplugged";
                     kern::iokit::set_host_battery(atoi(w[1].c_str()), st == "charging", st != "unplugged");

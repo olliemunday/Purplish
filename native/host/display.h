@@ -24,9 +24,10 @@ enum class Button { Home, Power, VolumeUp, VolumeDown, Ringer };   // Ringer: sw
 
 // One CoreMotion sample in the device frame (portrait: +x right, +y up, +z out of the screen).
 struct MotionSample {
-    bool hasAccel = false, hasGyro = false;
+    bool hasAccel = false, hasGyro = false, hasMag = false;
     float ax = 0, ay = 0, az = 0;   // g (gravity included, upright portrait reads about (0, -1, 0))
     float gx = 0, gy = 0, gz = 0;   // rad/s
+    float mx = 0, my = 0, mz = 0;   // µT, magnetic field (calibrated by CoreMotion when it can be)
 };
 
 struct DisplayCallbacks {

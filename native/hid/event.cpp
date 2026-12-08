@@ -10,7 +10,7 @@
 namespace hid {
 namespace {
 
-constexpr uint32_t kTypeKeyboard = 3, kTypeTranslation = 4, kTypeGyro = 20;
+constexpr uint32_t kTypeKeyboard = 3, kTypeTranslation = 4, kTypeGyro = 20, kTypeCompass = 21;
 // iPhone OS 1.0 has one event type fewer below them (1A543a IOKit: IOHIDEventCreateDigitizerEvent type 10,
 // IOHIDEventCreateAccelerometerEvent type 12); SpringBoard reads fingers as type-10 children.
 // Read on every call, never cached: the app boots several profiles in one process.
@@ -197,7 +197,7 @@ std::vector<uint8_t> encodeMotion(uint64_t ts, Sensor s, float x, float y, float
     const Layout& L = layout(v6);
     std::vector<uint8_t> out;
     header(L, out, ts, 1);
-    uint8_t* p = base(L, out, L.motion, s == Sensor::Gyro ? kTypeGyro : typeAccel(), ts, 0, 0);
+    uint8_t* p = base(L, out, L.motion, s == Sensor::Gyro ? kTypeGyro : s == Sensor::Compass ? kTypeCompass : typeAccel(), ts, 0, 0);
     uint8_t* d = p + L.base;
     put32(d + 0x0, (uint32_t)fixed(x));
     put32(d + 0x4, (uint32_t)fixed(y));
