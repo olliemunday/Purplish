@@ -342,6 +342,9 @@ Ret sys_sendto(Kernel& k, const uint32_t* a) {
         for (char& c : t) if ((unsigned char)c < 32) c = ' ';
         fprintf(stderr, "[syslog %d] %s\n", k.task().pid, t.c_str());
     }
+    static const bool logEcho = getenv("IOSUSER_ECHO_ASL") != nullptr;   // syslog datagrams (iPhone OS 2 syslog()); README debug aids
+    if (logEcho && a[2] > 3 && ((const char*)buf.data())[0] == '<')
+        fprintf(stderr, "[syslog %d] %.*s\n", k.task().pid, (int)std::min<uint32_t>(a[2], 1024), (const char*)buf.data());
     ssize_t n = hostio::sendto(s, buf.data(), a[2], (int)a[3], has ? (sockaddr*)&sa : nullptr, has ? l : 0);
     if (n < 0) { int e = errno; sigpipe_on_epipe(k, s, e); return Ret::fail(e); }
     return Ret::ok(n);

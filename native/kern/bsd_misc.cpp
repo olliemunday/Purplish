@@ -42,7 +42,7 @@ Ret sys_mmap(Kernel& k, const uint32_t* a) {
     int64_t off = (int64_t)((uint64_t)a[5] | ((uint64_t)a[6] << 32));
     int err;
     uint32_t r = k.do_mmap(a[0], a[1], a[2], a[3], (int)a[4], off, err);
-    if (k.trace) fprintf(stderr, "[mm] mmap(0x%x, 0x%x, prot %u, flags 0x%x, fd %d, off 0x%llx) = 0x%x\n", a[0], a[1], a[2], a[3], (int)a[4], (long long)off, r);
+    if (k.trace) fprintf(stderr, "[mm] p%d mmap(0x%x, 0x%x, prot %u, flags 0x%x, fd %d, off 0x%llx) = 0x%x\n", k.task().pid, a[0], a[1], a[2], a[3], (int)a[4], (long long)off, r);
     if (!err && (int)a[4] >= 0 && (a[2] & 4) && (!k.task().bkpt_pending.empty() || !k.task().bkpts.empty()))
         k.rearm_breakpoints(k.task(), r, r + a[1]);   // IOSUSER_BKPT in a plug-in mapped now
     // No shared cache (iPhone OS 1.x): dyld maps libSystem from its file, so its SWP spin locks / unbarriered unlock
@@ -59,6 +59,7 @@ Ret sys_mmap(Kernel& k, const uint32_t* a) {
 }
 Ret sys_munmap(Kernel& k, const uint32_t* a) {
     k.check_stack_unmap(k.task(), a[0], a[1], "munmap");
+    if (k.trace) fprintf(stderr, "[mm] p%d munmap(0x%x, 0x%x)\n", k.task().pid, a[0], a[1]);
     k.mem().unmap(a[0], a[1]);
     k.invalidate(k.task(), a[0], a[1], Kernel::Inval::Munmap);
     return Ret::ok(0);

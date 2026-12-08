@@ -214,6 +214,9 @@ Ret sys_write(Kernel& k, const uint32_t* a) {
     // Debug knob: IOSUSER_ECHO_STDERR=1 copies every guest write to fd 2 to host stderr (daemons'
     // stderr is usually a launchd pipe or /dev/null, which hides assertion messages).
     static const bool echo = getenv("IOSUSER_ECHO_STDERR") != nullptr;
+    static const bool aslEcho = getenv("IOSUSER_ECHO_ASL") != nullptr;   // asl_input messages; README debug aids
+    if (aslEcho && n > 16 && memmem(buf.data(), (size_t)n, "[Sender ", 8))
+        fprintf(stderr, "[asl %d] %.*s\n", k.task().pid, (int)std::min<ssize_t>(n, 1024), (const char*)buf.data());
     if (echo && a[0] == 2 && n > 0)
         fprintf(stderr, "[stderr %d] %.*s\n", k.task().pid, (int)std::min<ssize_t>(n, 1024), (const char*)buf.data());
     return n < 0 ? Ret::fail(errno) : Ret::ok(n);

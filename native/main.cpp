@@ -977,6 +977,18 @@ int main(int argc, char** argv) {
                     touch(hid::Phase::Began, num(1, 320), num(2, 480));
                     std::this_thread::sleep_for(std::chrono::milliseconds(80));
                     touch(hid::Phase::Ended, num(1, 320), num(2, 480));
+                } else if (w[0] == "hold") {   // hold x y [ms]: a long press (one finger down, still, then up)
+                    touch(hid::Phase::Began, num(1, 320), num(2, 480));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(num(3, 1500)));
+                    touch(hid::Phase::Ended, num(1, 320), num(2, 480));
+                } else if (w[0] == "jtap") {   // jtap x y [n]: a finger tap: n Moved at 8 ms, +-1 px jitter
+                    int x = num(1, 320), y = num(2, 480), n = num(3, 20);
+                    touch(hid::Phase::Began, x, y);
+                    for (int s = 0; s < n; s++) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                        touch(hid::Phase::Moved, x + (s % 3) - 1, y + ((s / 3) % 3) - 1);
+                    }
+                    touch(hid::Phase::Ended, x, y);
                 } else if (w[0] == "swipe") {
                     int x0 = num(1, 115), y0 = num(2, 863), x1 = num(3, 600), y1 = num(4, 863), ms = num(5, 400);
                     int steps = std::max(2, ms / 16);
@@ -1013,6 +1025,8 @@ int main(int argc, char** argv) {
                     hidDev->button(hid::Button::Ringer, w[1] != "0");
                 } else if (w[0] == "png" && w.size() > 1 && !png_dir.empty()) {
                     disp->savePNG(png_dir + "/" + w[1] + ".png");
+                } else if (w[0] == "poweroff") {   // test hook: reboot(RB_HALT) at the end of a shutdown
+                    k.on_reboot(8);
                 } else if (w[0] == "restart") {   // test hook: what launchd's reboot(RB_AUTOBOOT) does at the end of a shutdown
                     k.on_reboot(0);
                 } else if (w[0] == "kill" && w.size() > 1) {   // test hook: kill <exe substring> [sig, default 9]
@@ -1038,6 +1052,20 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "[glue] hid: %llu enqueued, %llu dropped, %llu notified, %llu without client\n",
                         (unsigned long long)st.enqueued, (unsigned long long)st.dropped, (unsigned long long)st.notified,
                         (unsigned long long)st.noClient);
+            }
+            {   // hid counters every 5 s when they change (the iPhone app's run.log has no script lines)
+                static double next_hid = 5;
+                static uint64_t last_enq = 0, last_drop = 0;
+                if (t >= next_hid) {
+                    next_hid = t + 5;
+                    auto st = hidDev->stats();
+                    if (st.enqueued != last_enq || st.dropped != last_drop) {
+                        last_enq = st.enqueued, last_drop = st.dropped;
+                        fprintf(stderr, "[glue] %.1f s hid: %llu enqueued, %llu dropped, %llu notified\n", t,
+                                (unsigned long long)st.enqueued, (unsigned long long)st.dropped,
+                                (unsigned long long)st.notified);
+                    }
+                }
             }
             if (stats::on && t >= next_tick) {   // IOSUSER_STATS: every 0.5 s
                 next_tick += 0.5;

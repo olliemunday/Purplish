@@ -339,6 +339,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
     psynch_forget_task(k, t);
     t.bkpts.clear();
     t.bkpt_pending.clear();
+    t.bkpt_rel.clear();
     t.tracepts.clear();
     k.arm_breakpoints(t);
     t.fds.copy_from(t.fds, false);   // drop close-on-exec fds and kqueues

@@ -1070,6 +1070,12 @@ void Kernel::arm_breakpoints(Task& t) {
             // "t<addr>": Thumb one-shot; "p<addr>": Thumb tracepoint that stays armed (the instruction there must be a
             // 16-bit push, which the hit handler performs itself), so every call is logged.
             // "a<addr>": ARM tracepoint that stays armed (the instruction there must be stmdb sp!, {...}).
+            // "<p|t|a><maplen>+<off>": relative to a plug-in whose load address moves (see Task::bkpt_rel).
+            if (size_t plus = tok.find('+'); plus != std::string::npos && !tok.empty() && strchr("pta", tok[0])) {
+                t.bkpt_rel.push_back({(uint32_t)strtoul(tok.c_str() + 1, nullptr, 16), (uint32_t)strtoul(tok.c_str() + plus + 1, nullptr, 16), tok[0]});
+                t.bkpt_pending.push_back(0);   // keeps sys_mmap calling rearm_breakpoints
+                continue;
+            }
             bool armtp = !tok.empty() && tok[0] == 'a';
             bool persist = !tok.empty() && (tok[0] == 'p' || armtp);
             bool thumb = !tok.empty() && (tok[0] == 't' || tok[0] == 'p');
@@ -1109,13 +1115,28 @@ void Kernel::arm_one(Task& t, uint32_t a, bool thumb) {
 // patch the mapping overwrote.
 void Kernel::rearm_breakpoints(Task& t, uint32_t lo, uint32_t hi) {
     std::vector<uint32_t> todo;
+    for (auto it = t.bkpt_rel.begin(); it != t.bkpt_rel.end();) {
+        if (hi - lo != it->len) { ++it; continue; }
+        const uint32_t a = lo + it->off;
+        fprintf(stderr, "[bkpt] %d: 0x%08x (mapping 0x%08x + 0x%x)\n", t.pid, a, lo, it->off);
+        if (it->kind != 't') t.tracepts.insert(a);
+        if (it->kind == 'a') arm_one(t, a, false); else arm_one(t, a, true);
+        it = t.bkpt_rel.erase(it);
+    }
     for (auto it = t.bkpt_pending.begin(); it != t.bkpt_pending.end();) {
         uint32_t a = *it & 0x7fffffffu;
         if (a >= lo && a < hi && t.mem->is_mapped(a)) { todo.push_back(*it); it = t.bkpt_pending.erase(it); } else ++it;
     }
     for (auto it = t.bkpts.begin(); it != t.bkpts.end();) {
         uint32_t a = it->first & 0x7fffffffu;
-        if (a >= lo && a < hi) { todo.push_back(it->first); it = t.bkpts.erase(it); } else ++it;
+        if (a >= lo && a < hi) {
+            // Patch still there (mapping did not overwrite it): keep the saved original.
+            const bool th = it->first & 0x80000000u;
+            uint32_t cur = 0;
+            t.mem->read(a, &cur, th ? 2 : 4);
+            if (cur == (th ? (0xDF00u | kSvcBkpt) : (0xEF000000u | kSvcBkpt))) { ++it; continue; }
+            todo.push_back(it->first); it = t.bkpts.erase(it);
+        } else ++it;
     }
     for (uint32_t x : todo) arm_one(t, x & 0x7fffffffu, x & 0x80000000u);
 }
@@ -1149,6 +1170,11 @@ void Kernel::on_svc(uint32_t imm) {
                     for (int i = 0; i < 24; i++) fprintf(stderr, " %08x", mem().r32(c.reg(0) + 4 * (uint32_t)i));
                     fprintf(stderr, "\n");
                 }
+                if (getenv("IOSUSER_TP_DUMP"))   // first 16 bytes at r1-r3 (e.g. an AudioObjectPropertyAddress)
+                    for (int r = 1; r <= 3; r++)
+                        if (mem().is_mapped(c.reg(r)) && mem().is_mapped(c.reg(r) + 15))
+                            fprintf(stderr, "[tp]   [r%d]: %08x %08x %08x %08x\n", r, mem().r32(c.reg(r)), mem().r32(c.reg(r) + 4),
+                                    mem().r32(c.reg(r) + 8), mem().r32(c.reg(r) + 12));
                 std::vector<uint32_t> regs;
                 for (int r = 0; r < 16; r++) if (ins & (1u << r)) regs.push_back(c.reg(r));
                 uint32_t sp = c.reg(13) - 4 * (uint32_t)regs.size();
@@ -1215,6 +1241,15 @@ void Kernel::on_svc(uint32_t imm) {
             fprintf(stderr, "[bkpt]   [r%d+0x%x]:", dreg, doff);
             for (int i = 0; i < 24; i++) { uint32_t v; v = mem().r32(dbase + 4 * i); fprintf(stderr, " %08x", v); }
             fprintf(stderr, "\n");
+            // IOSUSER_BKPT_DUMP_DEREF=<off>: also 96 bytes at [dbase] + off (follow one pointer).
+            if (const char* dd = getenv("IOSUSER_BKPT_DUMP_DEREF")) {
+                uint32_t p = mem().r32(dbase) + (uint32_t)strtoul(dd, nullptr, 0);
+                if (mem().is_mapped(p) && mem().is_mapped(p + 95)) {
+                    fprintf(stderr, "[bkpt]   [[r%d+0x%x]+%s]:", dreg, doff, dd);
+                    for (int i = 0; i < 24; i++) fprintf(stderr, " %08x", mem().r32(p + 4 * (uint32_t)i));
+                    fprintf(stderr, "\n");
+                }
+            }
         }
         invalidate(t, at, 4);
         c.set_reg(15, at);

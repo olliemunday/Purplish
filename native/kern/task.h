@@ -118,6 +118,9 @@ struct Task {
     std::string exe;
     mem::GuestMem* mem = nullptr;
     std::vector<uint32_t> bkpt_pending;                 // IOSUSER_BKPT addresses not mapped yet (bit 31: Thumb)
+    struct RelBkpt { uint32_t len, off; char kind; };
+    std::vector<RelBkpt> bkpt_rel;                       // IOSUSER_BKPT "<kind><maplen>+<off>": at off into the next
+                                                         // executable file mapping of exactly maplen bytes (a plug-in)
     std::set<uint32_t> tracepts;                        // IOSUSER_BKPT "p<addr>": re-armed tracepoints
     std::vector<std::pair<uint32_t, uint32_t>> bkpts;   // IOSUSER_BKPT: armed {addr (bit 31: Thumb), original}
     bool bkpt_deferred = false;                         // IOSUSER_BKPT_AFTER: not armed yet
