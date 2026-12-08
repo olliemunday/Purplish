@@ -120,6 +120,12 @@ static std::string pkg_suffix(void) {
     const ipsw::Firmware* fw = ipsw::known_firmware(p);
     return fw && fw != ipsw::known_firmware(p.substr(0, p.find(':'))) ? std::string("-") + fw->board : "";
 }
+// Package dir of any profile (Settings > Storage lists every installed iOS, not only the picked one).
+static std::string pkg_dir_for(const std::string& p) {
+    const ipsw::Firmware* fw = ipsw::known_firmware(p);
+    std::string suf = fw && fw != ipsw::known_firmware(p.substr(0, p.find(':'))) ? std::string("-") + fw->board : "";
+    return g_base + "/ios" + ipsw::package_os_tag(fw) + "-ipsw" + suf;
+}
 static std::string ipsw_pkg_dir(void) {
     const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
     return g_base + "/ios" + ipsw::package_os_tag(fw) + "-ipsw" + pkg_suffix();
@@ -808,4 +814,44 @@ extern "C" void purplish_host_launch(void) {
     pthread_t th;
     pthread_create(&th, &at, emu_thread, nullptr);
     pthread_attr_destroy(&at);
+}
+
+// ---- Settings > Storage (as apprt/ios/main.mm) ----
+// Deletes a tree the guest wrote (uchg flags and read-only folders would stop a plain remove half way).
+static void storage_remove_tree(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(path, ec))) return;
+    lchflags(path.c_str(), 0);
+    chmod(path.c_str(), 0755);
+    for (auto it = fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const std::string q = it->path().string();
+        lchflags(q.c_str(), 0);
+        if (it->is_directory(ec) && !it->is_symlink(ec)) chmod(q.c_str(), 0755);
+    }
+    ec.clear();
+    fs::remove_all(path, ec);
+}
+extern "C" bool purplish_package_dir(const char* profile, char* buf, int n) {
+    if (!profile || !ipsw::known_firmware(profile) || n <= 0) return false;
+    snprintf(buf, (size_t)n, "%s", pkg_dir_for(profile).c_str());
+    return true;
+}
+// Another device's / version's iOS only (the picked one goes through purplish_erase_device / _ios). 1 = done.
+extern "C" int purplish_delete_package(const char* profile, bool user_only) {
+    if (!profile || !ipsw::known_firmware(profile)) return 0;
+    std::string dir = pkg_dir_for(profile);
+    if (dir == ipsw_pkg_dir() || dir == boot_pkg_dir()) return 0;
+    if (user_only) {
+        storage_remove_tree(dir + "/overlay");
+        unlink((dir + "/overlay.primed").c_str());
+        unlink((dir + "/.erase").c_str());
+        unlink((dir + "/.jailbreak").c_str());
+        LOG("Storage: user data of %s erased", profile);
+    } else {
+        storage_remove_tree(dir);
+        LOG("Storage: %s deleted", profile);
+    }
+    return 1;
 }

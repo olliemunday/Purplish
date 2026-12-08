@@ -258,6 +258,13 @@ static std::string pkg_suffix(void) {
     const ipsw::Firmware* fw = ipsw::known_firmware(p);
     return fw && fw != ipsw::known_firmware(p.substr(0, p.find(':'))) ? std::string("-") + fw->board : "";
 }
+// Package dir of any profile (Settings > Storage lists every installed iOS, not only the picked one).
+static std::string pkg_dir_for(const std::string& p) {
+    const ipsw::Firmware* fw = ipsw::known_firmware(p);
+    std::string suf = fw && fw != ipsw::known_firmware(p.substr(0, p.find(':'))) ? std::string("-") + fw->board : "";
+    return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios" +
+           ipsw::package_os_tag(fw) + "-ipsw" + suf;
+}
 static std::string os_major(void) {
     const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
     return fw ? std::string(fw->version, strcspn(fw->version, ".")) : "6";
@@ -1589,4 +1596,32 @@ int main(int argc, char* argv[]) {
     footprint(&g_main_fp, &g_main_av);
     stage("main");
     @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass([AD class])); }
+}
+
+// ---- Settings > Storage ----
+// Where a profile's iOS package lives (it may not exist). false = profile unknown.
+extern "C" bool purplish_package_dir(const char* profile, char* buf, int n) {
+    if (!profile || !ipsw::known_firmware(profile) || n <= 0) return false;
+    snprintf(buf, (size_t)n, "%s", pkg_dir_for(profile).c_str());
+    return true;
+}
+// Deletes another device's / version's iOS (not the picked one: that goes through purplish_erase_device / _ios,
+// which power it off first). user_only: its user data (overlay) only, so it starts fresh like Erase iPhone; else
+// the whole package. 1 = done, 0 = refused (the picked one, unknown, pushed rootfs).
+extern "C" int purplish_delete_package(const char* profile, bool user_only) {
+    if (!profile || !ipsw::known_firmware(profile) || rootfs_pushed()) return 0;
+    std::string dir = pkg_dir_for(profile);
+    if (dir == ipsw_pkg_dir()) return 0;
+    if (user_only) {
+        // As an erase found at start (prepare_package): no overlay, not primed; the next start makes it again.
+        remove_tree(dir + "/overlay");
+        unlink((dir + "/overlay.primed").c_str());
+        unlink((dir + "/.erase").c_str());
+        unlink((dir + "/.jailbreak").c_str());
+        LOG("Storage: user data of %s erased", profile);
+    } else {
+        remove_tree(dir);
+        LOG("Storage: %s deleted", profile);
+    }
+    return 1;
 }
