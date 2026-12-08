@@ -249,6 +249,17 @@ Ret sys_setsockopt(Kernel& k, const uint32_t* a) {
         nosigpipe_set(s, on != 0);
         return Ret::ok(0);
     }
+    // IP_BOUND_IF (IPPROTO_IP 25) / IPV6_BOUND_IF (IPPROTO_IPV6 125) carry a guest interface index. Guest en0 is
+    // index 2, which on the host is some other interface (gif0 on macOS): configd's captive-network probe binds
+    // its www.apple.com socket to en0, the host connect failed with ENETUNREACH, and Wi-Fi joins sat at the
+    // spinner (iOS 5/6). Guest lo0 (1) is host lo0; any other index means our en0, which is the host's default
+    // route: accept it without binding.
+    if (((a[1] == 0 && a[2] == 25) || (a[1] == 41 && a[2] == 125)) && a[4] >= 4) {
+        uint32_t idx;
+        memcpy(&idx, v.data(), 4);
+        if (net::config().trace) fprintf(stderr, "[net] %d setsockopt(%u, BOUND_IF %u)%s\n", k.task().pid, a[1], idx, idx != 1 ? " -> not bound on host" : "");
+        if (idx != 1) return Ret::ok(0);
+    }
     int r;
     if (a[1] == 0xffff && (a[2] == 0x1005 || a[2] == 0x1006)) {   // SO_SNDTIMEO / SO_RCVTIMEO: 32-bit timeval
         if (a[4] != 8) return Ret::fail(EINVAL);
