@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Built-in StikJIT helper (JITHelper.swift). Started by apprt/ios/BuiltInJIT.swift through NSExtension, found by
+     its bundle id in this install (sideloaders rewrite ids). The extension point is one any app may provide and
+     nothing else calls (FALSEPREDICATE): it is only a way to get a second process. -->
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+<key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+<key>CFBundleName</key><string>PurplishJIT</string>
+<key>CFBundleDisplayName</key><string>Purplish JIT</string>
+<key>CFBundlePackageType</key><string>XPC!</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleShortVersionString</key><string>0.2.0</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>NSExtension</key><dict>
+  <key>NSExtensionPointIdentifier</key><string>com.apple.ar.viewer</string>
+  <key>NSExtensionPrincipalClass</key><string>PurplishJITHelper</string>
+  <key>NSExtensionContextClass</key><string>NSExtensionContext</string>
+  <key>NSExtensionContextHostClass</key><string>NSExtensionContext</string>
+  <key>NSExtensionAttributes</key><dict><key>NSExtensionActivationRule</key><string>FALSEPREDICATE</string></dict>
+</dict>
+<key>XPCService</key><dict>
+  <key>ServiceType</key><string>Application</string>
+  <key>_MultipleInstances</key><true/>
+  <key>_ProcessType</key><string>App</string>
+</dict>
+</dict></plist>

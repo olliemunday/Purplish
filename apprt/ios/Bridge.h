@@ -16,6 +16,8 @@ typedef struct { uint64_t id; int32_t phase, x, y; } PurplishTouch;   // one fin
 void purplish_touches(const PurplishTouch* t, int n);   // multitouch: the changed fingers of one event, one HID frame
 int purplish_ui_poll(char* buf, size_t n);      // apprt/ios/main.mm: phase + last status line
 void purplish_open_jit_helper(void);            // apprt/ios/main.mm: stikdebug://enable-jit
+void purplish_builtin_jit_done(bool ok, const char* msg); // apprt/ios/main.mm: built-in StikJIT result (BuiltInJIT.swift)
+void purplish_builtin_jit_log(const char* msg);           // apprt/ios/main.mm: run.log line
 void purplish_rootfs_build(void);              // apprt/ios/main.mm: build the iOS package (phase 6 = waiting for this)
 double purplish_rootfs_progress(void);          // 0...1 while phase 7 (building) and phase 8 (first boot)
 int purplish_erase_device(void);                // deletes the downloaded iOS (asks to download it again); 1 = iOS powers off first

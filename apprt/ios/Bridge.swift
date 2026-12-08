@@ -16,6 +16,21 @@ final class DeviceBackend: EmulatorBackend {
     }
     func setUpscale(mode: Int, stops: Float) { purplish_set_upscale(Int32(mode), stops) }
     func openJITHelper() { purplish_open_jit_helper() }
+    func builtInJIT() -> BuiltInJITState {
+        BuiltInJITState(supported: BuiltInJIT.supported, hasPairing: BuiltInJIT.foundPairing != nil,
+                        running: BuiltInJIT.isRunning, failed: BuiltInJIT.lastFailed)
+    }
+    func startBuiltInJIT() -> Bool { BuiltInJIT.start(force: true) }
+    /// LocalDevVPN turns itself on and comes back through purplish:// (Info.plist); not installed: its App Store page.
+    func connectLocalDevVPN() {
+        guard let u = URL(string: "localdevvpn://enable?scheme=purplish") else { return }
+        UIApplication.shared.open(u, options: [:]) { ok in
+            if !ok, let store = URL(string: "https://apps.apple.com/app/localdevvpn/id6755608044") {
+                UIApplication.shared.open(store, options: [:], completionHandler: nil)
+            }
+        }
+    }
+    func importPairingFile(_ url: URL) -> String? { BuiltInJIT.importPairing(from: url) }
     func start() { purplish_start() }
     func setProfile(_ p: String) -> Bool { purplish_set_profile(p) }
     func buildRootfs() { purplish_rootfs_build() }

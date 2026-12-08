@@ -915,6 +915,12 @@ extern "C" void purplish_open_jit_helper(void) {
     });
 }
 
+// Built-in StikJIT (BuiltInJIT.swift starts PlugIns/PurplishJIT.appex, which attaches like StikDebug does). The
+// JIT wait needs no result: it sees CS_DEBUGGED; a failure is for the UI (BuiltInJIT.lastFailed) and run.log.
+extern "C" int purplish_builtin_jit_start(void);   // BuiltInJIT.swift: 0 started, 1 use StikDebug, 2 ask the user
+extern "C" void purplish_builtin_jit_log(const char* msg) { LOG("built-in JIT: %s", msg); }
+extern "C" void purplish_builtin_jit_done(bool ok, const char* msg) { LOG("built-in JIT %s: %s", ok ? "done" : "FAILED", msg); }
+
 // Another device picked while iOS is off: this run's iOS is gone (every task ended, guest memory freed), so a fresh
 // run for the new device starts on its own thread from boot_thread() (its package, Restore iOS if missing, then
 // Power On), and this thread, the old run's last one, stays parked. The JIT pool and the screen view carry over.
@@ -1114,12 +1120,15 @@ static void* emu_thread(void*) {
     if (!is_traced() && !granted) {
         // Late attach: StikDebug (or run.sh's lldb) attaches after launch. Wait for it, then prepare the pool.
         // PURPLISH_NO_STIK=1: just wait.
+        // Built-in StikJIT when it can run (iOS 17.4+, pairing file), StikDebug when the user always uses it,
+        // else nothing: the UI asks (Use StikDebug / Use Pairing File) and acts. PURPLISH_NO_BUILTIN_JIT=1: StikDebug.
         g_ui_phase = UI_JIT;
-        LOG("Waiting for JIT debugger: opening StikDebug (or run apprt/ios/run.sh)...");
-        if (!getenv("PURPLISH_NO_STIK")) {
-            sleep(1);   // let the scene become active first: open: from an inactive app is dropped
-            purplish_open_jit_helper();
-        }
+        sleep(1);   // let the scene become active first (open: from an inactive app is dropped; extensions too)
+        const int how = getenv("PURPLISH_NO_STIK") ? -1 : getenv("PURPLISH_NO_BUILTIN_JIT") ? 1 : purplish_builtin_jit_start();
+        LOG(how == 0 ? "Waiting for JIT: built-in StikJIT helper attaching (LocalDevVPN)..."
+            : how == 1 ? "Waiting for JIT debugger: opening StikDebug (or run apprt/ios/run.sh)..."
+                       : "Waiting for JIT: no debugger yet (StikDebug, a pairing file, or apprt/ios/run.sh)");
+        if (how == 1) purplish_open_jit_helper();
         double w0 = now_s();
         while (!is_traced() || !cs_debugged()) usleep(100000);
         LOG("debugger attached after %.1f s", now_s() - w0);
@@ -1479,8 +1488,10 @@ static void try_self_jit(void) {
     int rc_root = 0;
     if (rc != 0 && !cs_debugged()) rc_root = spawn_jit_helper(true);
     // rc: posix_spawn error (1 EPERM = sandboxed, not a TrollStore install) or the helper's exit (ptrace errno, 2 = no detach).
-    snprintf(g_selfjit, sizeof g_selfjit, "self-jit: helper rc=%d root rc=%d -> %s", rc, rc_root,
-             cs_debugged() ? "JIT ON" : "no JIT (needs Open with JIT / StikDebug)");
+    uint32_t csf = 0;
+    csops(getpid(), 0 /* CS_OPS_STATUS */, &csf, sizeof csf);   // logged: what a jailbreak leaves set, for JIT checks
+    snprintf(g_selfjit, sizeof g_selfjit, "self-jit: helper rc=%d root rc=%d csflags=%#x -> %s", rc, rc_root, csf,
+             cs_debugged() ? "JIT ON" : "no JIT (needs built-in JIT / StikDebug)");
     stage(g_selfjit);
 }
 

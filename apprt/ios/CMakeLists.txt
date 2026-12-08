@@ -76,7 +76,7 @@ else()
 endif()
 # App icon: Assets.xcassets (AppIcon, one 1024 PNG; actool makes the sizes). Source: art/make-icon.swift.
 set(APP_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/Assets.xcassets")
-add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_server.cpp Bridge.swift ${UI_SOURCES} ${UI_BOOT_IMAGE} ${UI_PHONE_MODEL}
+add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_server.cpp Bridge.swift BuiltInJIT.swift ${UI_SOURCES} ${UI_BOOT_IMAGE} ${UI_PHONE_MODEL}
     "${APP_ASSETS}" ${IPSW_SOURCES} ${PKG_RESOURCES})
 set_source_files_properties(${UI_BOOT_IMAGE} ${UI_PHONE_MODEL} "${APP_ASSETS}" ${PKG_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 target_include_directories(Purplish PRIVATE "${IPSW_DIR}")
@@ -132,4 +132,41 @@ if(TROLLSTORE)
         XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED NO
         XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY ""
         XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "")
+endif()
+
+# Built-in StikJIT helper (apprt/ios/STIKDEBUG.md): PlugIns/PurplishJIT.appex, started by BuiltInJIT.swift. StikJIT
+# (external-sources/StikJIT, MPL-2.0; prebuilt idevice FFI under MIT) is compiled from source straight into it: no
+# xcframework, no xcodegen, and the app itself never links it (deployment 17.0; the helper is 17.4+).
+set(STIKJIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../external-sources/StikJIT" CACHE PATH "StikJIT checkout (github.com/StikDebug/StikJIT)")
+if(EXISTS "${STIKJIT_DIR}/Sources/StikJIT.swift" AND NOT TROLLSTORE)
+    get_filename_component(STIKJIT_DIR "${STIKJIT_DIR}" ABSOLUTE)
+    file(GLOB STIKJIT_SOURCES "${STIKJIT_DIR}/Sources/*.swift")
+    set(STIKJIT_SCRIPTS "${STIKJIT_DIR}/Scripts/universal.js" "${STIKJIT_DIR}/Scripts/legacy.js")
+    add_executable(PurplishJIT MACOSX_BUNDLE jithelper/JITHelper.swift ${STIKJIT_SOURCES} ${STIKJIT_SCRIPTS})
+    set_source_files_properties(${STIKJIT_SCRIPTS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    target_link_libraries(PurplishJIT PRIVATE "-Wl,-hidden-lidevice_ffi"
+        "-framework JavaScriptCore" "-framework Network" "-framework Security" "-framework CFNetwork"
+        "-framework SystemConfiguration" "-framework IOKit")
+    set_target_properties(PurplishJIT PROPERTIES
+        BUNDLE_EXTENSION appex
+        XCODE_PRODUCT_TYPE com.apple.product-type.app-extension
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/jithelper/Info.plist"
+        XCODE_ATTRIBUTE_INFOPLIST_FILE "${CMAKE_CURRENT_SOURCE_DIR}/jithelper/Info.plist"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${BUNDLE_ID}.JITHelper"
+        XCODE_ATTRIBUTE_PRODUCT_NAME PurplishJIT
+        XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET 17.4
+        XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
+        XCODE_ATTRIBUTE_APPLICATION_EXTENSION_API_ONLY YES
+        XCODE_ATTRIBUTE_SWIFT_INCLUDE_PATHS "\"${STIKJIT_DIR}/idevice\" \"${STIKJIT_DIR}/iokit\""
+        XCODE_ATTRIBUTE_LIBRARY_SEARCH_PATHS "\"${STIKJIT_DIR}/idevice\""
+        XCODE_ATTRIBUTE_HEADER_SEARCH_PATHS "\"${STIKJIT_DIR}/idevice\" \"${STIKJIT_DIR}/iokit\""
+        XCODE_ATTRIBUTE_SWIFT_OPTIMIZATION_LEVEL "-O"
+        XCODE_ATTRIBUTE_SKIP_INSTALL YES
+        XCODE_ATTRIBUTE_CODE_SIGN_STYLE Automatic
+        XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${TEAM}"
+        XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "Apple Development")
+    set_target_properties(Purplish PROPERTIES XCODE_EMBED_APP_EXTENSIONS PurplishJIT)
+    add_dependencies(Purplish PurplishJIT)
+else()
+    message(WARNING "no StikJIT at ${STIKJIT_DIR} (or TrollStore build): no built-in JIT helper, StikDebug only")
 endif()
