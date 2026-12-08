@@ -79,11 +79,18 @@ broken apps than on iOS 6.1.3.
 
 ## Demos
 
-<p align="center">
-  <img src="demos/screen1.png" width="280" alt="Purplish screenshot 1">
-  &nbsp;&nbsp;
-  <img src="demos/screen2.png" width="280" alt="Purplish screenshot 2">
-</p>
+<table align="center">
+  <tr>
+    <td align="center"><img src="demos/picker-iphone.png" width="240" alt="Device picker with the original iPhone"><br><sub>Pick a phone</sub></td>
+    <td align="center"><img src="demos/picker-iphone5.png" width="240" alt="Device picker with the iPhone 5"><br><sub>iPhone 5, iOS 6.1.3</sub></td>
+    <td align="center"><img src="demos/home-iphoneos1.png" width="240" alt="iPhone OS 1.0 Home screen on the 3D iPhone"><br><sub>iPhone OS 1.0 in 3D</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="demos/home-ios6.png" width="240" alt="iOS 6 Home screen on the iPhone 5"><br><sub>iOS 6 Home screen</sub></td>
+    <td align="center"><img src="demos/siri.png" width="240" alt="Siri answering a question on iOS 6"><br><sub>Siri</sub></td>
+    <td align="center"><img src="demos/weather.png" width="240" alt="Weather app showing a live London forecast"><br><sub>Weather</sub></td>
+  </tr>
+</table>
 
 - [Demo 1](demos/demo1.mp4)
 - [OpenGL ES demo](demos/demo-gl.mp4)
