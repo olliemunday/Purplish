@@ -215,6 +215,7 @@ struct Thread {
     uint64_t sys_fp64 = 0, sys_lr64 = 0;   // arm64: x29/x30 at syscall entry (thread dump frame chain)
     uint32_t qos_epoch = 0;                  // R5b: kern::qos::g_epoch this thread last checked (owner only)
     bool qos_raised = false;                 // R5b: this host thread is user-interactive (never lowered)
+    bool qos_lowered = false;                // R5c: this host thread is at utility (a system daemon; kern/qos.h)
 #ifdef IOS_USER_COOPERATIVE
     // ios-web scheduler (web/sched/SCHED-SEAMS.md): control block, entry registers
     // for a syscall restart, state kept across restarts, slice end requests.

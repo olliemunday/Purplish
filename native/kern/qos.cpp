@@ -114,11 +114,35 @@ bool switch_on() {
     return on;
 }
 
+bool lower_on() {
+    static const bool on = [] {
+#if defined(__APPLE__) && !defined(IOS_USER_COOPERATIVE)
+        return raise_on() && env_int("PURPLISH_QOS_LOWER", "IOSUSER_QOS_LOWER", 1) != 0;
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
+namespace {
+// A system daemon (R5c): not an app, not the shell, not launchd.
+bool is_daemon(const Task& t) {
+    const std::string& e = t.exe;
+    if (e.empty() || e.compare(0, 13, "/Applications") == 0 || e.compare(0, 5, "/var/") == 0 ||
+        e.compare(0, 13, "/private/var/") == 0)
+        return false;
+    const char* b = base(e);
+    return strcmp(b, "launchd") && strcmp(b, "SpringBoard") && strcmp(b, "backboardd") && strcmp(b, "mediaserverd");
+}
+}  // namespace
+
 void init(Kernel&) {
     static bool done = false;
     if (done) return;
     done = true;
-    fprintf(stderr, "[qos] raise=%d switch=%d gate_s=%llu\n", raise_on() ? 1 : 0, switch_on() ? 1 : 0, (unsigned long long)(gate_ns() / 1000000000ull));
+    fprintf(stderr, "[qos] raise=%d switch=%d lower=%d gate_s=%llu\n", raise_on() ? 1 : 0, switch_on() ? 1 : 0, lower_on() ? 1 : 0,
+            (unsigned long long)(gate_ns() / 1000000000ull));
     if (raise_on()) gles_present_hook = on_gl_present;
 }
 
@@ -142,7 +166,19 @@ void note_swap() {
 
 void check(Thread& th) {
     th.qos_epoch = g_epoch.load(std::memory_order_acquire);
-    if (!g_open.load(std::memory_order_acquire) || th.qos_raised || !th.task || !th.task->qos_ui.load(std::memory_order_relaxed)) return;
+    if (!g_open.load(std::memory_order_acquire) || th.qos_raised || !th.task) return;
+    if (!th.task->qos_ui.load(std::memory_order_relaxed)) {
+#ifdef __APPLE__
+        if (!th.qos_lowered && lower_on() && is_daemon(*th.task)) {
+            th.qos_lowered = true;
+            int rc = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+            if (g_lines.fetch_add(1, std::memory_order_relaxed) < 400 || rc)
+                fprintf(stderr, "[qos-lower] t=%.3f pid=%d exe=%s tid=%llu rc=%d\n", perf::t_s(), th.task->pid, base(th.task->exe),
+                        (unsigned long long)th.tid, rc);
+        }
+#endif
+        return;
+    }
     th.qos_raised = true;
 #ifdef __APPLE__
     int rc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -156,6 +192,10 @@ void birth(Thread& th) {
 #ifdef __APPLE__
     if (!raise_on()) return;
     th.qos_epoch = 0;   // check() at the first svc
+    if (qos_class_self() == QOS_CLASS_UTILITY) {   // made by a lowered daemon's thread: own task decides (check())
+        if (!(th.task && lower_on() && is_daemon(*th.task))) pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+        return;
+    }
     if (qos_class_self() != QOS_CLASS_USER_INTERACTIVE) return;
     // Created by a raised thread. Keep it only if its own task is raised (one class per task): a raised
     // thread spawning another task's thread must not hand it user-interactive.
