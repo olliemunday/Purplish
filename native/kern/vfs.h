@@ -8,9 +8,16 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <shared_mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace kern {
+
+// Host <-> guest file names that differ (iPhone sandbox; vfs.cpp). Identity on other hosts.
+std::string vfs_host_name(const std::string& path);
+std::string vfs_guest_name(const std::string& path_or_leaf);
+
 
 // Sizes of the fake disk0s1 (rootfs: the profile's volume size, e.g. 8C148 = 108037 blocks of
 // 8 KB) and disk0s2.
@@ -26,6 +33,11 @@ public:
     // Lexical normalisation against `cwd` (no symlinks).
     std::string normalize(const std::string& guest, const std::string& cwd = "/") const;
     // Guest path with every symlink resolved (the last one only if follow_last).
+    // chroot: absolute guest paths of the calling host thread are taken under `root` (set per syscall by Kernel::bsd).
+    // The canonical paths this returns are real guest paths (they include the prefix), and vfs.resolve() takes
+    // canonical paths again, so a path already under the prefix is left alone (a chrooted process cannot name
+    // "<root>/<root>/..." directly).
+    static void set_thread_root(const std::string& root);
     std::string canonical(const std::string& guest, const std::string& cwd = "/", bool follow_last = true) const;
     // Host path for reading (overlay wins if the file exists there).
     std::string resolve(const std::string& guest, const std::string& cwd = "/", bool follow_last = true,
@@ -41,6 +53,13 @@ public:
     // startup, kern/seed.cpp), shown to the guest as block / char devices so the boot-time
     // `fsck -q` finds clean volumes. Returns the partition (1, 2) | 0x10 for raw, or 0.
     static int disk_dev(const std::string& canonical_path);
+    // iPhone OS 1.x: /dev/cu.bluetooth, the CSR chip's UART, as a host pty whose far end is drained and never
+    // answers (no chip). BlueTool's script commands then time out and it exits; with no device node at all it
+    // crashes in `csr -s` and BTServer reruns it forever. Call once at startup; true if the node is set up.
+    static bool start_bt_uart();
+    static bool is_bt_uart(const std::string& canonical_path);
+    // The host fd for an open of the UART's host path (a dup of the socketpair end), or -2 for any other path.
+    static int open_bt_uart(const std::string& host_path);
     // st_dev the guest sees: one id per fake mount (the data partition = /private/var, the
     // rootfs = everything else), whichever host volume (overlay or rootfs image) holds the file.
     // XNU code compares st_dev of a dir and its entries (launchctl's empty_dir) to find mounts.
@@ -73,6 +92,11 @@ private:
     mutable std::mutex wh_mu;
     mutable std::atomic<bool> wh_loaded{false}, wh_any{false};
     mutable std::unordered_set<std::string> wh, opq;
+    // canonical(): rootfs symlink lookups by host path (read-only rootfs, so only with an overlay). Value: "\x01"
+    // not a symlink (or missing), else the link target ("" = readlink failed).
+    mutable std::shared_mutex rlink_mu;
+    mutable std::unordered_map<std::string, std::string> rlink;
+    bool root_link(const std::string& host, std::string& target) const;
     mutable std::mutex suid_mu;
     mutable bool suid_loaded = false;
     mutable std::unordered_set<uint64_t> suid;

@@ -55,6 +55,17 @@ public:
     void mark_written(const void* host, size_t len);
     void set_assume_all_dirty(bool on);
 
+    // Lazy flush (iOS 7 profile): glFlush leaves rendered IOSurfaces dirty, and writeback() at the swap
+    // writes the swapped surface into guest memory once per frame. Off (default) = flush writes back.
+    void set_lazy_flush(bool on);
+    // Report GL_EXT_shader_framebuffer_fetch to the guest shim (when the host renderer can do it). Every real
+    // iOS GPU of the era has it; iOS 7 CoreAnimation renders no backdrop blur (Control Center, Notification
+    // Center, alerts) without it. Off = the capability answer every board was qualified with (none).
+    void set_framebuffer_fetch(bool on);
+    // The calling task's dirty surfaces at guest address `base` into guest memory (with that context
+    // current on this thread). Returns how many contexts wrote. Thread-safe like handle_call.
+    int writeback(const GuestMemory& mem, uint32_t base);
+
     // Drop every host context (guest reboot). Handles stay monotonic.
     void reset();
     // A guest task died: `opaque` is the GuestMemory::opaque its calls carried. The native contexts and

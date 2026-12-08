@@ -12,7 +12,7 @@ bool queueEnqueue(kern::iokit::UserClientHost& host, uint32_t base, const void* 
     const uint32_t queueSize = hdr[0], head = hdr[1], tail = hdr[2];
     const uint32_t entry = size + 4;
     const uint32_t dataBase = base + kQueueHeaderSize;
-    if (queueSize > kQueueDataSize || head > queueSize || tail > queueSize || entry < size) return false;
+    if (queueSize > queueDataSize() || head > queueSize || tail > queueSize || entry < size) return false;
 
     uint32_t at, newTail;
     bool marker = false;

@@ -12,6 +12,7 @@
 #include <mutex>
 
 #include "hid.h"
+#include "profile/profile.h"
 
 namespace hid {
 namespace {
@@ -21,9 +22,10 @@ using kern::iokit::kIOReturnUnsupported;
 constexpr int kIOReturnError = (int)0xe00002bc;  // what real services answer to copyEvent
 constexpr int kIOReturnNoMemory = (int)0xe00002bd;
 
-enum class Kind { Touch, Buttons, Accel, Gyro };
+enum class Kind { Touch, Buttons, Accel, Gyro, Compass, Mesa };
+Kind kindOf(Sensor s) { return s == Sensor::Gyro ? Kind::Gyro : s == Sensor::Compass ? Kind::Compass : Kind::Accel; }
 const char* kindClass(Kind k) {
-    return k == Kind::Touch ? kTouchscreenClass : k == Kind::Buttons ? kButtonsClass : k == Kind::Accel ? kAccelClass : kGyroClass;
+    return k == Kind::Touch ? kTouchscreenClass : k == Kind::Buttons ? kButtonsClass : k == Kind::Accel ? kAccelClass : k == Kind::Gyro ? kGyroClass : k == Kind::Mesa ? kMesaClass : kCompassClass;
 }
 
 class Client;
@@ -32,6 +34,12 @@ struct State {
     std::vector<Client*> clients;
     Stats stats;
     bool trace = false;
+    // Ring/silent switch level (true = ring). iPhone OS 1.x/2.x SpringBoard never polls it: it keeps
+    // com.apple.springboard.ringerstate at 0 (silent, so mediaserverd drops every system sound) until the
+    // buttons service reports the switch, which the real driver does when the event system opens it.
+    bool ringer = true;
+    std::function<uint64_t()> clock;
+    bool v6 = false;
 };
 
 class Client final : public kern::iokit::UserClient {
@@ -53,7 +61,10 @@ public:
         std::lock_guard<std::mutex> g(st_->m);
         if (st_->trace) fprintf(stderr, "[hid] %s sel %u (%u scalars)\n", name(), sel, nsin);
         switch (sel) {
-            case 0: open_ = true; return kIOReturnSuccess;    // open(options)
+            case 0:                                           // open(options)
+                open_ = true;
+                if (kind_ == Kind::Buttons && profile::pre3()) ringerPending_ = true, reportRinger();
+                return kIOReturnSuccess;
             case 1: open_ = false; return kIOReturnSuccess;   // close(options)
             case 2: return kIOReturnError;                    // copyEvent: no polled state
             case 3: return kIOReturnSuccess;                  // setElementValue(page, usage, value)
@@ -65,21 +76,31 @@ public:
         if (type != 0 || !host || !host->map_anywhere) return kIOReturnUnsupported;
         std::lock_guard<std::mutex> g(st_->m);
         if (!queue_) {
-            uint32_t a = host->map_anywhere(kQueueHeaderSize + kQueueDataSize);
+            uint32_t a = host->map_anywhere(kQueueHeaderSize + queueDataSize());
             if (!a) return kIOReturnNoMemory;
-            uint32_t hdr[3] = {kQueueDataSize, 0, 0};
+            uint32_t hdr[3] = {queueDataSize(), 0, 0};
             if (!host->write(a, hdr, sizeof hdr)) return kIOReturnNoMemory;
             queue_ = a;
         }
         *addr = queue_;
-        *size = kQueueHeaderSize + kQueueDataSize;
+        *size = kQueueHeaderSize + queueDataSize();
         if (st_->trace) fprintf(stderr, "[hid] %s queue at 0x%08x\n", name(), queue_);
+        reportRinger();
         return kIOReturnSuccess;
     }
 
     void setNotificationPort(uint32_t type) override {
         std::lock_guard<std::mutex> g(st_->m);
         if (type == 0) notify_ = true;
+        reportRinger();
+    }
+
+    // Called with st_->m held: the switch level once the client is open and can be woken (see State::ringer).
+    void reportRinger() {
+        if (ringerPending_ && deliver(encodeKeyboard(st_->clock(), 0x0B, 0x2E, st_->ringer, st_->v6))) {
+            ringerPending_ = false;
+            if (st_->trace) fprintf(stderr, "[hid] %s ringer %d at open\n", name(), st_->ringer);
+        }
     }
 
     // Called with st_->m held.
@@ -112,7 +133,7 @@ private:
     std::shared_ptr<State> st_;
     Kind kind_;
     uint32_t queue_ = 0;
-    bool open_ = false, notify_ = false;
+    bool open_ = false, notify_ = false, ringerPending_ = false;
 };
 
 class HidImpl final : public Hid {
@@ -120,6 +141,8 @@ public:
     explicit HidImpl(Config c) : cfg_(std::move(c)), st_(std::make_shared<State>()) {
         st_->trace = cfg_.trace;
         if (!cfg_.clock) cfg_.clock = [] { return mach_absolute_time(); };
+        st_->clock = cfg_.clock;
+        st_->v6 = cfg_.v6;
     }
 
     void touch(Phase ph, int x, int y) override { touches({Contact{0, ph, (float)x, (float)y}}); }
@@ -150,12 +173,13 @@ public:
             uint16_t page, usage;
             buttonUsage(b, &page, &usage);
             std::lock_guard<std::mutex> g(st_->m);
+            if (b == Button::Ringer) st_->ringer = down;
             broadcast(Kind::Buttons, encodeKeyboard(cfg_.clock(), page, usage, down, cfg_.v6));
         });
     }
 
     void motion(Sensor which, float x, float y, float z) override {
-        int i = which == Sensor::Gyro ? 1 : 0;
+        int i = (int)which;
         uint32_t us = interval_[i].load(std::memory_order_relaxed);
         if (!us) return;
         auto now = std::chrono::steady_clock::now();
@@ -171,14 +195,14 @@ public:
         }
         run([this, which, x, y, z] {
             std::lock_guard<std::mutex> g(st_->m);
-            broadcast(which == Sensor::Gyro ? Kind::Gyro : Kind::Accel, encodeMotion(cfg_.clock(), which, x, y, z, cfg_.v6));
+            broadcast(kindOf(which), encodeMotion(cfg_.clock(), which, x, y, z, cfg_.v6));
         });
     }
 
     void setReportInterval(Sensor which, uint32_t us) override {
-        int i = which == Sensor::Gyro ? 1 : 0;
+        int i = (int)which;
         if (interval_[i].exchange(us) != us && cfg_.trace)
-            fprintf(stderr, "[hid] %s ReportInterval %u us\n", which == Sensor::Gyro ? kGyroClass : kAccelClass, us);
+            fprintf(stderr, "[hid] %s ReportInterval %u us\n", kindClass(kindOf(which)), us);
     }
 
     Stats stats() const override {
@@ -198,7 +222,7 @@ private:
         for (Client* c : st_->clients)
             if (c->kind() == k) any |= c->deliver(ev);
         if (!any) st_->stats.noClient++;
-        bool motion = k == Kind::Accel || k == Kind::Gyro;
+        bool motion = k == Kind::Accel || k == Kind::Gyro || k == Kind::Compass;
         if (st_->trace && (!motion || motionTraced_++ < 8))
             fprintf(stderr, "[hid] %s event %zu bytes%s\n", kindClass(k), ev.size(), any ? "" : " (no open client)");
     }
@@ -208,10 +232,22 @@ private:
     // multitouch driver does; a lifted finger is sent once with touch 0 and then leaves its slot. The hand
     // (parent) carries the OR of the finger masks and touch = any finger still down. iOS 6
     // _IOHIDEventCreateWithData (0x31d2329c) climbs to the hand for each depth-1 finger, so they are siblings.
+    // iOS 7 digitizer event mask bits the touch firmware sets for a touch that starts at the bezel:
+    // FromEdgeFlat 0x400, FromEdgeTip 0x800, FromCorner 0x1000. SpringBoard 7.1.2 (0x5d8a6) reads them
+    // from the hand's mask into the touch flags; _UIScreenEdgePanRecognizer's bottom edge (Control
+    // Center) needs FromEdgeFlat or FromEdgeTip, and without either fails as soon as the touch begins.
+    static constexpr uint32_t kFromEdgeFlat = 0x400;
+    const bool ios7_ = atoi(profile::os().version) >= 7;
+    static bool atEdge(float x, float y) {  // normalized 0..1
+        constexpr float m = 0.04f;
+        return x < m || y < m || x > 1 - m || y > 1 - m;
+    }
+
     void frame(const std::vector<Contact>& changes) {
         static constexpr uint32_t kIdentity[kMaxFingers] = {2, 3, 4, 5, 1};
         for (auto& s : slots_) s.mask = 0;
-        bool changed = false;
+        bool changed = false, moved = false;
+        float mdx = 0, mdy = 0;   // first moved finger's step (iPhone OS 1 translation child)
         for (auto& c : changes) {
             Slot* s = nullptr;
             for (auto& t : slots_)
@@ -220,7 +256,7 @@ private:
                 for (auto& t : slots_)
                     if (!t.active) { s = &t; break; }
                 if (!s) continue;  // more fingers than slots: ignore this one
-                *s = Slot{true, false, c.id, c.x, c.y, 3};
+                *s = Slot{true, false, c.id, c.x, c.y, 3, ios7_ && atEdge(c.x, c.y)};
                 changed = true;
                 continue;
             }
@@ -229,6 +265,7 @@ private:
                 s->x = c.x, s->y = c.y, s->mask = 3, s->lifting = true;
                 changed = true;
             } else if (s->x != c.x || s->y != c.y) {  // Moved, or Began for a finger already down
+                if (!moved) moved = true, mdx = c.x - s->x, mdy = c.y - s->y;
                 s->x = c.x, s->y = c.y, s->mask |= 4;
                 changed = true;
             }
@@ -248,11 +285,13 @@ private:
             f.eventMask = s.mask;
             fingers.push_back(f);
             parentMask |= s.mask;
+            if (s.edge) parentMask |= kFromEdgeFlat;
             anyDown |= !s.lifting;
         }
         // Parent x/y = first finger still down (encodeDigitizer uses fingers[0]).
         std::stable_partition(fingers.begin(), fingers.end(), [](const Finger& f) { return f.touching; });
-        broadcast(Kind::Touch, encodeDigitizer(cfg_.clock(), parentMask, anyDown, fingers, cfg_.v6));
+        if (!cfg_.touchPoints) mdx *= 320.0f, mdy *= 480.0f;   // normalized -> 1.x screen points
+        broadcast(Kind::Touch, encodeDigitizer(cfg_.clock(), parentMask, anyDown, fingers, cfg_.v6, moved && anyDown, mdx, mdy));
         for (auto& s : slots_)
             if (s.lifting) s = Slot{};
     }
@@ -262,15 +301,16 @@ private:
         uint64_t id = 0;
         float x = 0, y = 0;
         uint32_t mask = 0;
+        bool edge = false;  // began at the bezel (iOS 7 FromEdgeFlat)
     };
 
     Config cfg_;
     std::shared_ptr<State> st_;
     Slot slots_[kMaxFingers];
     unsigned motionTraced_ = 0;
-    std::atomic<uint32_t> interval_[2] = {0, 0};   // accel, gyro: guest ReportInterval (us)
+    std::atomic<uint32_t> interval_[3] = {0, 0, 0};   // accel, gyro, compass: guest ReportInterval (us)
     std::mutex motionMu_;
-    std::chrono::steady_clock::time_point lastMotion_[2];
+    std::chrono::steady_clock::time_point lastMotion_[3];
 };
 
 std::shared_ptr<State> stateOf(const std::shared_ptr<Hid>& h) {
@@ -288,7 +328,10 @@ std::unique_ptr<kern::iokit::UserClient> makeButtonsClient(const std::shared_ptr
     return std::make_unique<Client>(stateOf(h), Kind::Buttons);
 }
 std::unique_ptr<kern::iokit::UserClient> makeSensorClient(const std::shared_ptr<Hid>& h, Sensor s) {
-    return std::make_unique<Client>(stateOf(h), s == Sensor::Gyro ? Kind::Gyro : Kind::Accel);
+    return std::make_unique<Client>(stateOf(h), kindOf(s));
+}
+std::unique_ptr<kern::iokit::UserClient> makeMesaClient(const std::shared_ptr<Hid>& h) {
+    return std::make_unique<Client>(stateOf(h), Kind::Mesa);
 }
 
 }  // namespace hid

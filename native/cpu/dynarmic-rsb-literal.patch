@@ -1,0 +1,78 @@
+Purplish: RSB host pointers (PushRSB, BlockRelocationType::MoveToScratch1) are an 8-byte literal read with
+LDR Xscratch1, so relinking is one atomic data store. The ADRP+ADD pair was rewritten as two instructions
+while other threads of a shared code space ran the block; a torn pair sent the RSB to a wild host address
+(SIGILL in JIT code, lr = RSB index). Apply after dynarmic-a64-shared.patch: git -C <dynarmic> apply <file>
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <cstdio>
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstdlib>
+ #include <cstring>
+@@ -152,7 +153,6 @@
+ namespace Dynarmic::Backend::Arm64 {
+ namespace {
+ constexpr s64 kBranchReach = 120ll << 20;  // B/BL reach is +-128 MB; keep a margin
+-constexpr s64 kAdrlReach = 4000ll << 20;   // ADRP+ADD reach is +-4 GB
+ s64 Distance(const void* from, const void* to) {
+     return static_cast<s64>(mcl::bit_cast<u64>(to)) - static_cast<s64>(mcl::bit_cast<u64>(from));
+ }
+@@ -874,15 +874,11 @@
+             }
+             break;
+         case BlockRelocationType::MoveToScratch1: {
+-            const void* t = target_ptr;
+-            if (t && !(Distance(site, t) > -kAdrlReach && Distance(site, t) < kAdrlReach)) {
+-                CountFarLink("adrl");
+-                t = nullptr;
+-            }
+-            if (!t) {
+-                t = FindChunk(site).helpers->return_to_dispatcher;
+-            }
+-            c.ADRL(Xscratch1, t);
++            // LDR Xscratch1, literal at site + 8 (see EmitBlockLinkRelocation): store the literal atomically.
++            const ChunkRef& ch = FindChunk(site);
++            const void* t = target_ptr ? (const void*)target_ptr : (const void*)ch.helpers->return_to_dispatcher;
++            auto* slot = reinterpret_cast<std::atomic<u64>*>(reinterpret_cast<std::byte*>(ch.rw) + (reinterpret_cast<u64>(site) + 8 - ch.rx));
++            slot->store(reinterpret_cast<u64>(t), std::memory_order_release);
+             break;
+         }
+         default:
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++#include <cstdlib>
+ #include "dynarmic/backend/arm64/emit_arm64.h"
+ 
+ #include <oaknut/oaknut.hpp>
+@@ -273,6 +274,24 @@
+ }
+ 
+ void EmitBlockLinkRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, const IR::LocationDescriptor& descriptor, BlockRelocationType type) {
++    if (type == BlockRelocationType::MoveToScratch1) {
++        // Purplish: LDR Xscratch1, [pc+8]; B over; .quad target, the literal 8-byte aligned. Relinking
++        // stores the literal (one single-copy-atomic data write). The ADRP+ADD form was rewritten as two
++        // instructions while other threads of a shared code space ran the block: a torn pair put a wild
++        // host address in the RSB -> SIGILL / garbage execution.
++        if (code.xptr<std::uintptr_t>() & 7) {
++            code.NOP();
++        }
++        ctx.ebi.block_relocations.emplace_back(BlockRelocation{descriptor, static_cast<u32>(code.xptr<CodePtr>() - ctx.ebi.entry_point), type});
++        oaknut::Label lit, over;
++        code.LDR(Xscratch1, lit);
++        code.B(over);
++        code.l(lit);
++        code.dw(0);
++        code.dw(0);
++        code.l(over);
++        return;
++    }
+     ctx.ebi.block_relocations.emplace_back(BlockRelocation{descriptor, static_cast<u32>(code.xptr<CodePtr>() - ctx.ebi.entry_point), type});
+     switch (type) {
+     case BlockRelocationType::Branch:

@@ -1,0 +1,15 @@
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -908,7 +908,11 @@
+     for (u32 i = ref->second; i != kNoSite; i = link_sites[i].next) {
+         const LinkSite& s = link_sites[i];
+         LinkBlockLink(s.site, target_ptr, s.type);
+-        mem.invalidate(reinterpret_cast<u32*>(s.site), 8);  // B, or ADRP+ADD
++        // Purplish: MoveToScratch1 only rewrites the data literal its LDR reads (data side, release
++        // store): no instruction bytes change, so no icache flush. Only a Branch site needs one.
++        if (s.type == BlockRelocationType::Branch) {
++            mem.invalidate(reinterpret_cast<u32*>(s.site), 4);
++        }
+     }
+ }
+ 

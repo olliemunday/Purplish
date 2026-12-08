@@ -16,12 +16,16 @@ extern "C" int thread_switch(unsigned int thread_name, int option, unsigned int 
 #endif
 
 #include "kern/ipc/mig.h"
+#include "kern/iokit/user_client.h"
 #include "kern/qos.h"
 #include "kern/kernel.h"
+#include "kern/abi64.h"
 #include "profile/profile.h"
 #include "kern/sync.h"
 #include "kern/host_vm.h"
 #include "host/perf.h"
+#include "kern/yield.h"
+#include "profile/profile.h"
 
 namespace kern {
 
@@ -230,6 +234,13 @@ static int32_t trap_sleep_until(Kernel& k, std::unique_lock<std::mutex>& lk, std
     return (t.exiting || k.thread().kicked) ? KERN_ABORTED : KERN_SUCCESS;
 }
 
+namespace yield {
+bool enabled() {
+    static const bool on = [] { const char* e = getenv("IOSUSER_YIELD_PARK"); return !e || atoi(e) != 0; }();
+    return on;
+}
+}  // namespace yield
+
 void Kernel::mach_trap(int num) {
     cpu::Cpu& c = cpu();
     uint32_t r0 = c.reg(0);
@@ -241,6 +252,7 @@ void Kernel::mach_trap(int num) {
     }
     if (num == -3) {  // mach_absolute_time -> r0:r1
         uint64_t t = mach_absolute_time();
+        if (c.is64()) { c.set_xreg(0, t); return; }   // A64: the whole u64 in x0
         c.set_reg(0, (uint32_t)t);
         c.set_reg(1, (uint32_t)(t >> 32));
         return;
@@ -263,6 +275,19 @@ void Kernel::mach_trap(int num) {
 #ifdef IOS_USER_COOPERATIVE
         c.halt(); thread().yield_req = true;   // S6: run_slice returns Yield
 #else
+        // As on the device (kern/yield.h): with ncpu other guest threads runnable, the yielder blocks until
+        // they block or its quantum (10 ms) ends; thread_switch DEPRESS for its time. SWITCH_OPTION_WAIT keeps
+        // the timed wait below.
+        if (yield::enabled() && yield::others() >= (int)profile::ncpu() && (num != -61 || c.reg(1) <= 1)) {
+            uint32_t us = 10000;
+            if (num == -61 && c.reg(1) == 1 && c.reg(2)) us = std::min<uint32_t>(c.reg(2), 1000) * 1000u;
+            Thread& th = thread();
+            Task& tk = task();
+            bool o = yield::park((int)profile::ncpu(), std::chrono::microseconds(us),
+                                 [&] { return tk.exiting || th.kicked.load(std::memory_order_relaxed); });
+            c.set_reg(0, num == -61 ? (uint32_t)KERN_SUCCESS : (o ? 1u : 0u));
+            return;
+        }
 #ifdef __APPLE__
         // R5b (PURPLISH_QOS_SWITCH): the host's own traps, as xnu syscall_subr.c: swtch_pri depresses and
         // blocks only when others are runnable and returns whether they are; thread_switch(name, option, ms)
@@ -348,6 +373,17 @@ void Kernel::mach_trap(int num) {
         else ret = KERN_FAILURE;
         break;
     }
+    case -100: {  // iokit_user_client_trap(connect, index, p1..p6) (IOConnectTrap0-6)
+        Entry* e = t.space.find(r0);
+        uint32_t a[6] = {c.reg(2), c.reg(3), c.reg(4), c.reg(5), c.reg(6), c.reg(8)};
+        ret = iokit::connect_trap(e && e->port ? e->port->kobj.get() : nullptr, c.reg(1), a);
+        if (ret == (int)0xe00002c7 || ret == (int)0xe00002c2) {   // no trap there (only AMC streams have one): as before
+            fprintf(stderr, "[mach] UNIMPLEMENTED trap -100 iokit_user_client_trap(0x%x, 0x%x, 0x%x) lr=0x%08x -> KERN_FAILURE\n", r0,
+                    c.reg(1), c.reg(2), c.reg(14));
+            ret = KERN_FAILURE;
+        }
+        break;
+    }
     case -46: {  // pid_for_task(task, *pid)
         Entry* e = t.space.find(r0);
         TaskObj* to = (e && e->port) ? dynamic_cast<TaskObj*>(e->port->kobj.get()) : nullptr;
@@ -363,7 +399,7 @@ void Kernel::mach_trap(int num) {
         break;
     }
     case -90: {  // mach_wait_until_trap(u64 deadline, in mach absolute time)
-        uint64_t dl = (uint64_t)r0 | ((uint64_t)c.reg(1) << 32), now = mach_absolute_time();
+        uint64_t dl = c.is64() ? c.xreg(0) : ((uint64_t)r0 | ((uint64_t)c.reg(1) << 32)), now = mach_absolute_time();
         if (dl <= now) break;
         kern::HostTimebase tb;
         mach_timebase_info(&tb);
@@ -390,11 +426,15 @@ void Kernel::mach_trap(int num) {
     }
     case -91: ret = (int32_t)timers->create(t); break;                                                    // mk_timer_create
     case -92: ret = ipc.mod_refs(t, r0, RIGHT_RECEIVE, -1); break;                                          // mk_timer_destroy
-    case -93: ret = timers->arm(t, r0, (uint64_t)c.reg(1) | ((uint64_t)c.reg(2) << 32)); break;             // mk_timer_arm(name, u64)
+    case -93: ret = timers->arm(t, r0, c.is64() ? c.xreg(1) : ((uint64_t)c.reg(1) | ((uint64_t)c.reg(2) << 32))); break;   // mk_timer_arm(name, u64; A64: in x1)
     case -94: ret = timers->cancel(t, r0, c.reg(1)); break;                                                 // mk_timer_cancel(name, *u64)
     case -10: case -12: case -14: case -16: case -17: case -18: case -19: case -20: case -21: case -22: case -23:
+    case -15: case -24: case -25: case -41: case -42: case -11: case -13:
         // iOS 6 _kernelrpc_mach_vm_* / mach_port_* traps: libsystem_kernel falls back to the MIG call
-        // on MACH_SEND_INVALID_DEST (the 8C148 libSystem never issues these).
+        // on MACH_SEND_INVALID_DEST (the 8C148 libSystem never issues these). iOS 7 (xnu-2423) adds
+        // vm_map (-15), port_construct/destruct (-24/-25), port_guard/unguard (-41/-42), same fallback.
+        // iOS 5 (xnu-1878, 9A334 mach_trap_table) also has the 32-bit _kernelrpc_vm_allocate/deallocate/protect
+        // traps at -11/-13/-15 (kern_invalid in 2050/2107).
         ret = (int32_t)0x10000003;
         break;
     default: {
@@ -481,7 +521,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     // two words each) where iOS 4 sent 32-bit ones; those get their own handlers (id + 100000).
     int mid = m.id;
     // 4811 (map), 4813 (remap), 4817 (make_memory_entry) pick the layout themselves.
-    if (profile::os().comm_base != 0x40000000 &&
+    if (profile::mig64() &&
         (mid <= 4810 ? mid >= 4800 : (mid == 4815 || mid == 4816 || mid == 4818)))
         mid += 100000;
     switch (mid) {
@@ -496,7 +536,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         else if (!(flags & 1) && addr == 0) err = 1;
         else if (!(flags & 1) && !(flags & 0x4000)) where = map_fixed_if_free(*this, tt, addr, size, err);
         else where = do_mmap(tt, addr, size, 3, (flags & 1) ? 0x1002 : 0x1012, -1, 0, err);
-        Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); r.u64(where);
+        Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); r.u64(abi64::out(*tt.mem, where));
         rep = r.build();
         if (trace) fprintf(stderr, "[mig]   mach_vm_allocate64(0x%x, 0x%x, flags %u) = 0x%x\n", addr, size, flags, where);
         break;
@@ -508,12 +548,12 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         break;
     }
     case 104802:  // mach_vm_protect(u64 address, u64 size, set_maximum, new_protection)
-        simple(vm_protect_range(tt, q.arg64(0), q.arg64(2), q.arg(4) != 0, q.arg(5)));
+        simple(vm_protect_range(tt, abi64::win(q.arg64(0)), q.arg64(2), q.arg(4) != 0, q.arg(5)));
         break;
     case 104803:    // mach_vm_inherit(u64 address, u64 size, new_inheritance)
     case 104809:    // mach_vm_msync(u64 address, u64 size, sync_flags)
     case 104810: {  // mach_vm_behavior_set(u64 address, u64 size, new_behavior)
-        uint64_t a = q.arg64(0), sz = q.arg64(2);
+        uint64_t a = abi64::win(q.arg64(0)), sz = q.arg64(2);
         uint32_t v = q.arg(4);
         if (a + sz < a || (mid == 104803 && v > 3) || (mid == 104810 && v > 6) ||
             (mid == 104809 && (v & 0x11) == 0x11)) { simple(KERN_INVALID_ARGUMENT); break; }   // inherit > LAST_VALID, behavior > CAN_REUSE, ASYNC|SYNC
@@ -524,7 +564,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 104806: {  // mach_vm_write(u64 address, data OOL, dataCnt) into the target task
         Desc* d = q.desc(0);
         const bool w = mid == 104806;
-        uint64_t a = w ? q.arg64(0) : q.arg(0);
+        uint64_t a = w ? abi64::win(q.arg64(0)) : q.arg(0);
         uint32_t cnt = w ? q.arg(2) : q.arg(1);
         if (!d || d->ool.size() < cnt) { simple(KERN_INVALID_ARGUMENT); break; }
         bool ok = a + cnt <= 0x100000000ull && tt.mem->write((uint32_t)a, d->ool.data(), cnt);
@@ -632,6 +672,8 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         // xnu: a port may be in several sets. insert/extract add or drop one membership;
         // move_member leaves every set and joins `after` (0 = none).
         bool in = se && std::find(p->sets.begin(), p->sets.end(), se->pset.get()) != p->sets.end();
+        if (trace) fprintf(stderr, "[mig]   %s 0x%x (%s#%llu, in %zu sets) pset 0x%x%s\n", m.id == 3227 ? "extract" : m.id == 3226 ? "insert" : "move",
+                           q.arg(0), p->label.c_str(), (unsigned long long)p->serial, p->sets.size(), setn, in ? " (member)" : "");
         if (m.id == 3227) {
             if (!in) { simple(KERN_NOT_IN_SET); break; }
             port_set_leave(p, se->pset.get());
@@ -644,7 +686,8 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             if (se) port_set_join(p, se->pset.get());
         }
         ipc.cv.notify_key(p);   // a receiver blocked on p sees RCV_PORT_CHANGED
-        if (m.id != 3227 && se && !p->queue.empty()) { ipc.cv.notify_all(); if (ipc.on_enqueue) ipc.on_enqueue(); }
+        // Queued messages now reachable through the set: wake its receivers (was a broadcast to every thread).
+        if (m.id != 3227 && se && !p->queue.empty()) { ipc.cv.notify_key(se->pset.get()); if (ipc.on_enqueue) ipc.on_enqueue(p); }
         simple(KERN_SUCCESS);
         break;
     }
@@ -713,6 +756,87 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         simple(insert_at(*this, tt, q.arg(0), std::move(r)));
         break;
     }
+    case 3209: {  // mach_port_peek(name, trailer_type, inout seqno) -> seqno, size, id, trailer[] (xnu-2423)
+        // xnu ipc_mqueue_peek: seqno 0 = the first queued message, else the one with that seqno;
+        // nothing there = KERN_FAILURE. launchd counts a service's queued messages with it.
+        uint32_t name = q.arg(0), ttype = q.arg(1), seq = q.arg(2);
+        int32_t kr;
+        Entry* e = translate_receive(tt, name, kr);
+        if (!kr && ((ttype >> 28) & 0xf) != 0) kr = KERN_INVALID_VALUE;   // MACH_RCV_TRAILER_TYPE != FORMAT_0
+        const Message* msg = nullptr;
+        if (!kr) {
+            Port& p = *e->port;
+            uint32_t idx = seq ? seq - p.seqno : 0;
+            if (seq && seq < p.seqno) idx = UINT32_MAX;
+            if (idx < p.queue.size()) { msg = p.queue[idx].get(); seq = p.seqno + idx; }
+            else kr = KERN_FAILURE;
+        }
+        if (kr) { simple(kr); break; }
+        static const uint8_t kTrailer[16] = {8, 12, 20, 52, 60, 64, 64, 64, 68, 68, 68, 68, 68, 68, 68, 68};   // ipc.cpp trailer_size
+        uint32_t tsize = kTrailer[(ttype >> 24) & 0xf];
+        uint32_t tr[17] = {};
+        tr[1] = tsize; tr[2] = seq;
+        tr[3] = msg->sender_euid; tr[4] = msg->sender_egid;
+        tr[5] = msg->sender_euid; tr[6] = msg->sender_euid; tr[7] = msg->sender_egid; tr[8] = msg->sender_uid; tr[9] = msg->sender_gid;
+        tr[10] = (uint32_t)msg->sender_pid;
+        memcpy(&tr[13], &e->port->context, 8);
+        Reply r(m); r.ndr(); r.u32(0); r.u32(seq); r.u32((uint32_t)msg->data.size()); r.u32((uint32_t)msg->id);
+        r.u32(tsize);
+        for (uint32_t i = 0; i < tsize / 4; i++) r.u32(tr[i]);
+        rep = r.build();
+        break;
+    }
+    case 3231: {  // mach_port_construct(options OOL (mach_port_options_t, 24 bytes), u64 context) -> name (xnu-2423)
+        // options: flags, mpl_qlimit, reserved[2]. Flags: 0x1 CONTEXT_AS_GUARD, 0x2 QLIMIT, 0x4 TEMPOWNER,
+        // 0x8 IMPORTANCE_RECEIVER, 0x10 INSERT_SEND_RIGHT, 0x20 STRICT. Guards and importance are not modeled.
+        Desc* d = q.desc(0);
+        uint32_t flags = 0, qlimit = 0;
+        if (d && d->ool.size() >= 8) { memcpy(&flags, d->ool.data(), 4); memcpy(&qlimit, d->ool.data() + 4, 4); }
+        uint32_t name = 0;
+        int32_t kr = d ? ipc.allocate(tt, RIGHT_RECEIVE, name, 0) : KERN_INVALID_ARGUMENT;
+        if (!kr) {   // xnu: ip_context = context (also the guard with CONTEXT_AS_GUARD); the receive trailer carries it
+            int32_t k2;
+            if (Entry* e = translate_receive(tt, name, k2)) {
+                e->port->context = q.arg64(0);
+                if (flags & 0x2) e->port->qlimit = qlimit;
+            }
+        }
+        if (!kr && (flags & 0x10)) {
+            Right s;
+            kr = ipc.copyin(tt, name, 20 /* MACH_MSG_TYPE_MAKE_SEND */, s);
+            if (!kr) kr = insert_at(*this, tt, name, std::move(s));
+            if (kr) { ipc.drop_entry(tt, name); name = 0; }
+        }
+        if (trace) fprintf(stderr, "[mig]   mach_port_construct(flags 0x%x, qlimit %u, ctx 0x%llx) = %d name 0x%x\n", flags, qlimit,
+                           (unsigned long long)q.arg64(0), kr, name);
+        Reply r(m); r.ndr(); r.u32(kr); r.u32(kr ? 0 : name);
+        rep = r.build();
+        break;
+    }
+    case 3232: {  // mach_port_destruct(name, srdelta, u64 guard) (xnu-2423): drop -srdelta send refs, destroy receive
+        uint32_t name = q.arg(0);
+        int32_t srd = (int32_t)q.arg(1), kr;
+        Entry* e = translate_receive(tt, name, kr);
+        if (e) {
+            if (srd < 0) kr = ipc.mod_refs(tt, name, RIGHT_SEND, srd);
+            if (!kr) kr = ipc.mod_refs(tt, name, RIGHT_RECEIVE, -1);
+        }
+        simple(kr);
+        break;
+    }
+    case 3233:    // mach_port_guard(name, u64 guard, strict) (xnu-2423)
+    case 3234: {  // mach_port_unguard(name, u64 guard)
+        // xnu mach_port_guard_locked: the guard IS the port context (ip_context = guard), so the
+        // receive trailer's msgh_context carries it; libxpc keeps its reply object pointer there.
+        // unguard clears it. Guard violations (wrong guard, strict) are not enforced.
+        int32_t kr;
+        Entry* e = translate_receive(tt, q.arg(0), kr);
+        if (e) e->port->context = m.id == 3233 ? q.arg64(1) : 0;
+        if (trace) fprintf(stderr, "[mig]   mach_port_%sguard(0x%x, 0x%llx) = %d\n", m.id == 3233 ? "" : "un", q.arg(0),
+                           (unsigned long long)q.arg64(1), kr);
+        simple(kr);
+        break;
+    }
     case 3215: {  // mach_port_extract_right(name, msgt_name) -> poly
         Right r;
         int32_t kr = ipc.copyin(tt, q.arg(0), (uint8_t)q.arg(1), r);
@@ -778,15 +902,17 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         rep = r.build();
         break;
     }
-    case 3228: {  // mach_port_get_context(name) -> context (u64)
+    case 3228: {  // mach_port_get_context(name) -> context (u64; u32 with Os::port_context32)
         Entry* e = tt.space.find(q.arg(0));
-        Reply r(m); r.ndr(); r.u32(e ? 0 : KERN_INVALID_NAME); r.u64(e && e->port ? e->port->context : 0);
+        Reply r(m); r.ndr(); r.u32(e ? 0 : KERN_INVALID_NAME);
+        uint64_t ctx = e && e->port ? e->port->context : 0;
+        if (profile::os().port_context32) r.u32((uint32_t)ctx); else r.u64(ctx);
         rep = r.build();
         break;
     }
-    case 3229: {  // mach_port_set_context(name, u64)
+    case 3229: {  // mach_port_set_context(name, u64; u32 with Os::port_context32)
         Entry* e = tt.space.find(q.arg(0));
-        if (e && e->port) e->port->context = q.arg64(1);
+        if (e && e->port) e->port->context = profile::os().port_context32 ? q.arg(1) : q.arg64(1);
         simple(e ? 0 : KERN_INVALID_NAME);
         break;
     }
@@ -1018,11 +1144,42 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         // ARM_THREAD_STATE (1): r0-r12, sp, lr, pc, cpsr (17); ARM_VFP_STATE (2): s0-s63, fpscr
         // (65); ARM_EXCEPTION_STATE (3): exception, fsr, far (3, zero); others zero.
         uint32_t flavor = q.arg(0), cnt = q.arg(1);
-        uint32_t st[65] = {};
+        uint32_t st[68] = {};
         uint32_t n = 0;
         cpu::Context c;
         bool have = false;
         Thread* th = target_thread;
+        if (th && th->task->mem && th->task->mem->is64 && flavor == 6) {
+            // ARM_THREAD_STATE64 (6): x0-x28, fp, lr, sp, pc (u64), cpsr, pad (68 words). xnu stops a running target
+            // (thread_get_state -> thread_hold/thread_stop) so the state is current; objc's method-cache collector
+            // depends on it (_collecting_in_critical: a stale or zero pc lets it free a cache another thread reads).
+            // Same here: halt the target's Jit and wait until it is out of guest code or parked in a syscall.
+            bool stopped = true;
+            if (th != current() && th->cpu && !th->task->zombie) {
+                th->suspend_count++;
+                th->cpu->halt();
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                while (th->cpu->in_guest() && th->in_sys.load() == 0 && std::chrono::steady_clock::now() < until)
+                    std::this_thread::yield();
+                stopped = !th->cpu->in_guest() || th->in_sys.load() != 0;
+            }
+            {
+                std::lock_guard<std::mutex> tg(threads_mu);
+                if (stopped && th->cpu && !th->task->zombie) { th->cpu->save(c); have = true; }
+            }
+            if (th != current() && th->suspend_count > 0 && --th->suspend_count == 0) ipc.cv.notify_key(&th->suspend_count);
+            if (!have || cnt < 68) { simple(have ? KERN_INVALID_ARGUMENT : KERN_FAILURE); break; }
+            memcpy(st, c.a64.x, 29 * 8);
+            memcpy(st + 58, &c.a64.x[29], 8);
+            memcpy(st + 60, &c.a64.x[30], 8);
+            memcpy(st + 62, &c.a64.sp, 8);
+            memcpy(st + 64, &c.a64.pc, 8);
+            st[66] = c.a64.pstate;
+            Reply r(m); r.ndr(); r.u32(0); r.u32(68);
+            for (uint32_t i = 0; i < 68; i++) r.u32(st[i]);
+            rep = r.build();
+            break;
+        }
         {
             std::lock_guard<std::mutex> tg(threads_mu);   // a dying thread hands its Jit to spare_cpu under it
             if (th && th->cpu && !th->task->zombie) { th->cpu->save(c); have = true; }
@@ -1125,7 +1282,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4807:      // mach_vm_copy(source, size, dest) within the target task
     case 104807: {  // iOS 6: u64 source, size, dest
         const bool w = mid == 104807;
-        uint64_t src = w ? q.arg64(0) : q.arg(0), size = w ? q.arg64(2) : q.arg(1), dst = w ? q.arg64(4) : q.arg(2);
+        uint64_t src = w ? abi64::win(q.arg64(0)) : q.arg(0), size = w ? q.arg64(2) : q.arg(1), dst = w ? abi64::win(q.arg64(4)) : q.arg(2);
         if (size > (64u << 20) || src + size > 0x100000000ull || dst + size > 0x100000000ull) { simple(KERN_INVALID_ADDRESS); break; }
         std::vector<uint8_t> buf(size);
         bool ok = tt.mem->read((uint32_t)src, buf.data(), size) && tt.mem->write((uint32_t)dst, buf.data(), size);
@@ -1137,7 +1294,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4808:      // mach_vm_read_overwrite(address, size, data) -> outsize: target task -> sender
     case 104808: {  // iOS 6: u64 address, size, data -> u64 outsize
         const bool w = mid == 104808;
-        uint64_t src = w ? q.arg64(0) : q.arg(0), size = w ? q.arg64(2) : q.arg(1), dst = w ? q.arg64(4) : q.arg(2);
+        uint64_t src = w ? abi64::win(q.arg64(0)) : q.arg(0), size = w ? q.arg64(2) : q.arg(1), dst = w ? abi64::win(q.arg64(4)) : q.arg(2);
         if (size > (64u << 20) || src + size > 0x100000000ull || dst + size > 0x100000000ull) { simple(KERN_INVALID_ADDRESS); break; }
         std::vector<uint8_t> buf(size);
         bool ok = tt.mem->read((uint32_t)src, buf.data(), size) && sender.mem->write((uint32_t)dst, buf.data(), size);
@@ -1151,7 +1308,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4804:      // mach_vm_read(address, size) -> OOL data, dataCnt: target task -> sender
     case 104804: {  // iOS 6: u64 address, size
         const bool w = mid == 104804;
-        uint64_t src = w ? q.arg64(0) : q.arg(0), size = w ? q.arg64(2) : q.arg(1);
+        uint64_t src = w ? abi64::win(q.arg64(0)) : q.arg(0), size = w ? q.arg64(2) : q.arg(1);
         if (size > (64u << 20) || src + size > 0x100000000ull) { simple(KERN_INVALID_ADDRESS); break; }
         std::vector<uint8_t> buf(size);
         if (!tt.mem->read((uint32_t)src, buf.data(), size)) { simple(KERN_INVALID_ADDRESS); break; }
@@ -1164,7 +1321,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4816:      // iOS 4 mach_vm_region (32-bit layout)
     case 104816: {  // iOS 6 mach_vm_region(inout u64 address, flavor, infoCnt) -> u64 address, u64 size, info[], object_name
         const bool w = mid == 104816;
-        uint64_t addr = w ? q.arg64(0) : q.arg(0);
+        uint64_t addr = w ? abi64::win(q.arg64(0)) : q.arg(0);
         uint32_t flavor = q.arg(w ? 2 : 1), cnt = q.arg(w ? 3 : 2);
         if (mid != 3800 && flavor == 10) flavor = 9;   // xnu legacy conversion
         std::lock_guard<std::recursive_mutex> g(tt.mem->mu);
@@ -1174,7 +1331,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         uint32_t n = region_info(flavor, cnt, rg, info);
         if (!n) { simple(KERN_INVALID_ARGUMENT); break; }
         Reply r(m); r.port(Right{}); r.ndr();
-        if (w) { r.u64(rg.start); r.u64(rg.end - rg.start); } else { r.u32((uint32_t)rg.start); r.u32((uint32_t)(rg.end - rg.start)); }
+        if (w) { r.u64(abi64::out(*tt.mem, rg.start)); r.u64(rg.end - rg.start); } else { r.u32((uint32_t)rg.start); r.u32((uint32_t)(rg.end - rg.start)); }
         r.u32(n);
         for (uint32_t i = 0; i < n; i++) r.u32(info[i]);
         rep = r.build();
@@ -1185,7 +1342,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 3822:      // vm_region_recurse_64
     case 104815: {  // iOS 6 mach_vm_region_recurse(inout u64 address, inout depth, infoCnt) -> u64 address, u64 size, depth, info[]
         const bool w = mid == 104815;
-        uint64_t addr = w ? q.arg64(0) : q.arg(0);
+        uint64_t addr = w ? abi64::win(q.arg64(0)) : q.arg(0);
         uint32_t cnt = q.arg(w ? 3 : 2);
         int kind = mid == 3821 ? 0 : 1;   // 15-word / 16-word info, or the 12-word short form
         if (cnt < (kind == 0 ? 15u : 12u)) { simple(KERN_INVALID_ARGUMENT); break; }
@@ -1196,7 +1353,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         uint32_t info[16];
         uint32_t n = submap_info(kind, rg, info);
         Reply r(m); r.ndr(); r.u32(0);
-        if (w) { r.u64(rg.start); r.u64(rg.end - rg.start); } else { r.u32((uint32_t)rg.start); r.u32((uint32_t)(rg.end - rg.start)); }
+        if (w) { r.u64(abi64::out(*tt.mem, rg.start)); r.u64(rg.end - rg.start); } else { r.u32((uint32_t)rg.start); r.u32((uint32_t)(rg.end - rg.start)); }
         r.u32(0); r.u32(n);   // nesting depth reached (no submaps), info count
         for (uint32_t i = 0; i < n; i++) r.u32(info[i]);
         rep = r.build();
@@ -1204,7 +1361,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     }
     case 3825:    // mach_make_memory_entry_64 (iOS 6; same layout)
     case 4817: {  // _mach_make_memory_entry(inout u64 size, u64 offset, permission, parent) -> u64 size, object_handle
-        uint64_t size = q.arg64(0), off = q.arg64(2);
+        uint64_t size = q.arg64(0), off = abi64::win(q.arg64(2));   // 64-bit task: a va -> window offset
         uint32_t perm = q.arg(4);
         Desc* parent = q.desc(0);
         bool create = perm & 0x20000;   // MAP_MEM_NAMED_CREATE: a new zero-filled object, not task memory
@@ -1261,7 +1418,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         // iOS 6 mach_vm_remap (4813) has 64-bit target_address / size / mask / src_address (two words
         // each) and a 64-bit address in the reply; vm_remap (3814) is 32-bit. CoreAnimation's render
         // server maps every client CA::Render::Shmem (layer backing stores) this way.
-        const bool w64 = m.id == 4813 && profile::os().comm_base != 0x40000000;
+        const bool w64 = m.id == 4813 && profile::mig64();
         uint32_t taddr = q.arg(0), size = w64 ? q.arg(2) : q.arg(1), mask = w64 ? q.arg(4) : q.arg(2),
                  flags = w64 ? q.arg(6) : q.arg(3), saddr = w64 ? q.arg(7) : q.arg(4), copy = w64 ? q.arg(9) : q.arg(5);
         Desc* d = q.desc(0);
@@ -1316,7 +1473,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
 #endif
         }
         if (!where) { simple(KERN_NO_SPACE); break; }
-        Reply r(m); r.ndr(); r.u32(0); if (w64) r.u64(where); else r.u32(where); r.u32(3); r.u32(7);
+        Reply r(m); r.ndr(); r.u32(0); if (w64) r.u64(abi64::out(*tt.mem, where)); else r.u32(where); r.u32(3); r.u32(7);
         rep = r.build();
         if (trace) fprintf(stderr, "[mig]   vm_remap(src pid %d 0x%x, 0x%x, copy %u, flags 0x%x) = 0x%x\n", st->pid, saddr, size, copy, flags, where);
         break;
@@ -1325,10 +1482,16 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4802:  // mach_vm_protect(address, size, set_maximum, new_protection)
         simple(vm_protect_range(tt, q.arg(0), q.arg(1), q.arg(2) != 0, q.arg(3)));
         break;
+    case 3804: {  // vm_inherit(address, size, new_inheritance), 32-bit layout (iOS 5 libSystem)
+        uint32_t a = q.arg(0), sz = q.arg(1), v = q.arg(2);
+        if ((uint64_t)a + sz > 0xffffffffull || v > 3) { simple(KERN_INVALID_ARGUMENT); break; }
+        simple(range_mapped(tt, a, sz) ? KERN_SUCCESS : KERN_INVALID_ADDRESS);
+        break;
+    }
     case 3812:    // vm_map (iOS 6; same 32-bit layout as mach_vm_map)
     case 4811: {  // mach_vm_map(inout address, size, mask, flags, object; offset, copy, cur, max, inherit): anonymous or a memory entry
         // iOS 6 mach_vm_map (4811) has mach_vm_address_t / size / mask as two words each; vm_map (3812) is 32-bit.
-        const bool w64 = m.id == 4811 && profile::os().comm_base != 0x40000000;
+        const bool w64 = m.id == 4811 && profile::mig64();
         uint32_t addr = q.arg(0), size = w64 ? q.arg(2) : q.arg(1), mask = w64 ? q.arg(4) : q.arg(2), flags = w64 ? q.arg(6) : q.arg(3);
         Desc* d = q.desc(0);
         const uint8_t* copy_src = nullptr;   // copy = TRUE: private copy of the entry's bytes
@@ -1363,7 +1526,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
                 uint32_t where = a ? a + (delta - skip) : 0;
                 if (a && !(flags & 1) && where != addr) { tt.mem->unmap_shared(a, len); where = 0; }
                 if (where) invalidate(tt, a, len, Inval::VmMap);
-                Reply r(m); r.ndr(); r.u32(where ? 0 : KERN_NO_SPACE); if (w64) r.u64(where); else r.u32(where);
+                Reply r(m); r.ndr(); r.u32(where ? 0 : KERN_NO_SPACE); if (w64) r.u64(abi64::out(*tt.mem, where)); else r.u32(where);
                 rep = r.build();
                 if (trace) fprintf(stderr, "[mig]   vm_map(entry +0x%llx, 0x%x, flags 0x%x) = 0x%x\n", (unsigned long long)off, size, flags, where);
                 break;
@@ -1387,7 +1550,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             where = do_mmap(tt, addr, size, 3, 0x1012, -1, 0, err);
         }
         if (!err && where && copy_src) { tt.mem->write(where, copy_src, size); invalidate(tt, where, size, Inval::VmMap); }
-        Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); if (w64) r.u64(where); else r.u32(where);
+        Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); if (w64) r.u64(abi64::out(*tt.mem, where)); else r.u32(where);
         rep = r.build();
         if (trace) fprintf(stderr, "[mig]   vm_map(0x%x, 0x%x, mask 0x%x, flags 0x%x) = 0x%x\n", addr, size, mask, flags, where);
         break;
@@ -1396,7 +1559,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     case 4818:      // mach_vm_purgable_control(address, control, inout state)
     case 104818: {  // iOS 6: u64 address
         const bool w = mid == 104818;
-        uint64_t addr = w ? q.arg64(0) : q.arg(0);
+        uint64_t addr = w ? abi64::win(q.arg64(0)) : q.arg(0);
         uint32_t control = q.arg(w ? 2 : 1);
         if (control > 1) { simple(KERN_INVALID_ARGUMENT); break; }   // SET_STATE / GET_STATE
         if (!range_mapped(tt, addr, 1)) { simple(KERN_INVALID_ADDRESS); break; }
@@ -1480,7 +1643,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         rep = r.build();
         break;
     }
-    case 202: { Reply r(m); r.ndr(); r.u32(0); r.u32(mem::kPageSize); rep = r.build(); break; }   // host_page_size
+    case 202: { Reply r(m); r.ndr(); r.u32(0); r.u32(tt.mem->is64 ? 0x4000 : mem::kPageSize); rep = r.build(); break; }   // host_page_size (16K: 64-bit task)
     case 204: {  // host_processor_info(flavor) -> processor_count, info[] (OOL), infoCnt: one record per CPU
         uint32_t flavor = q.arg(0);
         const uint32_t nc = profile::ncpu();
@@ -1522,9 +1685,70 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         simple(0);
         break;
     }
-    case 414: case 217:  // host_set_exception_ports, host_request_notification
+    case 414:  // host_set_exception_ports
         simple(0);
         break;
+    case 222: {  // host_create_mach_voucher(recipes[]) -> voucher (iOS 8 libdispatch _voucher_init; MIG_BAD_ID kills it)
+        Reply r(m); r.port(send_right(new_voucher(*this)));
+        rep = r.build();
+        break;
+    }
+    case 415: {  // host_get_exception_ports(mask): host handlers are not kept (414 is a no-op), so like xnu's realhost
+        // with none: one null-port entry carrying the mask, as 3414. iOS 8 launchd asserts (brk) if the call fails.
+        Reply r(m);
+        for (int i = 0; i < 32; i++) r.port(Right{});
+        r.ndr(); r.u32(1); r.u32(q.arg(0)); r.u32(1); r.u32(13);
+        rep = r.build();
+        break;
+    }
+    // One processor set (xnu: pset0). Its name port is the host port and its control port the host-priv
+    // port, so processor_set_tasks arrives here like any host call. iPhone OS 1 crashreporterd walks
+    // host_processor_sets -> host_processor_set_priv -> processor_set_tasks at start (to set every task's
+    // exception ports) and exits 2 on the first failure, every 10 s under launchd's KeepAlive.
+    case 419: {  // host_processor_sets -> processor_sets[] (OOL send rights to the set name ports)
+        std::vector<Right> v;
+        v.push_back(send_right(host_port));
+        Reply r(m); r.ool_ports(std::move(v), PORT_SEND); r.ndr(); r.u32(1);
+        rep = r.build();
+        break;
+    }
+    case 420: {  // host_processor_set_priv(set_name) -> set
+        if (Desc* d = q.desc(0)) ipc.release(d->right);
+        Reply r(m); r.port(send_right(host_priv_port)); rep = r.build();
+        break;
+    }
+    case 4005: {  // processor_set_tasks(set) -> task_list[] (OOL send rights): every live task
+        std::vector<Right> v;
+        for (auto& tp : tasks)
+            if (tp && !tp->zombie && tp->self) v.push_back(send_right(tp->self));
+        uint32_t cnt = (uint32_t)v.size();
+        Reply r(m); r.ool_ports(std::move(v), PORT_SEND); r.ndr(); r.u32(cnt);
+        rep = r.build();
+        break;
+    }
+    case 217: {  // host_request_notification(type, send-once port)
+        // XNU (osfmk/kern/host_notify.c) keeps the send-once right until the calendar changes. Dropping it here
+        // made the kernel send MACH_NOTIFY_SEND_ONCE at once, which a waiter (iPhone OS 1 configd's power plug-in)
+        // takes as the change, re-arms and asks again: a busy loop. The calendar never jumps here, so keep them.
+        uint32_t type = q.arg(0);
+        Desc* d = q.desc(0);
+        Right nr = d ? std::move(d->right) : Right{};
+        if (type != 0) { ipc.release(nr); simple(KERN_INVALID_ARGUMENT); break; }   // HOST_NOTIFY_CALENDAR_CHANGE only
+        static std::mutex hn_mu;
+        static std::vector<Right>* hn = new std::vector<Right>;   // never destroyed
+        {
+            std::lock_guard<std::mutex> g(hn_mu);
+            // XNU drops a request when its port dies (host_notify_port_destroy): prune those, so the list only
+            // holds live waiters (one per process that asked, as each re-asks only after a notification).
+            for (auto it = hn->begin(); it != hn->end();) {
+                if (!it->port || it->port->dead) { ipc.release(*it); it = hn->erase(it); }
+                else ++it;
+            }
+            hn->push_back(std::move(nr));
+        }
+        simple(0);
+        break;
+    }
     case 1000: {  // clock_get_time -> mach_timespec
         struct timeval tv;
         gettimeofday(&tv, nullptr);

@@ -4,6 +4,7 @@
 // a message is queued anywhere (Ipc::on_enqueue) or the task exits. Host events are fetched no
 // more than the guest's list can take (see sys_kevent): a fetched-and-dropped EV_DISPATCH or
 // EV_CLEAR event is lost for good.
+#include "profile/profile.h"
 #include <sys/event.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -16,6 +17,7 @@
 #include <mutex>
 #include <vector>
 
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "kern/hostio.h"
 
@@ -73,6 +75,9 @@ struct SoftKnote {
 // the udata of a job it had already freed (use after free: "pointer being freed/reallocated was
 // not allocated" aborts in launchd).
 struct FdReg { int gfd; int16_t filter; int hfd; };
+// Filters whose ident is a file descriptor (translated guest <-> host). EVFILT_SOCK (-13): socket state
+// (connected, reset, closed...); iOS 8 CFNetwork arms it on every TCP socket and drops the connection if it fails.
+inline bool fd_filter(int16_t f) { return f == EVFILT_READ || f == EVFILT_WRITE || f == EVFILT_VNODE || (f == -13 && profile::ios8plus()); }
 struct Kq {
     Task* owner = nullptr; FdTable* fdt = nullptr; int w = -1;
     std::vector<MachKnote> mach; std::vector<SoftKnote> soft; std::vector<FdReg> regs;
@@ -118,17 +123,24 @@ bool mach_any(Kq& kq) {
 // Ipc::on_enqueue (Ipc::mu held): a message was queued somewhere, or a task is exiting.
 // A direct receive in mach_ready runs with g_mu held and can queue notifications (copyout
 // releases rights): then the scan is deferred until mach_ready returns (t_defer).
+// With a port: a Mach knote names a right in its kqueue owner's space, and a port (or a set holding it) can
+// only be watched from the space with its receive right, so only the receiver's kqueues can have become
+// ready (xnu keeps the knotes on the port's klist for the same reason). Others are not scanned.
 thread_local bool t_in_ready = false, t_deferred = false;
-void on_enqueue_locked() {
+void on_enqueue_locked(ipc::Port* port = nullptr) {
+    static const bool all = getenv("IOSUSER_KQ_SCAN_ALL") != nullptr;   // debug: the old scan of every kqueue
+    Task* only = port && !all ? port->receiver : nullptr;
+    if (port && !all && !only) return;   // in transit or a kernel object: in no space, no knote can see it
     for (auto& [fd, kq] : g_kqs) {
+        if (only && kq.owner != only) continue;
         if (mach_any(kq)) trigger(fd, kReadyIdent);
         if (kq.owner && kq.owner->exiting) trigger(kq.w, kWakeIdent);
     }
 }
-void on_enqueue() {
-    if (t_in_ready) { t_deferred = true; return; }
+void on_enqueue(ipc::Port* port) {
+    if (t_in_ready) { t_deferred = true; return; }   // the deferred pass scans every kqueue
     std::lock_guard<std::mutex> g(g_mu);
-    on_enqueue_locked();
+    on_enqueue_locked(port);
 }
 
 void wake_all() {
@@ -207,7 +219,21 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
             ev.data = 0;
             if (kr == ipc::KERN_SUCCESS) ev.ext1 = t.mem->r32((uint32_t)kn.ext0 + 4);
             else if (kr == ipc::RCV_TOO_LARGE && (kn.fflags & kMachRcvLarge)) { ev.data = (int64_t)(uint32_t)rname; ev.ext1 = t.mem->r32((uint32_t)kn.ext0 + 4); }
-            if (k.trace) fprintf(stderr, "[kq] t%llu machport 0x%x direct receive -> 0x%x size %llu\n", (unsigned long long)k.thread().tid, rname, (uint32_t)kr, (unsigned long long)ev.ext1);
+            if (k.trace) {
+                uint32_t h[6] = {}, b = (uint32_t)kn.ext0;
+                t.mem->read(b, h, 24);
+                uint32_t tb = b + ((h[1] + 3) & ~3u), tr[15] = {};
+                if (kr == ipc::KERN_SUCCESS) t.mem->read(tb, tr, 60);
+                fprintf(stderr, "[kq] t%llu machport 0x%x direct receive -> 0x%x size %llu (bits 0x%x remote 0x%x local 0x%x id 0x%x; trailer type %u size %u seq %u ctx 0x%x%08x)\n",
+                        (unsigned long long)k.thread().tid, rname, (uint32_t)kr, (unsigned long long)ev.ext1, h[0], h[2], h[3], h[5], tr[0], tr[1], tr[2], tr[14], tr[13]);
+                if (kr == ipc::KERN_SUCCESS && h[1] > 24) {
+                    uint32_t w[16] = {}, n = std::min<uint32_t>((h[1] - 24) / 4, 16);
+                    t.mem->read(b + 24, w, n * 4);
+                    fprintf(stderr, "[kq]   body:");
+                    for (uint32_t i = 0; i < n; i++) fprintf(stderr, " %08x", w[i]);
+                    fprintf(stderr, "\n");
+                }
+            }
         }
         out.push_back(ev);
         if (kn.flags & EV_ONESHOT) kn.enabled = false;
@@ -217,7 +243,16 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
 
 // kevent(kq, changelist, nchanges, eventlist, nevents, const struct timespec* timeout)
 // kevent64_s (iOS 6): ident u64, filter i16, flags u16, fflags u32, data i64, udata u64, ext[2] u64.
+// A 64-bit task's struct kevent (LP64) is kevent64_s without ext[2]: 32 bytes.
 bool kev_read(Kernel& k, bool k64, uint32_t addr, uint32_t i, GKevent& c) {
+    if (!k64 && k.mem().is64) {
+        uint8_t b[32];
+        if (!k.mem().read(addr + 32 * i, b, 32)) return false;
+        c = GKevent{};
+        memcpy(&c.ident, b, 8); memcpy(&c.filter, b + 8, 2); memcpy(&c.flags, b + 10, 2);
+        memcpy(&c.fflags, b + 12, 4); memcpy(&c.data, b + 16, 8); memcpy(&c.udata, b + 24, 8);
+        return true;
+    }
     if (!k64) {
         GKevent32 g;
         if (!k.mem().read(addr + 20 * i, &g, sizeof g)) return false;
@@ -232,6 +267,13 @@ bool kev_read(Kernel& k, bool k64, uint32_t addr, uint32_t i, GKevent& c) {
     return true;
 }
 void kev_write(Kernel& k, bool k64, uint32_t addr, uint32_t i, const GKevent& e) {
+    if (!k64 && k.mem().is64) {
+        uint8_t b[32];
+        memcpy(b, &e.ident, 8); memcpy(b + 8, &e.filter, 2); memcpy(b + 10, &e.flags, 2);
+        memcpy(b + 12, &e.fflags, 4); memcpy(b + 16, &e.data, 8); memcpy(b + 24, &e.udata, 8);
+        k.mem().write(addr + 32 * i, b, 32);
+        return;
+    }
     if (!k64) {
         GKevent32 g{(uint32_t)e.ident, e.filter, e.flags, e.fflags, (int32_t)e.data, (uint32_t)e.udata};
         k.mem().write(addr + 20 * i, &g, 20);
@@ -252,7 +294,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
     uint32_t tsaddr = k64 ? a[6] : a[5];
     int32_t tsv[2] = {0, 0};
     if (tsaddr) {
-        if (!k.mem().read(tsaddr, tsv, 8)) return Ret::fail(EFAULT);
+        if (!abi64::read_tvs(k.mem(), tsaddr, tsv, 1)) return Ret::fail(EFAULT);
         if (tsv[0] < 0 || tsv[1] < 0 || tsv[1] >= 1000000000) return Ret::fail(EINVAL);
     }
     FileRef kqf = k.task().fds.get((int)a[0]);
@@ -330,7 +372,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
             continue;
         }
         uintptr_t ident = c.ident;
-        if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_VNODE) {
+        if (fd_filter(c.filter)) {
             int h = (c.ident >> 32) ? -1 : k.hfd((uint32_t)c.ident);
             if (h < 0) { if (!emit(GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, EBADF, c.udata}, EBADF)) break; continue; }
             ident = (uintptr_t)h;
@@ -342,7 +384,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
         int n = hostio::kevent(kqfd, &hc, 1, &res, 1, &zero);
         int32_t err = (n == 1 && (res.flags & EV_ERROR)) ? (int32_t)res.data : (n < 0 ? errno : 0);
         if (err && k.trace) fprintf(stderr, "[kq] change ident %llu filter %d -> error %d\n", (unsigned long long)c.ident, c.filter, err);
-        if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_VNODE) {
+        if (fd_filter(c.filter)) {
             std::lock_guard<std::mutex> g(g_mu);
             auto& regs = g_kqs[kqfd].regs;
             auto it = std::find_if(regs.begin(), regs.end(), [&](const FdReg& r) { return r.gfd == (int)(uint32_t)c.ident && r.filter == c.filter; });
@@ -423,7 +465,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
                 }
             }
             uint64_t ident = (uint32_t)hev[i].ident;
-            if (hev[i].filter == EVFILT_READ || hev[i].filter == EVFILT_WRITE || hev[i].filter == EVFILT_VNODE) {
+            if (fd_filter(hev[i].filter)) {
                 int g = -1;
                 {
                     std::lock_guard<std::mutex> gl(g_mu);

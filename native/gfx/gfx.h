@@ -2,6 +2,8 @@
 // Contracts: gfx/CONTRACTS.md. Hook-up: gfx/README.md.
 #pragma once
 #include <atomic>
+#include <thread>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -16,6 +18,10 @@
 #endif
 
 namespace gfx {
+
+// iPhone OS 1.x/2.x backlight: SpringBoard sets DisplayBrightnessFactor 0 on its HID services when it turns the
+// screen off (the lock screen then ignores touches until Home wakes it). Composes black while set.
+extern std::atomic<bool> display_dark;
 
 using kern::iokit::UserClient;
 using kern::iokit::UserClientHost;
@@ -65,7 +71,14 @@ struct Surface {
     // IOSurfacePlaneInfo (planar formats such as '420v'): offsets are from the surface base.
     struct Plane { uint32_t width = 0, height = 0, bytesPerRow = 0, offset = 0, size = 0; uint16_t bytesPerElement = 1; uint8_t elemW = 1, elemH = 1; };
     std::vector<Plane> planes;
+    // iPhone OS 1-3 CoreSurface v1 'y420' (a movie frame): QuartzCore's software renderer reads surface contents as
+    // BGRA (Kernel::patch_quartzcore2), so these surfaces also get a BGRA copy at kYuvShadowOff, which y420_shadow()
+    // fills from the planes when the renderer draws the surface.
+    bool yuvShadow = false;
 };
+constexpr uint32_t kYuvShadowOff = 0x100000;
+// Convert surface `id`'s y420 planes into its BGRA shadow (no-op for any other surface). Called by the kernel.
+void y420_shadow(uint32_t id);
 
 // [pace] (perf on only): newest game frame serial held by `s`: a tag from an accel transfer into it, else a
 // game present into one of its guest mappings (same size). 0 = none. Defined in surface.cpp.
@@ -83,6 +96,11 @@ struct Config {
     uint32_t width = kScreenW, height = kScreenH;   // framebuffer size (device profile)
     bool trace = false;     // log every selector to stderr
     bool v6 = false;        // iOS 6 layouts: IOSurface client info block, 216-byte swap block
+    bool info_v5 = false;
+    bool swap_v6 = false;   // the 216-byte swap block alone (v6 implies it; iOS 4.3)   // with v6: iOS 5 info block (the iOS 6 one without the u64 state pointer at +8; 1344 bytes)
+    bool v1 = false;        // iPhone OS 1.x CoreSurface protocol (IOCSBuffer* keys, 424-byte lock info; coresurface.cpp)
+    // Swap: write the guest address's GL-rendered pixels into memory first (GL lazy flush, iOS 7). Null = off.
+    std::function<void(uint32_t address)> sync_surface;
 };
 
 // State shared by every display client in the process (all tasks): the surface table, the screen.
@@ -105,11 +123,12 @@ public:
     void writeState(Surface& s);  // push seed/use count into the guest state block
 
     // Apply the swap block (CONTRACTS.md "Swap block") to the persistent layer state, compose, present.
-    void composeAndPresent(const uint8_t* swap140);
+    void composeAndPresent(const uint8_t* swap140, size_t n = 0);   // n = block size (312: iOS 7 layout)
     // A connection's UserClientHost is going away: forget surfaces/state blocks that live in it.
     void dropHost(UserClientHost* host);
     std::mutex screenMu;           // guards screen and serialises present()
     std::vector<uint32_t> screen;  // last composed frame
+    std::vector<uint32_t> composeSpare_;  // (screenMu) the frame before it: composeLayers reuses its memory
     std::atomic<uint64_t> frames{0};
 
     std::pair<uint64_t, uint64_t> now();
@@ -127,6 +146,9 @@ private:
     void composeLayers(const Layer* cur, uint32_t bg, bool timed);   // pixels of cur[0..2] -> screen -> present
     struct Scanout;                  // P1 deferred scanout thread (surface.cpp); null = compose inside SwapEnd
     std::unique_ptr<Scanout> scan_;
+    // iPhone OS 1.x: LayerKit draws straight into the framebuffer surface (id 1), never swaps; the LCD scans it.
+    std::thread v1scan_;
+    std::atomic<bool> v1stop_{false};
     std::map<UserClientHost*, std::pair<uint32_t, uint32_t>> statePages;  // host -> {page, next slot}
     uint32_t allocState(UserClientHost* host);
 };

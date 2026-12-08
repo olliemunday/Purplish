@@ -72,6 +72,15 @@ struct Context {
     uint32_t fpscr = 0;
     uint32_t ext[64] = {};   // VFP/NEON s0..s63 (= d0..d31)
     uint32_t tls = 0;
+    // arm64 threads (Cpu::is64): the full A64 state. r[]/cpsr above are unused for them.
+    bool is64 = false;
+    struct A64 {
+        uint64_t x[31] = {};   // x0..x30 (x29 fp, x30 lr)
+        uint64_t sp = 0, pc = 0;
+        uint32_t pstate = 0, fpcr = 0, fpsr = 0;
+        uint64_t v[64] = {};   // q0..q31, low then high half
+        uint64_t tpidrro = 0;
+    } a64;
 };
 
 class Cpu {
@@ -81,6 +90,8 @@ public:
     // Runs until halt() is called from a callback. Returns when stopped.
     virtual void run() = 0;
     virtual void halt() = 0;
+    // Debug (IOSUSER_PCSAMPLE): print pc/lr at the next block boundary, then keep running. A64 only.
+    virtual void sample(int /*pid*/, uint64_t /*tid*/) {}
 
     virtual uint32_t reg(int i) const = 0;
     virtual void set_reg(int i, uint32_t v) = 0;
@@ -119,6 +130,18 @@ public:
     uint64_t svc_count = 0;
     // IOSUSER_STATS: per-task guest instruction counter (kern/stats.h), null when stats are off.
     std::atomic<uint64_t>* insn_sink = nullptr;
+
+    // 64-bit (A64) threads. The uint32_t view above stays what the kernel uses: in a 64-bit task every
+    // guest address is in [4 GB, 8 GB) (kern/abi64.h), so the low 32 bits of a pointer are its GuestMem
+    // offset. reg(i) maps the ARM32 register roles onto A64: 0-6 = x0-x6, 7 = x29 (fp), 8 = x7 (the 8th
+    // syscall argument), 9-11 = x9-x11, 12 = x16 (syscall number), 13 = sp, 14 = x30 (lr), 15 = pc.
+    // xreg / set_xreg give the full 64-bit registers (index 31 = sp, 32 = pc).
+    std::function<bool(uint64_t va, int size, uint64_t& out)> on_unmapped_read64;   // A64: reads outside the window
+    virtual bool is64() const { return false; }
+    // Inside Jit::Run (guest code or a callback from it); false once a halt has taken it out. A64 only.
+    virtual bool in_guest() const { return false; }
+    virtual uint64_t xreg(int i) const { return reg(i); }
+    virtual void set_xreg(int i, uint64_t v) { set_reg(i, (uint32_t)v); }
 };
 
 }  // namespace cpu

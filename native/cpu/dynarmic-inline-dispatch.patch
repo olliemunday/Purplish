@@ -1,0 +1,219 @@
+Purplish: faster dispatcher lookups (A32 and A64), on top of dynarmic-a32-pcache.patch.
+- return_to_dispatcher builds the location descriptor and probes the running Jit's LookupCache in emitted
+  code (same hit rule as Resolve/Route: desc equal, entry gen equal to the source space's lookup_gen, acquire);
+  only misses call C++. Entries carry a pointer to that lookup_gen; empty entries point at kNever (~0).
+  With IOSUSER_PERF the probe is kept missing so Resolve still counts hits.
+- LookupCache 1024 -> 2048 entries (64 KB per Jit): avoidable misses per 60 s iOS 6 boot 1.74M -> 1.23M.
+- Per-space lock-free L2 table (seqlock entries, same gen rule) in front of table_mu in GetOrEmit.
+iOS 6.1.3 n90ap 60 s boot: C++ lookups 63M -> 4-5M; boot CPU unchanged within noise (Mac, fastmem and PT;
+n51ap 141 -> 139.5 s). Not done: probing inside blocks (dispatcher is one direct B away; not worth the code).
+
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -38,16 +38,29 @@
+ // entry came from that space after its last drop. PURPLISH_JIT_LOOKUP_CACHE / IOSUSER_JIT_LOOKUP_CACHE:
+ // 0 = always take the space lock (old path), 1 = cache (default).
+ struct LookupCache {
+-    static constexpr unsigned kBits = 10;  // 1024 entries, 24 KB
++    static constexpr unsigned kBits = 11;  // 2048 entries, 64 KB per Jit
++    static constexpr u64 kHashMul = 0x9E3779B97F4A7C15ull;
+     struct Entry {
+         u64 desc;
+         CodePtr ptr;
+-        u64 gen;  // 0 = empty (generations start at 1)
++        u64 gen;                        // 0 = empty (generations start at 1)
++        const std::atomic<u64>* genp;   // lookup_gen of the space ptr came from; &kNever = always miss
+     };
+-    static size_t Index(u64 desc) { return static_cast<size_t>((desc * 0x9E3779B97F4A7C15ull) >> (64 - kBits)); }
++    // Holds ~0, which no generation reaches: empty entries (and entries Resolve wants to see again,
++    // for hit counting) point here so the dispatcher's inline probe misses them.
++    static const std::atomic<u64> kNever;
++    static size_t Index(u64 desc) { return static_cast<size_t>((desc * kHashMul) >> (64 - kBits)); }
++    LookupCache() { Flush(); }
+     void Flush();
+     Entry e[size_t(1) << kBits];
+ };
++static_assert(sizeof(LookupCache::Entry) == 32);  // EmitLookupProbe indexes with LSL 5
++
++// Dispatcher fast path: probes the running Jit's LookupCache inline (the same hit rule as Resolve /
++// Route: desc equal and entry gen equal to the source space's current lookup_gen, acquire). Expects the
++// descriptor key in X0; branches to the block on a hit, falls through on a miss (key still in X0).
++// cache_offset: offsetof(JitState, lookup_cache). Clobbers X1-X3 and Xscratch0.
++void EmitLookupProbe(oaknut::CodeGenerator& code, size_t cache_offset);
+ 
+ class AddressSpace {
+ public:
+@@ -168,6 +181,19 @@
+     void BumpLookupGen();
+     char lookup_gen_pad[64 - sizeof(std::atomic<u64>)];
+ 
++    // Second-level lookup table shared by every Jit of this space, read without a lock (seqlock per entry),
++    // in front of table_mu + block_entries. Filled from GetOrEmit's table hit; an entry is used only if its
++    // gen equals lookup_gen (the rule LookupCache uses), so dropped blocks are never returned.
++    struct L2Entry {
++        std::atomic<u64> seq{0};  // odd while a writer fills it
++        std::atomic<u64> desc{0};
++        std::atomic<CodePtr> ptr{nullptr};
++        std::atomic<u64> gen{0};  // 0 = empty
++    };
++    static constexpr unsigned kL2Bits = 10;  // 1024 entries, 32 KB per space
++    std::unique_ptr<L2Entry[]> l2{new L2Entry[size_t(1) << kL2Bits]};
++    static size_t L2Index(u64 desc) { return static_cast<size_t>((desc * LookupCache::kHashMul) >> (64 - kL2Bits)); }
++
+ public:
+     // Number of Jits attached to this space (set by the Jit interface).
+     std::atomic<int> shared_space_users{0};
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -231,8 +231,33 @@
+ thread_local LookupCounts tls_lookups{0, 0};
+ }  // namespace
+ 
++const std::atomic<u64> LookupCache::kNever{~0ull};
++
+ void LookupCache::Flush() {
+-    std::memset(static_cast<void*>(e), 0, sizeof e);
++    for (Entry& x : e) {
++        x = Entry{0, nullptr, 0, &kNever};
++    }
++}
++
++void EmitLookupProbe(oaknut::CodeGenerator& code, size_t cache_offset) {
++    using namespace oaknut;
++    using namespace oaknut::util;
++    Label miss;
++    code.LDR(X2, Xstate, cache_offset);
++    code.CBZ(X2, miss);  // no cache yet (first miss creates it)
++    code.MOV(X3, LookupCache::kHashMul);
++    code.MUL(X3, X0, X3);
++    code.LSR(X3, X3, 64 - LookupCache::kBits);
++    code.ADD(X2, X2, X3, LSL, 5);
++    code.LDP(X3, Xscratch0, X2);  // desc, ptr
++    code.CMP(X3, X0);
++    code.B(NE, miss);
++    code.LDP(X3, X1, X2, 16);  // gen, genp
++    code.LDAR(X1, X1);
++    code.CMP(X1, X3);
++    code.B(NE, miss);
++    code.BR(Xscratch0);
++    code.l(miss);
+ }
+ 
+ bool AddressSpace::LookupCacheOn() {
+@@ -300,7 +325,8 @@
+     u64 gen = 0;
+     if (CodePtr p = target->GetOrEmit(descriptor, &gen)) {
+         if (slot) {
+-            *slot = LookupCache::Entry{key, p, gen};
++            // Counting: keep the inline probe missing so every lookup reaches here and hits are counted.
++            *slot = LookupCache::Entry{key, p, gen, counting ? &LookupCache::kNever : &target->lookup_gen};
+         }
+         return p;
+     }
+@@ -335,12 +361,39 @@
+     // with a generation that is already stale; entries are inserted only after their code is flushed.
+     {
+         const u64 gen = lookup_gen.load(std::memory_order_acquire);
++        const u64 key = descriptor.Value();
++        L2Entry& e = l2[L2Index(key)];
++        // Seqlock read: data loads are relaxed, bracketed by seq (acquire) and an acquire fence + re-read.
++        if (const u64 s1 = e.seq.load(std::memory_order_acquire); !(s1 & 1)) {
++            const u64 d = e.desc.load(std::memory_order_relaxed);
++            const CodePtr p = e.ptr.load(std::memory_order_relaxed);
++            const u64 g = e.gen.load(std::memory_order_relaxed);
++            std::atomic_thread_fence(std::memory_order_acquire);
++            if (e.seq.load(std::memory_order_relaxed) == s1 && d == key && g == gen) {
++                if (gen_out) {
++                    *gen_out = gen;
++                }
++                return p;
++            }
++        }
+         std::shared_lock<std::shared_mutex> table_lock(table_mu);
+         if (const auto iter = block_entries.find(descriptor); iter != block_entries.end()) {
++            const CodePtr p = iter->second;
++            table_lock.unlock();
++            // Fill (skip if another thread is filling this entry). gen was read before the lookup, so the
++            // pointer is never tagged with a generation newer than its validity (see Resolve).
++            u64 s = e.seq.load(std::memory_order_relaxed);
++            if (!(s & 1) && e.seq.compare_exchange_strong(s, s + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
++                std::atomic_thread_fence(std::memory_order_release);
++                e.desc.store(key, std::memory_order_relaxed);
++                e.ptr.store(p, std::memory_order_relaxed);
++                e.gen.store(gen, std::memory_order_relaxed);
++                e.seq.store(s + 2, std::memory_order_release);
++            }
+             if (gen_out) {
+                 *gen_out = gen;
+             }
+-            return iter->second;
++            return p;
+         }
+     }
+     auto* const hook = dynarmic_perf_hook;
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -247,6 +247,11 @@
+             code.B(LE, return_from_run_code);
+         }
+ 
++        // Inline lookup-cache probe; key = A32JitState::GetLocationDescriptor() (regs[15] | upper << 32).
++        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
++        code.LDUR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        EmitLookupProbe(code, offsetof(A32JitState, lookup_cache));
++
+         code.LDR(X0, l_this);
+         code.MOV(X1, Xstate);
+         code.LDR(Xscratch0, l_addr);
+--- a/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -379,7 +379,7 @@
+     u64 gen = 0;
+     CodePtr p = target->GetOrEmit(descriptor, &gen);
+     if (p && slot) {
+-        *slot = LookupCache::Entry{key, p, gen};
++        *slot = LookupCache::Entry{key, p, gen, &target->lookup_gen};
+     }
+     return p;
+ }
+@@ -443,6 +443,15 @@
+             code.B(LE, return_from_run_code);
+         }
+ 
++        // Inline lookup-cache probe; key = A64JitState::GetLocationDescriptor().
++        code.LDR(X0, Xstate, offsetof(A64JitState, pc));
++        code.AND(X0, X0, A64::LocationDescriptor::pc_mask);
++        code.LDR(W1, Xstate, offsetof(A64JitState, fpcr));
++        code.MOV(W3, A64::LocationDescriptor::fpcr_mask);
++        code.AND(W1, W1, W3);
++        code.ORR(X0, X0, X1, LSL, A64::LocationDescriptor::fpcr_shift);
++        EmitLookupProbe(code, offsetof(A64JitState, lookup_cache));
++
+         code.LDR(X0, l_this);
+         code.MOV(X1, Xstate);
+         code.MOV(X2, Xhalt);
+--- a/src/dynarmic/backend/arm64/a32_jitstate.h
++++ b/src/dynarmic/backend/arm64/a32_jitstate.h
+@@ -43,8 +43,8 @@
+     // Host SP of the running run_code/step_code frame (its StackLayout), so the host can scrub the RSB.
+     u64 run_sp = 0;
+ 
+-    // Dispatcher lookup cache of this Jit (owned by Jit::Impl; null until the first miss). Last member:
+-    // emitted code never reads it, so no offsetof above moves.
++    // Dispatcher lookup cache of this Jit (owned by Jit::Impl; null until the first miss). Last member, so no
++    // offsetof above moves; only the dispatcher's inline probe reads it (EmitLookupProbe), never block code.
+     LookupCache* lookup_cache = nullptr;
+ 
+     u32 Cpsr() const;
+--- a/src/dynarmic/backend/arm64/a64_jitstate.h
++++ b/src/dynarmic/backend/arm64/a64_jitstate.h
+@@ -37,7 +37,8 @@
+     // Guest page table of the running task (loaded into Xpagetable on entry; lets code be shared across tasks).
+     void* page_table = nullptr;
+ 
+-    // Dispatcher lookup cache of this Jit (owned by Jit::Impl; null until the first miss). Emitted code never reads it.
++    // Dispatcher lookup cache of this Jit (owned by Jit::Impl; null until the first miss). Only the dispatcher's
++    // inline probe reads it (EmitLookupProbe), never block code.
+     LookupCache* lookup_cache = nullptr;
+ 
+     IR::LocationDescriptor GetLocationDescriptor() const {

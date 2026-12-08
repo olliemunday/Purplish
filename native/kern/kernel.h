@@ -41,10 +41,14 @@ struct SyscallTable {
     std::map<int, const char*> mig_names;
 };
 const SyscallTable& ios4_table();   // xnu-1504 base table (ios6_table builds on it)
-#if __has_include("legacy/syscalls_ios3.inc")
-const SyscallTable& ios3_table();   // legacy, not working: ios4_table + xnu-1357 deltas
-#endif
+const SyscallTable& ios1_table();   // ios4_table + xnu-933 deltas (kern/syscalls_ios4.cpp)
+const SyscallTable& ios2_table();   // ios1_table + xnu-1228 deltas (kern/syscalls_ios4.cpp)
+const SyscallTable& ios3_table();   // ios4_table + xnu-1357 deltas (kern/syscalls_ios4.cpp)
+const SyscallTable& ios43_table();  // ios4_table + xnu-1735 428..437 (kern/syscalls_ios6.cpp)
+const SyscallTable& ios5_table();  // ios6_table minus the xnu-2107-only calls (xnu-1878; kern/syscalls_ios6.cpp)
 const SyscallTable& ios6_table();   // ios4_table + xnu-2107 deltas (kern/syscalls_ios6.cpp)
+const SyscallTable& ios7_table();   // ios6_table + xnu-2423 deltas (kern/syscalls_ios7.cpp)
+const SyscallTable& ios8_table();   // ios7_table + xnu-2782 deltas (kern/syscalls_ios8.cpp)
 
 namespace iokit { class Registry; }
 class Bootstrap;
@@ -63,9 +67,14 @@ public:
     // Returns false + err. On success ctx holds the entry registers.
     bool load_image(mem::GuestMem& m, const std::string& guest_path, const std::vector<std::string>& argv,
                     const std::vector<std::string>& envp, cpu::Context& ctx, std::string& err, std::string* exe_out = nullptr);
+    void wire_cpu(Thread* raw, cpu::Cpu* c);
+    bool load_image64(mem::GuestMem& m, const std::string& guest, const std::string& path, const std::vector<std::string>& argv,
+                      const std::vector<std::string>& envp, cpu::Context& ctx, std::string& err, std::string* exe_out);
     // The shared cache is loaded once into this template and COW-remapped into each task.
     std::unique_ptr<mem::GuestMem> cache_template;
     uint32_t cache_lo = 0, cache_hi = 0;
+    std::unique_ptr<mem::GuestMem> cache_template64;   // dyld_shared_cache_arm64 (64-bit device), window offsets
+    uint32_t cache_lo64 = 0, cache_hi64 = 0;
     // dyld's all_image_infos (load_image): dyld always loads at its preferred address, so one value for every task.
     // task_info TASK_DYLD_INFO returns it (xnu task_set_dyld_info at exec); cynject finds dyld in its target with it.
     std::atomic<uint32_t> dyld_info_addr{0}, dyld_info_size{0};
@@ -73,7 +82,10 @@ public:
     // notify the parent (SIGCHLD, EVFILT_PROC). Ipc::mu held.
     void task_died(Task& t);
     void patch_swp(mem::GuestMem& m, uint32_t lo, uint32_t hi);
-    void patch_mis(mem::GuestMem& m);   // libmis signature check -> success (IOSUSER_REAL_MIS=1 keeps it)
+    void patch_layerkit1(mem::GuestMem& m, uint32_t lo, uint32_t hi);
+    void patch_quartzcore2(mem::GuestMem& m, uint32_t lo, uint32_t hi);   // 5A347/5H11 QuartzCore: CoreSurface contents in the sw renderer   // 1A543a LayerKit: software render-client fallback
+    void patch_mis(mem::GuestMem& m, const std::string& cache_path);
+    void patch_mis_file(mem::GuestMem& m, int hfd, uint32_t at, uint64_t file_off, uint32_t size);   // same, libmis mapped from its file (no shared cache: iPhone OS 1/2)   // libmis signature check -> success (IOSUSER_REAL_MIS=1 keeps it)
     void arm_breakpoints(Task& t);   // debug: IOSUSER_BKPT (kernel.cpp)
     void arm_one(Task& t, uint32_t addr, bool thumb);
     void rearm_breakpoints(Task& t, uint32_t lo, uint32_t hi);   // after a file mapping over [lo, hi)
@@ -104,6 +116,8 @@ public:
     void fork_gate_wait(Thread& th);            // block while thread_suspend'ed (native only)
     bool deliver_signals(Thread& th);          // at a syscall boundary or after a kick; true if a frame was built
     void sigreturn(uint32_t uctx);
+    bool deliver_signal64(Thread& th, int sig, const SigAction& act, const SigInfoRec& rec, uint32_t oldmask, const cpu::Context& ctx);
+    void sigreturn64(uint32_t uctx);
     // Host fd of a guest fd in the current task (-1 if none).
     int hfd(uint32_t gfd) { return task().fds.host((int)gfd); }
     int new_fd(int hostfd, bool cloexec = false, bool kq = false);   // install, returns guest fd
@@ -130,7 +144,8 @@ public:
     void on_svc(uint32_t imm);
     void dump_threads();   // debug: every live thread's syscall + frame chain (stderr)
     void dump_task(Task& t, bool ipc_locked);   // debug: same for one task
-    void print_frames(Task& t, uint32_t fp);   // debug: r7 frame chain, images outside the shared cache located
+    void print_frames(Task& t, uint32_t fp);
+    void print_frames64(Task& t, uint64_t fp, uint64_t lr);   // debug: r7 frame chain, images outside the shared cache located
     bool on_unmapped_read(uint32_t addr, int size, uint64_t& out);
 
     // Current guest thread (thread_local).
@@ -201,6 +216,9 @@ void register_bsd_net(SyscallTable& t);
 void register_bsd_workq(SyscallTable& t);
 void register_bsd_extra(SyscallTable& t);
 void register_bsd_ios6(SyscallTable& t);
+void register_bsd_ios1(SyscallTable& t);
+void register_bsd_misc_ios1(SyscallTable& t);   // Tiger-style shared_region_map_file_np 299 / make_private 300 (kern/bsd_misc.cpp)   // old 32-bit statfs family (kern/bsd_file.cpp)
+void register_bsd_misc_ios2(SyscallTable& t);   // 2.x shared_region_map_np 295 with 20-byte Tiger records (kern/bsd_misc.cpp)
 void register_bsd_psynch(SyscallTable& t);   // kern/bsd_ios6.cpp
 Ret sys_pid_suspend(Kernel& k, const uint32_t* a);   // kern/proc.cpp (ios4 430 / ios6 433)
 Ret sys_pid_resume(Kernel& k, const uint32_t* a);    // kern/proc.cpp (ios4 431 / ios6 434)

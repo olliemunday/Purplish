@@ -873,6 +873,13 @@ int gles_host_context_count(void)
 
 static GLESHost gh_legacy;
 static GLESHost *gh_current = &gh_legacy;
+/* gles_host_set_lazy_flush: glFlush leaves rendered surfaces dirty (written back at the swap). Off = as qualified. */
+bool gles_host_lazy_flush;
+void gles_host_set_lazy_flush(bool on) { gles_host_lazy_flush = on; }
+/* gles_host_set_framebuffer_fetch: GLES_OP_CAPABILITIES reports framebuffer fetch (if the host can) on boards
+ * without the A6 features. iOS 7 CoreAnimation only renders backdrop layers (the live blur) with it. */
+static bool gles_host_fetch;
+void gles_host_set_framebuffer_fetch(bool on) { gles_host_fetch = on; }
 /* The A6's renderer features (s5l8950.c, gles_host_set_a6): framebuffer fetch reported to the shim, CoreAnimation
  * layers in native shared renderbuffers. Off, every other board renders as it was qualified. One flag for both
  * builds of this file: the ANGLE one (gles-host-angle.c) reads the CGL one's. */
@@ -6904,9 +6911,21 @@ static void gles_verify_ios(GLESSurface *s, const uint8_t *pixels)
 }
 #endif
 /* Texture `texture`'s pixels into its surface's guest memory. */
+/* PURPLISH_GL_PROF: writebacks per surface (base, size) for the [glprof-wb] line. */
+static struct { uint32_t base, w, h, n, window; } gp_wb_tab[16];
+static void gp_wb_note(const GLESSurface *s)
+{
+    for (unsigned i = 0; i < 16; i++) {
+        if (gp_wb_tab[i].n && gp_wb_tab[i].base != s->base) continue;
+        gp_wb_tab[i].base = s->base; gp_wb_tab[i].w = s->width; gp_wb_tab[i].h = s->height;
+        gp_wb_tab[i].window = s->window; gp_wb_tab[i].n++;
+        return;
+    }
+}
 static int gles_surface_writeback(CPUState *cpu, GLuint texture, GLESSurface *s)
 {
     uint64_t t0 = GP_T0();
+    if (t0) gp_wb_note(s);
     int r = gles_surface_writeback_1(cpu, texture, s);
     if (t0) gp_wb_px += (uint64_t)s->width * s->height;
     GP_ADD(GP_WB, t0);
@@ -7146,6 +7165,33 @@ static int gles_surface_flush(CPUState *cpu, uint32_t base)
     }
     return 0;
 }
+
+/* Context `ctx`'s dirty surfaces at guest address `base` into guest memory, with that context current
+ * (the swap of a surface rendered under lazy flush). Under gles_mu. 1 = wrote, 0 = nothing to do, -1 = fault. */
+int gles_host_writeback_ctx(CPUState *cpu, uint32_t ctx, uint32_t base);
+#if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_ANGLE)
+static GHashTable *gles_contexts;
+int gles_host_writeback_ctx(CPUState *cpu, uint32_t ctx, uint32_t base)
+{
+    GLESHost *st = gles_contexts ? g_hash_table_lookup(gles_contexts, GUINT_TO_POINTER(ctx)) : NULL;
+    if (!st || !st->surfaces || !base) return 0;
+    GHashTableIter it;
+    gpointer key, value;
+    bool want = false;
+    g_hash_table_iter_init(&it, st->surfaces);
+    while (!want && g_hash_table_iter_next(&it, &key, &value))
+        want = ((GLESSurface *)value)->dirty && ((GLESSurface *)value)->base == base;
+    if (!want) return 0;
+    GLESHost *prev = gh_current;
+    gh_current = st;
+    gles_platform_make_current();
+    int r = gles_surface_flush(cpu, base);
+    gh_current = prev;
+    return r ? -1 : 1;
+}
+#else
+int gles_host_writeback_ctx(CPUState *cpu, uint32_t ctx, uint32_t base) { (void)cpu; (void)ctx; (void)base; return 0; }
+#endif
 
 /* IOSurface storage is shared with guest DMA. A texture may be imported before
  * the scaler fills it; refresh sampled aliases at draw time. Never replace the
@@ -8530,7 +8576,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
     case GLES_OP_CAPABILITIES:
         return gles_a6 ? gles_fetch_capabilities() | GLES_CAP_MAP_BUFFER | GLES_CAP_NATIVE_DISPATCH |
                                  GLES_CAP_FENCE_FINISH
-                       : 0;
+                       : gles_host_fetch ? gles_fetch_capabilities() : 0;
     case GLES_OP_BIND_SURFACE:      /* the ninth word, when a shim sends it, is the IOSurface ID */
         return argc == 8 || argc == 9 ? gles_bind_surface(cpu, a, argc == 9 ? a[8] : 0) : -1;
     case GLES_OP_SET_ERROR:
@@ -10342,6 +10388,10 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         uint64_t gp_f0 = GP_T0();
         glFlush();
         GP_ADD(GP_FLUSH, gp_f0);
+        /* Lazy flush (iOS 7): its render server flushes the display surface 5-7 times a frame, and each
+         * flush wrote all 640x960 back. The surface stays dirty instead; the swap writes it back once
+         * (gles_host_writeback_ctx), and every other path below (finish, rebind, re-read) still does. */
+        if (gles_host_lazy_flush) return gles_sync_surface(cpu) ? -1 : 0;
     }
         return gles_sync_surface(cpu) ? -1 : gles_surface_flush(cpu, 0);
 
@@ -10884,7 +10934,7 @@ void gles_host_set_allowed(bool allowed)
 }
 
 #if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_ANGLE)
-static GHashTable *gles_contexts, *gles_groups;
+static GHashTable *gles_groups;   /* gles_contexts: declared at gles_host_writeback_ctx */
 static uint32_t gles_handle = 0x80000000;
 
 static void gles_group_unref(GLESGroup *group)
@@ -11206,6 +11256,14 @@ int64_t gles_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t argc
                     (unsigned long long)gp_cnt[GP_PRES_FAST], (unsigned long long)gp_cnt[GP_PRES_SLOW],
                     gles_mu_wait_ns / 1e6, (unsigned long long)gles_mu_wait_n, top);
 #undef GPF
+            {
+                char wb[600]; size_t u = 0; wb[0] = 0;
+                for (unsigned i = 0; i < 16 && gp_wb_tab[i].n && u < sizeof wb - 64; i++)
+                    u += snprintf(wb + u, sizeof wb - u, " %08x:%ux%u%s=%u", gp_wb_tab[i].base, gp_wb_tab[i].w,
+                                  gp_wb_tab[i].h, gp_wb_tab[i].window ? "w" : "", gp_wb_tab[i].n);
+                if (u) fprintf(stderr, "[glprof-wb] t=%.3f%s\n", gp_t(), wb);
+                memset(gp_wb_tab, 0, sizeof gp_wb_tab);
+            }
             /* [gles-mem] every 5 s: GL object bytes as charged (textures + renderbuffers + drawables, and buffer
              * objects), their peak, PVRTC levels stored compressed vs decoded, host errors so far, and what the OS
              * still lets the process allocate (EAGL2; -1 elsewhere). */

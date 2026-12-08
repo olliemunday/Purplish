@@ -32,6 +32,7 @@ bool extract_dmg(const std::string& dmg, const Keys& keys, const std::string& ou
         }
         std::vector<DmgPart> parts;
         DevPtr udif = cur ? open_udif(cur, &parts, &err) : nullptr;
+        if (!udif && cur && hfs_probe(*cur, 0)) { udif = cur; err.clear(); }   // a raw (read/write) image, no koly
         if (udif) {
             uint64_t base = ~0ull;
             if (hfs_probe(*udif, 0)) base = 0;
@@ -74,18 +75,27 @@ BuildResult build_root(const BuildOptions& o) {
                 size_t k = x.find("<key>SystemRestoreImages</key>");
                 if (k != std::string::npos) os_dmg = plist_after(x, k, "User");
             }
+    if (os_dmg.empty()) {   // iPhone OS 1.x: Restore.plist names it differently; the rootfs is the largest dmg
+        uint64_t best = 0;
+        for (auto& e : zip.entries())
+            if (e.name.size() > 4 && e.name.compare(e.name.size() - 4, 4, ".dmg") == 0 && e.name.find('/') == std::string::npos &&
+                e.usize > best) { best = e.usize; os_dmg = e.name; }
+    }
     if (os_dmg.empty()) return fail("cannot find the root filesystem dmg in the IPSW");
     const ZipEntry* de = zip.find(os_dmg);
     if (!de) return fail("IPSW has no " + os_dmg);
     R.os_dmg = os_dmg;
 
-    // DeviceTree img3
+    // DeviceTree: img3 (iOS 2+), im4p (A7+), or 8900-wrapped img2 (iPhone OS 1.x)
     const ZipEntry* dt = nullptr;
+    bool dt_img2 = false, dt_im4p = false;
     for (auto& e : zip.entries()) {
         size_t s = e.name.rfind('/');
         std::string b = s == std::string::npos ? e.name : e.name.substr(s + 1);
-        if (starts(e.name, "Firmware/all_flash/") && starts(b, "DeviceTree.") && b.size() > 5 && b.compare(b.size() - 5, 5, ".img3") == 0 &&
-            (o.board.empty() || b.find(o.board) != std::string::npos)) { dt = &e; break; }
+        bool i3 = b.size() > 5 && b.compare(b.size() - 5, 5, ".img3") == 0, i2 = b.size() > 5 && b.compare(b.size() - 5, 5, ".img2") == 0;
+        bool i4 = b.size() > 5 && b.compare(b.size() - 5, 5, ".im4p") == 0;
+        if (starts(e.name, "Firmware/all_flash/") && starts(b, "DeviceTree.") && (i3 || i2 || i4) &&
+            (o.board.empty() || b.find(o.board) != std::string::npos)) { dt = &e; dt_img2 = i2; dt_im4p = i4; break; }
     }
     if (!dt) return fail("no DeviceTree in the IPSW" + (o.board.empty() ? std::string() : " for board " + o.board));
     R.devicetree = dt->name;
@@ -93,7 +103,10 @@ BuildResult build_root(const BuildOptions& o) {
     // 1. DeviceTree (tiny)
     {
         std::vector<uint8_t> img, pay;
-        if (!zip.read_all(*dt, &img, &err) || !img3_payload(img, o.keys.dt_key, o.keys.dt_iv, &pay, &err)) return fail(err);
+        if (!zip.read_all(*dt, &img, &err) ||
+            !(dt_img2 ? img2_payload(img, &pay, &err)
+              : dt_im4p ? im4p_payload(img, o.keys.dt_key, o.keys.dt_iv, &pay, &err)
+                        : img3_payload(img, o.keys.dt_key, o.keys.dt_iv, &pay, &err))) return fail(err);
         std::string p = o.outdir + "/DeviceTree.bin";
         FILE* f = fopen(p.c_str(), "wb");
         if (!f || fwrite(pay.data(), 1, pay.size(), f) != pay.size()) { if (f) fclose(f); return fail("cannot write " + p); }

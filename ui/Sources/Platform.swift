@@ -65,8 +65,9 @@ extension Image {
 }
 
 enum Haptic {
-    static func light() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-    static func medium() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+    // Button presses: medium at full strength (light felt too faint on the Home button).
+    static func light() { UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 1.0) }
+    static func medium() { UIImpactFeedbackGenerator(style: .heavy).impactOccurred() }   // ring switch: a step above buttons
 }
 
 enum PlatformInfo {
@@ -81,7 +82,7 @@ enum PlatformInfo {
 
 extension View {
     func phoneChrome(hidden: Bool) -> some View { statusBarHidden(hidden) }
-    func phoneScreenChrome() -> some View { persistentSystemOverlays(.hidden).defersSystemGestures(on: .bottom) }
+    func phoneScreenChrome() -> some View { persistentSystemOverlays(.hidden).defersSystemGestures(on: .vertical) }   // edge swipes reach iOS first (Control Center, Notification Center)
     func sheetFrame() -> some View { self }
 }
 #endif

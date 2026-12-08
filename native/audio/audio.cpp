@@ -14,7 +14,8 @@
 //                      {u32 object (0 = device), fourcc type, 3 x u32 args} (CoreAudio callback
 //                      0x30e5aca8). Device types: 'conf' (HAL stops I/O, calls sel 3 with the
 //                      entry, re-reads the registry, posts the format properties, restarts),
-//                      'goin', 'halt', 'prop' (selector, scope, element).
+//                      'goin', 'halt', 'prop' (selector, scope, element). Control types (object = control
+//                      ID): 'cval' (HAL re-reads that control from the registry), 'rcng', 'prop'.
 //   mapMemory 0        status block: u64 sample time, u64 host time, u64 seed (the zero
 //                      timestamp GetZeroTimeStamp reads, CoreAudio 0x30e63e50); at >= 40 bytes
 //                      the HAL stores u64 input / output positions at +24 / +32
@@ -44,6 +45,7 @@
 
 #include "audio/host_out.h"
 #include "kern/host_time.h"
+#include "kern/iokit/registry.h"
 #include "kern/iokit/user_client.h"
 
 namespace audio {
@@ -105,11 +107,23 @@ float output_gain(uint32_t dev = g_play_dev) {
 }
 
 std::string streams_xml(uint32_t id, uint32_t flags);
+std::map<std::string, uint32_t> g_first_id;   // service class -> its first control ID (register_ios6)
+
+// Device::audio_codec_dsrc on iOS 4 and later. iPhone OS 2 / 3 VirtualAudio gets its own codec 'inpt' list
+// (register_ios6) and input gain controls (device_props).
+const char* codec_mics() {
+    const char* v = profile::os().version;
+    if (v[1] == '.' && (v[0] == '1' || v[0] == '2' || v[0] == '3')) return nullptr;
+    return profile::dev().audio_codec_dsrc;
+}
 
 struct CodecClient : UserClient {
     std::string cls;
     CodecClient(std::string c, uint32_t t) : cls(std::move(c)) {
         if (g_trace) fprintf(stderr, "[audio] %s %p open type %u\n", cls.c_str(), (void*)this, t);
+        // iPhone OS 1.x starts I/O on "Baseband Output" without setting any of its controls first: gain follows
+        // that device, not the Wolfson MeCCA mutes. (Later releases keep the sel 2 rule below.)
+        if (profile::os().version[0] == '1' && profile::os().version[1] == '.' && g_first_id.count(cls)) dev = g_first_id[cls];
         if (host_enabled()) audio::host::open(kRate);
     }
     static bool host_enabled() {
@@ -129,11 +143,13 @@ struct CodecClient : UserClient {
     }
     struct Note { uint32_t object, type, a0, a1, a2; };
     void notify(std::initializer_list<Note> notes) {
+        if (g_trace) fprintf(stderr, "[audio] %p notify %zu (port %s)\n", (void*)this, notes.size(), notify_set ? "set" : "none");
         if (!notify_set || !host || !host->send_async) return;
         std::vector<uint32_t> b{notify_ref.load(), (uint32_t)notes.size()};
         for (const Note& n : notes) b.insert(b.end(), {n.object, n.type, n.a0, n.a1, n.a2, 0, 0, 0});
         host->send_async(0, 0, b.data(), b.size() * 4);
     }
+    std::atomic<bool> in_stream_on{false};   // sel 6 (kInStream, on)
     // Stream format change requested with sel 5, applied when the HAL commits it with sel 3.
     std::mutex fmt_mu;
     std::map<uint32_t, uint32_t> pending_flags;   // stream ID -> lpcm flags
@@ -147,19 +163,76 @@ struct CodecClient : UserClient {
             {
                 std::lock_guard<std::mutex> g(g_ctl_mu);
                 auto it = g_controls.find((uint32_t)in[0]);
-                if (it != g_controls.end()) it->second.value = (uint32_t)in[1];
+                if (it != g_controls.end()) {
+                    it->second.value = (uint32_t)in[1];
+                    if (it->second.cls == fourcc("dsrc") && it->second.scope == fourcc("inpt") && it->second.dev == kCodecDev) {
+                        audio::host::capture_set_boosted_path(in[1] == fourcc("imic"));
+                    }
+                }
             }
             dev = dev_of((uint32_t)in[0]);   // which device this connection drives
             float gain = output_gain();
             audio::host::set_gain(gain);
             if (g_trace) fprintf(stderr, "[audio] control %llu = %llu -> gain %.3f\n", (unsigned long long)in[0], (unsigned long long)in[1], gain);
             if (want >= 1) out[0] = in[1], *nout = 1;
+        } else if (sel == 8 && nin == 0 && sin && sinN >= 8 && sinN % 4 == 0) {
+            // Set a multi-selector's values (struct: u32 control ID, then the selected item IDs): N41's 'inpt'
+            // DataSource when AVVoiceController (Siri) turns on the smic + fmic pair. The first item becomes current.
+            const uint32_t* w = (const uint32_t*)sin;
+            bool codec_inpt = false;
+            {
+                std::lock_guard<std::mutex> g(g_ctl_mu);
+                auto it = g_controls.find(w[0]);
+                if (it != g_controls.end()) {
+                    it->second.value = w[1];
+                    codec_inpt = it->second.cls == fourcc("dsrc") && it->second.scope == fourcc("inpt") && it->second.dev == kCodecDev;
+                }
+            }
+            if (codec_inpt) audio::host::capture_set_boosted_path(sinN == 8 && w[1] == fourcc("imic"));
+            // The HAL (HALPropertySynchronizer) then waits up to 2 s for the control's value to change: store the
+            // selection in the registry's "controls" entry (this call holds the registry lock) and say so.
+            if (const kern::iokit::Value* cs = host && host->get_property_held ? host->get_property_held("controls") : nullptr)
+                for (const auto& c : cs->array) {
+                    const kern::iokit::Value* idv = c ? c->get("control ID") : nullptr;
+                    if (!idv || idv->num != w[0]) continue;
+                    auto arr = std::make_shared<kern::iokit::Value>();
+                    arr->kind = kern::iokit::Value::Array;
+                    for (size_t i = 1; i < sinN / 4; i++) arr->array.push_back(kern::iokit::Value::n(w[i]));
+                    for (auto& [k, v] : c->dict)
+                        if (k == "value") v = arr;
+                }
+            // After this call returns: a notice that arrives while the HAL is still in its set call is missed.
+            std::thread([this, id = w[0]] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                notify({{id, fourcc("cval"), 0, 0, 0}});
+            }).detach();
+            if (g_trace) {
+                fprintf(stderr, "[audio] control %u = {", w[0]);
+                for (size_t i = 1; i < sinN / 4; i++) {
+                    char n[5] = {char(w[i] >> 24), char(w[i] >> 16), char(w[i] >> 8), char(w[i]), 0};
+                    fprintf(stderr, "%s'%s'", i > 1 ? ", " : "", n);
+                }
+                fprintf(stderr, "}\n");
+            }
         } else if ((sel == 0 || sel == 1) && nin == 0) {
-            if (sel == 0) start_io(); else stop_io();
+            if (sel == 0) {
+                // Device::audio_codec_records (N41 plays through the Speaker amp): I/O on the codec means recording,
+                // so feed it the host microphone. Elsewhere only when the HAL enabled the input stream (sel 6): it
+                // turns it off for playback-only I/O.
+                const kern::iokit::Value* uid = host && host->get_property_held ? host->get_property_held("device UID") : nullptr;
+                const bool codec = codec_mics() && uid && uid->str == profile::dev().audio_uid;
+                start_io(codec && (profile::dev().audio_codec_records || in_stream_on));
+            } else {
+                stop_io();
+            }
             // set_property takes the registry lock this handler call already holds.
             UserClientHost* h = host;
             bool run = sel == 0;
             std::thread([h, run] { h->set_property("is running", run ? "<true/>" : "<false/>"); }).detach();
+            // iPhone OS 1.x HAL caches "is running" (IOA2_Device::IsHWRunning, +0x108) and only changes it on
+            // 'goin' / 'halt' (HandleDeviceNotification); its IO thread spins until the device says it runs. iPhone OS 2.x
+            // likewise (IOA2_HWDevice +0x1b8, set only by ConnectionNotificationPortCallBack; StartIOCycleTimingServices waits).
+            if ((profile::os().version[0] == '1' || profile::os().version[0] == '2') && profile::os().version[1] == '.') notify({{0, fourcc(run ? "goin" : "halt"), 0, 0, 0}});
         } else if (sel == 5 && nin == 1) {
             // Request a stream format (VirtualAudio's 'sfmt'). Like the real driver, nothing changes
             // yet: the device announces a configuration change ('conf'), and the HAL stops I/O and
@@ -202,13 +275,25 @@ struct CodecClient : UserClient {
             for (auto& [id, flags] : todo)
                 host->set_property_held(id == kOutStream ? "output streams" : "input streams", streams_xml(id, flags));
             if (g_trace) fprintf(stderr, "[audio] sel 3: committed %zu stream format(s)\n", todo.size());
+        } else if (sel == 4 && nin == 0 && sin && sinN == 8) {
+            // Set the nominal sample rate (32.32 fixed point; the 1.x HAL sends it before starting I/O).
+            // The device runs at kRate only, which the HAL asks for.
+            uint64_t rate_fx;
+            memcpy(&rate_fx, sin, 8);
+            if (rate_fx >> 32 != kRate) return kern::iokit::kIOReturnUnsupported;
         } else if (sel == 6 && nin == 2) {
-            // stream on/off: nothing to do, both rings always exist
+            // stream on/off: both rings always exist; the input stream's state says whether I/O records
+            if (in[0] == kInStream) in_stream_on = in[1] != 0;
         } else {
             fprintf(stderr, "[audio] %s: unsupported selector %u, scalars [", cls.c_str(), sel);
             for (uint32_t i = 0; i < nin; i++) fprintf(stderr, "%s0x%llx", i ? " " : "", (unsigned long long)in[i]);
             fprintf(stderr, "], struct %zu bytes, %u scalars / %zu bytes out wanted\n", sinN, want, *soutN);
             if (sin && sinN) fprintf(stderr, "[audio]   %.*s\n", (int)std::min<size_t>(sinN, 2000), (const char*)sin);
+            if (sin && sinN && sinN <= 64) {
+                fprintf(stderr, "[audio]   hex");
+                for (size_t i = 0; i < sinN; i++) fprintf(stderr, " %02x", ((const uint8_t*)sin)[i]);
+                fprintf(stderr, "\n");
+            }
             return kern::iokit::kIOReturnUnsupported;
         }
         if (g_trace && sel != 2) fprintf(stderr, "[audio] %p sel %u%s\n", (void*)this, sel, nin == 2 ? (" (" + std::to_string(in[0]) + ", " + std::to_string(in[1]) + ")").c_str() : "");
@@ -240,10 +325,23 @@ struct CodecClient : UserClient {
 
     // I/O: the clock thread publishes zero timestamps, host_out plays the output ring. Only the device
     // that runs I/O drives host_out (N41: the Speaker amp; its Codec / Voice / Reference connections stay idle).
+    // A start that is for the microphone (N41 Codec, see externalMethod sel 0) only captures: it takes host
+    // output once the HAL writes output to it (its output position moves), so the Speaker keeps playing
+    // while a recording runs. Only the connection that owns host output stops it.
     std::atomic<uint32_t> dev{kCodecDev};
-    std::atomic<bool> running{false};
+    std::atomic<bool> running{false}, mic{false}, owns_out{false};
     std::thread clock;
-    void start_io() {
+    void take_output(int16_t* ring, uint64_t t0, double ticks_per_frame) {
+        // Play ~46 ms behind the clock: the HAL writes each cycle's frames a little ahead of it.
+        g_play_dev = dev.load();
+        owns_out = true;
+        if (g_trace) fprintf(stderr, "[audio] %p host output: device %u, gain %.3f\n", (void*)this, dev.load(), output_gain());
+        if (host_enabled()) {
+            audio::host::set_gain(output_gain());
+            audio::host::start(ring, kRingFrames, kRate, t0, ticks_per_frame, 2048);
+        }
+    }
+    void start_io(bool with_mic = false) {
         stop_io();
         uint64_t* st = (uint64_t*)block(0);
         int16_t* ring = (int16_t*)block(0x10000000 | kOutStream);
@@ -251,14 +349,18 @@ struct CodecClient : UserClient {
         mach_timebase_info(&tb);
         double ticks_per_frame = 1e9 / kRate * tb.denom / tb.numer;
         uint64_t t0 = mach_absolute_time();
+        const uint64_t out0 = st[4];   // the HAL's output position (stale from an earlier run until it writes)
         running = true;
-        clock = std::thread([this, st, ring, t0, ticks_per_frame] {
+        clock = std::thread([this, st, ring, t0, ticks_per_frame, out0] {
 #ifdef __APPLE__
             pthread_setname_np("audio clock");   // host thread name (perf top threads)
 #endif
             for (uint64_t wrap = 0; running; wrap++) {
                 uint64_t when = t0 + (uint64_t)(wrap * kRingFrames * ticks_per_frame);
-                while (running && mach_absolute_time() < when) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                while (running && mach_absolute_time() < when) {
+                    if (!owns_out && st[4] != out0 && !audio::host::capture_starting()) take_output(ring, t0, ticks_per_frame);   // mic start that now plays too (once the host input is up)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
                 if (!running) break;
                 st[0] = wrap * kRingFrames;
                 st[1] = when;
@@ -267,23 +369,23 @@ struct CodecClient : UserClient {
                     uint32_t loud = 0, peak = 0;
                     for (uint32_t i = 0; i < kRingFrames * 2; i++) loud += ring[i] != 0, peak = std::max<uint32_t>(peak, std::abs((int)ring[i]));
                     if (loud) fprintf(stderr, "[audio]   peak %u, samples %d %d %d %d %d %d %d %d\n", peak, ring[4000], ring[4001], ring[4002], ring[4003], ring[8000], ring[8001], ring[8002], ring[8003]);
-                    fprintf(stderr, "[audio] wrap %llu: %u non-zero output samples, HAL output position %llu\n", (unsigned long long)wrap, loud,
-                            (unsigned long long)st[4]);
+                    fprintf(stderr, "[audio] wrap %llu: %u non-zero output samples, HAL output position %llu, input position %llu\n",
+                            (unsigned long long)wrap, loud, (unsigned long long)st[4], (unsigned long long)st[3]);
                 }
             }
         });
-        // Play ~46 ms behind the clock: the HAL writes each cycle's frames a little ahead of it.
-        g_play_dev = dev.load();
-        if (g_trace) fprintf(stderr, "[audio] %p start I/O, device %u, gain %.3f\n", (void*)this, dev.load(), output_gain());
-        if (host_enabled()) {
-            audio::host::set_gain(output_gain());
-            audio::host::start(ring, kRingFrames, kRate, t0, ticks_per_frame, 2048);
+        if (g_trace) fprintf(stderr, "[audio] %p start I/O, device %u%s\n", (void*)this, dev.load(), with_mic ? ", microphone" : "");
+        if (!with_mic) take_output(ring, t0, ticks_per_frame);
+        if (with_mic && host_enabled()) {
+            audio::host::capture_start((int16_t*)block(0x10000000 | kInStream), kRingFrames, kRate, t0, ticks_per_frame);
+            mic = true;
         }
     }
     void stop_io() {
-        bool was = running.exchange(false);
+        running = false;
         if (clock.joinable()) clock.join();
-        if (was) audio::host::stop();   // not when another device's idle connection closes
+        if (owns_out.exchange(false)) audio::host::stop();   // not when another device's idle connection closes
+        if (mic.exchange(false)) audio::host::capture_stop();
     }
 };
 
@@ -339,9 +441,33 @@ std::string device_props(const char* uid = "Codec", uint32_t first_id = kCodecDe
     std::string controls = ctl(fourcc("togl"), fourcc("jack"), fourcc("outp"), 1, 0, "");
     for (uint32_t e = 0; e <= 4; e++)   // 0 = master
         controls += ctl(fourcc("levl"), fourcc("vlme"), fourcc("outp"), e, 75, range) + ctl(fourcc("togl"), fourcc("mute"), fourcc("outp"), e, 0, "");
-    controls += ctl(fourcc("levl"), fourcc("vlme"), fourcc("inpt"), 1, 75, range);
+    // Input gain. With built-in mics published (Device::audio_codec_dsrc) VirtualAudio's
+    // ConfigureInputVolumeControl applies the routing database's mic gain, which goes above 0 dB, and throws
+    // "maximum decibel volume above ioVolumeControl's maximum hardware range" (the route fails) unless the
+    // control reaches it: -64..+64 dB in 1 dB steps there (a mic preamp's range); 0..100 over -64..0 dB elsewhere.
+    if (first_id == kCodecDev && codec_mics()) {
+        std::string in_range = kv("range map", "<array><dict>" + kv("start int value", num(0)) + kv("start db value", num((uint64_t)(-64ll << 32), 64)) +
+                                                   kv("integer steps", num(128)) + kv("db per step", num(1ull << 32, 64)) + "</dict></array>") +
+                               kv("transfer function", num(0));
+        controls += ctl(fourcc("levl"), fourcc("vlme"), fourcc("inpt"), 1, 64, in_range);
+        controls += ctl(fourcc("levl"), fourcc("vlme"), fourcc("inpt"), 0, 64, in_range);
+    } else {
+        controls += ctl(fourcc("levl"), fourcc("vlme"), fourcc("inpt"), 1, 75, range);
+    }
+    // iPhone OS 3 VirtualAudio sets the input gain in dB ('vold') on the master element (PV_GetN88CodecInputGain);
+    // without that control the HAL answers 'who?' and the whole route change throws (nothing plays).
+    if (profile::os().version[0] == '3' && profile::os().version[1] == '.') controls += ctl(fourcc("levl"), fourcc("vlme"), fourcc("inpt"), 0, 75, range);
     // Play-through toggles VirtualAudio's codec code sets while routing (baseband <-> codec paths).
     for (const char* c : {"bb2w", "w2bb"}) controls += ctl(fourcc("togl"), fourcc(c), fourcc("ptru"), 0, 0, "");
+    // iPhone OS 1.x MeCCA (MeCCAAudioDevice_CoreAudio::getPlaythruPropertyIDForAudioRoute) enables each route
+    // with a 'ptru' toggle on the Wolfson / baseband devices, and reads 'jack' in both scopes, element 0.
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') {
+        for (const char* c : {"bhsc", "bhsp", "bhsr", "dhpp", "fm2r", "l2bb", "linr", "lioc", "mhpc", "micr", "mrcc", "mspc", "recp",
+                              "spkp", "ttyc", "whsc", "whsr"})
+            controls += ctl(fourcc("togl"), fourcc(c), fourcc("ptru"), 0, 0, "");
+        controls += ctl(fourcc("togl"), fourcc("jack"), fourcc("outp"), 0, 0, "") + ctl(fourcc("togl"), fourcc("jack"), fourcc("inpt"), 0, 0, "");
+        controls += ctl(fourcc("togl"), fourcc("solo"), fourcc("outp"), 1, 0, "");   // MeccaCoreAudioDevice::SetOutputMute (line out)
+    }
     // Toggles that answer one HAL property each ('property selectors', as on the host's codec).
     auto prop_toggle = [&](const char* cls, const char* scope, uint32_t elem) {
         return ctl(fourcc("togl"), fourcc(cls), fourcc(scope), elem, 0, kv("property selectors", "<array>" + num(fourcc(cls)) + "</array>"));
@@ -368,7 +494,12 @@ std::string device_props(const char* uid = "Codec", uint32_t first_id = kCodecDe
         controls += ctl(fourcc("slct"), fourcc("dsrc"), scope, 0, ids.empty() ? 0 : ids[0],
                         kv("selectors", items + "</array>") + (multi ? kv("multi-selector", "<true/>") : ""), multi ? all + "</array>" : "");
     }
-    return "<dict>" + kv("device name", std::string("<string>") + uid + "</string>") + kv("device UID", std::string("<string>") + uid + "</string>") +
+    // iPhone OS 2 CoreAudio loads a device's HAL plug-in lazily, by the bundle the device names (there is no
+    // AudioDriverPlugIns scan as on 3.x): without it mediaserverd never opens the codec and nothing plays.
+    std::string plugin;
+    if (profile::os().version[0] == '2' && profile::os().version[1] == '.')
+        plugin = kv("plug-in bundle ID", "<string>com.apple.audio.CoreAudio.VirtualAudio</string>");
+    return "<dict>" + plugin + kv("device name", std::string("<string>") + uid + "</string>") + kv("device UID", std::string("<string>") + uid + "</string>") +
            kv("device manufacturer", "<string>Apple Inc.</string>") + kv("transport type", num(fourcc("bltn"))) +
            kv("clock domain", num(0)) + kv("is private", "<false/>") + kv("is running", "<false/>") +
            kv("exclusive access owner", num(0xffffffff)) + kv("sample rate", num((uint64_t)kRate << 32, 64)) +
@@ -378,14 +509,43 @@ std::string device_props(const char* uid = "Codec", uint32_t first_id = kCodecDe
            kv("data exchange blocks", "<array></array>") + kv("wants output trap", "<false/>") + kv("wants input trap", "<false/>") + "</dict>";
 }
 
+
+// One "scope=id/id..." DataSource list ("scope*=" = multi-selector), as in Device::audio_extra.
+bool parse_dsrc(const std::string& f, DataSources& out) {
+    const bool multi = f.size() > 5 && f[4] == '*';
+    const size_t at = multi ? 6 : 5;
+    if (f.size() < at || f[at - 1] != '=') return false;
+    std::vector<uint32_t> ids;
+    for (size_t q = at; q + 4 <= f.size(); q += 5) ids.push_back(fourcc(f.c_str() + q));
+    out.push_back({fourcc(f.c_str()), multi, ids});
+    return true;
+}
 }  // namespace
 
 void register_ios6() {
-    kern::iokit::register_service(profile::dev().audio_class, {profile::dev().audio_class, "IOAudio2Device"}, device_props());
-    if (const char* x = profile::dev().audio_extra) {   // "Class:UID[:scope=id/id...]... ..."
-        uint32_t first_id = kExtraDev;
+    // iPhone OS 3 VirtualAudio (PV_GetCodecDataSource, VirtualAudio+0x3eb24) picks the codec's input with an 'inpt'
+    // DataSource: 'imic' built-in mic (mhpc), 'emic' headset mic (ttyc / whsc), 'line' line in (lioc). iPhone OS 2.2.1
+    // VirtualAudio (Device_Codec CreatePorts, +0x7b1fc) reads the same list and throws without it (no ports, no sound).
+    DataSources codec_dsrc;
+    if ((profile::os().version[0] == '3' || profile::os().version[0] == '2') && profile::os().version[1] == '.')
+        codec_dsrc.push_back({fourcc("inpt"), false, {fourcc("imic"), fourcc("emic"), fourcc("line")}});
+    // Device::audio_codec_dsrc (the built-in mics, which VirtualAudio's InitializeInputDataSources reads).
+    // iOS 6 video recording asks for the iPhone 4's second mic ('smic'); without it the camera's video mode fails
+    // to start its audio, over and over.
+    if (const char* x = profile::camera_plugin() && !strcmp(profile::dev().id, "n90ap") ? "inpt*=imic/smic" : codec_mics())
         for (const char* p = x; *p;) {
             const char* e = p + strcspn(p, " ");
+            parse_dsrc(std::string(p, e), codec_dsrc);
+            p = *e ? e + 1 : e;
+        }
+    kern::iokit::register_service(profile::dev().audio_class, {profile::dev().audio_class, "IOAudio2Device"},
+                                  device_props(profile::dev().audio_uid, kCodecDev, codec_dsrc));
+    g_first_id[profile::dev().audio_class] = kCodecDev;
+    if (const char* x = profile::dev().audio_extra) {   // "Class:UID[:scope=id/id...]... ..."
+        uint32_t first_id = kExtraDev;
+        const char* sep = strchr(x, ';') ? ";" : " ";   // ';' between entries when a UID has spaces (1.x "Baseband Output")
+        for (const char* p = x; *p;) {
+            const char* e = p + strcspn(p, sep);
             std::vector<std::string> f;   // Class, UID, then DataSource lists
             for (const char* q = p; q < e;) {
                 const char* c = std::find(q, e, ':');
@@ -393,17 +553,11 @@ void register_ios6() {
                 q = c < e ? c + 1 : e;
             }
             DataSources dsrc;
-            for (size_t i = 2; i < f.size(); i++) {
-                const bool multi = f[i].size() > 5 && f[i][4] == '*';   // "scope*=": multi-selector
-                const size_t at = multi ? 6 : 5;
-                if (f[i].size() < at || f[i][at - 1] != '=') continue;
-                std::vector<uint32_t> ids;
-                for (size_t q = at; q + 4 <= f[i].size(); q += 5) ids.push_back(fourcc(f[i].c_str() + q));
-                dsrc.push_back({fourcc(f[i].c_str()), multi, ids});
-            }
+            for (size_t i = 2; i < f.size(); i++) parse_dsrc(f[i], dsrc);
             const std::string& cls = f[0];
             const std::string& uid = f.size() > 1 ? f[1] : f[0];
             kern::iokit::register_service(cls, {cls, "IOAudio2Device"}, device_props(uid.c_str(), first_id, dsrc));
+            g_first_id[cls] = first_id;
             first_id += kDevIds;
             p = *e ? e + 1 : e;
         }

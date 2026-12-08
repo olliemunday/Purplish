@@ -72,7 +72,13 @@ static void LOG(const char* fmt, ...) {
     g_ui_status = buf;
 }
 
-extern "C" void purplish_start(void) { g_start_picked = true; }
+extern "C" void purplish_start(void) {
+    g_start_picked = true;
+    // Report the boot at once: the UI sets .booting itself on the tap, and a poll before the wait loop sees the pick
+    // (up to 50 ms) read READY/OFF and dropped the boot logo for a tick (black flash on the 3D phone).
+    int ph = UI_READY;
+    if (!g_ui_phase.compare_exchange_strong(ph, UI_BOOTING)) { ph = UI_OFF; g_ui_phase.compare_exchange_strong(ph, UI_BOOTING); }
+}
 extern "C" int purplish_ui_poll(char* buf, size_t n) {
     std::lock_guard<std::mutex> lk(g_ui_mu);
     strlcpy(buf, g_ui_status.c_str(), n);
@@ -114,12 +120,22 @@ static void unfix_profile(void) {
     g_profile_fixed = false;
 }
 static std::atomic<bool> g_switched{false};   // a device switch started this run: no start-up idle
-// iPhone 4 (first row of the OS) keeps "ios6-ipsw"; other boards get "ios6-ipsw-<board>" (PURPLISH_PROFILE ios6.1.3:n41ap).
+// "ios<major>-ipsw" for the OS's first row (iPhone 4): ios6-ipsw, ios7-ipsw; other boards add "-<board>" (as apprt/ios/main.mm).
 static std::string pkg_suffix(void) {
-    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
-    return fw && fw != ipsw::known_firmware("ios6.1.3") ? std::string("-") + fw->board : "";
+    std::string p = profile_name();
+    const ipsw::Firmware* fw = ipsw::known_firmware(p);
+    return fw && fw != ipsw::known_firmware(p.substr(0, p.find(':'))) ? std::string("-") + fw->board : "";
 }
-static std::string ipsw_pkg_dir(void) { return g_base + "/ios6-ipsw" + pkg_suffix(); }
+// Package dir of any profile (Settings > Storage lists every installed iOS, not only the picked one).
+static std::string pkg_dir_for(const std::string& p) {
+    const ipsw::Firmware* fw = ipsw::known_firmware(p);
+    std::string suf = fw && fw != ipsw::known_firmware(p.substr(0, p.find(':'))) ? std::string("-") + fw->board : "";
+    return g_base + "/ios" + ipsw::package_os_tag(fw) + "-ipsw" + suf;
+}
+static std::string ipsw_pkg_dir(void) {
+    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
+    return g_base + "/ios" + ipsw::package_os_tag(fw) + "-ipsw" + pkg_suffix();
+}
 // The package to boot and the dir that holds the phone's overlay and flags (the package itself for the IPSW build).
 static std::string boot_pkg_dir(void) { return dev_pkg() ? env_or("PURPLISH_PKG", "") : ipsw_pkg_dir(); }
 static std::string state_dir(void) { return dev_pkg() ? g_base + "/dev" : ipsw_pkg_dir(); }
@@ -173,7 +189,8 @@ static bool build_ipsw_package(void) {
     else LOG("warning: no guest OpenGLES override in the app (GL off in the guest)");
     // GSCapabilities-<board>.plist (iPhone 5: n41ap) when bundled, else the iPhone 4 one.
     NSString* gsdev = [NSString stringWithFormat:@"GSCapabilities-%s", fw->board];
-    if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
+    if (strcmp(fw->version, "5") < 0 || strcmp(fw->version, "7") >= 0) {}   // iOS 5/6 data (as apprt/ios/main.mm)
+    else if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
     double t0 = now_s(), last_log = 0;
     po.progress = [&](const char* st, uint64_t d, uint64_t t) {
         double f = t ? (double)d / t : 1;
@@ -270,12 +287,46 @@ extern "C" int purplish_erase_ios(void) {
     return 0;
 }
 
+// Erase Device (UI): deletes the downloaded iOS package, so the device asks to download it again. Running: iOS powers
+// off first (the reboot hook wipes it). Off, ready or waiting: wiped now. Not while installing.
+static std::atomic<bool> g_wipe_rootfs{false};
+static void wipe_rootfs_now(void);
+extern "C" int purplish_erase_device(void) {
+    int ph = g_ui_phase.load();
+    if (dev_pkg()) return 0;
+    if (ph == UI_INSTALLING || ph == UI_PRIMING || ph == UI_NEED_ROOTFS) return 0;
+    if (ph == UI_BOOTING) {
+        g_wipe_rootfs = true;
+        if (ios_user_request_reboot(8)) { LOG("Erase Device: powering iOS off"); return 1; }
+        g_wipe_rootfs = false;
+        return 0;
+    }
+    wipe_rootfs_now();
+    return 0;
+}
+
 // ---- IPA installs (guest installd via apprt/ios/guest helpers, as on the iPhone) ----
 static std::mutex g_ipa_mu;
 static std::string g_overlay;
 static const char* const kIpaMedia = "/private/var/mobile/Media/Purplish";
 static std::string ipa_queue_dir(void) { return g_base + "/ipa-queue"; }
 
+// The insert rule is process-wide env: set or cleared on every boot. A rule left from an iOS 6 boot made every app
+// of a later boot in the same process (device switch, e.g. to iOS 3.1.3) die in dyld: "could not load inserted library".
+static void set_app_compat_env(bool on) {
+    static const std::string rule = "/mobile/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/appcompat.dylib";
+    const char* cur = getenv("IOSUSER_EXEC_ENV");
+    std::string v;
+    for (std::string s = cur ? cur : ""; !s.empty();) {
+        size_t semi = s.find(';');
+        std::string part = s.substr(0, semi);
+        if (!part.empty() && part != rule) v += (v.empty() ? "" : ";") + part;
+        s = semi == std::string::npos ? "" : s.substr(semi + 1);
+    }
+    if (on) v += (v.empty() ? "" : ";") + rule;
+    if (v.empty()) unsetenv("IOSUSER_EXEC_ENV");
+    else setenv("IOSUSER_EXEC_ENV", v.c_str(), 1);
+}
 static void seed_app_compat(const std::string& ov) {
     NSString* dylib = [NSBundle.mainBundle pathForResource:@"appcompat" ofType:@"guest"];
     if (!dylib) { LOG("no appcompat.dylib in this build: app fixes are off"); return; }
@@ -286,19 +337,20 @@ static void seed_app_compat(const std::string& ov) {
         LOG("appcompat: seed failed (%s)", ec.message().c_str());
         return;
     }
-    static bool env_set;
-    if (env_set) return;
-    env_set = true;
-    std::string rule = "/mobile/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/appcompat.dylib";
-    const char* cur = getenv("IOSUSER_EXEC_ENV");
-    setenv("IOSUSER_EXEC_ENV", (cur && *cur ? std::string(cur) + ";" + rule : rule).c_str(), 1);
+    set_app_compat_env(true);
 }
 
 static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
-    seed_app_compat(ov);
+    // The per-app fixes are iOS 6 only (apprt/ios/guest/appcompat.c), as on the iPhone.
+    set_app_compat_env(false);
+    if (const ipsw::Firmware* f6 = ipsw::known_firmware(profile_name()); f6 && f6->version[0] == '6' && f6->version[1] == '.')
+        seed_app_compat(ov);
     NSBundle* b = NSBundle.mainBundle;
-    NSString* inst = [b pathForResource:@"appinstalld" ofType:@"guest"];
-    NSString* wrap = [b pathForResource:@"syslogd-wrap" ofType:@"guest"];
+    // iPhone OS 1/2 (armv6): the armv6 builds (apprt/ios/guest/armv6fix.py).
+    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
+    bool v6 = fw && (fw->version[0] == '1' || fw->version[0] == '2') && fw->version[1] == '.';
+    NSString* inst = [b pathForResource:(v6 ? @"appinstalld-armv6" : @"appinstalld") ofType:@"guest"];
+    NSString* wrap = [b pathForResource:(v6 ? @"syslogd-wrap-armv6" : @"syslogd-wrap") ofType:@"guest"];
     if (!inst || !wrap) { LOG("no IPA installer in this build: app installs are off"); return false; }
     std::string real = ov + "/usr/sbin/syslogd.real", rootsl = pkg + "/rootfs/usr/sbin/syslogd";
     std::error_code ec;
@@ -327,38 +379,82 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     return true;
 }
 
-static void flush_ipa_queue_locked(void) {
-    if (g_overlay.empty()) return;
+// One app install at a time, and only while iOS runs: nothing queues. Any IPA left over from an earlier run (the
+// host queue, the overlay's inbox or the watcher's work dir) is dropped at boot, so a boot never starts a pile of
+// installs. Caller holds g_ipa_mu.
+static void drop_ipa_leftovers_locked(const std::string& ov) {
     std::error_code ec;
     namespace fs = std::filesystem;
-    std::string inbox = g_overlay + kIpaMedia + "/inbox";
-    fs::create_directories(inbox, ec);
-    for (auto it = fs::directory_iterator(ipa_queue_dir(), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-        std::string n = it->path().filename().string();
-        if (n.empty() || n[0] == '.' || it->path().extension() != ".ipa") continue;
-        std::string part = inbox + "/." + n + ".part", dst = inbox + "/" + n;
-        if (rename(it->path().c_str(), part.c_str()) == 0 && rename(part.c_str(), dst.c_str()) == 0) LOG("IPA queued for iOS: %s", n.c_str());
-        else LOG("IPA %s: could not move it to iOS (%s)", n.c_str(), strerror(errno));
+    std::vector<std::string> dirs = {ipa_queue_dir()};
+    if (!ov.empty()) { dirs.push_back(ov + kIpaMedia + "/inbox"); dirs.push_back(ov + kIpaMedia + "/work"); }
+    for (const std::string& d : dirs) {
+        std::vector<fs::path> gone;
+        for (auto it = fs::directory_iterator(d, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+            if (it->path().extension() == ".ipa" || it->path().extension() == ".part") gone.push_back(it->path());
+        ec.clear();
+        for (const fs::path& f : gone) { LOG("IPA %s: dropped (left over from an earlier run)", f.filename().c_str()); fs::remove(f, ec); }
     }
 }
 
-// UI: the IPA at path (a copy the app made) is moved into the queue and handed to iOS when it runs.
+// An install is in progress: an IPA handed to iOS that the watcher has not finished (inbox or work dir), or its
+// status line says installing. Caller holds g_ipa_mu.
+static bool ipa_busy_locked(void) {
+    if (g_overlay.empty()) return false;
+    std::error_code ec;
+    namespace fs = std::filesystem;
+    for (const char* sub : {"/inbox", "/work"}) {
+        for (auto it = fs::directory_iterator(g_overlay + kIpaMedia + sub, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            std::string f = it->path().filename().string();
+            if (it->path().extension() == ".part" || (it->path().extension() == ".ipa" && !(f.size() > 5 && f.compare(0, 5, ".try-") == 0)))
+                return true;
+        }
+        ec.clear();
+    }
+    char st[32] = "";
+    if (FILE* f = fopen((g_overlay + kIpaMedia + "/status").c_str(), "r")) { if (!fgets(st, sizeof st, f)) st[0] = 0; fclose(f); }
+    return strncmp(st, "installing", 10) == 0;
+}
+
+// UI: hand the IPA at path (a copy the app made; it is moved or deleted) straight to the running iOS. Refused (false)
+// while iOS is not running or another install is in progress: the UI only offers Install App when neither holds.
+// Why the last purplish_install_ipa said no, for the UI (empty: it did not, or no reason to give).
+static std::string g_install_refusal;
+extern "C" bool purplish_install_refusal(char* buf, size_t n) {
+    std::lock_guard<std::mutex> lk(g_ipa_mu);
+    snprintf(buf, n, "%s", g_install_refusal.c_str());
+    return !g_install_refusal.empty();
+}
+
 extern "C" bool purplish_install_ipa(const char* path) {
     namespace fs = std::filesystem;
     std::error_code ec;
     std::lock_guard<std::mutex> lk(g_ipa_mu);
-    std::string q = ipa_queue_dir();
-    fs::create_directories(q, ec);
     fs::path src(path);
-    std::string stem = src.stem().string(), dst = q + "/" + stem + ".ipa";
-    for (int i = 2; access(dst.c_str(), F_OK) == 0 || (!g_overlay.empty() && access((g_overlay + kIpaMedia + "/inbox/" + stem + ".ipa").c_str(), F_OK) == 0); i++)
-        dst = q + "/" + stem + " " + std::to_string(i) + ".ipa";
-    if (rename(path, dst.c_str()) != 0 && !(fs::copy_file(src, dst, ec) && (fs::remove(src, ec), true))) {
-        LOG("IPA %s: %s", src.filename().c_str(), strerror(errno));
+    g_install_refusal.clear();
+    if (g_overlay.empty() || ipa_busy_locked()) {
+        LOG("IPA %s: refused (%s)", src.filename().c_str(), g_overlay.empty() ? "iOS is not running" : "another app is installing");
+        g_install_refusal = g_overlay.empty() ? "Start iOS first." : "Another app is installing. Try again when it is done.";
+        fs::remove(src, ec);
         return false;
     }
-    LOG("IPA added: %s", fs::path(dst).filename().c_str());
-    flush_ipa_queue_locked();
+    // MinimumOSVersion above this iOS: refuse here, before iOS starts an install it would only fail.
+    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
+    if (std::string why = ipa_check_min_os(path, fw ? fw->version : ""); !why.empty()) {
+        LOG("IPA %s: refused (%s)", src.filename().c_str(), why.c_str());
+        g_install_refusal = why;
+        fs::remove(src, ec);
+        return false;
+    }
+    std::string inbox = g_overlay + kIpaMedia + "/inbox";
+    fs::create_directories(inbox, ec);
+    std::string n = src.stem().string() + ".ipa", part = inbox + "/." + n + ".part", dst = inbox + "/" + n;
+    if (rename(path, part.c_str()) != 0 && !(fs::copy_file(src, part, fs::copy_options::overwrite_existing, ec) && (fs::remove(src, ec), true))) {
+        LOG("IPA %s: %s", src.filename().c_str(), strerror(errno));
+        fs::remove(src, ec);
+        return false;
+    }
+    if (rename(part.c_str(), dst.c_str()) != 0) { LOG("IPA %s: %s", n.c_str(), strerror(errno)); fs::remove(part, ec); return false; }
+    LOG("IPA handed to iOS: %s", n.c_str());
     return true;
 }
 
@@ -428,7 +524,12 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
         unlink(erase_flag().c_str());
         LOG("erased: fresh iOS install");
     }
-    if ([fm fileExistsAtPath:ov]) { clean_overlay(ovp); return true; }
+    std::string oerr;   // iOS 7.0.x launchd overrides, also for overlays/packages made before they existed
+    if ([fm fileExistsAtPath:ov]) {
+        clean_overlay(ovp);
+        if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
+        return true;
+    }
     unlink(primed_stamp().c_str());
     double t = now_s();
     NSError* err = nil;
@@ -439,6 +540,7 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
         return false;
     }
     LOG("new iPhone overlay in %.1f s (first boot: Setup.app)", now_s() - t);
+    if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
     return true;
 }
 
@@ -475,9 +577,17 @@ extern "C" int ios_user_reboot_hook(int howto) {
     if (halt) {
         g_start_picked = false;
         unfix_profile();   // off: the UI may pick another device
+        if (g_wipe_rootfs.exchange(false)) wipe_rootfs_now();   // Erase Device: the loop below restarts the run, asking for iOS again
         g_ui_phase = UI_OFF;
         // PURPLISH_AUTOSTART=1 (tests): the device is picked again after 5 s, as a click on it would.
-        if (env_or("PURPLISH_AUTOSTART", "0") == "1") std::thread([] { sleep(5); g_start_picked = true; }).detach();
+        if (env_or("PURPLISH_AUTOSTART", "0") == "1") std::thread([] {
+            sleep(5);
+            // PURPLISH_SWITCH_TO (tests, once): pick that device instead, as the picker would.
+            static bool used = false;
+            std::string to = env_or("PURPLISH_SWITCH_TO", "");
+            if (!used && !to.empty() && purplish_set_profile(to.c_str())) { used = true; return; }
+            g_start_picked = true;
+        }).detach();
         for (;;) {
             while (!g_start_picked && !g_profile_changed) usleep(50000);
             if (g_profile_changed) switch_device();
@@ -492,11 +602,19 @@ extern "C" int ios_user_reboot_hook(int howto) {
         if (seed_app_installer(g_boot_pkg, g_boot_ov)) {
             std::lock_guard<std::mutex> lk(g_ipa_mu);
             g_overlay = g_boot_ov;
-            flush_ipa_queue_locked();
+            drop_ipa_leftovers_locked(g_overlay);
         }
     }
     g_ui_phase = UI_BOOTING;
     return 1;
+}
+
+static void wipe_rootfs_now(void) {
+    std::lock_guard<std::mutex> elk(g_erase_mu);
+    { std::lock_guard<std::mutex> lk(g_ipa_mu); g_overlay.clear(); }
+    [[NSFileManager defaultManager] removeItemAtPath:[NSString stringWithUTF8String:ipsw_pkg_dir().c_str()] error:nil];
+    LOG("Erase Device: iOS %s deleted", profile_name().c_str());
+    g_profile_changed = true;
 }
 
 static void erase_overlay_now(void) {
@@ -619,11 +737,12 @@ static void* emu_thread(void*) {
     if (seed_app_installer(pkg, ovp)) {
         std::lock_guard<std::mutex> lk(g_ipa_mu);
         g_overlay = ovp;
-        flush_ipa_queue_locked();
+        drop_ipa_leftovers_locked(g_overlay);
     }
     std::vector<std::string> args = {"ios-user", "--root", pkg + "/rootfs", "--overlay", ovp, "--devicetree", pkg + "/DeviceTree.bin",
         "--profile", profile_name(), "--net", env_or("PURPLISH_NET", "on"),
-        "--gl", env_or("PURPLISH_GL", "on"), "--on-reboot", "warm"};
+        "--gl", env_or("PURPLISH_GL", [] { const ipsw::Firmware* fw = ipsw::known_firmware(profile_name()); return fw && (fw->version[0] == '1' || fw->version[0] == '2') && fw->version[1] == '.' ? "off" : "on"; }()),   // iPhone OS 1.x/2.x: no GL override
+        "--on-reboot", "warm"};
     if (std::string every = env_or("PURPLISH_PNG_EVERY", ""); !every.empty()) {
         std::string png = env_or("PURPLISH_PNG_DIR", (g_base + "/png").c_str());
         std::error_code ec;
@@ -701,4 +820,44 @@ extern "C" void purplish_host_launch(void) {
     pthread_t th;
     pthread_create(&th, &at, emu_thread, nullptr);
     pthread_attr_destroy(&at);
+}
+
+// ---- Settings > Storage (as apprt/ios/main.mm) ----
+// Deletes a tree the guest wrote (uchg flags and read-only folders would stop a plain remove half way).
+static void storage_remove_tree(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(path, ec))) return;
+    lchflags(path.c_str(), 0);
+    chmod(path.c_str(), 0755);
+    for (auto it = fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const std::string q = it->path().string();
+        lchflags(q.c_str(), 0);
+        if (it->is_directory(ec) && !it->is_symlink(ec)) chmod(q.c_str(), 0755);
+    }
+    ec.clear();
+    fs::remove_all(path, ec);
+}
+extern "C" bool purplish_package_dir(const char* profile, char* buf, int n) {
+    if (!profile || !ipsw::known_firmware(profile) || n <= 0) return false;
+    snprintf(buf, (size_t)n, "%s", pkg_dir_for(profile).c_str());
+    return true;
+}
+// Another device's / version's iOS only (the picked one goes through purplish_erase_device / _ios). 1 = done.
+extern "C" int purplish_delete_package(const char* profile, bool user_only) {
+    if (!profile || !ipsw::known_firmware(profile)) return 0;
+    std::string dir = pkg_dir_for(profile);
+    if (dir == ipsw_pkg_dir() || dir == boot_pkg_dir()) return 0;
+    if (user_only) {
+        storage_remove_tree(dir + "/overlay");
+        unlink((dir + "/overlay.primed").c_str());
+        unlink((dir + "/.erase").c_str());
+        unlink((dir + "/.jailbreak").c_str());
+        LOG("Storage: user data of %s erased", profile);
+    } else {
+        storage_remove_tree(dir);
+        LOG("Storage: %s deleted", profile);
+    }
+    return 1;
 }

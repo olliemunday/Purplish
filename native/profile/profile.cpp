@@ -17,17 +17,60 @@ namespace profile {
 static const Device kDevices[] = {
     // iPhone 4 (GSM), 16 GB black. 640x960 retina, 512 MB, A4.
     {"n90ap", "N90AP", "iPhone3,1", "N90AP", "N90DEV", "MC603", "B", "s5l8930x", "RELEASE_ARM_S5L8930X",
-     640, 960, 512, 524288, "AppleD1815PMUPowerSource", 1420, nullptr},
+     640, 960, 512, 524288, "AppleD1815PMUPowerSource", 1420, nullptr,
+     "armv7", 9, 0x0f8fbc06, 0, "AppleCS42L61Audio", "AppleVXD375", nullptr, 1, "Codec", false,
+     "inpt=imic"},   // DT audio-codec mic3-intmic (built-in mic)
     // iPhone 5 (GSM), 16 GB black. 640x1136 retina, 1 GB, A6 (Swift, armv7s, 2 cores). Class names from the
     // 10B329 n41 kernelcache. Video decoder: AppleVXD390 (media/vxd.cpp).
     {"n41ap", "N41AP", "iPhone5,1", "N41AP", "N41DEV", "MD297", "B", "s5l8950x", "RELEASE_ARM_S5L8950X",
      640, 1136, 1024, 1048576, "AppleD1972PMUPowerSource", 1440, nullptr,
      "armv7s", 11, 0x1e2d6381, 1300000000, "AppleCS42L65Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
-     "AppleCS42L65Audio:Reference:glob=ap2x", 2},
-#if __has_include("legacy/devices.inc")   // local only, not working (legacy/README.md)
-#include "legacy/devices.inc"
-#endif
+     "AppleCS42L65Audio:Reference:glob=ap2x", 2, "Codec", true,
+     // DT spi3/audio-codec: mic3a-intmic 'imic' (bottom), mic4a-intmic 'smic', mic4b-intmic 'fmic'.
+     // Multi-select: Siri (AVVoiceController) selects the smic + fmic pair at once ("!siz" from the HAL on a single-selector).
+     "inpt*=imic/smic/fmic", false, true},
+    // iPhone 4S (GSM/CDMA), 16 GB black (iOS 5.0 bring-up, branch ios-versions). 640x960 retina, 512 MB, A5 (S5L8940X,
+    // dual Cortex-A9, armv7, 800 MHz, 1 MB L2 PL310). From the 9A334 n94ap DeviceTree (pmu,d1881, audio-control,cs42l63,
+    // vxd,s5l8940x) and kernelcache (AppleD1881PMUPowerSource, AppleCS42L63Audio, AppleVXD390). hw.cpufamily
+    // CPUFAMILY_ARM_14 0x96077ef1: the 9A334 kernelcache cpuid code (file offset 0x7e65a) maps MIDR part 0xC09
+    // (Cortex-A9) to it. abm_baseband: AppleBaseband entry for locationd's QMI control (main.cpp).
+    {"n94ap", "N94AP", "iPhone4,1", "N94AP", "N94DEV", "MD239", "B", "s5l8940x", "RELEASE_ARM_S5L8940X",
+     640, 960, 512, 1048576, "AppleD1881PMUPowerSource", 1432, nullptr,
+     "armv7", 9, 0x96077ef1, 800000000, "AppleCS42L63Audio", "AppleVXD390",
+     "AppleSecondaryAudio:Voice:glob=ap2v/ap2d", 2, "Codec", true,
+     "inpt=imic"},   // DT audio-codec mic3-intmic (built-in mic)
+    // iPhone 3GS (iOS 3.1.3 bring-up, branch ios-versions), 16 GB black. 320x480, 256 MB, S5L8920 (Cortex-A8), PMU D1755.
+    {"n88ap", "N88AP", "iPhone2,1", "N88AP", "N88DEV", "MC131", "B", "s5l8920x", "RELEASE_ARM_S5L8920X",
+     320, 480, 256, 262144, "AppleD1755PMUPowerSource", 1219, "AppleM2CLCD",
+     "armv7", 9, 0x0f8fbc06, 0, "AppleCS42L61Audio", "AppleVXD375", nullptr, 1, "Codec", false,
+     "inpt=imic"},   // built-in mic (iOS 4+; iPhone OS 3 has its own 'inpt' list, audio.cpp)
+    // iPhone 2G (iOS 1.0 bring-up, branch ios-versions), 8 GB. 320x480, 128 MB, S5L8900 (ARM1176JZF-S, ARMv6, 412 MHz),
+    // 1A543a DeviceTree: compatible M68AP, pmu,pcf50635, audio-control,wm8758 (Wolfson codec), clcd,s5l8900x, mbx,s5l8900x.
+    // The IOKit class names below follow those nodes but are not yet checked against the kernelcache (8900 + compressed).
+    {"m68ap", "M68AP", "iPhone1,1", "M68AP", "M68DEV", "MA712", "B", "s5l8900x", "RELEASE_ARM_S5L8900X",
+     320, 480, 128, 262144, "ApplePCF50635PMUPowerSource", 1400, "AppleH1CLCD",   // 1.0 SpringBoard matches AppleH1CLCD
+     // MeCCA (getMeCCAAudioHWDeviceExistsOnSystem) name-matches AppleBasebandOutput / AppleBasebandInput: without
+     // both it reads the non-baseband (iPod) routing tables, which lack the ringtone categories, and the
+     // speaker/receiver routes go through "Baseband Output" / "Baseband Input" CoreAudio devices.
+     "armv6", 6, 0x8ff620d8, 412000000, "AppleWM8758Audio", nullptr,
+     "AppleBasebandOutput:Baseband Output;AppleBasebandInput:Baseband Input", 1, "WM8758 Output Device audio0"},
+    // iPhone 3G (iPhone OS 2.0 bring-up, branch ios-versions), 8 GB black. Same S5L8900 SoC as the 2G (ARM1176JZF-S,
+    // ARMv6, 412 MHz), 128 MB, 320x480; adds 3G baseband and GPS. 5A347 DeviceTree: compatible N82AP, pmu,pcf50635,
+    // audio-control,wm8991 (AppleWM8991Audio in the kernelcache), clcd,s5l8900x (AppleH1CLCD), baseband,n82.
+    {"n82ap", "N82AP", "iPhone1,2", "N82AP", "N82DEV", "MB046", "B", "s5l8900x", "RELEASE_ARM_S5L8900X",
+     320, 480, 128, 262144, "ApplePCF50635PMUPowerSource", 1150, "AppleH1CLCD",
+     "armv6", 6, 0x8ff620d8, 412000000, "AppleWM8991Audio", nullptr,
+     // UID from Celestial.framework/N82/RouteNameToAudioDeviceUID.plist ("Default"; WM1817 = Apple's WM8991 part).
+     "AppleBasebandOutput:Baseband;AppleBasebandInput:Baseband Input", 1, "Codec"},
+    // iPhone 5s (GSM), 16 GB space grey (A7 bring-up, branch ios-versions). 640x1136, 1 GB, S5L8960X (Cyclone, arm64,
+    // 2 cores, 1.3 GHz). The system is arm64-only on this device (launchd, SpringBoard, daemons); 32-bit apps use the
+    // armv7s cache. PMU, codec and video decoder class names are the iPhone 5 ones until read from an n51 kernelcache.
+    {"n51ap", "N51AP", "iPhone6,1", "N51AP", "N51DEV", "ME305", "B", "s5l8960x", "RELEASE_ARM64_S5L8960X",
+     640, 1136, 1024, 1048576, "AppleD1972PMUPowerSource", 1560, nullptr,
+     "arm64", 0, 0x37a09642, 1300000000, "AppleCS42L65Audio", "AppleVXD390",
+     "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
+     "AppleCS42L65Audio:Reference:glob=ap2x", 2, "Codec", true, nullptr, true, false, true},
 };
 
 // iOS 6.1.3 status bar % per CurrentCapacity (UIKit _UIDeviceBatteryDisplayLevel). Unplugged it is
@@ -56,9 +99,75 @@ static const Os kOses[] = {
     // (they fall back to MIG), launchd with XPC. The only supported profile, and the default.
     {"ios6.1.3", "10B329", "6.1.3", "13.0.0", 199506, "xnu-2107.2.34~4", &kern::ios6_table,
      0, 0, 0, true, true, 0, false, false, 0xffff1000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging},
-#if __has_include("legacy/oses.inc")   // local only, not working (legacy/README.md)
-#include "legacy/oses.inc"
-#endif
+    // iOS 7.1.2 (xnu-2423), bring-up, incomplete (branch ios-versions). Starts from the iOS 6 table and flags;
+    // deltas get added as the boot finds them.
+    {"ios7.1.2", "11D257", "7.1.2", "14.0.0", 199506, "xnu-2423.10.71~1", &kern::ios7_table,
+     0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
+     0x2be00000},
+    // iOS 7.0.1 (xnu-2423.1), iPhone 5s only (no public 7.0 restore image for it: the 5s shipped with 7.0).
+    // Same kernel generation as 7.1.2: same table and flags.
+    {"ios7.0.1", "11A470a", "7.0.1", "14.0.0", 199506, "xnu-2423.1.74~2", &kern::ios7_table,
+     0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
+     0x2be00000},
+    // iOS 8.0 (xnu-2783), iPhone 5s only, bring-up. The iOS 7 flags; table ios8_table (xnu-2782 deltas).
+    {"ios8.0", "12A365", "8.0", "14.0.0", 199506, "xnu-2783.1.72~8", &kern::ios8_table,
+     0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
+     0x2be00000},
+    // iOS 4.2.1 (xnu-1504), the first bring-up target; back in bring-up on branch ios-versions (untested).
+    {"ios4.2.1", "8C148", "4.2.1", "10.4.0", 199506, "xnu-1504.58.28~3", &kern::ios4_table,
+     2, 1, 1, true, true, 108037ull * 8192, false, false, 0x40000000, false, false, true},
+    // iOS 4.3.5 (build 8L1, xnu-1735.47, Darwin 11.0.0 like iOS 5), bring-up on branch ios-versions (iPhone 4, iPhone 3GS).
+    // Starts from the 4.2.1 row; kern::ios43_table is the iOS 4 table with 428..437 renumbered as in xnu-1878 (from the
+    // 8L1 kernelcache syscallnames[]). Rootfs volume size comes from the mounted image (root_disk_bytes 0). Halfway to
+    // iOS 5 in userland: io_connect_method in the iOS 6 field order (32-bit), the 216-byte swap block with the iOS 4
+    // IOSurface info block, the iOS 5 IOHIDEvent layout (hid/event.cpp), and chosen/display-scale (registry.cpp).
+    {"ios4.3.5", "8L1", "4.3.5", "11.0.0", 199506, "xnu-1735.47~1", &kern::ios43_table,
+     // 0/0/1: 8L1 libSystem picks the MP lock code (ldrex/strex, dmb) by commpage caps; only OSMemoryBarrier's UP stub.
+     0, 0, 1, true, true, 0, false, false, 0x40000000, false, false, true, nullptr, nullptr, 0x2fe00000,
+     false,   // port_context32
+     false,   // iokit_no_var_output
+     false,   // mfb_swap_notify_trace
+     false,   // mig64 (mach_vm_* and the commpage stay 32-bit: with it launchd's first fork hangs)
+     false,   // surface_info_v5
+     true,    // iokit_inband_first (else GetDisplaySize reads 0 scalars out: IOSurface creates of width 0)
+     true},   // mfb_swap_v6 (216-byte swap block; the IOSurface info block stays the iOS 4 one)
+    // iOS 5.0 (build 9A334, xnu-1878.4.43, Darwin 11.0.0), bring-up on branch ios-versions (iPhone 4S; the same build
+    // runs on the iPhone 4). The 9A334 kernelcache syscallnames[] number everything like xnu-2107 (psynch, kevent64,
+    // fileport/pid_* at 430..436, shared_region_map_and_slide_np 438), so kern::ios5_table is the iOS 6 table minus the
+    // 2107-only calls. ARM commpage still at 0x40000000 (A5 kexts read cpufamily at 0x40000080).
+    {"ios5.0", "9A334", "5.0", "11.0.0", 199506, "xnu-1878.4.43~2", &kern::ios5_table,
+     0, 0, 0, true, true, 0, false, false, 0x40000000, true, false, true, nullptr, nullptr, 0x2fe00000,
+     true,    // port_context32 (libxpc: "Could not get context from Mach port" with a 64-bit reply)
+     true,    // iokit_no_var_output
+     true,    // mfb_swap_notify_trace
+     true,    // mig64 (9A334 mach_vm_allocate reply is 44 bytes; io_connect_method output counts read as 0 otherwise)
+     true},   // surface_info_v5
+    // iOS 5.1.1 (build 9B206, xnu-1878.11.10), bring-up: starts from the 5.0 row (same kernel family and syscall table); commpage moved to 0xffff1000 (dyld reads it).
+    {"ios5.1.1", "9B206", "5.1.1", "11.0.0", 199506, "xnu-1878.11.10~1", &kern::ios5_table,
+     0, 0, 0, true, true, 0, false, false, 0xffff1000, true, false, true, nullptr, nullptr, 0x2fe00000,
+     true,    // port_context32 (libxpc: "Could not get context from Mach port" with a 64-bit reply)
+     true,    // iokit_no_var_output
+     true,    // mfb_swap_notify_trace
+     true,    // mig64 (9A334 mach_vm_allocate reply is 44 bytes; io_connect_method output counts read as 0 otherwise)
+     true},   // surface_info_v5
+    // iOS 3.1.3 (xnu-1357), bring-up on branch ios-versions (iPhone 3GS). Same syscall numbers as the iOS 4 table for everything it calls so far;
+    // threads come from Mach thread_create_running, not bsdthread_create; no libdispatch.
+    {"ios3.1.3", "7E18", "3.1.3", "10.0.0d3", 199506, "xnu-1357.5.30~6", &kern::ios3_table,
+     2, 1, 1, true, false, 0, true, true, 0x40000000, false, false,
+     true},   // audio_v6: mediaserverd's IOAudio2Device ("Codec"); without it a movie with sound never starts its clock
+    // iPhone OS 1.0 (build 1A543a, Darwin 9.0.0d1), bring-up on branch ios-versions (iPhone 2G). Boots to Home
+    // (no GL needed), stock apps run. Starts from the iOS 3 flags and the iOS 4 syscall numbering (kern/syscalls_ios4.cpp ios1_table). No dyld shared cache (it came with
+    // 3.1); armv6 binaries. The xnu string is a guess until a kernel from the IPSW is read.
+    {"ios1.0", "1A543a", "1.0", "9.0.0d1", 199506, "xnu-933.0.0.203~4", &kern::ios1_table,
+     0, 0, 0, true, false, 0, true, true, 0x40000000, false, false, true},
+    // iPhone OS 2.0 (build 5A347), bring-up on branch ios-versions (iPhone 3G). Starts from the 1.0 row: armv6, no dyld
+    // shared cache (it came with 3.0). Kernel string from the 5A347 kernelcache ("Darwin Kernel Version 9.3.1").
+    {"ios2.0", "5A347", "2.0", "9.3.1", 199506, "xnu-1228.6.76~45", &kern::ios2_table,
+     2, 1, 0, true, false, 0, true, true, 0x40000000, false, false, true},   // 2/1/0: libSystem SWP sites (patch_swp)
+    // iPhone OS 2.2.1 (build 5H11), bring-up on branch ios-versions (iPhone 3G). Same kernel family as 2.0 (xnu-1228,
+    // ios2_table) and the 2.0 row's flags; kernel strings are a guess until read from the 5H11 kernelcache.
+    {"ios2.2.1", "5H11", "2.2.1", "9.4.1", 199506, "xnu-1228.7.37~4", &kern::ios2_table,
+     2, 1, 0, true, false, 0, true, true, 0x40000000, false, false, true},
 };
 
 static Profile g_cur;
@@ -142,14 +251,16 @@ bool select(const std::string& spec, const std::string& root, const std::string&
         d = find_dev(compat);
         if (!d) {
             // No DeviceTree (or an unknown board): the device the OS row was first brought up on.
-            const Device* d3gs = find_dev("n88ap");   // only with local legacy/ (iOS 3)
-            d = !strcmp(o->build, "7E18") && d3gs ? d3gs : &kDevices[0];
+            const Device* d3gs = find_dev("n88ap");   // iOS 3 was brought up on the 3GS
+            const Device* d2g = find_dev("m68ap");   // iPhone OS 1.0 was brought up on the iPhone 2G
+            const Device* d3g = find_dev("n82ap");   // iPhone OS 2.0 was brought up on the iPhone 3G
+            d = !strcmp(o->build, "7E18") && d3gs ? d3gs : !strcmp(o->build, "1A543a") && d2g ? d2g
+                : (!strcmp(o->build, "5A347") || !strcmp(o->build, "5H11")) && d3g ? d3g : &kDevices[0];
             if (!compat.empty()) fprintf(stderr, "ios-user: DeviceTree \"%s\" has no device profile; using %s\n", compat.c_str(), d->id);
         }
     }
-    if (o->version[0] == '3' || o->version[0] == '4')
-        fprintf(stderr, "ios-user: WARNING: profile %s is legacy, untested and NOT WORKING. Do not use; iOS 6.1.3 is the "
-                        "only supported target (native/legacy/README.md).\n", o->id);
+    if (o->version[0] == '1' || o->version[0] == '2' || o->version[0] == '3' || o->version[0] == '4' || o->version[0] == '5')
+        fprintf(stderr, "ios-user: WARNING: profile %s is in bring-up and untested; iOS 6.1.3 is the supported target.\n", o->id);
     g_cur.os = o;
     g_cur.dev = d;
     g_cur.root_disk_bytes = o->root_disk_bytes;

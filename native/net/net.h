@@ -39,6 +39,18 @@ struct Config {
     std::string ssid = "ios-user";
     bool known_network = false;     // iOS 3 Wi-Fi: seed it into com.apple.wifi.plist (WiFiManager joins only known networks),
                                     // and drive scan/associate through the status device (kWifiStatusDev)
+    // SCPreferences folder in the rootfs. iPhone OS 1.x configd keeps it under root's home
+    // (/var/root/Library/Preferences/SystemConfiguration); later versions use /var/preferences.
+    std::string sc_prefs_dir = "/private/var/preferences/SystemConfiguration";
+    // iPhone OS 1.x Aeropuerto autojoins only after en0's AirPort setup carries JoinMode (configd's own
+    // default has "Automatic"); an empty AirPort dict never triggers it.
+    bool airport_join_mode = false;
+    bool scan_ie_v1 = false;        // iPhone OS 1.x scan record: IE length/pointer at 0x84/0x88 (iOS 3: 0x88/0x8c)
+    bool status_bitmask = false;    // iPhone OS 1.x status device: each record is a u16 bitmask, bit n-1 = event n (iOS 3: {u32 type, u32 len, data})
+    // iPhone OS 2.x Apple80211 / AirPortSettings: RSSI is a positive signal value, not dBm (Settings lists only
+    // RSSI >= SignalStrengthThreshold, default 10), and RATE is read as the ioctl value (len 0; Settings draws
+    // the joined network's bars from it: <=10 one, <=35 two, else three).
+    bool apple80211_v2 = false;
     bool trace = false;
 };
 Config& config();
@@ -83,8 +95,9 @@ void rewrite_local(void* sockaddr, unsigned len);      // host local address -> 
 
 // A datagram the guest received (recvfrom/recvmsg) from `from`: a DNS answer (source port 53) for an
 // Apple OTA / asset host becomes NXDOMAIN (PURPLISH_NET_BLOCK_UPDATES, default on), and answers are
-// logged with PURPLISH_NET_LOG. Edits p in place; returns the new length (<= n).
-size_t dns_reply(int pid, uint8_t* p, size_t n, const void* from, unsigned fromlen);
+// logged with PURPLISH_NET_LOG. An A query for a weather host (weather.h) is answered with the stand-in
+// server's address. Edits p in place (up to cap bytes); returns the new length.
+size_t dns_reply(int pid, uint8_t* p, size_t n, size_t cap, const void* from, unsigned fromlen);
 // Outbound connect (after the host call): logged with PURPLISH_NET_LOG, with the name the address was resolved from.
 void log_connect(int pid, const void* sockaddr, unsigned len, int r, int err);
 

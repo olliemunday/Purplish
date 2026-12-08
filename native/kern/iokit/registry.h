@@ -81,6 +81,9 @@ public:
     // Copies the latest host battery state into the power source entry; notify: also message the
     // interest clients. Takes Ipc::mu (do not hold it).
     void apply_battery(bool notify);
+    // messageClients(msg_type, arg, n) to e's IOGeneralInterest clients: n == 0 sends a zero argument word,
+    // else n bytes of argument data (at most 64). Ipc::mu held. Returns how many clients were sent to.
+    size_t message_interest_held(Entry* e, uint32_t msg_type, const void* arg, size_t n);
 
 private:
     // io_service_add_interest_notification registration (IOServiceMessageUserNotification).
@@ -100,5 +103,12 @@ private:
     ipc::PortRef main_;
     uint64_t next_id_ = 0x100000100;
 };
+
+// Touch ID: a fingerprint match unlocks the passcode keybag, as the Secure Enclave does on a device
+// (AppleKeyStore then reports extended lock state 7, "identity match reported by the keybag", to SpringBoard).
+// No-op unless a passcode is set and the device is locked. Call without Ipc::mu held. True if it unlocked.
+bool aks_biometric_unlock();
+// iOS restart (and Erase iPhone, which replaces the overlay): the keybag state is reloaded from the overlay.
+void aks_reboot();
 
 }  // namespace kern::iokit

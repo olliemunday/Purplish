@@ -18,17 +18,29 @@ set(ROOTFS_TOOL "$ENV{HOME}/Developer/ios-device-rootfs/tools/rootfs_tool.c" CAC
 # SwiftUI layer: the shared ui/Sources views (ui/build.sh previews them in the Simulator) + Bridge.swift.
 # main.mm stays first: early_ctor must be the image's first static initializer (JIT pool wait).
 file(GLOB UI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/Sources/*.swift")
-# ui/boot.jpeg: the Apple logo the phone screen shows while iOS boots (PhoneView.bootImage).
-set(UI_BOOT_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot.jpeg")
-# 3d/iphone4/iphone4.usdz, 3d/iphone5/iphone5.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
-set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4/iphone4.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5/iphone5.usdz")
+# ui/boot.jpeg, ui/boot7.png: the Apple logo the phone screen shows while iOS boots (PhoneView.bootImage; boot7 = iOS 7 flat).
+set(UI_BOOT_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot.jpeg" "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot7.png")
+# 3d/iphone4{,s}_{black,white}/*.usdz (colourways), 3d/iphone5_{slate,white}/*.usdz, 3d/iphone5s_{spacegray,silver,gold}/*.usdz (colourways), 3d/iphone3gs/iphone3gs.usdz, 3d/iphone3g/iphone3g.usdz, 3d/iphone2g/iphone2g.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
+set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_black/iphone4_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_white/iphone4_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_black/iphone4s_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_white/iphone4s_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_slate/iphone5_slate.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_white/iphone5_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_spacegray/iphone5s_spacegray.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_silver/iphone5s_silver.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_gold/iphone5s_gold.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3gs/iphone3gs.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3g/iphone3g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone2g/iphone2g.usdz")
 # native/ipsw: the app builds its iOS package from Apple's IPSW (main.mm ensure_rootfs). Resources it seeds the
 # overlay with: the guest OpenGLES override (gles-public build, native/gles/README.md; not in git, so a path) and
 # the iOS 6 GSCapabilities plist.
 set(IPSW_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../native/ipsw")
 set(IPSW_SOURCES "${IPSW_DIR}/zip.cpp" "${IPSW_DIR}/crypt.cpp" "${IPSW_DIR}/udif.cpp" "${IPSW_DIR}/hfsplus.cpp"
     "${IPSW_DIR}/build.cpp" "${IPSW_DIR}/http_dev.mm" "${IPSW_DIR}/package.mm" "${IPSW_DIR}/jailbreak.cpp")
-set(GLES_OVERRIDE "$ENV{HOME}/Developer/ios-web-assets/OpenGLES" CACHE FILEPATH "guest OpenGLES override (fat armv6+armv7)")
+# Default: the armv6+armv7+arm64 build (native/gles/guest/build-arm64.sh, for the iPhone 5S) if there is one, else
+# the armv6+armv7 one. Its 32-bit slices are the same bytes either way.
+if(EXISTS "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES")
+    set(GLES_OVERRIDE_DEFAULT "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES")
+else()
+    set(GLES_OVERRIDE_DEFAULT "$ENV{HOME}/Developer/ios-web-assets/OpenGLES")
+endif()
+set(GLES_OVERRIDE "${GLES_OVERRIDE_DEFAULT}" CACHE FILEPATH "guest OpenGLES override (fat armv6+armv7[+arm64])")
+# A build dir configured before the arm64 build existed cached the armv6+armv7 fallback: move it to the arm64 one
+# (without it the 5S's arm64 SpringBoard gets no guest GL). An explicit other path is kept.
+if(GLES_OVERRIDE STREQUAL "$ENV{HOME}/Developer/ios-web-assets/OpenGLES" AND EXISTS "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES")
+    set(GLES_OVERRIDE "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES" CACHE FILEPATH "guest OpenGLES override (fat armv6+armv7[+arm64])" FORCE)
+endif()
 set(GSCAP_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities.plist")
 set(GSCAP_N41_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-n41ap.plist")
 set(PKG_RESOURCES "${GSCAP_PLIST}" "${GSCAP_N41_PLIST}")
@@ -50,33 +62,40 @@ set(GUEST_OUT "${CMAKE_CURRENT_BINARY_DIR}/guest")
 find_program(LDID ldid)
 if(LDID)
     add_custom_command(OUTPUT "${GUEST_OUT}/appinstalld.guest" "${GUEST_OUT}/syslogd-wrap.guest" "${GUEST_OUT}/appcompat.guest"
+                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest"
         COMMAND "${GUEST_DIR}/build.sh" "${GUEST_OUT}"
+        COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/appinstalld.armv6" "${GUEST_OUT}/appinstalld-armv6.guest"
+        COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/syslogd-wrap.armv6" "${GUEST_OUT}/syslogd-wrap-armv6.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/appinstalld" "${GUEST_OUT}/appinstalld.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/syslogd-wrap" "${GUEST_OUT}/syslogd-wrap.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/appcompat.dylib" "${GUEST_OUT}/appcompat.guest"
         DEPENDS "${GUEST_DIR}/build.sh" "${GUEST_DIR}/wrap.sh" "${GUEST_DIR}/appinstalld.c" "${GUEST_DIR}/syslogd-wrap.c" "${GUEST_DIR}/start.s"
+                "${GUEST_DIR}/start6.s" "${GUEST_DIR}/armv6fix.py"
                 "${GUEST_DIR}/appcompat.c" "${GUEST_DIR}/libSystem.tbd" "${GUEST_DIR}/libobjc.tbd"
                 "${GUEST_DIR}/appinstalld.entitlements"
-        COMMENT "guest IPA installer + app compat dylib (armv7)")
-    list(APPEND PKG_RESOURCES "${GUEST_OUT}/appinstalld.guest" "${GUEST_OUT}/syslogd-wrap.guest" "${GUEST_OUT}/appcompat.guest")
+        COMMENT "guest IPA installer (armv7 + armv6) + app compat dylib (armv7)")
+    list(APPEND PKG_RESOURCES "${GUEST_OUT}/appinstalld.guest" "${GUEST_OUT}/syslogd-wrap.guest" "${GUEST_OUT}/appcompat.guest"
+                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest")
 else()
     message(WARNING "ldid not found (brew install ldid): the app is built without IPA installs")
 endif()
 # App icon: Assets.xcassets (AppIcon, one 1024 PNG; actool makes the sizes). Source: art/make-icon.swift.
 set(APP_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/Assets.xcassets")
-add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_server.cpp Bridge.swift ${UI_SOURCES} "${UI_BOOT_IMAGE}" ${UI_PHONE_MODEL}
+add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_server.cpp Bridge.swift BuiltInJIT.swift ${UI_SOURCES} ${UI_BOOT_IMAGE} ${UI_PHONE_MODEL}
     "${APP_ASSETS}" ${IPSW_SOURCES} ${PKG_RESOURCES})
-set_source_files_properties("${UI_BOOT_IMAGE}" ${UI_PHONE_MODEL} "${APP_ASSETS}" ${PKG_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+set_source_files_properties(${UI_BOOT_IMAGE} ${UI_PHONE_MODEL} "${APP_ASSETS}" ${PKG_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 target_include_directories(Purplish PRIVATE "${IPSW_DIR}")
 target_link_libraries(Purplish PRIVATE
     "${EMU_BUILD}/libios-user.a"
     "${EMU_BUILD}/dynarmic/src/dynarmic/libdynarmic.a"
     "${EMU_BUILD}/dynarmic/externals/fmt/libfmt.a"
     "${EMU_BUILD}/dynarmic/externals/mcl/src/libmcl.a"
-    c++ z bz2
-    "-framework UIKit" "-framework QuartzCore" "-framework ImageIO" "-framework CoreGraphics"
+    c++ z bz2 sqlite3   # sqlite3: native kern/seed.cpp (iOS 6 trust store)
+    "-framework UIKit" "-framework QuartzCore" "-framework ImageIO" "-framework CoreText" "-framework CoreGraphics"
     "-framework UniformTypeIdentifiers" "-framework AudioToolbox" "-framework CoreAudio"
-    "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreMotion" "-framework Metal" "-framework SceneKit")
+    "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreMotion" "-framework CoreLocation" "-framework Metal" "-framework SceneKit"
+    "-framework AVFoundation"   # AVFoundation: native/audio/host_in.mm (AVAudioSession)
+    "-framework Speech")        # Speech: native/net/siri.mm (Siri speech to text)
 
 # GL host (native/gles for iphoneos in ${EMU_BUILD}/gles, EAGL backend): linked when present. It is there when the
 # emulator was configured with -DIOS_USER_GLES=ON (libios-user.a then needs it: hardware GL in the guest), or when
@@ -118,4 +137,41 @@ if(TROLLSTORE)
         XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED NO
         XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY ""
         XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "")
+endif()
+
+# Built-in StikJIT helper (apprt/ios/STIKDEBUG.md): PlugIns/PurplishJIT.appex, started by BuiltInJIT.swift. StikJIT
+# (external-sources/StikJIT, MPL-2.0; prebuilt idevice FFI under MIT) is compiled from source straight into it: no
+# xcframework, no xcodegen, and the app itself never links it (deployment 17.0; the helper is 17.4+).
+set(STIKJIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../external-sources/StikJIT" CACHE PATH "StikJIT checkout (github.com/StikDebug/StikJIT)")
+if(EXISTS "${STIKJIT_DIR}/Sources/StikJIT.swift" AND NOT TROLLSTORE)
+    get_filename_component(STIKJIT_DIR "${STIKJIT_DIR}" ABSOLUTE)
+    file(GLOB STIKJIT_SOURCES "${STIKJIT_DIR}/Sources/*.swift")
+    set(STIKJIT_SCRIPTS "${STIKJIT_DIR}/Scripts/universal.js" "${STIKJIT_DIR}/Scripts/legacy.js")
+    add_executable(PurplishJIT MACOSX_BUNDLE jithelper/JITHelper.swift ${STIKJIT_SOURCES} ${STIKJIT_SCRIPTS})
+    set_source_files_properties(${STIKJIT_SCRIPTS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    target_link_libraries(PurplishJIT PRIVATE "-Wl,-hidden-lidevice_ffi"
+        "-framework JavaScriptCore" "-framework Network" "-framework Security" "-framework CFNetwork"
+        "-framework SystemConfiguration" "-framework IOKit")
+    set_target_properties(PurplishJIT PROPERTIES
+        BUNDLE_EXTENSION appex
+        XCODE_PRODUCT_TYPE com.apple.product-type.app-extension
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/jithelper/Info.plist"
+        XCODE_ATTRIBUTE_INFOPLIST_FILE "${CMAKE_CURRENT_SOURCE_DIR}/jithelper/Info.plist"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${BUNDLE_ID}.JITHelper"
+        XCODE_ATTRIBUTE_PRODUCT_NAME PurplishJIT
+        XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET 17.4
+        XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
+        XCODE_ATTRIBUTE_APPLICATION_EXTENSION_API_ONLY YES
+        XCODE_ATTRIBUTE_SWIFT_INCLUDE_PATHS "\"${STIKJIT_DIR}/idevice\" \"${STIKJIT_DIR}/iokit\""
+        XCODE_ATTRIBUTE_LIBRARY_SEARCH_PATHS "\"${STIKJIT_DIR}/idevice\""
+        XCODE_ATTRIBUTE_HEADER_SEARCH_PATHS "\"${STIKJIT_DIR}/idevice\" \"${STIKJIT_DIR}/iokit\""
+        XCODE_ATTRIBUTE_SWIFT_OPTIMIZATION_LEVEL "-O"
+        XCODE_ATTRIBUTE_SKIP_INSTALL YES
+        XCODE_ATTRIBUTE_CODE_SIGN_STYLE Automatic
+        XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${TEAM}"
+        XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "Apple Development")
+    set_target_properties(Purplish PROPERTIES XCODE_EMBED_APP_EXTENSIONS PurplishJIT)
+    add_dependencies(Purplish PurplishJIT)
+else()
+    message(WARNING "no StikJIT at ${STIKJIT_DIR} (or TrollStore build): no built-in JIT helper, StikDebug only")
 endif()

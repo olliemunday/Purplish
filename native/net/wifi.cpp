@@ -3,9 +3,13 @@
 // adopts the current association instead of scanning.
 //
 // apple80211req (ILP32): {char ifname[16]; int type; int val; uint32 len; void* data} = 32 bytes.
+// LP64 (64-bit wifid, iPhone 5s): data is a u64 at 32 (40 bytes); apple80211_scan_result's ie_data
+// pointer moves from 0x8c to 0x90 (u64).
 // GET results go to `data` (up to len, len updated) and/or `val`. Struct layouts are the
 // version-prefixed apple80211_*_data records of IO80211Family (all fields 32-bit).
+#include "profile/profile.h"
 #include "net/wifi.h"
+#include "kern/abi64.h"
 
 #include <atomic>
 #include <cerrno>
@@ -59,20 +63,25 @@ std::vector<uint8_t> entitlements_of(const std::string& host_path) {
     uint8_t h[32];
     long base = 0;
     if (!rd(0, h, 8)) { fclose(f); return none; }
-    if (be32(h) == 0xcafebabe) {   // fat: the armv7 slice (else the first ARM one)
+    // A 64-bit device runs the arm64 slice when there is one (Kernel::load_image), so its entitlements apply.
+    const bool want64 = profile::dev().arm64 && !getenv("PURPLISH_FORCE32");   // per call: the app may boot several devices
+    if (be32(h) == 0xcafebabe) {   // fat: the armv7 slice (else the first ARM one); arm64 on a 64-bit device
         uint32_t n = be32(h + 4);
-        long pick = -1;
+        long pick = -1, pick64 = -1;
         for (uint32_t i = 0; i < n && i < 16; i++) {
             uint8_t fa[20];
             if (!rd(8 + 20 * i, fa, 20)) break;
             if (be32(fa) == 12 && (pick < 0 || be32(fa + 4) == 9)) pick = be32(fa + 8);
+            if (be32(fa) == 0x0100000c && pick64 < 0) pick64 = be32(fa + 8);
         }
+        if (want64 && pick64 >= 0) pick = pick64;
         if (pick < 0) { fclose(f); return none; }
         base = pick;
     }
     uint32_t mh[7];
-    if (!rd(base, mh, 28) || mh[0] != 0xfeedface) { fclose(f); return none; }
-    long off = base + 28;
+    if (!rd(base, mh, 28) || (mh[0] != 0xfeedface && mh[0] != 0xfeedfacf)) { fclose(f); return none; }
+    long hsz = mh[0] == 0xfeedfacf ? 32 : 28;   // mach_header_64 has a reserved word
+    long off = base + hsz;
     for (uint32_t i = 0; i < mh[4]; i++) {
         uint32_t lc[4];
         if (!rd(off, lc, 16)) break;
@@ -176,7 +185,9 @@ void register_amfi() {
 
 kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) {
     int32_t type = (int32_t)k.mem().r32(a + 16), val = (int32_t)k.mem().r32(a + 20);
-    uint32_t len = k.mem().r32(a + 24), data = k.mem().r32(a + 28);
+    const bool lp64 = k.mem().is64;
+    uint32_t len = k.mem().r32(a + 24);
+    uint32_t data = lp64 ? (uint32_t)kern::abi64::win(k.mem().r64(a + 32)) : k.mem().r32(a + 28);
     if (strncmp(ifname, "en0", 16) != 0) return kern::Ret::fail(ENXIO);
     const std::string& ssid = config().ssid;
     if (!get) {   // SET: power, scan, associate, ... all accepted
@@ -253,6 +264,11 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
         // iOS 4 layout (from Apple80211's parser): noise 16, rssi 18, beacon 20, cap 22, bssid 24,
         // rate count 30, rates[15] 32, ssid_len 92, ssid 93.
         put16(16, -92); put16(18, -45);                     // noise, rssi (dBm)
+        // iPhone OS 2.x reports RSSI on a positive scale, not dBm: Apple80211 `_addScanResultToList` drops a result
+        // below the caller's minimum (Preferences passes 0, so -45 gave -3), and AirPortSettings
+        // `_scanCompletedWithResults:` lists only RSSI >= SignalStrengthThreshold (default 10); its bars are
+        // <=10 one, <=35 two, else three.
+        if (config().apple80211_v2) put16(18, 60);
         put16(20, 100); put16(22, 0x1);                     // beacon interval, cap ESS (open)
         memcpy(r + 24, kBssid, 6);
         r[30] = 8;
@@ -260,20 +276,24 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
         memcpy(r + 32, rates, sizeof rates);
         r[92] = (uint8_t)std::min<size_t>(ssid.size(), 32);
         memcpy(r + 93, ssid.data(), r[92]);
-        if (data && len >= 144 && config().known_network) {
-            // iOS 3 layout: same fields to 0x80 (age), then ie_len (u16) at 0x88 and the caller's IE
-            // buffer pointer at 0x8c (capacity in ie_len). Fill the IEs (SSID, rates, DS channel):
-            // the parser drops a result whose IE parsers fail on an empty buffer.
-            uint16_t cap = (uint16_t)k.mem().r32(data + 0x88);
-            uint32_t ie_ptr = k.mem().r32(data + 0x8c);
+        // iOS 3 layout: same fields to 0x80 (age), then ie_len (u16) at 0x88 and the caller's IE
+        // buffer pointer at 0x8c (capacity in ie_len). iPhone OS 1.x: the same 4 bytes earlier (ie_len
+        // 0x84, pointer 0x88, 140-byte record); its Apple80211Parse80211dIE fails on a NULL buffer.
+        const uint32_t ie_off = config().scan_ie_v1 ? 0x84 : 0x88;
+        const uint32_t ptr_off = lp64 ? (ie_off + 8) & ~7u : ie_off + 4;
+        if (data && len >= ptr_off + (lp64 ? 8 : 4) && config().known_network) {
+            // Fill the IEs (SSID, rates, DS channel): the parser drops a result whose IE parsers fail
+            // on an empty buffer.
+            uint16_t cap = (uint16_t)k.mem().r32(data + ie_off);
+            uint32_t ie_ptr = lp64 ? (uint32_t)kern::abi64::win(k.mem().r64(data + ptr_off)) : k.mem().r32(data + ie_off + 4);
             std::vector<uint8_t> ie = {0, r[92]};
             ie.insert(ie.end(), ssid.begin(), ssid.begin() + r[92]);
             for (uint8_t b : {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30, 0x6c, 3, 1, 6}) ie.push_back(b);
-            k.mem().write(data, r, 0x88);
+            k.mem().write(data, r, ie_off);
             if (ie_ptr && cap >= ie.size()) {
                 k.mem().write(ie_ptr, ie.data(), ie.size());
-                { uint16_t n = (uint16_t)ie.size(); k.mem().write(data + 0x88, &n, 2); }
-            } else { uint16_t z = 0; k.mem().write(data + 0x88, &z, 2); }
+                { uint16_t n = (uint16_t)ie.size(); k.mem().write(data + ie_off, &n, 2); }
+            } else { uint16_t z = 0; k.mem().write(data + ie_off, &z, 2); }
         } else if (data && len) {
             std::vector<uint8_t> buf(len, 0);
             memcpy(buf.data(), r, std::min<size_t>(len, sizeof r));
@@ -293,7 +313,7 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
     case 4: w = {1, 1, 6, 0x2 | 0x8 /* 20 MHz, 2.4 GHz */}; break;                              // CHANNEL
     case 5: w = {1, 0}; break;                                                                // POWERSAVE
     case 7: w = {1, 0, 15}; break;                                                            // TXPOWER
-    case 8: w = {1, 1, 54, 0, 0, 0}; break;                                                   // RATE
+    case 8: if (config().apple80211_v2) oval = 54; w = {1, 1, 54, 0, 0, 0}; break;             // RATE
     case 9:                                                                                   // BSSID
         if (len == 6) { raw = true; bytes.assign(kBssid, kBssid + 6); }
         else { w = {1}; bytes.assign(kBssid, kBssid + 6); }
@@ -302,7 +322,11 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
     case 13: oval = associated() ? 4 : 0; w = {1, (uint32_t)oval}; break;                     // STATE: RUN (INIT before associating)
     case 14: w = {1, 0x2 | 0x4 | 0x8 | 0x10, 0x8}; break;                                     // PHY_MODE: a/b/g/n, active g
     case 15: oval = 1; w = {1, 1}; break;                                                     // OP_MODE: STA
-    case 16: w = {1, 1, (uint32_t)-45, 0, 0, 0, (uint32_t)-45, 0}; break;                     // RSSI (dBm)
+    case 16:                                                                                  // RSSI (dBm)
+        // 2.x: {version, num_radios, unit, rssi[4], aggregate, ext[4], ext aggregate}, positive scale
+        if (config().apple80211_v2) w = {1, 1, 0, 60, 0, 0, 0, 60, 0, 0, 0, 0, 0};
+        else w = {1, 1, (uint32_t)-45, 0, 0, 0, (uint32_t)-45, 0};
+        break;
     case 17: w = {1, 1, (uint32_t)-92, 0, 0, 0, (uint32_t)-92, 0}; break;                     // NOISE
     case 19: oval = 1; w = {1, 1, 1, 0, 0, 0}; break;                                         // POWER: on
     case 27: {                                                                                // SUPPORTED_CHANNELS

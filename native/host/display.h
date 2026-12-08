@@ -20,13 +20,16 @@ struct TouchPoint {
     TouchPhase phase;
     int x, y;      // screen pixels, clamped
 };
-enum class Button { Home, Power, VolumeUp, VolumeDown, Ringer };   // Ringer: switch level (down = ring, up = silent)
+// Ringer: switch level (down = ring, up = silent). Home is a touch on the button: on Touch ID devices the guest's
+// sensor state decides whether it is a press (bio::home_touch); HomePress is a press with no finger on the sensor.
+enum class Button { Home, Power, VolumeUp, VolumeDown, Ringer, HomePress };
 
 // One CoreMotion sample in the device frame (portrait: +x right, +y up, +z out of the screen).
 struct MotionSample {
-    bool hasAccel = false, hasGyro = false;
+    bool hasAccel = false, hasGyro = false, hasMag = false;
     float ax = 0, ay = 0, az = 0;   // g (gravity included, upright portrait reads about (0, -1, 0))
     float gx = 0, gy = 0, gz = 0;   // rad/s
+    float mx = 0, my = 0, mz = 0;   // µT, magnetic field (calibrated by CoreMotion when it can be)
 };
 
 struct DisplayCallbacks {
@@ -58,5 +61,8 @@ public:
     virtual uint64_t framesPresented() const = 0;
     virtual uint64_t framesShown() const = 0;  // frames that reached the window's layer (main thread)
 };
+
+// Host apps (iPhone, Mac): CoreLocation -> gps::set_fix (host/location.mm).
+void start_location();
 
 }  // namespace host

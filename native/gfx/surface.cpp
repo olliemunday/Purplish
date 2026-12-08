@@ -27,10 +27,15 @@
 namespace gfx {
 
 static inline void put32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
+// A guest address in an 8-byte (mach_vm_address_t) slot: va for a 64-bit client (offset + 4 GB, kern/abi64.h).
+static inline void put_addr(uint8_t* p, uint32_t a, bool is64) { uint64_t v = is64 && a ? (1ull << 32) + a : a; memcpy(p, &v, 8); }
 static inline uint32_t get32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 [[maybe_unused]] static constexpr bool kPaceDefault = true;   // P1 deferred scanout; PURPLISH_PACE=0 composes inside SwapEnd
 
+static std::atomic<Gfx*> g_current{nullptr};   // for y420_shadow (one display per emulator)
+
 Gfx::Gfx(Config c) : cfg(std::move(c)), screen(cfg.width * cfg.height, 0xff000000u) {
+    g_current = this;
     // The framebuffer's default layer surface (GetLayerDefaultSurface returns id 1). Backing is
     // allocated lazily in the first task that looks it up.
     auto s = std::make_shared<Surface>();
@@ -47,6 +52,34 @@ Gfx::Gfx(Config c) : cfg(std::move(c)), screen(cfg.width * cfg.height, 0xff00000
     const char* e = getenv("PURPLISH_PACE");
     if (!e) e = getenv("IOSUSER_PACE");
     if (e ? atoi(e) != 0 : kPaceDefault) scan_ = std::make_unique<Scanout>(this);
+    if (cfg.v1)
+        v1scan_ = std::thread([this] {
+            pthread_setname_np("v1-scanout");
+            // The display controller scans the swapped layers out every refresh, so pixels the render
+            // server writes after SwapEnd still reach the screen. Before the first swap: the framebuffer (id 1).
+            Layer fb[3] = {};
+            fb[0].id = 1;
+            fb[0].src[2] = fb[0].dst[2] = (int32_t)cfg.width;
+            fb[0].src[3] = fb[0].dst[3] = (int32_t)cfg.height;
+            while (!v1stop_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                Layer cur[3];
+                uint32_t bg;
+                {
+                    std::lock_guard<std::mutex> lk(screenMu);
+                    for (int L = 0; L < 3; L++) cur[L] = layers[L];
+                    bg = bgColor;
+                }
+                if (!cur[0].id && !cur[1].id && !cur[2].id) { for (int L = 0; L < 3; L++) cur[L] = fb[L]; bg = 0xff000000u; }
+                bool backed = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    for (int L = 0; L < 3; L++)
+                        if (cur[L].id) { auto s = find(cur[L].id); if (s && s->hasHost()) backed = true; }
+                }
+                if (backed || display_dark.load(std::memory_order_relaxed)) composeLayers(cur, bg, false);
+            }
+        });
 #endif
 }
 
@@ -177,7 +210,12 @@ void Gfx::transferBegin(uint32_t) {}
 void Gfx::transferEnd(uint32_t) {}
 #endif
 
-Gfx::~Gfx() = default;
+Gfx::~Gfx() {
+    Gfx* self = this;
+    g_current.compare_exchange_strong(self, nullptr);
+    v1stop_ = true;
+    if (v1scan_.joinable()) v1scan_.join();
+}
 
 std::pair<uint64_t, uint64_t> Gfx::now() {
     if (cfg.clock) return cfg.clock();
@@ -215,6 +253,8 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
             const uint32_t hp = 0x4000;
             uint32_t px = ((s.allocSize ? s.allocSize : 0x1000) + hp - 1) & ~(hp - 1);
             uint32_t total = px + hp;
+            if (s.yuvShadow && total <= kYuvShadowOff) total = kYuvShadowOff + ((s.width * s.height * 4 + hp - 1) & ~(hp - 1));
+            else s.yuvShadow = false;
             s.memObj = mem::MemObject::contig(mem::default_pool(), total / 4096);
             if (!s.memObj || !s.memObj->host_ptr()) { s.memObj.reset(); return false; }
             s.hostSize = total;
@@ -228,6 +268,8 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
             const uint32_t hp = 0x4000;
             uint32_t px = ((s.allocSize ? s.allocSize : 0x1000) + hp - 1) & ~(hp - 1);
             uint32_t total = px + hp;
+            if (s.yuvShadow && total <= kYuvShadowOff) total = kYuvShadowOff + ((s.width * s.height * 4 + hp - 1) & ~(hp - 1));
+            else s.yuvShadow = false;
             void* p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
             if (p == MAP_FAILED) return false;
             s.hostMem = std::shared_ptr<uint8_t>((uint8_t*)p, [total](uint8_t* q) { munmap(q, total); });
@@ -273,10 +315,46 @@ void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
         addr = it == s.maps.end() ? 0 : it->second;
         state = addr ? addr + s.stateOff : 0;
     }
+    if (cfg.v6 && cfg.info_v5) {
+        // iOS 5 (9A334 IOSurfaceClient getters, read from guest code: client object = reply - 8): the iOS 6 block
+        // without its u64 state pointer at +8. +0 address, +8 id, +0xc alloc size, +0x10 width, +0x14 height,
+        // +0x18 bytes per row, +0x1c offset, +0x20 format, +0x28 plane count, +0x30 bpe (u16) / elem w / h,
+        // +0x38 state block, 40-byte plane records from +0x40 in the iOS 6 record order (IOSurfaceClientGet*OfPlane,
+        // 9A334 and 9B206: +0 state, +8 w, +0xc h, +0x14 offset, +0x18 bpr, +0x20 bpe (u16), +0x22 / +0x23 elem w / h).
+        put32(o + 0x00, addr);
+        put32(o + 0x08, s.id);
+        put32(o + 0x0c, s.allocSize);
+        put32(o + 0x10, s.width);
+        put32(o + 0x14, s.height);
+        put32(o + 0x18, s.bytesPerRow);
+        put32(o + 0x1c, s.offset);
+        put32(o + 0x20, s.pixelFormat);
+        uint16_t bpe5 = s.bytesPerElement;
+        memcpy(o + 0x30, &bpe5, 2);
+        o[0x32] = s.elemW;
+        o[0x33] = s.elemH;
+        put32(o + 0x38, state);
+        uint32_t np = (uint32_t)std::min<size_t>(s.planes.size(), 8);
+        put32(o + 0x28, np);
+        for (uint32_t i = 0; i < np; i++) {
+            const auto& p = s.planes[i];
+            uint8_t* r = o + 0x40 + 40 * i;
+            put32(r + 0x00, state);
+            put32(r + 0x08, p.width);
+            put32(r + 0x0c, p.height);
+            put32(r + 0x14, p.offset);
+            put32(r + 0x18, p.bytesPerRow);
+            memcpy(r + 0x20, &p.bytesPerElement, 2);
+            r[0x22] = p.elemW;
+            r[0x23] = p.elemH;
+        }
+        return;
+    }
     if (cfg.v6) {
         // iOS 6 IOSurface client reply (client object = reply + 8; getters disassembled from the 10B329 cache).
-        put32(o + 0x00, addr);
-        put32(o + 0x08, state);
+        const bool c64 = host && host->is64;
+        put_addr(o + 0x00, addr, c64);
+        put_addr(o + 0x08, state, c64);
         put32(o + 0x10, s.id);
         put32(o + 0x14, s.allocSize);
         put32(o + 0x18, s.width);
@@ -296,7 +374,7 @@ void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
         for (uint32_t i = 0; i < np; i++) {
             const auto& p = s.planes[i];
             uint8_t* r = o + 0x48 + 40 * i;
-            put32(r + 0x00, state);
+            put_addr(r + 0x00, state, c64);
             put32(r + 0x08, p.width);
             put32(r + 0x0c, p.height);
             put32(r + 0x14, p.offset);
@@ -315,13 +393,29 @@ void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
     put32(o + 0x14, s.bytesPerRow);
     put32(o + 0x18, s.offset);
     put32(o + 0x1c, s.pixelFormat);
-    put32(o + 0x24, 0);  // plane count: non-planar
     uint16_t bpe = s.bytesPerElement;
     memcpy(o + 0x2c, &bpe, 2);
     o[0x2e] = s.elemW;
     o[0x2f] = s.elemH;
     put32(o + 0x30, s.seed);
     put32(o + 0x34, state);
+    // Planes (iOS 3.1.3 / 4.2.1 / 4.3.5 IOSurfaceClientGet*OfPlane; client object = reply + 8): count @0x24, 36-byte
+    // records from 0x38: +0 state block, +4 width, +8 height, +0x10 offset from base, +0x14 bytes per row,
+    // +0x1c bytes per element (u16), +0x1e / +0x1f element width / height.
+    uint32_t np = (uint32_t)std::min<size_t>(s.planes.size(), 8);
+    put32(o + 0x24, np);
+    for (uint32_t i = 0; i < np; i++) {
+        const auto& p = s.planes[i];
+        uint8_t* r = o + 0x38 + 36 * i;
+        put32(r + 0x00, state);
+        put32(r + 0x04, p.width);
+        put32(r + 0x08, p.height);
+        put32(r + 0x10, p.offset);
+        put32(r + 0x14, p.bytesPerRow);
+        memcpy(r + 0x1c, &p.bytesPerElement, 2);
+        r[0x1e] = p.elemW;
+        r[0x1f] = p.elemH;
+    }
     o[0x4b8] = s.tiled ? 1 : 0;
 }
 
@@ -389,18 +483,26 @@ uint32_t paceSerial(const Surface& s) {
     return s.address ? perf::pace_lookup(s.address, s.width, s.height) : 0;
 }
 
-void Gfx::composeAndPresent(const uint8_t* sw) {
+void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
     perf::swap_begin();
 #ifndef IOS_USER_COOPERATIVE
     kern::qos::note_swap();   // R5b: the composing task (backboardd / SpringBoard) goes user-interactive
 #endif
     // Bit L of +0x70 = layer L is specified by this swap (surface id 0 takes it off screen); layers not
     // named keep their previous surface and rects. Bit 31 = background color specified.
-    const uint32_t mask = get32(sw + (cfg.v6 ? 184 : 0x70));
-    const uint32_t srcOff = 0x10, dstOff = cfg.v6 ? 136 : 0x40, bgOff = cfg.v6 ? 192 : 0x78;
+    // iOS 7 (312 bytes): two u64 times, then +24 swap id, +28 four layer ids, +44 src rects, +108 rects,
+    // +172 two words per layer, +204 dst rects, +268 mask, +276 bg (read from backboardd's blocks).
+    // iOS 8 (448 bytes): the iOS 7 block from +24 on moved down by 136 (swap id +160, ids +164, src +180,
+    // dst +340, mask +404, bg +412).
+    const bool v7 = n >= 312;
+    const uint32_t d8 = n >= 448 ? 136 : 0;
+    const bool sw6 = cfg.v6 || cfg.swap_v6;
+    const uint32_t mask = get32(sw + (v7 ? 268 + d8 : sw6 ? 184 : 0x70));
+    const uint32_t idOff = v7 ? 28 + d8 : 0x04, srcOff = v7 ? 44 + d8 : 0x10, dstOff = v7 ? 204 + d8 : sw6 ? 136 : 0x40,
+                   bgOff = v7 ? 276 + d8 : sw6 ? 192 : 0x78;
     if (cfg.trace)
-        fprintf(stderr, "[gfx] swap mask 0x%x ids %u %u %u L0 src %d,%d %dx%d dst %d,%d %dx%d bg 0x%x\n", mask, get32(sw + 4), get32(sw + 8),
-                get32(sw + 12), (int)get32(sw + srcOff), (int)get32(sw + srcOff + 4), (int)get32(sw + srcOff + 8), (int)get32(sw + srcOff + 12),
+        fprintf(stderr, "[gfx] swap mask 0x%x ids %u %u %u L0 src %d,%d %dx%d dst %d,%d %dx%d bg 0x%x\n", mask, get32(sw + idOff), get32(sw + idOff + 4),
+                get32(sw + idOff + 8), (int)get32(sw + srcOff), (int)get32(sw + srcOff + 4), (int)get32(sw + srcOff + 8), (int)get32(sw + srcOff + 12),
                 (int)get32(sw + dstOff), (int)get32(sw + dstOff + 4), (int)get32(sw + dstOff + 8), (int)get32(sw + dstOff + 12), get32(sw + bgOff));
     Layer cur[3];
     uint32_t bg;
@@ -408,15 +510,30 @@ void Gfx::composeAndPresent(const uint8_t* sw) {
         std::lock_guard<std::mutex> lk(screenMu);
         for (int L = 0; L < 3; L++) {
             if (!(mask & (1u << L))) continue;
-            layers[L].id = get32(sw + 0x04 + 4 * L);
+            layers[L].id = get32(sw + idOff + 4 * L);
             for (int i = 0; i < 4; i++) {
-                layers[L].src[i] = (int32_t)get32(sw + 0x10 + 16 * L + 4 * i);
+                layers[L].src[i] = (int32_t)get32(sw + srcOff + 16 * L + 4 * i);
                 layers[L].dst[i] = (int32_t)get32(sw + dstOff + 16 * L + 4 * i);
             }
         }
         if (mask & 0x80000000u) bgColor = get32(sw + bgOff) | 0xff000000u;
         for (int L = 0; L < 3; L++) cur[L] = layers[L];
         bg = bgColor;
+    }
+    if (cfg.sync_surface) {   // lazy GL flush: the swapped surfaces' last frame into memory, once
+        // Shared surfaces: every task's mapping (the hook acts only on the caller's own GL contexts).
+        uint32_t addr[12];
+        int na = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (int L = 0; L < 3; L++) {
+                auto p = cur[L].id ? find(cur[L].id) : nullptr;
+                if (!p) continue;
+                if (p->address && na < 12) addr[na++] = p->address;
+                for (auto& m : p->maps) if (m.second && na < 12) addr[na++] = m.second;
+            }
+        }
+        for (int i = 0; i < na; i++) cfg.sync_surface(addr[i]);
     }
     if (scan_) {   // P1: pixels at the deferred scanout; compose_ms / present_ms then read ~0
         bool hostOnly = true;
@@ -434,12 +551,61 @@ void Gfx::composeAndPresent(const uint8_t* sw) {
     composeLayers(cur, bg, true);
 }
 
+std::atomic<bool> display_dark{false};
+
+void y420_shadow(uint32_t id) {
+    Gfx* g = g_current.load();
+    if (!g) return;
+    std::shared_ptr<Surface> s;
+    {
+        std::lock_guard<std::mutex> lk(g->mu);
+        s = g->find(id);
+    }
+    if (!s || !s->yuvShadow || !s->hasHost() || s->planes.size() < 3) return;
+    const auto &Y = s->planes[0], &U = s->planes[1], &V = s->planes[2];
+    const uint32_t w = s->width, h = s->height;
+    if (!w || !h || w > Y.bytesPerRow || (w + 1) / 2 > U.bytesPerRow || (w + 1) / 2 > V.bytesPerRow ||
+        (uint64_t)Y.offset + (uint64_t)Y.bytesPerRow * h > s->stateOff ||
+        (uint64_t)U.offset + (uint64_t)U.bytesPerRow * ((h + 1) / 2) > s->stateOff ||
+        (uint64_t)V.offset + (uint64_t)V.bytesPerRow * ((h + 1) / 2) > s->stateOff ||
+        (uint64_t)kYuvShadowOff + (uint64_t)w * h * 4 > s->hostSize)
+        return;
+    uint8_t* base = s->hostBase();
+    // BT.601 video range, as transferCsc (gfx/register.cpp).
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t* yp = base + Y.offset + (size_t)y * Y.bytesPerRow;
+        const uint8_t* up = base + U.offset + (size_t)(y / 2) * U.bytesPerRow;
+        const uint8_t* vp = base + V.offset + (size_t)(y / 2) * V.bytesPerRow;
+        uint8_t* o = base + kYuvShadowOff + (size_t)y * w * 4;
+        for (uint32_t x = 0; x < w; x++) {
+            int c = ((int)yp[x] - 16) * 298, d = (int)up[x / 2] - 128, e = (int)vp[x / 2] - 128;
+            int r = (c + 409 * e + 128) >> 8, gg = (c - 100 * d - 208 * e + 128) >> 8, b = (c + 516 * d + 128) >> 8;
+            o[4 * x] = (uint8_t)std::clamp(b, 0, 255);
+            o[4 * x + 1] = (uint8_t)std::clamp(gg, 0, 255);
+            o[4 * x + 2] = (uint8_t)std::clamp(r, 0, 255);
+            o[4 * x + 3] = 0xff;
+        }
+    }
+}
+
 void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
     uint32_t paceMax = 0;   // [pace]: newest game frame among the composed layers
-    std::vector<uint32_t> out(cfg.width * cfg.height, bg);
+    static const Layer kNone[3] = {};
+    if (display_dark.load(std::memory_order_relaxed)) cur = kNone, bg = 0xff000000u;
+    // Reuse the previous frame's buffer (2.4 MB at 640x960): a fresh vector every compose was a large
+    // allocation plus zero-filled page faults 60 times a second.
+    std::vector<uint32_t> out;
+    {
+        std::lock_guard<std::mutex> lk(screenMu);
+        out.swap(composeSpare_);
+    }
+    out.assign((size_t)cfg.width * cfg.height, bg);
     std::vector<uint8_t> row;
     std::vector<uint32_t> conv;
-    for (int L = 0; L < 3; L++) {
+    // Z order 0, 2, 1: during a movie the render server puts the video on layer 2 and the UI (movie
+    // controls, alpha) on layer 1, with layer 0 off (3.1.3 and 6.1.3 swap traces); the UI goes on top.
+    static const int kOrder[3] = {0, 2, 1};
+    for (int L : kOrder) {
         uint32_t id = cur[L].id;
         if (!id) continue;
         int sx = cur[L].src[0], sy = cur[L].src[1], sW = cur[L].src[2], sH = cur[L].src[3];
@@ -465,6 +631,7 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
         uint32_t bpe = s.bytesPerElement ? s.bytesPerElement : 4;
         const bool fullRange = s.pixelFormat == 0x34323066;  // '420f'; '420v' is video range
         const bool nv12 = (s.pixelFormat == 0x34323076 || fullRange) && s.planes.size() >= 2;
+        const bool y420 = s.pixelFormat == 0x79343230 && s.planes.size() >= 3;  // 'y420' (iPhone OS 1-3 decoder output)
         row.resize((size_t)sW * bpe);
         conv.resize(sW);
         int lastSrcY = -1;
@@ -485,6 +652,24 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
                 if (!readSrc(C.offset + (uint32_t)(syy / 2) * C.bytesPerRow + (uint32_t)x0, row.data() + n, (size_t)((n + 1) & ~1)))
                     break;
                 nv12Row(fullRange, row.data(), row.data() + n, sx - x0, conv.data(), sW);
+                lastSrcY = syy;
+            }
+            if (syy != lastSrcY && y420) {
+                // Planar 4:2:0: luma row + half-width Cb and Cr rows, interleaved into an NV12 row (video range).
+                const auto& Y = s.planes[0];
+                const auto& B = s.planes[1];
+                const auto& R = s.planes[2];
+                int x0 = sx & ~1, n = std::min<int>(sW + (sx - x0) + 1, (int)Y.width - x0);
+                if (n <= 0) break;
+                int h = (n + 1) / 2;
+                row.resize((size_t)n + 4 * (size_t)h);
+                uint8_t *cb = row.data() + n + 2 * h, *cr = cb + h;
+                if (!readSrc(Y.offset + (uint32_t)syy * Y.bytesPerRow + (uint32_t)x0, row.data(), (size_t)n)) break;
+                if (!readSrc(B.offset + (uint32_t)(syy / 2) * B.bytesPerRow + (uint32_t)x0 / 2, cb, (size_t)h)) break;
+                if (!readSrc(R.offset + (uint32_t)(syy / 2) * R.bytesPerRow + (uint32_t)x0 / 2, cr, (size_t)h)) break;
+                uint8_t* il = row.data() + n;
+                for (int i = 0; i < h; i++) { il[2 * i] = cb[i]; il[2 * i + 1] = cr[i]; }
+                nv12Row(false, row.data(), il, sx - x0, conv.data(), sW);
                 lastSrcY = syy;
             }
             if (syy != lastSrcY) {
@@ -515,7 +700,11 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
     if (timed) perf::swap_composed();
     if (perf::on) perf::pace_swap_slow(paceMax);
     std::lock_guard<std::mutex> lk(screenMu);
+    // The 1.x scanout thread composes every refresh: an unchanged frame is not presented again (on the
+    // iPhone host each present cost a main-queue copy and upload, 60 times a second while idle).
+    if (!timed && cfg.v1 && out == screen) { composeSpare_.swap(out); return; }
     screen.swap(out);
+    composeSpare_.swap(out);
     frames++;
     if (cfg.present) cfg.present(screen.data(), cfg.width, cfg.height);
     if (timed) perf::swap_presented();

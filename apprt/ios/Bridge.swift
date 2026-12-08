@@ -1,4 +1,5 @@
 import SwiftUI
+import Metal
 import UIKit
 
 // Device backend for the SwiftUI layer (ui/Sources). main.mm's scene delegate calls purplish_make_root_vc().
@@ -7,7 +8,21 @@ final class DeviceBackend: EmulatorBackend {
     private lazy var screen: UIView = purplish_make_screen_view()
     func screenView() -> UIView { screen }
     func button(_ b: HWButton, down: Bool) { purplish_button(Int32(b.rawValue), down) }
+    func setFingerKnown(_ known: Bool) { purplish_touch_id_known(known) }
     func frameImage() -> CGImage? { purplish_copy_frame_image() }
+    func frameToTexture(_ tex: MTLTexture, serial: inout UInt64) -> Bool {
+        purplish_frame_to_texture(Unmanaged.passUnretained(tex as AnyObject).toOpaque(), &serial)
+    }
+    func frameSize() -> CGSize? {
+        var w: Int32 = 0, h: Int32 = 0
+        return purplish_frame_size(&w, &h) ? CGSize(width: Int(w), height: Int(h)) : nil
+    }
+    func setScreenShown(_ on: Bool) { purplish_set_screen_shown(on) }
+    func packageDir(_ profile: String) -> URL? {
+        var buf = [CChar](repeating: 0, count: 1024)
+        return purplish_package_dir(profile, &buf, Int32(buf.count)) ? URL(fileURLWithPath: String(cString: buf)) : nil
+    }
+    func deletePackage(_ profile: String, userOnly: Bool) -> Bool { purplish_delete_package(profile, userOnly) != 0 }
     func touch(phase: Int, x: Int, y: Int) { purplish_touch(Int32(phase), Int32(x), Int32(y)) }
     func touches(_ t: [ScreenTouch]) {
         let c = t.map { PurplishTouch(id: $0.id, phase: Int32($0.phase), x: Int32($0.x), y: Int32($0.y)) }
@@ -15,17 +30,45 @@ final class DeviceBackend: EmulatorBackend {
     }
     func setUpscale(mode: Int, stops: Float) { purplish_set_upscale(Int32(mode), stops) }
     func openJITHelper() { purplish_open_jit_helper() }
+    func builtInJIT() -> BuiltInJITState {
+        BuiltInJITState(supported: BuiltInJIT.supported, hasPairing: BuiltInJIT.foundPairing != nil,
+                        running: BuiltInJIT.isRunning, failed: BuiltInJIT.lastFailed)
+    }
+    func startBuiltInJIT() -> Bool { BuiltInJIT.start(force: true) }
+    /// LocalDevVPN turns itself on and comes back through purplish:// (Info.plist); not installed: its App Store page.
+    func connectLocalDevVPN() {
+        guard let u = URL(string: "localdevvpn://enable?scheme=purplish") else { return }
+        UIApplication.shared.open(u, options: [:]) { ok in
+            if !ok, let store = URL(string: "https://apps.apple.com/app/localdevvpn/id6755608044") {
+                UIApplication.shared.open(store, options: [:], completionHandler: nil)
+            }
+        }
+    }
+    func importPairingFile(_ url: URL) -> String? { BuiltInJIT.importPairing(from: url) }
     func start() { purplish_start() }
     func setProfile(_ p: String) -> Bool { purplish_set_profile(p) }
     func buildRootfs() { purplish_rootfs_build() }
     func eraseIOS() -> Bool { purplish_erase_ios() != 0 }
+    func eraseDevice() -> Bool { purplish_erase_device() != 0 }
     func rootfsProgress() -> Double { purplish_rootfs_progress() }
     func installIPA(path: String) -> Bool { purplish_install_ipa(path) }
+    func installRefusal() -> String {
+        var buf = [CChar](repeating: 0, count: 512)
+        return purplish_install_refusal(&buf, buf.count) ? String(cString: buf) : ""
+    }
     func installPoll() -> (waiting: Int, status: String) {
         var buf = [CChar](repeating: 0, count: 768)
         let n = purplish_install_poll(&buf, buf.count)
         return (Int(n), String(cString: buf))
     }
+    var hasPrecompile: Bool { true }
+    func setPrecompile(_ on: Bool) { purplish_pcache_set_enabled(on) }
+    func precompileInfo() -> (bytes: Int64, state: Int) {
+        var st: Int32 = 0
+        let b = purplish_pcache_info(&st)
+        return (b, Int(st))
+    }
+    func resetPrecompile() { purplish_pcache_reset() }
     func jailbreak() { purplish_jailbreak() }
     func jailbreakPoll() -> (state: Int, progress: Double, message: String) {
         var buf = [CChar](repeating: 0, count: 512)

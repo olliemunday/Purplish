@@ -11,6 +11,7 @@
 #pragma once
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace kern { struct SyscallTable; }
@@ -41,11 +42,27 @@ struct Device {
     int64_t cpu_hz = 0;                        // hw.cpufrequency (0 = from hw_machine, kern/sysctl.cpp cpu_hz)
     const char* audio_class = "AppleCS42L61Audio";   // IOAudio2Device codec service (audio/)
     const char* vxd_class = "AppleVXD375";     // video decoder service, media/vxd.cpp (AppleVXD375 or AppleVXD390), or nullptr
-    const char* audio_extra = nullptr;         // more IOAudio2Devices, "Class:UID[:scope=id/id...]... ...": UID plus
+    const char* audio_extra = nullptr;         // more IOAudio2Devices, "Class:UID[:scope=id/id...]... ..." (';' between
+                                               // entries instead of ' ' when a UID has spaces): UID plus
                                                // DataSource selector lists per scope (N41 VirtualAudio looks up "Speaker"
                                                // (amp), "Voice", "Reference" by UID; see audio/audio.cpp), or nullptr
     uint32_t ncpu = 1;                         // CPU cores the guest sees (hw.ncpu, commpage, host_info; A6: 2). Guest
                                                // threads run in parallel on host threads either way.
+    const char* audio_uid = "Codec";          // device name / UID of the audio_class device (iPhone OS 1.x MeCCA
+                                               // looks up "WM8758 Output Device audio0"; later releases use "Codec")
+    bool abm_baseband = false;                 // CommCenter uses AppleBasebandManager (iPhone 5): iOS 7+ gets an
+                                               // AppleBaseband IOKit entry (main.cpp), or CommCenter asserts
+    const char* audio_codec_dsrc = nullptr;    // DataSource selectors on the audio_class device itself, "scope=id/id..."
+                                               // (space separated; same syntax as audio_extra's), or nullptr: the built-in
+                                               // mics from the DT audio-codec mic*-intmic keys. iOS 4+ only (audio.cpp):
+                                               // without an input DataSource mediaserverd reports no audio input device
+                                               // and SpringBoard never opens Voice Control or Siri on a Home hold.
+    bool arm64 = false;                        // 64-bit device (A7+): launchd and the system run arm64 (A64 JIT,
+                                               // 64-bit ABI, kern/abi64.cpp); 32-bit apps still use the A32 path
+    bool audio_codec_records = false;          // I/O on the audio_class device is a recording (host microphone):
+                                               // N41, where output goes through the Speaker amp. Elsewhere the codec
+                                               // also plays, so its mics are only published (audio_codec_dsrc).
+    bool touch_id = false;                     // Touch ID home button (iPhone 5s): Mesa sensor + SEP stand-in (bio/mesa.cpp)
 };
 
 struct Os {
@@ -73,6 +90,27 @@ struct Os {
     // host's %. Null: shown = CurrentCapacity.
     const uint8_t* battery_shown_unplugged = nullptr;
     const uint8_t* battery_shown_charging = nullptr;
+    // Main thread stack top, also sysctl kern.usrstack (just below dyld's __TEXT: iOS 6 dyld at 0x2fe00000;
+    // iOS 7 dyld at 0x2be00000, and its 194 MB shared cache covers 0x2c000000-0x38266000).
+    uint32_t usrstack = 0x2fe00000;
+    // mach_port_get_context / set_context carry a 32-bit context (iOS 5 libsystem: mach_port_context_t is
+    // vm_offset_t; its libxpc calls them for every connection). Others: 64-bit.
+    bool port_context32 = false;
+    // IOKit MIG without io_connect_method_var_output (xnu-1878): 2872/2873 are io_service_get_matching_service(_ool).
+    bool iokit_no_var_output = false;
+    // AppleCLCD publishes swap_notify_trace (iOS 5 IOMobileFramebufferOpen CFReleases it unchecked).
+    bool mfb_swap_notify_trace = false;
+    // 64-bit MIG layouts (mach_vm_* addresses/sizes, io_connect_method OOL fields) although the commpage is
+    // still at 0x40000000 (iOS 5, xnu-1878). Read through profile::mig64().
+    bool mig64 = false;
+    // With gfx_v6: the iOS 5 IOSurface client info block (gfx/surface.cpp fillInfo).
+    bool surface_info_v5 = false;
+    // io_connect_method in the iOS 6 field order (inband output count before scalar output count, inband output
+    // first in the reply) with 32-bit OOL fields (xnu-1735, iOS 4.3). Implied by mig64().
+    bool iokit_inband_first = false;
+    // The 216-byte iOS 6 IOMobileFramebuffer swap block without gfx_v6's IOSurface info block (iOS 4.3: 8L1
+    // IOSurfaceClient getters read the iOS 4 block, IOMobileFramebuffer sends 216 bytes).
+    bool mfb_swap_v6 = false;
 };
 
 struct Profile {
@@ -90,6 +128,18 @@ bool select(const std::string& spec, const std::string& root, const std::string&
 const Profile& current();
 inline const Os& os() { return *current().os; }
 inline const Device& dev() { return *current().dev; }
+// iPhone OS 1.x or 2.x: armv6, no dyld shared cache, the 1.x CoreSurface protocol (gfx v1), no GL override.
+inline bool pre3() { const char* v = os().version; return (v[0] == '1' || v[0] == '2') && v[1] == '.'; }
+// iOS 8 or later (xnu-2782+): Mach message vouchers, ...
+inline bool ios8plus() { const char* v = os().version; return v[0] >= '8' && v[0] <= '9' ? v[1] == '.' : v[0] == '1' && v[1] >= '0' && v[1] <= '9'; }
+// iPhone OS 1.x-3.x: VideoToolbox loads decoders from /System/Library/VideoDecoders (media/guest plugin + PurplishVideoDecoder).
+inline bool vt_plugins() { const char* v = os().version; return v[0] >= '1' && v[0] <= '3' && v[1] == '.'; }
+// iOS 6.1.3 on the iPhone 4 and 5: the guest camera capture plugin (media/guest/purplishcam.c) + AppleH1CamIn.
+inline bool camera_plugin() {
+    return os().version[0] == '6' && os().version[1] == '.' && (!strcmp(dev().id, "n90ap") || !strcmp(dev().id, "n41ap"));
+}
+// 64-bit MIG layouts: iOS 6+ (commpage moved off 0x40000000) or Os::mig64.
+inline bool mig64() { return os().comm_base != 0x40000000 || os().mig64; }
 uint32_t ncpu();                 // dev().ncpu, or PURPLISH_NCPU (1..8) to override for tests
 uint32_t physmem_mb();           // dev().physmem_mb, or PURPLISH_PHYSMEM_MB (128..4096) to override for tests
 void list(FILE* f);

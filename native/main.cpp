@@ -31,15 +31,18 @@
 
 #include "cpu/dynarmic_a32.h"
 #include "gfx/gfx.h"
+#include "bio/mesa.h"
 #include "hid/hid.h"
 #include "host/display.h"
 #include "host/spinner.h"
 #include "audio/audio.h"
+#include "audio/amc.h"
 #include "net/net.h"
 #include "net/wifi.h"
 #include "kern/iokit/registry.h"
 #include "kern/iokit/user_client.h"
 #include "kern/kernel.h"
+#include "cpu/jit_pcache.h"
 #include "kern/seed.h"
 #include "kern/vfs.h"
 #include "loader/macho.h"
@@ -96,6 +99,9 @@ extern "C" __attribute__((weak)) int ios_user_reboot_hook(int howto) {
 
 // ios_user_request_reboot: the host app restarts iOS (as launchd's reboot() would, minus the shutdown). False when
 // this run cannot (no --on-reboot warm, or not booted yet).
+// Accelerometer + gyro HID services: iOS 4 and later (iOS 6 first; the iPhone 4 has both since 4.0).
+static bool motion_sensors() { return atoi(profile::os().version) >= 4; }
+
 static std::function<void(int)> g_host_reboot;
 extern "C" bool ios_user_request_reboot(int howto) {
     if (!g_host_reboot) return false;
@@ -169,6 +175,7 @@ static void gles_service(mem::GuestMem& m, uint32_t rt) {
 // --script: one command per line, "<seconds since start> <command> [args]":
 //   T tap X Y | T swipe X0 Y0 X1 Y1 [ms] | T button home|power|volup|voldown [ms] | T png NAME | T quit
 //   | T restart (test: act as if launchd called reboot(RB_AUTOBOOT))
+//   | T finger on|off|known|unknown (Touch ID: a finger on/off the Home button's sensor; which finger)
 //   (button: held for ms, default 100; e.g. "button power 3000" brings up "slide to power off")
 struct ScriptCmd { double t; std::vector<std::string> w; };
 static std::vector<ScriptCmd> load_script(const std::string& path) {
@@ -308,7 +315,7 @@ static void stats_memscan(kern::Kernel& k, const char* name) {
 extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t* size);   // cpu/dual_map.cpp
 #endif
 
-namespace media { void registerUserClients(std::shared_ptr<gfx::Gfx> g); }
+namespace media { void registerUserClients(std::shared_ptr<gfx::Gfx> g); void registerCamera(std::shared_ptr<gfx::Gfx>); }
 #ifdef __APPLE__
 extern "C" intptr_t _dyld_get_image_vmaddr_slide(uint32_t image_index);   // <mach-o/dyld.h> clashes (see above)
 #endif
@@ -325,11 +332,9 @@ int main(int argc, char** argv) {
     // boot a fresh launchd in this process (the host app: no exec on iOS, and the JIT pool must survive).
     enum class RebootMode { Restart, Exit, Warm } reboot_mode = RebootMode::Restart;
     char start_cwd[PATH_MAX] = {};
-    // IOSUSER_DUMP_SYSCALLS=4|6 (3 with local legacy/): print the registered BSD syscall numbers of that iOS table, exit.
+    // IOSUSER_DUMP_SYSCALLS=3|4|6: print the registered BSD syscall numbers of that iOS table, exit.
     if (const char* ds = getenv("IOSUSER_DUMP_SYSCALLS")) {
-#if __has_include("legacy/syscalls_ios3.inc")
         if (*ds == '3') { for (auto& e : kern::ios3_table().bsd) printf("bsd %d\n", e.first); return 0; }
-#endif
         const kern::SyscallTable& st = *ds == '4' ? kern::ios4_table() : kern::ios6_table();
         std::vector<int> nums;
         for (auto& e : st.bsd) nums.push_back(e.first);
@@ -407,6 +412,14 @@ int main(int argc, char** argv) {
         std::string sw = overlay + "/System/Library/Caches/com.apple.dyld/enable-dylibs-to-override-cache";
         std::string bin = overlay + "/System/Library/Frameworks/OpenGLES.framework/OpenGLES";
         struct stat st;
+        // iPhone OS 1.x has no shared cache: dyld takes the overlay's OpenGLES whatever the switch says, and
+        // that build needs ObjC 2 classes 1.x CoreFoundation lacks (SpringBoard dies in dyld). Never GL there:
+        // move an override (the app's IPSW package carries one) out of the way.
+        if (profile::pre3()) {   // 2.x: also no shared cache, armv6
+            if (gl) fprintf(stderr, "ios-user: iPhone OS %s runs without the GL override; GL off\n", profile::os().version);
+            gl = false;
+            if (stat(bin.c_str(), &st) == 0) rename(bin.c_str(), (bin + ".gl-off").c_str());
+        }
         if (gl && stat(bin.c_str(), &st) != 0) {
             fprintf(stderr, "ios-user: --gl on but %s is missing; GL off\n", bin.c_str());
             gl = false;
@@ -463,6 +476,13 @@ int main(int argc, char** argv) {
         if (!g_gles) g_gles = new gles::Host(gc);
         else g_gles->reset();
         cpu::set_guest_service(&gles_service);
+        // iOS 7 lazy flush (gles_host.h): backboardd flushes the display surface 5-7 times a frame; written
+        // back once at the swap instead (gfx Config::sync_surface below). iOS 6 keeps the qualified path.
+        // PURPLISH_GL_LAZY=0 turns it off (A/B).
+        g_gles->set_lazy_flush(atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_LAZY") ?: "1", "0") != 0);
+        // iOS 7 framebuffer fetch (gles_host.h): CoreAnimation's backdrop blur needs it. iOS 6 keeps the
+        // qualified capability answer. PURPLISH_GL_FETCH=0 turns it off (A/B).
+        g_gles->set_framebuffer_fetch(atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_FETCH") ?: "1", "0") != 0);
     }
 #endif
     fprintf(stderr, "ios-user: display %s, GL %s\n", headless ? "headless" : "window", gl ? "on (gles host)" : "off (software CA)");
@@ -479,14 +499,28 @@ int main(int argc, char** argv) {
         hc.touchPoints = profile::os().touch_points;
         hc.v6 = profile::os().hid_v6;
         hidDev = hid::Hid::create(hc);
-        // Also publishes CMHIDTouchscreen / CMHIDButtons, and on iOS 6 CMHIDAccelerometer / CMHIDGyro.
-        hid::registerUserClients(hidDev, profile::os().hid_v6);
+        // Also publishes CMHIDTouchscreen / CMHIDButtons, and on iOS 4+ CMHIDAccelerometer / CMHIDGyro
+        // (motion events use each version's IOHIDEvent layout; iOS 3 has no gyro and stays without).
+        hid::registerUserClients(hidDev, motion_sensors(), profile::os().version[0] == '6');
     }
     // Networking (net/): en0 Wi-Fi over host sockets; seeds the overlay's network preferences and
     // publishes the Wi-Fi IOKit entries (before load_device_tree). --net off: lo0 only.
     // Audio (audio/): iOS 6 IOAudio2Device probe. Opt-in while it is a probe (IOSUSER_AUDIO=1).
     if (profile::os().audio_v6) audio::register_ios6();
+    // iPhone OS 2.x / 3.x: the hardware AAC decoder movie playback needs.
+    if (profile::os().version[1] == '.' && (profile::os().version[0] == '2' || profile::os().version[0] == '3')) audio::register_amc();
     net::config().known_network = profile::os().wifi_known_network;
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') {
+        net::config().sc_prefs_dir = "/private/var/root/Library/Preferences/SystemConfiguration";
+        net::config().airport_join_mode = true;
+        net::config().scan_ie_v1 = true;
+        net::config().status_bitmask = true;
+        kern::Vfs::start_bt_uart();
+    }
+    if (profile::os().version[0] == '2' && profile::os().version[1] == '.') {   // 2.x Aeropuerto autojoins only with JoinMode too
+        net::config().apple80211_v2 = true;
+        net::config().airport_join_mode = true;
+    }
     net::setup(overlay, root, trace);
     host::DisplayCallbacks dcb;
     dcb.touch = [hidDev](host::TouchPhase p, int x, int y) {
@@ -504,13 +538,18 @@ int main(int argc, char** argv) {
     dcb.motion = [hidDev](const host::MotionSample& m) {   // iPhone app: CoreMotion, device frame
         if (m.hasAccel) hidDev->motion(hid::Sensor::Accel, m.ax, m.ay, m.az);
         if (m.hasGyro) hidDev->motion(hid::Sensor::Gyro, m.gx, m.gy, m.gz);
+        if (m.hasMag) hidDev->motion(hid::Sensor::Compass, m.mx, m.my, m.mz);
     };
     dcb.battery = [](int pct, bool charging, bool external) {   // iPhone app: UIDevice battery
         kern::iokit::set_host_battery(pct, charging, external);
     };
     dcb.button = [hidDev](host::Button b, bool down) {
         static const hid::Button map[] = {hid::Button::Home, hid::Button::Power, hid::Button::VolumeUp, hid::Button::VolumeDown,
-                                         hid::Button::Ringer};
+                                         hid::Button::Ringer, hid::Button::Home};
+        if (b == host::Button::Home && profile::dev().touch_id) {
+            bio::home_touch(down, [hidDev](bool d) { hidDev->button(hid::Button::Home, d); });
+            return;
+        }
         hidDev->button(map[(int)b], down);
     };
     std::unique_ptr<host::Display> display = host::Display::create((int)pdev.screen_w, (int)pdev.screen_h, "ios-user: " + exe, dcb, headless);
@@ -526,6 +565,21 @@ int main(int argc, char** argv) {
         gfx::Config gc;
         gc.trace = trace || getenv("IOSUSER_GFX_TRACE");
         gc.v6 = profile::os().gfx_v6;
+        gc.info_v5 = profile::os().surface_info_v5;
+        gc.swap_v6 = profile::os().mfb_swap_v6;
+        gc.v1 = profile::pre3();   // 2.0 CoreSurface keeps the 1.x selectors (sel 6 create, 4-byte id out)
+#ifdef IOS_USER_GLES
+        if (gl && atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_LAZY") ?: "1", "0") != 0)
+            gc.sync_surface = [](uint32_t address) {   // on the swapping guest thread: its task's GL contexts
+                kern::Thread* th = kern::Kernel::current();
+                if (!g_gles || !th || !th->task || !th->task->mem) return;
+                gles::GuestMemory gm;
+                gm.opaque = th->task->mem;
+                gm.rw = gles_rw;
+                gm.translate = gles_translate;
+                g_gles->writeback(gm, address);
+            };
+#endif
         gc.width = pdev.screen_w;
         gc.height = pdev.screen_h;
         gc.present = [disp, &first_frame, &spinning](const uint32_t* px, uint32_t w, uint32_t) {
@@ -545,6 +599,29 @@ int main(int argc, char** argv) {
         gfx::registerUserClients(gfxDev);
     }
     media::registerUserClients(gfxDev);
+    media::registerCamera(gfxDev);
+    // iPhone 5 on iOS 7: the launchd job for this board is the new CommCenter, whose AppleBasebandManager
+    // (libBasebandManager TEMSModule::init) asserts fModemController when IOServiceGetMatchingService
+    // finds no AppleBaseband; CommCenter then crash-loops and SpringBoard blocks in CoreTelephony's sync
+    // XPC calls (boot 35 s slower, touch dead). An AppleBaseband entry with no working modem is enough:
+    // ABM checks in, its user client calls fail, CommCenter stays up showing "Searching". The iPhone 4
+    // runs CommCenterClassic (no ABM); iOS 6 left as it was.
+    // AppleIPAppender (HSIC packet data): CommCenter builds its RadioModule singleton only when
+    // ApplePDPHelperInterface::init finds it; without it the singleton is NULL and the first XPC call that
+    // needs it (datamigrator's PerformMigration on a fresh boot) calls through NULL, so CommCenter dies with
+    // the call in flight and the first-boot progress bar never finishes.
+    // iPhone 4S on iOS 5 (9A334): locationd's libUSBControl (USBQMIControl.cpp notificationThread) asserts
+    // gConfig.fBasebandController when TelephonyBasebandController finds no AppleBaseband, so locationd
+    // crash-loops and SpringBoard blocks in its com.apple.locationd.synchronous call before it opens the HID
+    // services (touch dead). The same empty entry is enough there.
+    if (profile::dev().abm_baseband && atoi(profile::os().version) == 5)
+        kern::iokit::register_service("AppleBaseband", {"AppleBaseband"}, "<dict></dict>");
+    // Touch ID (iPhone 5s): biometrickitd's sensor driver and the SEP's matcher (bio/mesa.cpp).
+    if (profile::dev().touch_id) bio::register_mesa();
+    if (profile::dev().abm_baseband && atoi(profile::os().version) >= 7) {
+        kern::iokit::register_service("AppleBaseband", {"AppleBaseband"}, "<dict></dict>");
+        kern::iokit::register_service("AppleIPAppender", {"AppleIPAppender"}, "<dict></dict>");
+    }
 
     mem::GuestMem m;
     kern::Vfs vfs;
@@ -557,6 +634,18 @@ int main(int argc, char** argv) {
     vfs.overlay = overlay;
 
     kern::Kernel k(vfs, profile::os().table(), trace);
+    // Persistent JIT block cache (cpu/jit_pcache.cpp), A32 and A64: load it, or record system code into it.
+    // Each boot: an iOS restart in the app may have turned it off or reset it.
+    if (const char* pc = getenv("IOSUSER_JIT_PCACHE"); !(pc && *pc)) cpu::jit_pcache_init("");
+    else {
+        cpu::jit_pcache_set_filter([]() -> bool {
+            kern::Thread* t = kern::Kernel::current();
+            if (!t || !t->task) return true;
+            const std::string& e = t->task->exe;
+            return e.rfind("/Applications/", 0) != 0 && e.rfind("/var/", 0) != 0 && e.rfind("/private/var/", 0) != 0;
+        });
+        cpu::jit_pcache_init(pc);
+    }
     static kern::Kernel* s_pool_k = &k;   // JIT cache full: kill one guest app instead of ending the run
     cpu::set_pool_victim([] { return s_pool_k->kill_for_code_pool(); });
     k.registry->load_device_tree(devicetree);
@@ -683,6 +772,7 @@ int main(int argc, char** argv) {
         double wall = since_start(), cpu = cpu_seconds() - cpu0;
         fflush(stdout);
         stats_exit();
+        cpu::jit_pcache_finish();
         perf::flush_exit();   // IOSUSER_PERF: last [perf] line, pending [jank]s, [perf-hist]
         if (getenv("IOSUSER_DUMP_THREADS")) k.dump_threads();
         size_t live_tasks = 0, live_threads = 0;
@@ -741,8 +831,11 @@ int main(int argc, char** argv) {
         if (left > 0) std::this_thread::sleep_for(std::chrono::duration<double>(left));
     };
     // backboardd exit(0) only happens when it hands off to launchd for a shutdown or restart (a crash is a signal).
-    k.on_task_exit = [&](const kern::Task& t) {
-        if (t.wait_status == 0 && t.exe.size() >= 11 && t.exe.compare(t.exe.size() - 11, 11, "/backboardd") == 0) start_spinner();
+    // iOS 8 launchd ends backboardd with SIGTERM during "system shutdown" instead (a crash is SIGABRT / SIGSEGV etc.).
+    const bool bb_term_is_shutdown = profile::ios8plus();
+    k.on_task_exit = [&, bb_term_is_shutdown](const kern::Task& t) {
+        bool down = t.wait_status == 0 || (bb_term_is_shutdown && t.wait_status == 15 /* SIGTERM */);
+        if (down && t.exe.size() >= 11 && t.exe.compare(t.exe.size() - 11, 11, "/backboardd") == 0) start_spinner();
     };
     std::atomic<kern::Task*> root_task{task};
     std::atomic<bool> rebooting{false};
@@ -784,6 +877,7 @@ int main(int argc, char** argv) {
         vfs.reset_whiteouts();
         seed_overlay_dir();
         net::reseed(overlay);   // Wi-Fi service: an erased overlay has none, and configd would write a DHCP one
+        kern::iokit::aks_reboot();   // passcode keybag: locked again, or gone after an erase
         auto nm = std::make_unique<mem::GuestMem>();
         cpu::Context c2;
         std::string e2, g2;
@@ -843,7 +937,7 @@ int main(int argc, char** argv) {
         auto touch = [&](hid::Phase p, int x, int y) { hidDev->touch(p, x, y); };
         unsigned intervalTick = 0;
         bool motionOn = false;   // script `motion`: resend the held sample every glue tick (50 Hz)
-        float motionV[6] = {};
+        float motionV[9] = {};
         // N fingers moving together from (x0,y0) to (x1,y1) each over ms: one HID frame per step.
         struct Path { int x0, y0, x1, y1; };
         auto multi = [&](const std::vector<Path>& ps, int ms) {
@@ -866,23 +960,24 @@ int main(int argc, char** argv) {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             double t = since_start();
-            if (profile::os().hid_v6 && ++intervalTick % 25 == 1) {   // guest ReportInterval -> hid (0.5 s poll)
+            if (motion_sensors() && ++intervalTick % 25 == 1) {   // guest ReportInterval -> hid (0.5 s poll)
                 std::lock_guard<std::mutex> g(k.ipc.mu);
                 std::vector<kern::iokit::Entry*> st{k.registry->root()};
                 while (!st.empty()) {
                     kern::iokit::Entry* e = st.back();
                     st.pop_back();
                     for (auto& c : e->children) st.push_back(c.get());
-                    bool acc = e->name == hid::kAccelClass, gyr = e->name == hid::kGyroClass;
-                    if (!acc && !gyr) continue;
+                    bool acc = e->name == hid::kAccelClass, gyr = e->name == hid::kGyroClass, mag = e->name == hid::kCompassClass;
+                    if (!acc && !gyr && !mag) continue;
                     const kern::iokit::Value* v = e->props.get("ReportInterval");
-                    hidDev->setReportInterval(gyr ? hid::Sensor::Gyro : hid::Sensor::Accel,
+                    hidDev->setReportInterval(gyr ? hid::Sensor::Gyro : mag ? hid::Sensor::Compass : hid::Sensor::Accel,
                                               v && v->kind == kern::iokit::Value::Number ? (uint32_t)v->num : 0);
                 }
             }
             if (motionOn) {
                 hidDev->motion(hid::Sensor::Accel, motionV[0], motionV[1], motionV[2]);
                 hidDev->motion(hid::Sensor::Gyro, motionV[3], motionV[4], motionV[5]);
+                hidDev->motion(hid::Sensor::Compass, motionV[6], motionV[7], motionV[8]);
             }
             // Debug (IOSUSER_SCRIPT_LIVE=<file>): lines appended to that file ("cmd args", no time) run at once.
             static const char* live = getenv("IOSUSER_SCRIPT_LIVE");
@@ -909,6 +1004,18 @@ int main(int argc, char** argv) {
                     touch(hid::Phase::Began, num(1, 320), num(2, 480));
                     std::this_thread::sleep_for(std::chrono::milliseconds(80));
                     touch(hid::Phase::Ended, num(1, 320), num(2, 480));
+                } else if (w[0] == "hold") {   // hold x y [ms]: a long press (one finger down, still, then up)
+                    touch(hid::Phase::Began, num(1, 320), num(2, 480));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(num(3, 1500)));
+                    touch(hid::Phase::Ended, num(1, 320), num(2, 480));
+                } else if (w[0] == "jtap") {   // jtap x y [n]: a finger tap: n Moved at 8 ms, +-1 px jitter
+                    int x = num(1, 320), y = num(2, 480), n = num(3, 20);
+                    touch(hid::Phase::Began, x, y);
+                    for (int s = 0; s < n; s++) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                        touch(hid::Phase::Moved, x + (s % 3) - 1, y + ((s / 3) % 3) - 1);
+                    }
+                    touch(hid::Phase::Ended, x, y);
                 } else if (w[0] == "swipe") {
                     int x0 = num(1, 115), y0 = num(2, 863), x1 = num(3, 600), y1 = num(4, 863), ms = num(5, 400);
                     int steps = std::max(2, ms / 16);
@@ -929,9 +1036,9 @@ int main(int argc, char** argv) {
                           num(9, 400));
                 } else if (w[0] == "tap2" && w.size() >= 5) {   // tap2 ax ay bx by: two-finger tap
                     multi({{num(1, 0), num(2, 0), num(1, 0), num(2, 0)}, {num(3, 0), num(4, 0), num(3, 0), num(4, 0)}}, 50);
-                } else if (w[0] == "motion") {   // motion AX AY AZ [GX GY GZ] (g, rad/s; device frame) | motion off
+                } else if (w[0] == "motion") {   // motion AX AY AZ [GX GY GZ [MX MY MZ]] (g, rad/s, µT; device frame) | motion off
                     motionOn = !(w.size() > 1 && w[1] == "off");
-                    for (int i = 0; i < 6; i++) motionV[i] = (size_t)(i + 1) < w.size() ? (float)atof(w[i + 1].c_str()) : 0;
+                    for (int i = 0; i < 9; i++) motionV[i] = (size_t)(i + 1) < w.size() ? (float)atof(w[i + 1].c_str()) : 0;
                 } else if (w[0] == "battery" && w.size() > 1) {   // battery PCT [unplugged|charging|full]
                     std::string st = w.size() > 2 ? w[2] : "unplugged";
                     kern::iokit::set_host_battery(atoi(w[1].c_str()), st == "charging", st != "unplugged");
@@ -943,8 +1050,18 @@ int main(int argc, char** argv) {
                     hidDev->button(b, false);
                 } else if (w[0] == "ringer" && w.size() > 1) {   // ringer <0|1>: switch level as the HID value
                     hidDev->button(hid::Button::Ringer, w[1] != "0");
+                } else if (w[0] == "hometouch") {   // hometouch [ms]: a touch on the Home button as a host UI sends it
+                    auto press = [&](bool d) { hidDev->button(hid::Button::Home, d); };
+                    bio::home_touch(true, press);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(std::max(20, num(1, 150))));
+                    bio::home_touch(false, press);
+                } else if (w[0] == "finger" && w.size() > 1) {   // finger on|off|known|unknown: Touch ID sensor (bio/mesa.cpp)
+                    if (w[1] == "on" || w[1] == "off") bio::finger(w[1] == "on");
+                    else bio::set_finger_known(w[1] == "known");
                 } else if (w[0] == "png" && w.size() > 1 && !png_dir.empty()) {
                     disp->savePNG(png_dir + "/" + w[1] + ".png");
+                } else if (w[0] == "poweroff") {   // test hook: reboot(RB_HALT) at the end of a shutdown
+                    k.on_reboot(8);
                 } else if (w[0] == "restart") {   // test hook: what launchd's reboot(RB_AUTOBOOT) does at the end of a shutdown
                     k.on_reboot(0);
                 } else if (w[0] == "kill" && w.size() > 1) {   // test hook: kill <exe substring> [sig, default 9]
@@ -970,6 +1087,20 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "[glue] hid: %llu enqueued, %llu dropped, %llu notified, %llu without client\n",
                         (unsigned long long)st.enqueued, (unsigned long long)st.dropped, (unsigned long long)st.notified,
                         (unsigned long long)st.noClient);
+            }
+            {   // hid counters every 5 s when they change (the iPhone app's run.log has no script lines)
+                static double next_hid = 5;
+                static uint64_t last_enq = 0, last_drop = 0;
+                if (t >= next_hid) {
+                    next_hid = t + 5;
+                    auto st = hidDev->stats();
+                    if (st.enqueued != last_enq || st.dropped != last_drop) {
+                        last_enq = st.enqueued, last_drop = st.dropped;
+                        fprintf(stderr, "[glue] %.1f s hid: %llu enqueued, %llu dropped, %llu notified\n", t,
+                                (unsigned long long)st.enqueued, (unsigned long long)st.dropped,
+                                (unsigned long long)st.notified);
+                    }
+                }
             }
             if (stats::on && t >= next_tick) {   // IOSUSER_STATS: every 0.5 s
                 next_tick += 0.5;

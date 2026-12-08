@@ -16,6 +16,8 @@ namespace mem { class MemObject; }
 
 namespace kern::iokit {
 
+struct Value;
+
 constexpr int kIOReturnSuccess = 0;
 constexpr int kIOReturnUnsupported = (int)0xe00002c7;
 
@@ -39,11 +41,21 @@ struct UserClientHost {
     // port's queue is at its limit (MACH_SEND_TIMEOUT 0). Callable from any thread, also after the
     // connection is gone (then it does nothing). A port that was never set: dropped.
     std::function<void(uint32_t port_type, int32_t msgh_id, const void* body, size_t n)> send_async;
+    // The opening task is 64-bit (kern/abi64.h): guest addresses handed back in structs are va = offset + 4 GB.
+    bool is64 = false;
     // Set one registry property of the opened service (value as IOCFSerialize XML). Takes
     // Ipc::mu, so never call it from inside a handler call (externalMethod etc. hold it).
     std::function<void(const std::string& key, const std::string& value_xml)> set_property;
     // The same, for use inside a handler call (Ipc::mu already held by the caller).
     std::function<void(const std::string& key, const std::string& value_xml)> set_property_held;
+    // A registry property of the opened service, else of its provider (parent); null when neither has it.
+    // Inside a handler call only (Ipc::mu held). The value stays valid until the property is next set.
+    std::function<const Value*(const std::string& key)> get_property_held;
+    // IOService::messageClients on the opened service: an IOGeneralInterest notification (IOServiceAddInterestNotification)
+    // with msg_type and n bytes of argument data (0: a zero argument word; at most 64 bytes). send_interest takes
+    // Ipc::mu (any thread outside a handler call); send_interest_held is for use inside a handler call.
+    std::function<void(uint32_t msg_type, const void* arg, size_t n)> send_interest;
+    std::function<void(uint32_t msg_type, const void* arg, size_t n)> send_interest_held;
 };
 
 struct UserClient {
@@ -57,7 +69,15 @@ struct UserClient {
     // With the client's reference word (IOConnectSetNotificationPort's last argument, e.g. the
     // IOAudio2 HAL's device object, which its notifications must carry back). Default: drop it.
     virtual void setNotificationPort(uint32_t type, uint32_t reference) { setNotificationPort(type); }
+    // iokit_user_client_trap (Mach trap -100, IOConnectTrap0-6): index and its six arguments. Ipc::mu held.
+    virtual int trap(uint32_t index, const uint32_t* args) { return kIOReturnUnsupported; }
     UserClientHost* host = nullptr;
+    // The task making the current externalMethod call: `host` when it is the task that opened the connection;
+    // another task's host when the connection's port was handed on (IOSurfaceCreateMachPort ->
+    // IOSurfaceLookupFromMachPort): methods run in the caller's context, as on XNU. Set only during a call.
+    UserClientHost* caller = nullptr;
+    // A caller host built for another task is being dropped (connection closed or the task's address space gone).
+    virtual void hostGone(UserClientHost*) {}
 };
 
 // Extra registry services published by modules (registered before Registry::load_device_tree).
@@ -70,5 +90,8 @@ void register_service(const std::string& name, const std::vector<std::string>& c
 // service class name -> factory(connect type). Later registrations win.
 using UserClientFactory = std::function<std::unique_ptr<UserClient>(const std::string& service_class, uint32_t type)>;
 void register_user_client(const std::string& service_class, UserClientFactory f);
+
+// Mach trap -100 on an io_connect port's kernel object (null or another kind: kIOReturnBadArgument-like error).
+int connect_trap(void* kobject, uint32_t index, const uint32_t* args);
 
 }  // namespace kern::iokit

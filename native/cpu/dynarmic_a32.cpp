@@ -1,4 +1,5 @@
 #include "cpu/dynarmic_a32.h"
+#include "kern/yield.h"
 
 #include <atomic>
 #include <chrono>
@@ -108,9 +109,14 @@ static void install_sigill_handler() {}
 
 static std::atomic<uint32_t> g_sc_lo{0}, g_sc_hi{0};
 void set_shared_code_range(uint32_t lo, uint32_t hi) { g_sc_lo = lo; g_sc_hi = hi; }
+static std::atomic<uint32_t> g_dl_lo{0}, g_dl_hi{0};
+void set_shared_dyld_range(uint32_t lo, uint32_t hi) { g_dl_lo = lo; g_dl_hi = hi; }
+static std::atomic<uint32_t> g_sc_gen{0};
+void reset_shared_code() { g_sc_gen++; }
 
 static GuestServiceFn g_guest_service = nullptr;
 void set_guest_service(GuestServiceFn fn) { g_guest_service = fn; }
+GuestServiceFn guest_service() { return g_guest_service; }
 
 // JIT code pool pressure (dynarmic address_space.cpp; the pool is cpu/dual_map.cpp).
 extern "C" size_t dynarmic_jit_reclaim(size_t want);
@@ -159,11 +165,22 @@ struct CodeMemoryWait {
         }
         uint64_t pt = perf::wait_begin(perf::kKeyLabel | perf::kLabelJitPool);   // [jank-thr] wait "jit_pool_wait"
         dynarmic_jit_reclaim(16u << 20);
+        kern::yield::block_begin();
         std::this_thread::sleep_for(std::chrono::milliseconds(std::min(20u, 1u + n)));
+        kern::yield::block_end();
         perf::wait_end(pt);
         return true;
     }
 };
+
+void code_memory_wait(unsigned& n, int64_t& since_ticks, const char* what) {
+    CodeMemoryWait w;
+    w.n = n;
+    w.since = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(since_ticks));
+    w.again(what);
+    n = w.n;
+    since_ticks = w.since.time_since_epoch().count();
+}
 
 namespace {
 
@@ -270,7 +287,7 @@ public:
         jit_->ClearCache(); jit_->ClearExclusiveState();
         // exec in place: the new image has unpatched shared-cache code again (GuestMem::clear).
         if (sc_space_ && !sc_on_ && !mem_.sc_private.load()) {
-            jit_->SetSharedCodeRange(sc_space_, g_sc_lo, g_sc_hi);
+            jit_->SetSharedCodeRange(sc_space_, g_sc_lo, g_sc_hi, g_dl_lo, g_dl_hi);
             sc_on_ = true;
         }
     }
@@ -394,7 +411,9 @@ public:
             break;
         }
         bool thumb = (jit_->Cpsr() >> 5) & 1;
-        if ((e == A32::Exception::UndefinedInstruction || e == A32::Exception::DecodeError) && emulate_asimd(pc, thumb)) return;
+        // ARM-state VADDHN & co. arrive as Unpredictable (the iOS 6 camera's front-mirror loop).
+        if ((e == A32::Exception::UndefinedInstruction || e == A32::Exception::DecodeError ||
+             e == A32::Exception::UnpredictableInstruction) && emulate_asimd(pc, thumb)) return;
         uint32_t insn = thumb ? (uint32_t)(mem_.r32(pc & ~1u)) : mem_.r32(pc);
         fprintf(stderr, "[cpu] exception %d at pc=0x%08x thumb=%d bytes=%08x lr=0x%08x\n", (int)e, pc, thumb, insn, jit_->Regs()[14]);
         fault_addr = pc;
@@ -554,12 +573,12 @@ static std::unique_ptr<A32::Jit> new_jit(A&&... a) {
 
 static bool share_enabled() {
     static const bool on = [] {
+        // Default on everywhere. Per-thread code caches made every new guest thread recompile all the code it ran:
+        // ~6-9 ms on its first pass through a cold path, long enough to open real lock-order races in guest code
+        // (iOS 6/7 mediaserverd: a decode thread's first frame vs FigVisualContext's write lock, then an RPC-timeout
+        // SIGKILL; native/tests/vxdtest README). Also ~1/3 less boot CPU. IOSUSER_JIT_SHARE=0 restores per-thread.
         const char* e = getenv("IOSUSER_JIT_SHARE");
-#ifdef OAKNUT_DUAL_MAP
         return !e || atoi(e) != 0;
-#else
-        return e && atoi(e) != 0;
-#endif
     }();
     return on;
 }
@@ -647,7 +666,19 @@ void DynarmicA32::setup(mem::GuestMem& m) {
         static std::unique_ptr<A32::Jit> sc_jit;
         static TaskShared sc_cb;
         static std::shared_ptr<Cp15> sc_cp15 = std::make_shared<Cp15>();
+        static uint32_t sc_gen = 0;
         std::lock_guard<std::mutex> g2(sc_mu);
+        if (sc_space && sc_gen != g_sc_gen.load()) {
+            // Another shared cache since this space was filled (firmware switch): its blocks are another build's code,
+            // and its config holds the previous boot's page table. The previous boot's tasks are gone, so nothing runs
+            // in it now: drop it and build a new one below. (Jit::ClearCache would only take effect in sc_jit's own
+            // Run, which never happens.)
+            g_sc_jit_stats.store(nullptr, std::memory_order_release);
+            sc_space.reset();
+            sc_jit.reset();
+            fprintf(stderr, "[jit] shared-cache JIT space dropped (new shared cache)\n");
+        }
+        sc_gen = g_sc_gen.load();
         if (!sc_space) {
             A32::UserConfig c = cfg;
             c.callbacks = &sc_cb;
@@ -666,7 +697,7 @@ void DynarmicA32::setup(mem::GuestMem& m) {
         }
         sc_space_ = sc_space;
         if (!m.sc_private.load()) {   // else: a fork child of a task that patched shared-cache code
-            jit_->SetSharedCodeRange(sc_space, g_sc_lo, g_sc_hi);
+            jit_->SetSharedCodeRange(sc_space, g_sc_lo, g_sc_hi, g_dl_lo, g_dl_hi);
             sc_on_ = true;
         }
         if (getenv("IOSUSER_JIT_STATS")) { auto s = sc_jit->CodeStats(); fprintf(stderr, "[jit] new cpu; SC space %zu KB, %zu blocks\n", s.first >> 10, s.second); }

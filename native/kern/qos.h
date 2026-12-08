@@ -13,6 +13,12 @@
 // on the Mac). PURPLISH_QOS_SWITCH: swtch_pri / swtch / thread_switch go to the host Mach traps
 // (depress, timed wait, hint handoff) instead of std::this_thread::yield (default = PURPLISH_QOS_RAISE).
 // PURPLISH_QOS_GATE_S: seconds after SpringBoard's exec before raising (default 10).
+//
+// R5c, heat: once the gate is open, the threads of system daemons (executables outside /Applications and
+// /var, except launchd, SpringBoard and the raised tasks) go to QOS_CLASS_UTILITY, so on the phone they run
+// on the efficiency cores and leave the performance cores to the frame chain. Still one class per task; a
+// lowered task that gets picked later is raised (check()). PURPLISH_QOS_LOWER=0 turns it off (default =
+// PURPLISH_QOS_RAISE).
 #include <atomic>
 #include <cstdint>
 
@@ -26,6 +32,7 @@ namespace kern::qos {
 
 bool raise_on();
 bool switch_on();
+bool lower_on();
 extern std::atomic<uint32_t> g_epoch;   // bumped when the gate opens or a task is picked; 0 = nothing to do
 
 void init(Kernel& k);                   // once at kernel start: GL present hook

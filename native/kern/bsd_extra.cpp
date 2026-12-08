@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+
+#include "profile/profile.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,14 +25,17 @@ namespace kern {
 namespace {
 
 // --- reboot(howto) ---
-// Only launchd (pid 1) ends the guest: it calls reboot() as the last step of "system shutdown"
-// (SpringBoard's slide to power off is reboot2() to launchd). Anyone else gets EPERM, so a
-// stray caller cannot kill the run.
+// Superuser only, as in xnu (reboot() checks suser). iOS 4+ launchd calls it as the last step of
+// "system shutdown" (SpringBoard's slide to power off is reboot2() to launchd); iPhone OS 1.x
+// SpringBoard runs as root and calls reboot(RB_HALT) itself. Others get EPERM.
 Ret sys_reboot(Kernel& k, const uint32_t* a) {
     int howto = (int)a[0];
     fprintf(stderr, "[proc] reboot(0x%x%s) from pid %d (%s)\n", howto, (howto & 8) ? " RB_HALT" : " RB_AUTOBOOT", k.task().pid,
             k.task().exe.c_str());
-    if (k.task().pid != 1) return Ret::fail(EPERM);
+    // iPhone OS 2.0 SpringBoard runs as mobile (launchd UserName) and halts the phone with reboot(RB_HALT)
+    // itself; the shipped kernel lets it (xnu-1228 source would say EPERM, and SB then just exits).
+    const bool sb2 = profile::pre3() && k.task().exe.find("/SpringBoard.app/SpringBoard") != std::string::npos;
+    if (k.task().euid != 0 && !sb2) return Ret::fail(EPERM);
     fflush(stdout);
     if (k.on_reboot) k.on_reboot(howto);
     return Ret::fail(ENOSYS);

@@ -23,6 +23,7 @@ extern "C" unsigned pthread_mach_thread_np(pthread_t);
 #include <thread>
 
 #include "kern/qos.h"
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "kern/hostio.h"
 #include "kern/timerq.h"
@@ -30,6 +31,7 @@ extern "C" unsigned pthread_mach_thread_np(pthread_t);
 #ifdef IOS_USER_VFS_EXTERN
 #include "kern/vfsops.h"
 #endif
+#include "profile/profile.h"
 
 namespace kern {
 
@@ -74,8 +76,11 @@ uint64_t now_ns() {
 std::vector<std::string> read_strv(Kernel& k, uint32_t a) {
     std::vector<std::string> v;
     if (!a) return v;
+    const bool w = k.mem().is64;   // 64-bit task: 8-byte pointers (window addresses, low half = offset)
     for (int i = 0; i < 4096; i++) {
-        uint32_t p = k.mem().r32(a + 4 * i);
+        uint32_t p = 0;
+        if (w) { uint64_t q = 0; k.mem().read(a + 8 * (uint32_t)i, &q, 8); if (!q) break; p = (uint32_t)q; }
+        else p = k.mem().r32(a + 4 * i);
         if (!p) break;
         v.push_back(k.mem().read_cstr(p, 65536));
     }
@@ -88,6 +93,7 @@ bool is_default_stop(int sig) { return sig == kSIGSTOP || sig == 18 || sig == 21
 bool is_core_signal(int sig) { return sig == 3 || sig == 4 || sig == 5 || sig == 6 || sig == 7 || sig == 8 || sig == 10 || sig == 11 || sig == 12; }
 // Session leader's pid; a parentless task is its own session.
 int eff_sid(const Task& t) { return t.sid ? t.sid : t.pid; }
+std::map<int, std::string>& session_logins();
 bool is_sess_leader(const Task& t) { return t.sid != 0 && t.sid == t.pid; }
 
 // exec semantics for signal handlers: caught signals go back to the default.
@@ -112,6 +118,9 @@ void inherit_state(Task& c, const Task& p) {
     memcpy(c.rlim_max, p.rlim_max, sizeof c.rlim_max);
     c.nice = p.nice; c.darwin_bg = p.darwin_bg;
     c.csflags = p.csflags;
+    // xnu ipc_task_init: a child task starts with copies of its parent's registered ports (mach_ports_register).
+    // iOS 8 launchd hands xpcproxy its bootstrap port this way (libxpc: "Invalid bootstrap port" without it).
+    for (int i = 0; i < 3; i++) c.registered[i] = p.registered[i];
 }
 
 // --- fork ---
@@ -130,18 +139,21 @@ Ret do_fork(Kernel& k, bool vfork) {
     k.cpu().save(ctx);
     ctx.cpsr &= ~(1u << 29);   // carry clear: success
     ctx.r[1] = 1;              // libSystem's fork stub: r1 != 0 in the child
+    if (ctx.is64) { ctx.a64.pstate &= ~(1u << 29); ctx.a64.x[1] = 1; }   // A64: same in x1
     std::unique_lock<std::mutex> lk(k.ipc.mu);
     Task* c = k.create_task(m.get(), p.exe, &p);
     inherit_state(*c, p);
     c->own_mem = std::move(m);
     c->fds.copy_from(p.fds, true);
     c->threadstart = p.threadstart;
+    c->wq_fineprio = p.wq_fineprio;
     c->wqthread = p.wqthread;
     c->targconc = p.targconc;
     c->dispatchqueue_offset = p.dispatchqueue_offset;
     c->pthsize = p.pthsize;
     c->mmap_hint = p.mmap_hint;
     ctx.r[0] = (uint32_t)c->pid;
+    if (ctx.is64) ctx.a64.x[0] = (uint32_t)c->pid;
     uint32_t mask = k.thread().sigmask;
     Thread* nt = k.create_thread(*c, true, [ctx](cpu::Cpu& cc) { cc.load(ctx); });
     nt->sigmask = mask;
@@ -163,7 +175,44 @@ int check_exec(Kernel& k, Task& t, const std::string& path) {
     int fd = open(host.c_str(), O_RDONLY);
     uint32_t magic = 0;
     if (fd >= 0) { pread(fd, &magic, 4, 0); close(fd); }
-    if (magic != 0xfeedface && magic != 0xbebafeca) return ENOEXEC;
+    if (magic != 0xfeedface && magic != 0xbebafeca && !(magic == 0xfeedfacf && profile::dev().arm64)) return ENOEXEC;
+    return 0;
+}
+
+// xnu imgact_shell_script: a file starting "#!interp [arg]" runs as execve(interp, [interp, arg, path, argv[1..]]).
+// The line is at most 512 bytes; blanks around the interpreter and the argument are skipped, and the argument
+// is the rest of the line (one string). One level only: the interpreter must be an image (check_exec).
+// Returns 0 (path/argv rewritten, or untouched when the file is no script) or an errno.
+static int expand_shebang(Kernel& k, Task& t, std::string& path, std::vector<std::string>& argv) {
+    std::string host = k.vfs.resolve(k.vfs.canonical(path, t.cwd));
+    struct stat st;
+    if (stat(host.c_str(), &st) < 0 || !S_ISREG(st.st_mode)) return 0;
+    int fd = open(host.c_str(), O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[515];
+    ssize_t n = pread(fd, buf, sizeof buf - 1, 0);
+    close(fd);
+    if (n < 2 || buf[0] != '#' || buf[1] != '!') return 0;
+    std::string line(buf + 2, (size_t)n - 2);
+    size_t nl = line.find('\n');
+    if (nl == std::string::npos) { if (line.size() > 512 - 2) return ENOEXEC; } else line.resize(nl);
+    auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\r'; };
+    size_t i = 0;
+    while (i < line.size() && isws(line[i])) i++;
+    size_t j = i;
+    while (j < line.size() && !isws(line[j])) j++;
+    if (j == i) return ENOEXEC;
+    std::string interp = line.substr(i, j - i);
+    while (j < line.size() && isws(line[j])) j++;
+    size_t e = line.size();
+    while (e > j && isws(line[e - 1])) e--;
+    std::string arg = line.substr(j, e - j);
+    std::vector<std::string> nv{interp};
+    if (!arg.empty()) nv.push_back(arg);
+    nv.push_back(path);
+    for (size_t a = 1; a < argv.size(); a++) nv.push_back(argv[a]);
+    argv = std::move(nv);
+    path = interp;
     return 0;
 }
 
@@ -217,6 +266,14 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
     std::string err, exe;
     // Debug aid: IOSUSER_EXEC_ENV="<path substr>:VAR=val[,VAR=val][;...]" adds variables to matching execs.
     std::vector<std::string> env2 = envp;
+    // iPhone OS 2.x QuartzCore (CADisplayH1Server) draws with the MBX 2D unit unless CA_ENABLE_MBX2D says 0; the
+    // MBX (AppleMBXDevice) is not emulated, and with it missing MBX2D jumps to NULL in its first blit. Off, the
+    // display server takes CADisplayServer::render_update (software). A guest that sets the variable keeps its own.
+    if (profile::os().version[0] == '2' && profile::os().version[1] == '.') {
+        bool set = false;
+        for (auto& v : env2) set |= v.rfind("CA_ENABLE_MBX2D=", 0) == 0;
+        if (!set) env2.push_back("CA_ENABLE_MBX2D=0");
+    }
     if (const char* ee = getenv("IOSUSER_EXEC_ENV")) {
         std::string spec = ee;
         size_t p = 0;
@@ -246,6 +303,9 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
     }
     fprintf(stderr, "[proc] %d %s: %s %s t=%.3f\n", t.pid, t.exe.c_str(), how, strv_join(argv).c_str(), perf::t_s());
     if (getenv("IOSUSER_TRACE_ENV")) fprintf(stderr, "[proc] %d env: %s\n", t.pid, strv_join(envp).c_str());
+    // EVFILT_PROC NOTE_EXEC (xnu proc_knote in exec_mach_imgact). iOS 8 launchd marks a job as past xpcproxy on
+    // it; without it a deferred launch_get_running_pid_4SB (SpringBoard/FrontBoard app launch) never gets a reply.
+    if (profile::ios8plus()) kq_post_proc(t.pid, 0x20000000u /* NOTE_EXEC */, 0);
     {
         std::lock_guard<std::mutex> g(k.ipc.mu);
         t.exe = exe;
@@ -262,6 +322,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         t.sugid = t.euid != t.uid || t.egid != t.gid;
         t.csflags = 1;
         t.threadstart = t.wqthread = t.pthsize = 0;
+        t.wq_fineprio = false;
         t.targconc = t.dispatchqueue_offset = 0;
         t.wq_open = false;
         t.wq_items.clear();
@@ -278,6 +339,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
     psynch_forget_task(k, t);
     t.bkpts.clear();
     t.bkpt_pending.clear();
+    t.bkpt_rel.clear();
     t.tracepts.clear();
     k.arm_breakpoints(t);
     t.fds.copy_from(t.fds, false);   // drop close-on-exec fds and kqueues
@@ -294,7 +356,9 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
 
 Ret sys_execve(Kernel& k, const uint32_t* a) {
     std::string path = k.str(a[0]);
-    return exec_in_place(k, path, read_strv(k, a[1]), read_strv(k, a[2]), "execve");
+    std::vector<std::string> argv = read_strv(k, a[1]);
+    if (int e = expand_shebang(k, k.task(), path, argv)) return Ret::fail(e);
+    return exec_in_place(k, path, argv, read_strv(k, a[2]), "execve");
 }
 
 // --- posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* ad, char** argv, char** envp) ---
@@ -310,8 +374,10 @@ constexpr uint16_t kPS_RESETIDS = 0x1, kPS_SETPGROUP = 0x2, kPS_SETSIGDEF = 0x4,
 int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t umask, uint32_t fap, uint32_t fa_size) {
     if (!fap) return 0;
     uint32_t alloc = k.mem().r32(fap), count = k.mem().r32(fap + 4);
-    uint32_t stride = alloc ? (fa_size - 8) / alloc : 0;
-    if (count > alloc || !stride) return count ? EINVAL : 0;
+    // sizeof(_psfa_action_t) = 1040 (ILP32 and LP64). The size passed may cover only the used entries
+    // (iOS 8 libc: PSF_ACTIONS_SIZE(count), alloc 4 count 3), so never derive the stride from alloc.
+    constexpr uint32_t stride = 1040;
+    if (count > alloc || fa_size < 8 + (uint64_t)count * stride) return count ? EINVAL : 0;
     const uint32_t maxfd = std::max<uint32_t>(fds.nofile_cur, 3);
     for (uint32_t i = 0; i < count; i++) {
         uint32_t act = fap + 8 + i * stride;
@@ -329,6 +395,12 @@ int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t
             std::string hp = wr ? open_write_path(k, gp, cwd, oflag) : k.vfs.resolve(gp, cwd);   // copy-up, as open() does
 #endif
             int hfd = open(hp.c_str(), oflag & ~O_CLOEXEC, (unsigned)(mode & ~umask & 07777));
+            // /dev/console -> host /dev/stderr, as sys_open: a read open of a write-only log redirect fails, and the
+            // guest console is ours to give (iOS 8 launchd spawns its boot tasks with stdin = /dev/console).
+            if (hfd < 0 && (errno == EACCES || errno == ENOENT || errno == EPERM) && hp == "/dev/stderr") {
+                hfd = dup(STDERR_FILENO);
+                if (hfd < 0) hfd = open("/dev/null", O_RDWR);
+            }
             if (k.trace || hfd < 0) fprintf(stderr, "[proc] spawn file action open(%s, 0x%x) -> fd %u%s\n", gp.c_str(), oflag, fd, hfd < 0 ? " FAILED" : "");
             if (hfd < 0) return errno;
             fds.install_at((int)fd, std::make_shared<HostFile>(hfd), (oflag & O_CLOEXEC) != 0);
@@ -357,7 +429,7 @@ int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t
             break;
         }
         default:
-            fprintf(stderr, "[proc] spawn: unknown file action %u\n", type);
+            fprintf(stderr, "[proc] spawn: unknown file action %u (#%u of %u, alloc %u, stride %u, size %u)\n", type, i, count, alloc, stride, fa_size);
             return EINVAL;
         }
     }
@@ -374,12 +446,42 @@ int check_spawn_pgroup(Kernel& k, Task& p, int32_t pgroup) {
     return EPERM;
 }
 
+// Port actions (xnu exec_handle_port_actions) on task `c`, rights named in `p`'s space. Ipc::mu held.
+// _posix_spawn_port_actions {int alloc; int count; _ps_port_action_t[]}, each 24 bytes (ILP32 and LP64):
+// {pspa_t type; exception_mask_t mask; mach_port_name_t new_port; behavior; flavor; int which}.
+// iOS 8 xpcproxy sets the daemon's bootstrap port this way on its posix_spawn(SETEXEC); before this the entries
+// were read as 16 bytes (port taken from the mask field), so no special port was ever set.
+void apply_port_actions(Kernel& k, Task& c, Task& p, uint32_t pap, uint32_t pa_size) {
+    if (!pap) return;
+    uint32_t alloc = k.mem().r32(pap), count = k.mem().r32(pap + 4);
+    if (count > alloc || pa_size < 8 + (uint64_t)count * 24) return;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t pa = pap + 8 + 24 * i;
+        uint32_t type = k.mem().r32(pa), mask = k.mem().r32(pa + 4), name = k.mem().r32(pa + 8);
+        uint32_t behavior = k.mem().r32(pa + 12), flavor = k.mem().r32(pa + 16), which = k.mem().r32(pa + 20);
+        ipc::Entry* e = p.space.find(name);
+        ipc::PortRef port = (e && e->port) ? e->port : nullptr;
+        if (type == 0 && which < 8) {   // PSPA_SPECIAL: task_set_special_port
+            c.special[which] = port;
+        } else if (type == 1) {         // PSPA_EXCEPTION: task_set_exception_ports
+            for (int x = 1; x < 14; x++)
+                if (mask & (1u << x)) { c.exc[x].port = port; c.exc[x].behavior = behavior; c.exc[x].flavor = flavor; }
+        }   // 2 PSPA_AU_SESSION, 3 PSPA_IMP_WATCHPORTS: not modeled
+        if (k.trace) fprintf(stderr, "[proc] spawn port action type %u which %u = 0x%x (%s)\n", type, which, name, port ? port->label.c_str() : "null");
+    }
+}
+
 Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     Task& p = k.task();
     std::string path = k.str(a[1]);
     std::vector<std::string> argv = read_strv(k, a[3]), envp = read_strv(k, a[4]);
+    if (int e = expand_shebang(k, p, path, argv)) return Ret::fail(e);
     uint32_t ad[6] = {};
-    if (a[2]) k.mem().read(a[2], ad, sizeof ad);
+    if (a[2] && k.mem().is64) {   // _posix_spawn_args_desc: size_t / pointer fields, 8 bytes each
+        uint64_t ad64[6] = {};
+        k.mem().read(a[2], ad64, sizeof ad64);
+        for (int i = 0; i < 6; i++) ad[i] = (uint32_t)ad64[i];
+    } else if (a[2]) k.mem().read(a[2], ad, sizeof ad);
     uint16_t flags = 0;
     uint32_t sigdef = 0, sigmask = k.thread().sigmask;
     int32_t pgroup = 0;
@@ -422,6 +524,10 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
                 p.fds.v = std::move(tmp.v);
             }
             old.clear();   // closes what the actions dropped
+        }
+        {
+            std::lock_guard<std::mutex> g(k.ipc.mu);
+            apply_port_actions(k, p, p, ad[5], ad[4]);   // xnu exec_handle_port_actions: also for SETEXEC
         }
         if (flags & kPS_START_SUSPENDED) {   // the new image parks at its first safe point (a syscall return)
             std::lock_guard<std::mutex> g(k.ipc.mu);
@@ -468,21 +574,8 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     if (flags & kPS_RESETIDS) { c->euid = c->uid; c->egid = c->gid; }
     apply_setuid_image(k, *c, path);
     c->sugid = c->euid != c->uid || c->egid != c->gid;
-    // Port actions: special ports from the parent's name space.
-    if (ad[5]) {
-        uint32_t count = k.mem().r32(ad[5] + 4);
-        for (uint32_t i = 0; i < count; i++) {
-            uint32_t pa = ad[5] + 8 + 16 * i;
-            uint32_t type = k.mem().r32(pa), name = k.mem().r32(pa + 4), which = k.mem().r32(pa + 12);
-            ipc::Entry* e = p.space.find(name);
-            if (type == 0 && which < 8) {   // PSPA_SPECIAL
-                c->special[which] = (e && e->port) ? e->port : nullptr;
-                if (k.trace) fprintf(stderr, "[proc] spawn port action special %u = 0x%x (%s)\n", which, name, e && e->port ? e->port->label.c_str() : "null");
-            } else if (k.trace) {
-                fprintf(stderr, "[proc] spawn port action type %u (ignored)\n", type);
-            }
-        }
-    }
+    k.arm_breakpoints(*c);   // IOSUSER_BKPT, as after execve
+    apply_port_actions(k, *c, p, ad[5], ad[4]);
     if (flags & kPS_SETSIGDEF)
         for (int s = 1; s < 32; s++)
             if (sigdef & (1u << (s - 1))) c->sig[s] = SigAction{};
@@ -624,7 +717,7 @@ Ret sys_wait4(Kernel& k, const uint32_t* a) {
     if (a[3]) {
         uint32_t ru[18];
         fill_rusage(ru, ev.ru_u, ev.ru_s);
-        k.mem().write(a[3], ru, sizeof ru);
+        abi64::write_rusage(k.mem(), a[3], ru);
     }
     return Ret::ok(ev.pid);
 }
@@ -663,6 +756,10 @@ Ret sys_setsid(Kernel& k, const uint32_t*) {
     Task& t = k.task();
     // (A parentless root task, launchd, has a synthetic pgid == pid and no session yet: it may start one.)
     if (t.sid != 0 && (t.pgid == t.pid || pgrp_exists(k, t.pid))) return Ret::fail(EPERM);
+    // A new session starts with its parent session's login name (xnu enterpgrp copies s_login).
+    auto& logins = session_logins();
+    auto it = logins.find(eff_sid(t));
+    if (it != logins.end()) { std::string name = it->second; logins[t.pid] = name; } else logins.erase(t.pid);
     t.sid = t.pid;
     t.pgid = t.pid;
     return Ret::ok(t.pid);
@@ -742,6 +839,9 @@ Ret sys_kill(Kernel& k, const uint32_t* a) {
         if (targets.empty()) return Ret::fail(posix ? EPERM : ESRCH);
     }
     if (k.trace || sig) fprintf(stderr, "[sig] %d: kill(%d, %d) -> %zu task(s)\n", me.pid, pid, sig, targets.size());
+    // Debug: a task SIGKILLing itself (CoreMedia RPCTimeout terminate, abort paths): every task's threads.
+    if (sig == 9 && pid == me.pid && getenv("IOSUSER_DUMP_THREADS"))
+        for (auto& tp : k.tasks) if (!tp->zombie && tp->mem) k.dump_task(*tp, true);
     if (sig)
         for (Task* t : targets) { SigInfoRec ri; ri.pid = me.pid; ri.uid = me.uid; k.post_signal(*t, sig, &ri); }
     return Ret::ok(0);
@@ -794,7 +894,7 @@ Ret sys_getitimer(Kernel& k, const uint32_t* a) {
         uint64_t iv = t.itimer_vp_interval_us[a[0] - 1], vl = t.itimer_vp_value_us[a[0] - 1];
         o[0] = (int32_t)(iv / 1000000); o[1] = (int32_t)(iv % 1000000); o[2] = (int32_t)(vl / 1000000); o[3] = (int32_t)(vl % 1000000);
     }
-    if (!k.mem().write(a[1], o, 16)) return Ret::fail(EFAULT);
+    if (!abi64::write_tvs(k.mem(), a[1], o, 2)) return Ret::fail(EFAULT);
     return Ret::ok(0);
 }
 
@@ -830,7 +930,7 @@ Ret sys_setitimer(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
     int32_t v[4] = {};
     if (a[1]) {
-        if (!k.mem().read(a[1], v, 16)) return Ret::fail(EFAULT);
+        if (!abi64::read_tvs(k.mem(), a[1], v, 2)) return Ret::fail(EFAULT);
         if (v[0] < 0 || v[2] < 0 || v[1] < 0 || v[1] >= 1000000 || v[3] < 0 || v[3] >= 1000000) return Ret::fail(EINVAL);
     }
     uint64_t now = now_ns();
@@ -847,7 +947,7 @@ Ret sys_setitimer(Kernel& k, const uint32_t* a) {
             uint64_t iv = t.itimer_vp_interval_us[a[0] - 1], vl = t.itimer_vp_value_us[a[0] - 1];
             o[0] = (int32_t)(iv / 1000000); o[1] = (int32_t)(iv % 1000000); o[2] = (int32_t)(vl / 1000000); o[3] = (int32_t)(vl % 1000000);
         }
-        if (!k.mem().write(a[2], o, 16)) return Ret::fail(EFAULT);
+        if (!abi64::write_tvs(k.mem(), a[2], o, 2)) return Ret::fail(EFAULT);
     }
     if (!a[1]) return Ret::ok(0);
     if (a[0] != 0) {
@@ -943,8 +1043,11 @@ Ret sys_getlogin(Kernel& k, const uint32_t* a) {
     std::vector<char> buf(n + 1, 0);
     {
         std::lock_guard<std::mutex> g(k.ipc.mu);
+        // No setlogin in this session: session 0's name, which bsd_init sets to "root" (getpwnam(getlogin())
+        // in 1.0 MeCCA crashed mediaserverd on an empty name).
         auto it = session_logins().find(eff_sid(k.task()));
-        if (it != session_logins().end()) memcpy(buf.data(), it->second.data(), std::min<size_t>(n, it->second.size()));
+        std::string name = it != session_logins().end() ? it->second : "root";
+        memcpy(buf.data(), name.data(), std::min<size_t>(n, name.size()));
     }
     if (n && !k.mem().write(a[0], buf.data(), n)) return Ret::fail(EFAULT);
     return Ret::ok(0);
@@ -1024,7 +1127,7 @@ Ret sys_getrusage(Kernel& k, const uint32_t* a) {
         if (who == 0) task_times_us(t, u, s); else { u = t.cru_utime_us; s = t.cru_stime_us; }
         fill_rusage(r, u, s);
     }
-    if (!a[1] || !k.mem().write(a[1], r, sizeof r)) return Ret::fail(EFAULT);
+    if (!a[1] || !abi64::write_rusage(k.mem(), a[1], r)) return Ret::fail(EFAULT);
     return Ret::ok(0);
 }
 
@@ -1066,6 +1169,14 @@ Ret sys_setpriority(Kernel& k, const uint32_t* a) {
     qos::log_req("pid=%d exe=%s tid=%llu setpriority which=%u who=%d prio=%d", k.task().pid, k.task().exe.c_str(),
                  (unsigned long long)k.thread().tid, which, who, prio);   // R5b: log only
 #endif
+    // PRIO_DARWIN_GPU (5, xnu-2422: iOS 7): backboardd allows (1) or denies (2) a launched app the GPU. Nothing is
+    // enforced here; iOS 6's kernel (2107) has no such class, so it stays EINVAL there.
+    if (which == 5 && atoi(profile::os().version) >= 7) {
+        if (who == 0 || (prio != 1 && prio != 2)) return Ret::fail(EINVAL);
+        std::lock_guard<std::mutex> g(k.ipc.mu);
+        Task* t = k.find_task(who);
+        return t && !t->reaped ? Ret::ok(0) : Ret::fail(ESRCH);
+    }
     if (which > 4) return Ret::fail(EINVAL);
     if (which == 3) return Ret::ok(0);
     std::lock_guard<std::mutex> g(k.ipc.mu);
@@ -1242,7 +1353,8 @@ static void terminate_by_signal(Kernel& k, Task& t, int sig) {
         // Self-inflicted (abort, assert): print the frame chain (r7 = frame pointer on iOS).
         cpu::Cpu& c = *cur->cpu;
         fprintf(stderr, "[sig]   pc=0x%08x lr=0x%08x sp=0x%08x r0=0x%x r1=0x%x\n", c.reg(15), c.reg(14), c.reg(13), c.reg(0), c.reg(1));
-        k.print_frames(t, c.reg(7));
+        if (c.is64()) k.print_frames64(t, c.xreg(29), c.xreg(30));
+        else k.print_frames(t, c.reg(7));
     }
     t.wait_status = sig | (is_core_signal(sig) ? 0x80 /* WCOREFLAG */ : 0);
     k.exit_task_locked(t, 128 + sig, false);
@@ -1358,6 +1470,7 @@ bool Kernel::deliver_signals(Thread& th) {
     cpu::Cpu& c = *th.cpu;
     cpu::Context ctx;
     c.save(ctx);
+    if (ctx.is64) return deliver_signal64(th, sig, act, rec, oldmask, ctx);
     // sigaltstack: SA_ONSTACK handlers run on the alternate stack unless already on it.
     uint32_t cursp = ctx.r[13];
     bool alt_on = !(th.alt_flags & 4) && cursp >= th.alt_sp && cursp - th.alt_sp < th.alt_size;
@@ -1395,9 +1508,97 @@ bool Kernel::deliver_signals(Thread& th) {
     return true;
 }
 
+// arm64 signal frame (xnu-2423 bsd/dev/arm64 sendsig, LP64 user structs), below the interrupted sp (or on the
+// alternate stack): ucontext64 (56: onstack, sigmask, stack_t {sp, size, flags}, link, mcsize, mcontext*),
+// mcontext64 (816: es {far, esr, exception}, ss {x0..x28, fp, lr, sp, pc, cpsr}, ns {q0..q31, fpsr, fpcr}),
+// siginfo (104). libsystem_platform _sigtramp(x0 handler, w1 style, w2 sig, x3 siginfo, x4 uctx) calls the
+// handler and then sigreturn(uctx, 30).
+bool Kernel::deliver_signal64(Thread& th, int sig, const SigAction& act, const SigInfoRec& rec, uint32_t oldmask, const cpu::Context& ctx) {
+    Task& t = *th.task;
+    mem::GuestMem& m = *t.mem;
+    const uint32_t cursp = (uint32_t)ctx.a64.sp;
+    bool alt_on = !(th.alt_flags & 4) && cursp >= th.alt_sp && cursp - th.alt_sp < th.alt_size;
+    uint32_t base = cursp - 128;   // red zone
+    if ((act.flags & kSA_ONSTACK) && !(th.alt_flags & 4) && !alt_on) { base = th.alt_sp + th.alt_size; alt_on = true; }
+    constexpr uint32_t kUc = 56, kMc = 816, kSi = 104;
+    const uint32_t sp = (base - kUc - kMc - kSi - 16) & ~15u;
+    const uint32_t uc = sp, mc = (uc + kUc + 15) & ~15u, si = mc + kMc;
+    uint8_t ucb[kUc] = {};
+    auto put32 = [](uint8_t* b, int o, uint32_t v) { memcpy(b + o, &v, 4); };
+    auto put64 = [](uint8_t* b, int o, uint64_t v) { memcpy(b + o, &v, 8); };
+    put32(ucb, 0, alt_on ? 1u : 0u);
+    put32(ucb, 4, oldmask);
+    put64(ucb, 8, abi64::va_or_null(th.alt_sp));
+    put64(ucb, 16, th.alt_size);
+    put32(ucb, 24, alt_on ? 1u : (uint32_t)th.alt_flags);
+    put64(ucb, 40, kMc);
+    put64(ucb, 48, abi64::va(mc));
+    uint8_t mcb[kMc] = {};
+    put64(mcb, 0, abi64::va_or_null(rec.addr));   // far
+    put32(mcb, 8, rec.fsr);                        // esr
+    put32(mcb, 12, rec.exc);                       // exception
+    for (int i = 0; i < 31; i++) put64(mcb, 16 + 8 * i, ctx.a64.x[i]);
+    put64(mcb, 16 + 8 * 31, ctx.a64.sp);
+    put64(mcb, 16 + 8 * 32, ctx.a64.pc);
+    put32(mcb, 16 + 8 * 33, ctx.a64.pstate);
+    memcpy(mcb + 288, ctx.a64.v, 512);
+    put32(mcb, 800, ctx.a64.fpsr);
+    put32(mcb, 804, ctx.a64.fpcr);
+    uint8_t sib[kSi] = {};
+    put32(sib, 0, (uint32_t)sig);
+    put32(sib, 8, rec.code);
+    put32(sib, 12, rec.pid);
+    put32(sib, 16, rec.uid);
+    put32(sib, 20, rec.status);
+    put64(sib, 24, abi64::va_or_null(rec.addr));
+    if (!m.write(uc, ucb, kUc) || !m.write(mc, mcb, kMc) || !m.write(si, sib, kSi)) {
+        std::lock_guard<std::mutex> g(ipc.mu);
+        terminate_by_signal(*this, t, 4);   // xnu: bad stack -> SIGILL
+        return false;
+    }
+    cpu::Context n = ctx;
+    n.a64.x[0] = abi64::va(act.handler);
+    n.a64.x[1] = (act.flags & kSA_SIGINFO) ? 30 : 1;
+    n.a64.x[2] = (uint64_t)sig;
+    n.a64.x[3] = abi64::va(si);
+    n.a64.x[4] = abi64::va(uc);
+    n.a64.x[30] = 0;
+    n.a64.sp = abi64::va(sp);
+    n.a64.pc = abi64::va(act.tramp);
+    th.cpu->load(n);
+    if (trace) fprintf(stderr, "[sig] %d/t%llu deliver %d -> handler 0x%llx (pc was 0x%llx)\n", t.pid, (unsigned long long)th.tid, sig,
+                       (unsigned long long)abi64::va(act.handler), (unsigned long long)ctx.a64.pc);
+    return true;
+}
+
+void Kernel::sigreturn64(uint32_t uc) {
+    Thread& th = thread();
+    mem::GuestMem& m = mem();
+    uint8_t ucb[56];
+    if (!m.read(uc, ucb, 56)) { exit_task(task(), 139); return; }
+    uint32_t mask; uint64_t mcp;
+    memcpy(&mask, ucb + 4, 4); memcpy(&mcp, ucb + 48, 8);
+    uint8_t mcb[816];
+    if (!m.read((uint32_t)abi64::win(mcp), mcb, 816)) { exit_task(task(), 139); return; }
+    cpu::Context ctx;
+    cpu().save(ctx);
+    memcpy(ctx.a64.x, mcb + 16, 8 * 31);
+    memcpy(&ctx.a64.sp, mcb + 16 + 8 * 31, 8);
+    memcpy(&ctx.a64.pc, mcb + 16 + 8 * 32, 8);
+    uint32_t ps; memcpy(&ps, mcb + 16 + 8 * 33, 4);
+    ctx.a64.pstate = (ctx.a64.pstate & ~0xf0000000u) | (ps & 0xf0000000u);   // NZCV only (user cannot set mode bits)
+    memcpy(ctx.a64.v, mcb + 288, 512);
+    memcpy(&ctx.a64.fpsr, mcb + 800, 4);
+    memcpy(&ctx.a64.fpcr, mcb + 804, 4);
+    cpu().load(ctx);
+    th.sigmask = mask & ~((1u << 8) | (1u << 16));
+    if (trace) fprintf(stderr, "[sig] %d/t%llu sigreturn -> pc 0x%llx\n", task().pid, (unsigned long long)th.tid, (unsigned long long)ctx.a64.pc);
+}
+
 void Kernel::sigreturn(uint32_t uc) {
     Thread& th = thread();
     mem::GuestMem& m = mem();
+    if (m.is64) { sigreturn64(uc); return; }
     uint32_t mask = m.r32(uc + 4), mc = m.r32(uc + 28);
     cpu::Context ctx;
     cpu().save(ctx);
@@ -1446,28 +1647,35 @@ bool kern_proc_sysctl(Kernel& k, const int* mib, uint32_t namelen, std::vector<u
         if (op == 3 && t.pgid != mib[3]) continue;                       // KERN_PROC_SESSION (sid == pgid here)
         if (op == 5 && (int)t.euid != mib[3]) continue;                  // KERN_PROC_UID
         if (op == 6 && (int)t.uid != mib[3]) continue;                   // KERN_PROC_RUID
-        uint8_t b[492] = {};
+        // 64-bit tasks get the LP64 layout (648 bytes: extern_proc 296 + eproc 352; offsets from
+        // the macOS SDK, which shares the struct). The armv7 one stays as it was.
+        const bool lp = k.mem().is64;
+        uint8_t b[648] = {};
+        const size_t bsz = lp ? 648 : 492;
         auto put = [&](int off, uint32_t v) { memcpy(b + off, &v, 4); };
         uint64_t st = task_start_unix_us(t);
-        put(0, (uint32_t)(st / 1000000)); put(4, (uint32_t)(st % 1000000));   // p_starttime
-        put(16, 0x00004004 | (t.sugid ? 0x100u : 0u));                        // p_flag: P_EXEC | P_CONTROLT-free (| P_SUGID)
-        b[20] = t.zombie ? 5 : t.stopped ? 4 : 2;                             // p_stat: SZOMB / SSTOP / SRUN
-        put(24, t.pid); put(28, t.ppid);
-        b[160] = 31; b[161] = 31; b[162] = (uint8_t)(int8_t)t.nice;           // p_priority, p_usrpri, p_nice
+        if (lp) { uint64_t sec = st / 1000000; memcpy(b, &sec, 8); put(8, (uint32_t)(st % 1000000)); }
+        else { put(0, (uint32_t)(st / 1000000)); put(4, (uint32_t)(st % 1000000)); }   // p_starttime
+        const int pf = lp ? 32 : 16, pc = lp ? 240 : 160, px = lp ? 280 : 188;
+        put(pf, 0x00004004 | (t.sugid ? 0x100u : 0u));                        // p_flag: P_EXEC | P_CONTROLT-free (| P_SUGID)
+        b[pf + 4] = t.zombie ? 5 : t.stopped ? 4 : 2;                         // p_stat: SZOMB / SSTOP / SRUN
+        put(pf + 8, t.pid); put(pf + 12, t.ppid);                             // p_pid, p_oppid
+        b[pc] = 31; b[pc + 1] = 31; b[pc + 2] = (uint8_t)(int8_t)t.nice;      // p_priority, p_usrpri, p_nice
         std::string comm = t.exe.substr(t.exe.rfind('/') + 1);
-        memcpy(b + 163, comm.c_str(), std::min<size_t>(comm.size(), 16));     // p_comm[17]
-        put(188, (uint16_t)((t.wait_status >> 8) & 0xff));                    // p_xstat
-        const int e = 196;                                                    // eproc
-        put(e + 80, t.uid); put(e + 84, t.svuid); put(e + 88, t.gid); put(e + 92, t.svgid);   // pcred p_ruid/svuid/rgid/svgid
-        put(e + 96, 1);
-        put(e + 104, 1); put(e + 108, t.euid);                                              // ucred: version, uid
+        memcpy(b + pc + 3, comm.c_str(), std::min<size_t>(comm.size(), 16));  // p_comm[17]
+        put(px, (uint16_t)((t.wait_status >> 8) & 0xff));                     // p_xstat
+        const int e = lp ? 296 : 196;                                         // eproc
+        const int pr = lp ? 96 : 80, uc = lp ? 120 : 104, ep = lp ? 264 : 220;
+        put(e + pr, t.uid); put(e + pr + 4, t.svuid); put(e + pr + 8, t.gid); put(e + pr + 12, t.svgid);   // pcred p_ruid/svuid/rgid/svgid
+        put(e + pr + 16, 1);
+        put(e + uc, 1); put(e + uc + 4, t.euid);                                            // ucred: version, uid
         {   // ngroups (short) and groups[16]: the same list getgroups returns
             size_t ng = std::min<size_t>(t.groups.size(), 16);
-            b[e + 112] = (uint8_t)ng;
-            for (size_t gi = 0; gi < ng; gi++) put(e + 116 + 4 * (int)gi, t.groups[gi]);
+            b[e + uc + 8] = (uint8_t)ng;
+            for (size_t gi = 0; gi < ng; gi++) put(e + uc + 12 + 4 * (int)gi, t.groups[gi]);
         }
-        put(e + 220, t.ppid); put(e + 224, t.pgid); put(e + 232, 0xffffffffu); put(e + 236, 0); // e_ppid, e_pgid, e_tdev NODEV, e_tpgid
-        out.insert(out.end(), b, b + sizeof b);
+        put(e + ep, t.ppid); put(e + ep + 4, t.pgid); put(e + ep + 12, 0xffffffffu); put(e + ep + 16, 0); // e_ppid, e_pgid, e_tdev NODEV, e_tpgid
+        out.insert(out.end(), b, b + bsz);
         if (op == 1) break;
     }
     return true;
@@ -1588,6 +1796,12 @@ Ret proc_pidinfo(Kernel& k, int pid, uint32_t flavor, uint64_t arg, uint32_t buf
         need = 16;
         break;
     case 13: need = 64; break;             // PIDT_SHORTBSDINFO
+    case 17: need = 56; break;             // PIDUNIQIDENTIFIERINFO (xnu-2422)
+    case 18: need = 136 + 56; break;       // PIDT_BSDINFOWITHUNIQID (xnu-2422): bsdinfo + uniqidentifierinfo
+    case 20:                               // PIDCOALITIONINFO (xnu-2782): launchd asserts on any errno but ESRCH
+        if (!profile::ios8plus()) return Ret::fail(EINVAL);
+        need = 32;
+        break;
     default: return Ret::fail(EINVAL);
     }
     if (size < need && flavor != 11) return Ret::fail(ENOMEM);
@@ -1595,7 +1809,7 @@ Ret proc_pidinfo(Kernel& k, int pid, uint32_t flavor, uint64_t arg, uint32_t buf
     Task* t = k.find_task(pid);
     // BSDINFO / SHORTBSDINFO / PATHINFO may look at zombies (arg != 0 for the first two); the rest need a live task.
     if (!t || t->reaped) return Ret::fail(ESRCH);
-    if (t->zombie && flavor != 11 && flavor != 13 && flavor != 3) return Ret::fail(ESRCH);
+    if (t->zombie && flavor != 11 && flavor != 13 && flavor != 3 && flavor != 18) return Ret::fail(ESRCH);
     switch (flavor) {
     case 1: return proc_listfds(k, *t, buf, size);
     case 2: case 3: {
@@ -1638,6 +1852,22 @@ Ret proc_pidinfo(Kernel& k, int pid, uint32_t flavor, uint64_t arg, uint32_t buf
         uint32_t b[4] = {(uint32_t)t->wq_threads, (uint32_t)std::max(0, t->wq_threads - t->wq_idle), 0, 0};
         if (!k.mem().write(buf, b, 16)) return Ret::fail(EFAULT);
         return Ret::ok(16);
+    }
+    case 17: case 18: {
+        // proc_uniqidentifierinfo: p_uuid[16] (executable LC_UUID; not tracked, zero), u64 p_uniqueid,
+        // u64 p_puniqueid, 3 reserved u64. Pids are never reused here, so the pid serves as unique id.
+        uint8_t b[136 + 56] = {};
+        uint8_t* u = b;
+        if (flavor == 18) { fill_bsdinfo(*t, b); u = b + 136; }
+        uint64_t uid = (uint64_t)t->pid, puid = (uint64_t)t->ppid;
+        memcpy(u + 16, &uid, 8); memcpy(u + 24, &puid, 8);
+        if (!k.mem().write(buf, b, need)) return Ret::fail(EFAULT);
+        return Ret::ok(need);
+    }
+    case 20: {   // proc_pidcoalitioninfo {u64 coalition_id; 3 reserved}: one coalition (launchd's, id 1) for all
+        uint64_t b[4] = {1, 0, 0, 0};
+        if (!k.mem().write(buf, b, 32)) return Ret::fail(EFAULT);
+        return Ret::ok(32);
     }
     case 13: {
         uint8_t b[64] = {};
@@ -1720,6 +1950,17 @@ Ret sys_proc_info(Kernel& k, const uint32_t* a) {
     case 2: return proc_pidinfo(k, pid, a[2], arg, buf, size);
     case 3: return proc_pidfdinfo(k, pid, a[2], (int)(uint32_t)arg, buf, size);
     case 5: return Ret::ok(0);  // SETCONTROL (e.g. vm resource owner): accept
+    case 9: {   // PIDRUSAGE (xnu-2782 proc_pid_rusage): rusage_info_v0..v3, zombies too. launchd reads it for
+                // every exited job and asserts on failure. No usage accounting here: zeros.
+        if (!profile::ios8plus()) return Ret::fail(EINVAL);
+        static const uint32_t sizes[4] = {96, 144, 160, 232};
+        if (a[2] > 3) return Ret::fail(EINVAL);
+        Task* t = k.find_task(pid);
+        if (!t || t->reaped) return Ret::fail(ESRCH);
+        std::vector<uint8_t> z(sizes[a[2]], 0);
+        if (!k.mem().write(buf, z.data(), (uint32_t)z.size())) return Ret::fail(EFAULT);
+        return Ret::ok(0);
+    }
     case 7:     // TERMINATE: proc_terminate(), sudden termination
     case 8: {   // DIRTYCONTROL (iOS 6 launchd / proc_*_dirty): 1 TRACK, 2 SET, 3 GET
         // xnu proc_terminate() / proc_dirtycontrol(), bsd/kern/proc_info.c. p_dirty bits (sys/proc.h):
@@ -1837,7 +2078,10 @@ bool Kernel::kill_for_code_pool() {
     for (auto& tp : tasks) {
         Task& t = *tp;
         if (t.zombie || t.exiting || t.pid <= 1) continue;
-        if (t.exe.find("/var/mobile/Applications/") == std::string::npos) continue;
+        // iOS 8: stock apps (/Applications/X.app, relaunched only from the Home screen) may go too, as jetsam would.
+        const bool stock = profile::ios8plus() && t.exe.rfind("/Applications/", 0) == 0;
+        if (!stock && t.exe.find("/var/mobile/Applications/") == std::string::npos &&
+            !(profile::ios8plus() && t.exe.find("/Containers/Bundle/Application/") != std::string::npos)) continue;
         const size_t n = t.code_pages.count();
         if (!best || n > best_n) { best = &t; best_n = n; }
     }

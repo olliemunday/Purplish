@@ -6,14 +6,14 @@
 
 <p align="center">
   <b>Classic iOS, running on your iPhone.</b><br>
-  <sub>iOS 6</sub>
+  <sub>iPhone OS 1 to iOS 8</sub>
 </p>
 
 <br>
 
-Purplish brings back the iPhone as it used to be. It boots real iOS 6
-inside an app on a modern iPhone: the lock screen, the Home screen,
-the built-in apps and the App Store games of the time.
+Purplish brings back the iPhone as it used to be. It boots real iOS inside an
+app on a modern iPhone, from the very first iPhone OS 1.0 to iOS 8: the lock
+screen, the Home screen, the built-in apps and the App Store games of the time.
 
 Point it at an Apple firmware file and Purplish builds the system for you on
 the device. Then slide to unlock, press the Home button and use it like the
@@ -24,13 +24,73 @@ performance for games.
 
 Not every app works yet, but most do. Each update makes it more stable.
 
-## Demos
+<table align="center">
+  <tr>
+    <td align="center"><img src="demos/picker-iphone.png" width="240" alt="Device picker with the original iPhone"><br><sub>Pick a phone</sub></td>
+    <td align="center"><img src="demos/picker-iphone5.png" width="240" alt="Device picker with the iPhone 5"><br><sub>iPhone 5, iOS 6.1.3</sub></td>
+    <td align="center"><img src="demos/home-iphoneos2.png" width="240" alt="iPhone OS 2.0 Home screen on the 3D iPhone 3G"><br><sub>iPhone 3G, iPhone OS 2.0 in 3D</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="demos/home-ios6.png" width="240" alt="iOS 6 Home screen on the iPhone 5"><br><sub>iOS 6 Home screen</sub></td>
+    <td align="center"><img src="demos/siri.png" width="240" alt="Siri answering a question on iOS 6"><br><sub>Siri</sub></td>
+    <td align="center"><img src="demos/weather.png" width="240" alt="Weather app showing a live London forecast"><br><sub>Weather</sub></td>
+  </tr>
+</table>
 
-<p align="center">
-  <img src="demos/screen1.png" width="280" alt="Purplish screenshot 1">
-  &nbsp;&nbsp;
-  <img src="demos/screen2.png" width="280" alt="Purplish screenshot 2">
-</p>
+## Devices and iOS versions
+
+Pick a phone in the device carousel, then its iOS version. Each phone has its
+own 3D model, in its original colours.
+
+### Stable
+
+| Device | iOS version |
+| --- | --- |
+| iPhone 4 | 6.1.3 |
+| iPhone 5 | 6.1.3 |
+
+### Beta
+
+These boot to the Home screen and most built-in apps open, but expect more
+broken apps than on iOS 6.1.3.
+
+| Device | iOS versions |
+| --- | --- |
+| iPhone (2007) | 1.0 |
+| iPhone 3G | 2.0, 2.2.1 |
+| iPhone 3GS | 3.1.3, 4.3.5, 5.1.1 |
+| iPhone 4 | 4.2.1, 4.3.5, 5.0, 5.1.1, 7.1.2 |
+| iPhone 4S | 5.0, 5.1.1 |
+| iPhone 5 | 7.1.2 |
+| iPhone 5s | 7.0.1, 7.1.2, 8.0 (64-bit) |
+
+## What works
+
+- **Apps from the App Store era.** Install `.ipa` files on any version from
+  iPhone OS 2 on. Apps that need a newer iOS than the one running are refused
+  with a message instead of crashing.
+- **Siri** on the iPhone 5 (iOS 6) and iPhone 4S (iOS 5.1.1). Hold the Home
+  button and ask out loud: your phone's speech recognition hears you, and
+  Purplish answers in place of Apple's old Siri servers, including share
+  prices and how the markets are doing.
+- **Weather, Stocks and Maps** work again on iOS 6, with live forecasts, quotes,
+  map tiles and search from free public sources.
+- **Your location and heading.** Your phone's GPS and compass feed the guest, so
+  Maps and the Compass app follow you.
+- **Camera** on iOS 6: preview, photos into the Camera Roll, front and back.
+  Video recording is not supported yet.
+- **Microphone** for Voice Memos, Voice Control and Siri.
+- **Motion**: the accelerometer and gyroscope come from your phone.
+- **Touch ID** on the iPhone 5s: enrol a finger, unlock and set a passcode.
+- **Old movies and music** play on iPhone OS 1 to 3, including the video
+  decoder and AAC audio.
+- **Secure websites** work on old Safari: Purplish brings an up-to-date list of
+  trusted certificates.
+- **Jailbreak tools**: file owners and permissions, `setuid` programs and `#!`
+  scripts behave as on a jailbroken phone, so tools like Terminal run.
+- **Faster start-up**: system code is compiled once and shared between apps.
+
+## Demos
 
 - [Demo 1](demos/demo1.mp4)
 - [OpenGL ES demo](demos/demo-gl.mp4)
@@ -38,7 +98,11 @@ Not every app works yet, but most do. Each update makes it more stable.
 ## Requirements
 
 - iPhone or iPad on **iOS 17.4 or later**
-- [StikDebug](https://github.com/StikDebug/StikDebug/), which turns on JIT so Purplish can run
+- JIT, which Purplish needs to run. Use one of:
+  - the built-in JIT helper: choose your pairing file in **Settings > JIT**
+    (needs LocalDevVPN on)
+  - [StikDebug](https://github.com/StikDebug/StikDebug/)
+  - a jailbreak, TrollStore or LiveContainer that already gives JIT
 
 So far Purplish has only been tested on an iPhone 16 Pro. It should run best
 on an iPhone 15 Pro or newer. Older devices may hit problems. If yours does,
@@ -76,9 +140,13 @@ Purplish stands on the work of these projects:
 | Project | Used for |
 | --- | --- |
 | [dynarmic](https://github.com/azahar-emu/dynarmic) by MerryMage, Azahar fork | ARM CPU recompiler |
+| [StikJIT](https://github.com/StikDebug/StikJIT) ([MPL-2.0](https://www.mozilla.org/MPL/2.0/)) | Built-in JIT helper |
+| [Speex](https://github.com/xiph/speex) | Siri audio decoder |
+| [Open-Meteo](https://open-meteo.com) · [Yahoo Finance](https://finance.yahoo.com) · [Esri](https://www.arcgis.com) · [Photon](https://photon.komoot.io) / [OpenStreetMap](https://www.openstreetmap.org/copyright) | Weather, Stocks, map tiles and search |
 | [qemu-ios](https://github.com/devos50/qemu-ios) | OpenGL ES bridge (GPL-2) |
 | [PowerVR Native SDK](https://github.com/powervr-graphics/Native_SDK) | PVRTC texture decoder |
 | [XNU](https://github.com/apple-oss-distributions/xnu) | Kernel reference |
+| ["IPhone 1"](https://skfb.ly/pnDSq) by Sketcher, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | iPhone 2G 3D model (adapted) |
 | [Boost](https://www.boost.org) · [GLib](https://gitlab.gnome.org/GNOME/glib) · [zlib](https://zlib.net) · [bzip2](https://sourceware.org/bzip2/) | Support libraries |
 
 Made by Ollie Munday.

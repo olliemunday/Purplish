@@ -1,0 +1,113 @@
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -11,6 +11,7 @@
+ #include <memory>
+ #include <vector>
+ #include <mutex>
++#include <shared_mutex>
+ #include <optional>
+ 
+ #include <mcl/stdint.hpp>
+@@ -148,6 +149,9 @@
+     const size_t code_cache_size;
+     // Guards block tables and code patching when several Jits share this space.
+     std::recursive_mutex space_mutex;
++    // Purplish: block_entries changes take this exclusively (while holding space_mutex), so GetOrEmit's hit path
++    // can look up under a shared lock without space_mutex. An entry is inserted only after its code is flushed.
++    std::shared_mutex table_mu;
+     // Perf hook only (written when dynarmic_perf_hook is set): what the space_mutex holder is doing, read
+     // by a thread that has to wait for it. 0 lookup, 1 compile, 2 invalidate/clear, 3 other (reclaim).
+     std::atomic<u8> perf_holder{0};
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -215,6 +215,7 @@
+ 
+ void AddressSpace::ReserveBlockTables(size_t blocks) {
+     std::lock_guard<std::recursive_mutex> space_lock(space_mutex);
++    std::unique_lock<std::shared_mutex> table_lock(table_mu);
+     block_entries.reserve(blocks);
+     block_references.reserve(blocks);
+ }
+@@ -329,6 +330,19 @@
+ }
+ 
+ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out) {
++    // Hit path without space_mutex. The generation is read before the lookup: every change that drops an
++    // entry also bumps lookup_gen after it (under table_mu), so a pointer seen just before its erase is tagged
++    // with a generation that is already stale; entries are inserted only after their code is flushed.
++    {
++        const u64 gen = lookup_gen.load(std::memory_order_acquire);
++        std::shared_lock<std::shared_mutex> table_lock(table_mu);
++        if (const auto iter = block_entries.find(descriptor); iter != block_entries.end()) {
++            if (gen_out) {
++                *gen_out = gen;
++            }
++            return iter->second;
++        }
++    }
+     auto* const hook = dynarmic_perf_hook;
+     std::unique_lock<std::recursive_mutex> space_lock(space_mutex, std::defer_lock);
+     unsigned long long wait_ns = 0, wait_a = 0;
+@@ -417,8 +431,15 @@
+         // and the currently executing block may have references to itself which need to be unlinked.
+         RelinkForDescriptor(descriptor, nullptr);
+ 
+-        block_entries.erase(iter);
++        {
++            std::unique_lock<std::shared_mutex> table_lock(table_mu);
++            block_entries.erase(iter);
++        }
+         dropped++;
++    }
++    if (dropped) {
++        std::unique_lock<std::shared_mutex> table_lock(table_mu);
++        BumpLookupGen();  // after the erases too (GetOrEmit hit path)
+     }
+ 
+     ProtectCodeMemory();
+@@ -444,7 +465,11 @@
+         }
+     } report{hook, hook ? PerfNow() : 0};
+     BumpLookupGen();  // code memory may be reused below
+-    block_entries.clear();
++    {
++        std::unique_lock<std::shared_mutex> table_lock(table_mu);
++        block_entries.clear();
++        BumpLookupGen();
++    }
+     block_references.clear();
+     link_sites.clear();
+     fastmem_patches.clear();
+@@ -585,7 +610,11 @@
+     // Lookup caches of parked / idle Jits may hold pointers into the chunks freed below: they miss from here
+     // on (seq_cst, before reclaiming = false, so a thread that gets back in via EnterActive sees it).
+     BumpLookupGen();
+-    block_entries.clear();
++    {
++        std::unique_lock<std::shared_mutex> table_lock(table_mu);
++        block_entries.clear();
++        BumpLookupGen();
++    }
+     block_references.clear();
+     link_sites.clear();
+     fastmem_patches.clear();
+@@ -737,13 +766,18 @@
+ }
+ 
+ void AddressSpace::FinishBlock(EmittedBlockInfo& block_info, IR::LocationDescriptor location) {
+-    ASSERT(block_entries.insert({location, block_info.entry_point}).second);
+     Link(block_info);
+     // Purplish (S1): flush the new block from the icache before any other block can branch to it.
+     // RelinkForDescriptor patches live blocks that other threads of a shared space may be running;
+     // flushing only afterwards let such a thread jump into stale icache lines (e.g. zeros prefetched
+     // past the previous block's end) -> SIGILL on a valid instruction.
+     mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
++    {
++        // Purplish: published only now (GetOrEmit's hit path takes no space_mutex). Self-references Link left
++        // unlinked are patched by the relink below.
++        std::unique_lock<std::shared_mutex> table_lock(table_mu);
++        ASSERT(block_entries.insert({location, block_info.entry_point}).second);
++    }
+     RelinkForDescriptor(location, block_info.entry_point);
+     ProtectCodeMemory();
+ }

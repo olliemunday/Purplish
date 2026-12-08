@@ -1,7 +1,8 @@
 #!/bin/bash
 # Build Purplish.app for macOS (Apple silicon) without an xcodeproj.
 #   apprt/mac/build.sh [run]        Output: ~/Developer/ios-mac-app-build/Purplish.app
-# Env: PURPLISH_MAC_OUT (build dir), GLES_OVERRIDE (guest OpenGLES binary, default ~/Developer/ios-web-assets/OpenGLES).
+# Env: PURPLISH_MAC_OUT (build dir), GLES_OVERRIDE (guest OpenGLES binary, default ~/Developer/ios-gles-guest/OpenGLES,
+# else ~/Developer/ios-web-assets/OpenGLES).
 # The core is native/ built with IOS_USER_HOST_APP=ON (static lib, NSView screen) and miniglib (no Homebrew glib in the
 # bundle). gles/ is GPL-2: the app is a GPL-2 combined work unless the core is built with IOS_USER_GLES=OFF.
 set -euo pipefail
@@ -10,7 +11,9 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 OUT="${PURPLISH_MAC_OUT:-$HOME/Developer/ios-mac-app-build}"
 CORE="$OUT/core" IPSWB="$OUT/ipsw" OBJ="$OUT/obj" GUEST="$OUT/guest"
 APP="$OUT/Purplish.app"
-GLES_OVERRIDE="${GLES_OVERRIDE:-$HOME/Developer/ios-web-assets/OpenGLES}"
+GLES_DEFAULT="$HOME/Developer/ios-gles-guest/OpenGLES"   # armv6+armv7+arm64 (native/gles/guest/build-arm64.sh)
+[ -f "$GLES_DEFAULT" ] || GLES_DEFAULT="$HOME/Developer/ios-web-assets/OpenGLES"   # armv6+armv7, same 32-bit slices
+GLES_OVERRIDE="${GLES_OVERRIDE:-$GLES_DEFAULT}"
 MIN=14.0
 mkdir -p "$OBJ" "$GUEST"
 
@@ -38,18 +41,30 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -target "arm64-apple-macos$MI
   "$OBJ/host.o" "$OBJ/ipa_server.o" "$CORE/libios-user.a" "${GLES_LIB[@]}" "$IPSWB/libpurplish_ipsw.a" \
   "$CORE/dynarmic/src/dynarmic/libdynarmic.a" "$CORE/dynarmic/externals/fmt/libfmt.a" \
   "$CORE/dynarmic/externals/mcl/src/libmcl.a" \
-  -lc++ -lz -lbz2 \
-  -framework AppKit -framework SceneKit -framework Metal -framework QuartzCore -framework ImageIO -framework CoreGraphics \
+  -lc++ -lz -lbz2 -lsqlite3 \
+  -framework AppKit -framework SceneKit -framework Metal -framework QuartzCore -framework ImageIO -framework CoreText -framework CoreGraphics \
   -framework UniformTypeIdentifiers -framework AudioToolbox -framework CoreAudio \
-  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation \
+  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework CoreLocation \
+  -framework AVFoundation -framework Speech \
   -o "$APP/Contents/MacOS/Purplish"
 
 # 4. Resources: boot logo, iOS 6 GSCapabilities, guest GL override, IPA installer helpers, icon.
 R="$APP/Contents/Resources"
 cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/ui/boot.jpeg" "$R/boot.jpeg"
-cp "$ROOT/3d/iphone4/iphone4.usdz" "$R/iphone4.usdz"   # 3D phones (exported from 3d/<model>/<model>.blend)
-cp "$ROOT/3d/iphone5/iphone5.usdz" "$R/iphone5.usdz"
+cp "$ROOT/ui/boot7.png" "$R/boot7.png"
+cp "$ROOT/3d/iphone4_black/iphone4_black.usdz" "$R/iphone4_black.usdz"   # 3D phones (exported from 3d/<model>/<model>.blend or 3d/iphone4-4s, 3d/iphone5-5s)
+cp "$ROOT/3d/iphone4_white/iphone4_white.usdz" "$R/iphone4_white.usdz"
+cp "$ROOT/3d/iphone4s_black/iphone4s_black.usdz" "$R/iphone4s_black.usdz"
+cp "$ROOT/3d/iphone4s_white/iphone4s_white.usdz" "$R/iphone4s_white.usdz"
+cp "$ROOT/3d/iphone5_slate/iphone5_slate.usdz" "$R/iphone5_slate.usdz"
+cp "$ROOT/3d/iphone5_white/iphone5_white.usdz" "$R/iphone5_white.usdz"
+cp "$ROOT/3d/iphone5s_spacegray/iphone5s_spacegray.usdz" "$R/iphone5s_spacegray.usdz"
+cp "$ROOT/3d/iphone5s_silver/iphone5s_silver.usdz" "$R/iphone5s_silver.usdz"
+cp "$ROOT/3d/iphone5s_gold/iphone5s_gold.usdz" "$R/iphone5s_gold.usdz"
+cp "$ROOT/3d/iphone3gs/iphone3gs.usdz" "$R/iphone3gs.usdz"
+cp "$ROOT/3d/iphone3g/iphone3g.usdz" "$R/iphone3g.usdz"
+cp "$ROOT/3d/iphone2g/iphone2g.usdz" "$R/iphone2g.usdz"
 cp "$ROOT/native/tools/ios6/GSCapabilities.plist" "$R/GSCapabilities.plist"
 cp "$ROOT/native/tools/ios6/GSCapabilities-n41ap.plist" "$R/GSCapabilities-n41ap.plist"
 if [ -f "$GLES_OVERRIDE" ]; then cp "$GLES_OVERRIDE" "$R/OpenGLES.guest"
@@ -57,6 +72,8 @@ else echo "warning: no guest OpenGLES override at $GLES_OVERRIDE: packages built
 if command -v ldid >/dev/null && "$ROOT/apprt/ios/guest/build.sh" "$GUEST"; then
   cp "$GUEST/appinstalld" "$R/appinstalld.guest"
   cp "$GUEST/syslogd-wrap" "$R/syslogd-wrap.guest"
+  cp "$GUEST/appinstalld.armv6" "$R/appinstalld-armv6.guest"     # iPhone OS 1/2
+  cp "$GUEST/syslogd-wrap.armv6" "$R/syslogd-wrap-armv6.guest"
   cp "$GUEST/appcompat.dylib" "$R/appcompat.guest"
 else
   echo "warning: guest helpers not built (needs ldid): the app is built without IPA installs" >&2

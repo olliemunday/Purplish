@@ -28,9 +28,12 @@ const char* kServiceID = "6F1C55A4-1D2B-4E3A-9C77-105E7A0E0E00";
 const char* kSetID = "9B0E4D21-77A8-4F4E-8E52-105E7A0E0E01";
 
 void seed_preferences(const std::string& overlay) {
-    std::string dir = overlay + "/private/var/preferences/SystemConfiguration";
-    for (std::string p : {"/private", "/private/var", "/private/var/preferences", "/private/var/preferences/SystemConfiguration"})
-        mkdir((overlay + p).c_str(), 0755);
+    const std::string& rel = config().sc_prefs_dir;
+    std::string dir = overlay + rel;
+    for (size_t i = rel.find('/', 1); ; i = rel.find('/', i + 1)) {   // mkdir -p
+        mkdir((overlay + rel.substr(0, i)).c_str(), 0755);
+        if (i == std::string::npos) break;
+    }
     std::string path = dir + "/preferences.plist";
     CFMutableDictionaryRef prefs = nullptr;
     if (FILE* f = fopen(path.c_str(), "rb")) {
@@ -104,6 +107,7 @@ void seed_preferences(const std::string& overlay) {
         CFMutableDictionaryRef iface = D();
         CFMutableDictionaryRef en0 = D();
         CFMutableDictionaryRef ap = D();
+        if (c.airport_join_mode) put(ap, "JoinMode", S("Automatic"));
         put(en0, "AirPort", ap);
         put(iface, "en0", en0);
         put(network, "Interface", iface);
@@ -128,7 +132,7 @@ void seed_preferences(const std::string& overlay) {
 // iOS 3 WiFiManager ignores the driver's current association and autojoins only networks in its
 // "List of known networks" (scan, then Apple80211AssociateAsync); iOS 4 adopts the association.
 void seed_known_network(const std::string& overlay) {
-    std::string path = overlay + "/private/var/preferences/SystemConfiguration/com.apple.wifi.plist";
+    std::string path = overlay + config().sc_prefs_dir + "/com.apple.wifi.plist";
     CFMutableDictionaryRef w = nullptr;
     if (FILE* f = fopen(path.c_str(), "rb")) {
         std::string data;

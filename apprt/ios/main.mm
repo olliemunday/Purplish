@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <crt_externs.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
@@ -103,7 +104,13 @@ enum { UI_FAILED = -1, UI_STARTING = 0, UI_JIT = 1, UI_PREPARING = 2, UI_BOOTING
 // UI_PRIMING: first boot of a new iOS install, run hidden behind the startup page (see prime_thread).
 static std::atomic<int> g_ui_phase{UI_STARTING};
 static std::atomic<bool> g_start_picked{false};
-extern "C" void purplish_start(void) { g_start_picked = true; }
+extern "C" void purplish_start(void) {
+    g_start_picked = true;
+    // Report the boot at once: the UI sets .booting itself on the tap, and a poll before the wait loop sees the pick
+    // (up to 50 ms) read READY/OFF and dropped the boot logo for a tick (black flash on the 3D phone).
+    int ph = UI_READY;
+    if (!g_ui_phase.compare_exchange_strong(ph, UI_BOOTING)) { ph = UI_OFF; g_ui_phase.compare_exchange_strong(ph, UI_BOOTING); }
+}
 static std::mutex g_ui_mu;
 static std::string g_ui_status;
 extern "C" int purplish_ui_poll(char* buf, size_t n) {
@@ -129,6 +136,13 @@ static void LOG(const char* fmt, ...) {
     fprintf(stderr, "[app %7.2f] %s\n", now_s() - g_t0, buf);
     std::lock_guard<std::mutex> lk(g_ui_mu);
     g_ui_status = buf;
+}
+// Log line for run.log only: housekeeping that must not replace the status shown in the app.
+static void LOG_QUIET(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void LOG_QUIET(const char* fmt, ...) {
+    char buf[512];
+    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+    fprintf(stderr, "[app %7.2f] %s\n", now_s() - g_t0, buf);
 }
 
 static void footprint_line(const char* tag) {
@@ -180,6 +194,12 @@ static bool rootfs_pushed(void) { return env_or("PURPLISH_ROOTFS", "ipsw") == "p
 // unwrapped once into Library/Caches/purplish-guest (again when the bundle copy changes), or the bundle file itself
 // when it has no header (older builds). Empty when the resource is missing.
 static const char kGuestMagic[16] = {'P', 'U', 'R', 'P', 'L', 'I', 'S', 'H', '-', 'G', 'U', 'E', 'S', 'T', '1', '\n'};
+static bool same_file_bytes(const std::string& a, const std::string& b) {
+    std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+    if (!fa || !fb) return false;
+    std::string da((std::istreambuf_iterator<char>(fa)), {}), db((std::istreambuf_iterator<char>(fb)), {});
+    return da == db;
+}
 static std::string guest_resource(NSString* name) {
     NSString* p = [NSBundle.mainBundle pathForResource:name ofType:@"guest"];
     if (!p) return "";
@@ -245,11 +265,27 @@ static void unfix_profile(void) {
 }
 static std::atomic<bool> g_switched{false};   // a device switch started this run: no start-up idle
 // iPhone 4 (first row of the OS) keeps "ios6-ipsw"; other boards get "ios6-ipsw-<board>" (PURPLISH_PROFILE ios6.1.3:n41ap).
+// "ios<major>-ipsw" for the OS's first row (iPhone 4): ios6-ipsw, ios7-ipsw; other boards add "-<board>".
 static std::string pkg_suffix(void) {
-    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
-    return fw && fw != ipsw::known_firmware("ios6.1.3") ? std::string("-") + fw->board : "";
+    std::string p = profile_name();
+    const ipsw::Firmware* fw = ipsw::known_firmware(p);
+    return fw && fw != ipsw::known_firmware(p.substr(0, p.find(':'))) ? std::string("-") + fw->board : "";
 }
-static std::string ipsw_pkg_dir(void) { return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios6-ipsw" + pkg_suffix(); }
+// Package dir of any profile (Settings > Storage lists every installed iOS, not only the picked one).
+static std::string pkg_dir_for(const std::string& p) {
+    const ipsw::Firmware* fw = ipsw::known_firmware(p);
+    std::string suf = fw && fw != ipsw::known_firmware(p.substr(0, p.find(':'))) ? std::string("-") + fw->board : "";
+    return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios" +
+           ipsw::package_os_tag(fw) + "-ipsw" + suf;
+}
+static std::string os_major(void) {
+    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
+    return fw ? std::string(fw->version, strcspn(fw->version, ".")) : "6";
+}
+static bool is_ios6(void) { return os_major() == "6"; }
+static std::string ipsw_pkg_dir(void) {
+    return std::string(NSHomeDirectory().UTF8String) + "/Library/Application Support/purplish/ios" + ipsw::package_os_tag(ipsw::known_firmware(profile_name())) + "-ipsw" + pkg_suffix();
+}
 
 static std::atomic<bool> g_build_requested{false};
 static std::atomic<double> g_build_progress{0};
@@ -299,7 +335,8 @@ static bool build_ipsw_package(void) {
     else LOG("warning: no guest OpenGLES override in the app (GL off in the guest)");
     // GSCapabilities-<board>.plist (iPhone 5: n41ap) when bundled, else the iPhone 4 one.
     NSString* gsdev = [NSString stringWithFormat:@"GSCapabilities-%s", fw->board];
-    if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
+    if (!is_ios6() && os_major() != "5") {}   // iOS 5/6 data: iOS 7 boots without it
+    else if (NSString* g = [b pathForResource:gsdev ofType:@"plist"] ?: [b pathForResource:@"GSCapabilities" ofType:@"plist"]) po.gscap_plist = g.UTF8String;
     // Stage weights for one progress bar: unzip (download / read) 75%, extract 23%, rest 2%.
     double t0 = now_s(), last_log = 0;
     po.progress = [&](const char* st, uint64_t d, uint64_t t) {
@@ -395,6 +432,21 @@ static void* prime_thread(void*) {
     LOG("First boot done after %.0f s: iOS is ready", now_s() - t0);
     return nullptr;
 }
+// Precompiled system code (native/cpu/jit_pcache.cpp): going to the background ends a recording that has run 2+
+// minutes (index sort + fsync of ~300 MB, off the main thread in background time); else it continues on return.
+namespace cpu { void jit_pcache_finish(); void jit_pcache_checkpoint(double min_secs); }
+static void pcache_checkpoint_background(void) {
+    __block UIBackgroundTaskIdentifier bt = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"pcache" expirationHandler:^{
+        [UIApplication.sharedApplication endBackgroundTask:bt]; bt = UIBackgroundTaskInvalid;
+    }];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        cpu::jit_pcache_checkpoint(120);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (bt != UIBackgroundTaskInvalid) { [UIApplication.sharedApplication endBackgroundTask:bt]; bt = UIBackgroundTaskInvalid; }
+        });
+    });
+}
+
 // Erase iPhone (UI). Never boots iOS: the device is left off, and starting it shows Setup. Leaves the flag, which the
 // next boot's setup turns into a fresh overlay (prepare_package at the app's first boot, erase_overlay_now() in
 // ios_user_reboot_hook for later boots). iOS running: it is powered off now (no app restart) and erased while off.
@@ -417,6 +469,54 @@ extern "C" int purplish_erase_ios(void) {
     return 0;
 }
 
+// Erase Device (UI): deletes the downloaded iOS package (rootfs + overlay), so the device asks to download it again.
+// Running: iOS is powered off first (the reboot hook wipes it). Off, ready or waiting: wiped now. Not while installing.
+static std::atomic<bool> g_wipe_rootfs{false};
+
+// ---- Precompiled system code (native/cpu/jit_pcache.cpp), Settings > JIT (default) and device section ----
+namespace cpu { bool jit_pcache_recording(); void jit_pcache_discard(); }
+static const bool g_pcache_user_env = getenv("IOSUSER_JIT_PCACHE") != nullptr;   // set by hand: left alone
+static std::atomic<int> g_pcache_on{-1};   // -1 = from purplish.env at launch
+static bool pcache_enabled() {
+    int v = g_pcache_on.load();
+    return v >= 0 ? v != 0 : env_or("PURPLISH_PCACHE", "0") != "0";
+}
+static int os_major_num() { return atoi(os_major().c_str()); }
+// Applies at the next iOS start (the UI also saves it to purplish.env for later launches).
+extern "C" void purplish_pcache_set_enabled(bool on) { g_pcache_on = on ? 1 : 0; LOG("Precompiled system code: %s from the next start", on ? "on" : "off"); }
+// Bytes on disk for the current device's package (the finished file, or the recording so far); state: 0 none,
+// 1 ready, 2 recording now.
+extern "C" int64_t purplish_pcache_info(int* state) {
+    struct stat st{};
+    const std::string pc = ipsw_pkg_dir() + "/jit.pcache";
+    if (cpu::jit_pcache_recording() && stat((pc + ".tmp").c_str(), &st) == 0) { *state = 2; return st.st_size; }
+    if (stat(pc.c_str(), &st) == 0) { *state = 1; return st.st_size; }
+    *state = 0;
+    return 0;
+}
+// Deletes it; a recording in progress stops. The next start records it again (if on).
+extern "C" void purplish_pcache_reset(void) {
+    if (g_boot_pkg == ipsw_pkg_dir()) cpu::jit_pcache_discard();
+    const std::string pc = ipsw_pkg_dir() + "/jit.pcache";
+    unlink(pc.c_str());
+    unlink((pc + ".tmp").c_str());
+    LOG("Precompiled system code deleted; the next start records it again");
+}
+static void wipe_rootfs_now(void);
+extern "C" int purplish_erase_device(void) {
+    int ph = g_ui_phase.load();
+    if (rootfs_pushed() || !env_or("PURPLISH_ARGS", "").empty()) return 0;
+    if (ph == UI_INSTALLING || ph == UI_PRIMING || ph == UI_NEED_ROOTFS) return 0;
+    if (ph == UI_BOOTING) {
+        g_wipe_rootfs = true;
+        if (ios_user_request_reboot(8)) { LOG("Erase Device: powering iOS off"); return 1; }
+        g_wipe_rootfs = false;
+        return 0;
+    }
+    wipe_rootfs_now();
+    return 0;
+}
+
 // ---- IPA installs (apprt/ios/guest) ----
 // The guest installs them itself, with installd, like a real phone: the app seeds the overlay with
 // /usr/local/bin/appinstalld (inbox watcher) and wraps /usr/sbin/syslogd to start it at boot. IPAs picked in the UI
@@ -432,6 +532,22 @@ static std::string ipa_queue_dir(void) { return std::string(NSHomeDirectory().UT
 // App compat (apprt/ios/guest/appcompat.c): per-app fixes for app bugs that would break them on a real iOS 6 device
 // too. Seeded to /usr/lib/purplish/appcompat.dylib every boot and inserted into user apps through the kernel's
 // IOSUSER_EXEC_ENV (appended to any value from purplish.env). Each fix checks for its exact binary first.
+// The insert rule is process-wide env: set or cleared on every boot. A rule left from an iOS 6 boot made every app
+// of a later boot in the same process (device switch, e.g. to iOS 3.1.3) die in dyld: "could not load inserted library".
+static void set_app_compat_env(bool on) {
+    static const std::string rule = "/mobile/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/appcompat.dylib";
+    const char* cur = getenv("IOSUSER_EXEC_ENV");
+    std::string v;
+    for (std::string s = cur ? cur : ""; !s.empty();) {
+        size_t semi = s.find(';');
+        std::string part = s.substr(0, semi);
+        if (!part.empty() && part != rule) v += (v.empty() ? "" : ";") + part;
+        s = semi == std::string::npos ? "" : s.substr(semi + 1);
+    }
+    if (on) v += (v.empty() ? "" : ";") + rule;
+    if (v.empty()) unsetenv("IOSUSER_EXEC_ENV");
+    else setenv("IOSUSER_EXEC_ENV", v.c_str(), 1);
+}
 static void seed_app_compat(const std::string& ov) {
     std::string dylib = guest_resource(@"appcompat");
     if (dylib.empty()) { LOG("no appcompat.dylib in this build (apprt/ios/guest not built): app fixes are off"); return; }
@@ -442,18 +558,19 @@ static void seed_app_compat(const std::string& ov) {
         LOG("appcompat: seed failed (%s)", ec.message().c_str());
         return;
     }
-    static bool env_set;
-    if (env_set) return;
-    env_set = true;
-    std::string rule = "/mobile/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/appcompat.dylib";
-    const char* cur = getenv("IOSUSER_EXEC_ENV");
-    std::string v = cur && *cur ? std::string(cur) + ";" + rule : rule;
-    setenv("IOSUSER_EXEC_ENV", v.c_str(), 1);
+    set_app_compat_env(true);
 }
 
 static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
-    seed_app_compat(ov);
-    std::string inst = guest_resource(@"appinstalld"), wrap = guest_resource(@"syslogd-wrap");
+    // App installs (appinstalld + the App Store path) are tested on iOS 3, 4, 5 and 6; other versions boot without them.
+    // The per-app fixes (appcompat.dylib) are iOS 6 only.
+    set_app_compat_env(false);   // seed_app_compat turns it back on (iOS 6)
+    std::string om = os_major();
+    if (om != "2"&& om != "3" && om != "4" && om != "5" && !is_ios6()) { LOG("iOS %s: app installs and app fixes are off (iOS 2-6 only for now)", om.c_str()); return false; }
+    if (is_ios6()) seed_app_compat(ov);
+    // iPhone OS 1/2 (armv6): the armv6 builds (armv6fix.py).
+    bool v6 = om == "1" || om == "2";
+    std::string inst = guest_resource(v6 ? @"appinstalld-armv6" : @"appinstalld"), wrap = guest_resource(v6 ? @"syslogd-wrap-armv6" : @"syslogd-wrap");
     if (inst.empty() || wrap.empty()) { LOG("no IPA installer in this build (apprt/ios/guest not built): app installs are off"); return false; }
     std::string real = ov + "/usr/sbin/syslogd.real", rootsl = pkg + "/rootfs/usr/sbin/syslogd";
     std::error_code ec;
@@ -482,40 +599,82 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     return true;
 }
 
-// Queued IPAs -> overlay inbox (as .<name>.part, then <name>: the watcher skips dot files). Caller holds g_ipa_mu.
-static void flush_ipa_queue_locked(void) {
-    if (g_overlay.empty()) return;
+// One app install at a time, and only while iOS runs: nothing queues. Any IPA left over from an earlier run (the
+// host queue, the overlay's inbox or the watcher's work dir) is dropped at boot, so a boot never starts a pile of
+// installs. Caller holds g_ipa_mu.
+static void drop_ipa_leftovers_locked(const std::string& ov) {
     std::error_code ec;
     namespace fs = std::filesystem;
-    std::string inbox = g_overlay + kIpaMedia + "/inbox";
-    fs::create_directories(inbox, ec);
-    for (auto it = fs::directory_iterator(ipa_queue_dir(), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-        std::string n = it->path().filename().string();
-        if (n.empty() || n[0] == '.' || it->path().extension() != ".ipa") continue;
-        std::string part = inbox + "/." + n + ".part", dst = inbox + "/" + n;
-        if (rename(it->path().c_str(), part.c_str()) == 0 && rename(part.c_str(), dst.c_str()) == 0) LOG("IPA queued for iOS: %s", n.c_str());
-        else LOG("IPA %s: could not move it to iOS (%s)", n.c_str(), strerror(errno));
+    std::vector<std::string> dirs = {ipa_queue_dir()};
+    if (!ov.empty()) { dirs.push_back(ov + kIpaMedia + "/inbox"); dirs.push_back(ov + kIpaMedia + "/work"); }
+    for (const std::string& d : dirs) {
+        std::vector<fs::path> gone;
+        for (auto it = fs::directory_iterator(d, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+            if (it->path().extension() == ".ipa" || it->path().extension() == ".part") gone.push_back(it->path());
+        ec.clear();
+        for (const fs::path& f : gone) { LOG("IPA %s: dropped (left over from an earlier run)", f.filename().c_str()); fs::remove(f, ec); }
     }
 }
 
-// UI: the IPA at path (already copied into the app container by the caller) is moved into the queue and handed to
-// iOS when it runs. Name clashes get a number. Returns false if it could not be moved.
+// An install is in progress: an IPA handed to iOS that the watcher has not finished (inbox or work dir), or its
+// status line says installing. Caller holds g_ipa_mu.
+static bool ipa_busy_locked(void) {
+    if (g_overlay.empty()) return false;
+    std::error_code ec;
+    namespace fs = std::filesystem;
+    for (const char* sub : {"/inbox", "/work"}) {
+        for (auto it = fs::directory_iterator(g_overlay + kIpaMedia + sub, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            std::string f = it->path().filename().string();
+            if (it->path().extension() == ".part" || (it->path().extension() == ".ipa" && !(f.size() > 5 && f.compare(0, 5, ".try-") == 0)))
+                return true;
+        }
+        ec.clear();
+    }
+    char st[32] = "";
+    if (FILE* f = fopen((g_overlay + kIpaMedia + "/status").c_str(), "r")) { if (!fgets(st, sizeof st, f)) st[0] = 0; fclose(f); }
+    return strncmp(st, "installing", 10) == 0;
+}
+
+// UI: hand the IPA at path (a copy the app made; it is moved or deleted) straight to the running iOS. Refused (false)
+// while iOS is not running or another install is in progress: the UI only offers Install App when neither holds.
+// Why the last purplish_install_ipa said no, for the UI (empty: it did not, or no reason to give).
+static std::string g_install_refusal;
+extern "C" bool purplish_install_refusal(char* buf, size_t n) {
+    std::lock_guard<std::mutex> lk(g_ipa_mu);
+    snprintf(buf, n, "%s", g_install_refusal.c_str());
+    return !g_install_refusal.empty();
+}
+
 extern "C" bool purplish_install_ipa(const char* path) {
     namespace fs = std::filesystem;
     std::error_code ec;
     std::lock_guard<std::mutex> lk(g_ipa_mu);
-    std::string q = ipa_queue_dir();
-    fs::create_directories(q, ec);
     fs::path src(path);
-    std::string stem = src.stem().string(), dst = q + "/" + stem + ".ipa";
-    for (int i = 2; access(dst.c_str(), F_OK) == 0 || (!g_overlay.empty() && access((g_overlay + kIpaMedia + "/inbox/" + stem + ".ipa").c_str(), F_OK) == 0); i++)
-        dst = q + "/" + stem + " " + std::to_string(i) + ".ipa";
-    if (rename(path, dst.c_str()) != 0 && !(fs::copy_file(src, dst, ec) && (fs::remove(src, ec), true))) {
-        LOG("IPA %s: %s", src.filename().c_str(), strerror(errno));
+    g_install_refusal.clear();
+    if (g_overlay.empty() || ipa_busy_locked()) {
+        LOG("IPA %s: refused (%s)", src.filename().c_str(), g_overlay.empty() ? "iOS is not running" : "another app is installing");
+        g_install_refusal = g_overlay.empty() ? "Start iOS first." : "Another app is installing. Try again when it is done.";
+        fs::remove(src, ec);
         return false;
     }
-    LOG("IPA added: %s", fs::path(dst).filename().c_str());
-    flush_ipa_queue_locked();
+    // MinimumOSVersion above this iOS: refuse here, before iOS starts an install it would only fail.
+    const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
+    if (std::string why = ipa_check_min_os(path, fw ? fw->version : ""); !why.empty()) {
+        LOG("IPA %s: refused (%s)", src.filename().c_str(), why.c_str());
+        g_install_refusal = why;
+        fs::remove(src, ec);
+        return false;
+    }
+    std::string inbox = g_overlay + kIpaMedia + "/inbox";
+    fs::create_directories(inbox, ec);
+    std::string n = src.stem().string() + ".ipa", part = inbox + "/." + n + ".part", dst = inbox + "/" + n;
+    if (rename(path, part.c_str()) != 0 && !(fs::copy_file(src, part, fs::copy_options::overwrite_existing, ec) && (fs::remove(src, ec), true))) {
+        LOG("IPA %s: %s", src.filename().c_str(), strerror(errno));
+        fs::remove(src, ec);
+        return false;
+    }
+    if (rename(part.c_str(), dst.c_str()) != 0) { LOG("IPA %s: %s", n.c_str(), strerror(errno)); fs::remove(part, ec); return false; }
+    LOG("IPA handed to iOS: %s", n.c_str());
     return true;
 }
 
@@ -547,6 +706,32 @@ extern "C" int purplish_install_poll(char* buf, size_t n) {
 
 // Leftovers of the previous run in a kept overlay, as mkoverlay.sh cleans them: daemon sockets and pid files
 // (a guest killed with the app never removes them).
+// Deletes an overlay tree the guest wrote: read-only folders and chflags (uchg) made NSFileManager stop half way,
+// leaving a partial overlay that prepare_package then kept (no System/: no GL override). Returns true when gone.
+static bool remove_tree(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(path, ec))) return true;
+    lchflags(path.c_str(), 0);
+    chmod(path.c_str(), 0755);
+    for (auto it = fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const std::string q = it->path().string();
+        lchflags(q.c_str(), 0);
+        if (it->is_directory(ec) && !it->is_symlink(ec)) chmod(q.c_str(), 0755);
+    }
+    ec.clear();
+    fs::remove_all(path, ec);
+    if (ec || fs::exists(fs::symlink_status(path, ec))) {
+        // Last resort: move it aside so a fresh copy can take its place.
+        std::string aside = path + ".old-" + std::to_string((long)time(nullptr));
+        if (rename(path.c_str(), aside.c_str()) == 0) { LOG("overlay: could not delete all of it; moved aside"); return true; }
+        LOG("overlay: delete failed: %s", ec.message().c_str());
+        return false;
+    }
+    return true;
+}
+
 static void clean_overlay(const std::string& ov) {
     std::error_code ec;
     namespace fs = std::filesystem;
@@ -598,18 +783,45 @@ static bool prepare_package(std::string& pkg, std::string& ovp) {
         ovp = pkg + "/overlay";
         NSString* ov = [NSString stringWithUTF8String:ovp.c_str()];
         if (access(erase_flag().c_str(), F_OK) == 0) {
-            [fm removeItemAtPath:ov error:nil];
+            remove_tree(ovp);
             unlink(primed_stamp().c_str());
             unlink(erase_flag().c_str());
             LOG("erased: fresh iOS install");
         }
-        if ([fm fileExistsAtPath:ov]) { clean_overlay(ovp); return true; }
+        const std::string rel = "/System/Library/Frameworks/OpenGLES.framework/OpenGLES";
+        // A package built by an older app keeps that app's GL override (e.g. armv7 only, so arm64 SpringBoard on the
+        // 5S gets the cached OpenGLES and dies in libRIP with no context): bring overlay-base and overlay up to the
+        // app's copy. Only where the override is already there (its absence is how a package has GL off).
+        if (std::string g = guest_resource(@"OpenGLES"); !g.empty()) {
+            for (const std::string& b : {pkg + "/overlay-base" + rel, ovp + rel}) {
+                if (access(b.c_str(), F_OK) != 0 || same_file_bytes(g, b)) continue;
+                std::error_code ec;
+                std::filesystem::copy_file(g, b, std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec) LOG("overlay: GL override update failed (%s): %s", b.c_str(), ec.message().c_str());
+                else { ::chmod(b.c_str(), 0755); LOG("overlay: GL override updated from the app (%s)", b.c_str()); }
+            }
+        }
+        if ([fm fileExistsAtPath:ov]) {
+            clean_overlay(ovp);
+            // A half-erased overlay (older builds) lost the GL override: put it back from overlay-base.
+            const std::string bin = ovp + rel, src = pkg + "/overlay-base" + rel;
+            std::error_code ec;
+            if (access(bin.c_str(), F_OK) != 0 && access(src.c_str(), R_OK) == 0) {
+                std::filesystem::create_directories(std::filesystem::path(bin).parent_path(), ec);
+                if (std::filesystem::copy_file(src, bin, ec)) LOG("overlay: GL override restored");
+            }
+            std::string oerr;
+            if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
+            return true;
+        }
         unlink(primed_stamp().c_str());
         if (![fm copyItemAtPath:[P stringByAppendingPathComponent:@"overlay-base"] toPath:ov error:&err]) {
             LOG("overlay copy failed: %s", err.localizedDescription.UTF8String);
             return false;
         }
         LOG("new iPhone overlay in %.1f s (first boot: Setup.app)", now_s() - t);
+        std::string oerr;   // packages built before launchd_overrides existed
+        if (!ipsw::launchd_overrides(pkg + "/rootfs", ovp, &oerr)) LOG("overlay: %s", oerr.c_str());
         return true;
     }
     ovp = pkg + "/ov-run";
@@ -728,6 +940,12 @@ extern "C" void purplish_open_jit_helper(void) {
     });
 }
 
+// Built-in StikJIT (BuiltInJIT.swift starts PlugIns/PurplishJIT.appex, which attaches like StikDebug does). The
+// JIT wait needs no result: it sees CS_DEBUGGED; a failure is for the UI (BuiltInJIT.lastFailed) and run.log.
+extern "C" int purplish_builtin_jit_start(void);   // BuiltInJIT.swift: 0 started, 1 use StikDebug, 2 ask the user
+extern "C" void purplish_builtin_jit_log(const char* msg) { LOG("built-in JIT: %s", msg); }
+extern "C" void purplish_builtin_jit_done(bool ok, const char* msg) { LOG("built-in JIT %s: %s", ok ? "done" : "FAILED", msg); }
+
 // Another device picked while iOS is off: this run's iOS is gone (every task ended, guest memory freed), so a fresh
 // run for the new device starts on its own thread from boot_thread() (its package, Restore iOS if missing, then
 // Power On), and this thread, the old run's last one, stays parked. The JIT pool and the screen view carry over.
@@ -760,6 +978,7 @@ static void* boot_thread(void*);
 extern "C" void purplish_frame_unlit(void);   // native/host/display_ios.mm
 extern "C" int ios_user_reboot_hook(int howto) {
     bool halt = (howto & 8) != 0;
+    cpu::jit_pcache_finish();   // a recording of precompiled system code is kept (index written) when iOS goes down
     LOG(halt ? "iOS is off" : "iOS is restarting");
     footprint_line(halt ? "ios-off" : "ios-restart");
     purplish_frame_unlit();   // boot logo again until iOS draws
@@ -767,6 +986,7 @@ extern "C" int ios_user_reboot_hook(int howto) {
     if (halt) {
         g_start_picked = false;
         unfix_profile();   // off: the UI may pick another device
+        if (g_wipe_rootfs.exchange(false)) wipe_rootfs_now();   // Erase Device: the loop below restarts the run, asking for iOS again
         g_ui_phase = UI_OFF;
         for (;;) {
             while (!g_start_picked && !g_profile_changed) usleep(50000);
@@ -782,11 +1002,20 @@ extern "C" int ios_user_reboot_hook(int howto) {
         if (seed_app_installer(g_boot_pkg, g_boot_ov)) {
             std::lock_guard<std::mutex> lk(g_ipa_mu);
             g_overlay = g_boot_ov;
-            flush_ipa_queue_locked();
+            drop_ipa_leftovers_locked(g_overlay);
         }
     }
     g_ui_phase = UI_BOOTING;
     return 1;
+}
+
+// iOS is down (off, ready, or never started): delete this device's package and make the pre-boot loops check again.
+static void wipe_rootfs_now(void) {
+    std::lock_guard<std::mutex> elk(g_erase_mu);
+    { std::lock_guard<std::mutex> lk(g_ipa_mu); g_overlay.clear(); }
+    remove_tree(ipsw_pkg_dir());
+    LOG("Erase Device: iOS %s deleted from this iPhone", profile_name().c_str());
+    g_profile_changed = true;
 }
 
 // Erase flag set, iOS down: fresh overlay from overlay-base (native/main.cpp re-seeds its host files and whiteouts
@@ -799,7 +1028,7 @@ static void erase_overlay_now(void) {
         NSFileManager* fm = [NSFileManager defaultManager];
         NSString* ov = [NSString stringWithUTF8String:g_boot_ov.c_str()];
         NSString* base = [[NSString stringWithUTF8String:g_boot_pkg.c_str()] stringByAppendingPathComponent:@"overlay-base"];
-        [fm removeItemAtPath:ov error:nil];
+        remove_tree(g_boot_ov);
         NSError* err = nil;
         if (![fm copyItemAtPath:base toPath:ov error:&err]) {
             LOG("erase: overlay copy failed: %s", err.localizedDescription.UTF8String);
@@ -916,12 +1145,15 @@ static void* emu_thread(void*) {
     if (!is_traced() && !granted) {
         // Late attach: StikDebug (or run.sh's lldb) attaches after launch. Wait for it, then prepare the pool.
         // PURPLISH_NO_STIK=1: just wait.
+        // Built-in StikJIT when it can run (iOS 17.4+, pairing file), StikDebug when the user always uses it,
+        // else nothing: the UI asks (Use StikDebug / Use Pairing File) and acts. PURPLISH_NO_BUILTIN_JIT=1: StikDebug.
         g_ui_phase = UI_JIT;
-        LOG("Waiting for JIT debugger: opening StikDebug (or run apprt/ios/run.sh)...");
-        if (!getenv("PURPLISH_NO_STIK")) {
-            sleep(1);   // let the scene become active first: open: from an inactive app is dropped
-            purplish_open_jit_helper();
-        }
+        sleep(1);   // let the scene become active first (open: from an inactive app is dropped; extensions too)
+        const int how = getenv("PURPLISH_NO_STIK") ? -1 : getenv("PURPLISH_NO_BUILTIN_JIT") ? 1 : purplish_builtin_jit_start();
+        LOG(how == 0 ? "Waiting for JIT: built-in StikJIT helper attaching (LocalDevVPN)..."
+            : how == 1 ? "Waiting for JIT debugger: opening StikDebug (or run apprt/ios/run.sh)..."
+                       : "Waiting for JIT: no debugger yet (StikDebug, a pairing file, or apprt/ios/run.sh)");
+        if (how == 1) purplish_open_jit_helper();
         double w0 = now_s();
         while (!is_traced() || !cs_debugged()) usleep(100000);
         LOG("debugger attached after %.1f s", now_s() - w0);
@@ -1000,15 +1232,30 @@ static void* boot_thread(void*) {
         std::string pkg, ovp;
         if (!prepare_package(pkg, ovp)) { g_ui_phase = UI_FAILED; return nullptr; }
         g_boot_pkg = pkg; g_boot_ov = ovp;
+        // Precompiled system code (native/cpu/jit_pcache.cpp; A32 and A64, every iOS version). The first boot of a
+        // restored package records it (system daemons, shared cache, dyld; not apps) into the package directory;
+        // later boots install those blocks instead of translating them. A new app build re-records on its next boot.
+        // Erase Device deletes it with the package. Off unless Settings turns it on (PURPLISH_PCACHE=1 for the picked device, read again at
+        // every boot) and resets it (purplish_pcache_reset).
+        if (!g_pcache_user_env) {
+            if (pcache_enabled()) {
+                const std::string pc = pkg + "/jit.pcache";
+                setenv("IOSUSER_JIT_PCACHE", pc.c_str(), 1);
+                LOG("Precompiled system code: %s", access(pc.c_str(), R_OK) == 0 ? "present (used if made by this build)" : "none yet (this boot records it)");
+            } else {
+                unsetenv("IOSUSER_JIT_PCACHE");
+            }
+        }
         jailbreak_overlay_now();   // queued before this boot
         if (seed_app_installer(pkg, ovp)) {
             std::lock_guard<std::mutex> lk(g_ipa_mu);
             g_overlay = ovp;
-            flush_ipa_queue_locked();
+            drop_ipa_leftovers_locked(g_overlay);
         }
         args = {"ios-user", "--root", pkg + "/rootfs", "--overlay", ovp, "--devicetree", pkg + "/DeviceTree.bin",
                 "--profile", profile_name(), "--net", env_or("PURPLISH_NET", "on"),
-                "--gl", env_or("PURPLISH_GL", "on"), "--on-reboot", "warm",
+                "--gl", env_or("PURPLISH_GL", os_major() == "1" || os_major() == "2" ? "off" : "on"),   // iPhone OS 1.x/2.x: no GL override (armv6, no shared cache)
+                "--on-reboot", "warm",
                 "--png-dir", g_docs + "/png", "--png-every", env_or("PURPLISH_PNG_EVERY", "10")};
         std::string script = env_or("PURPLISH_SCRIPT", "");
         if (!script.empty()) { args.push_back("--script"); args.push_back(g_docs + "/" + script); }
@@ -1099,9 +1346,9 @@ static void* footprint_thread(void*) {
 // GL commands from a backgrounded app get it killed: gate the GL host on the scene state (a scene-based app gets
 // these instead of the app delegate's). Resign-active blocks new GL calls and drains the running ones (glFinish)
 // before the app can reach the background. Idempotent; the UIApplication notifications (AD) call it too.
-- (void)sceneWillResignActive:(UIScene*)s { gles_host_set_app_active(0); LOG("inactive: GL gated"); }
+- (void)sceneWillResignActive:(UIScene*)s { gles_host_set_app_active(0); LOG_QUIET("inactive: GL gated"); }
 - (void)sceneDidEnterBackground:(UIScene*)s { gles_host_set_app_active(0); }
-- (void)sceneDidBecomeActive:(UIScene*)s { gles_host_set_app_active(1); LOG("active: GL open"); }
+- (void)sceneDidBecomeActive:(UIScene*)s { gles_host_set_app_active(1); LOG_QUIET("active: GL open"); }
 #endif
 @end
 
@@ -1157,6 +1404,8 @@ static void* footprint_thread(void*) {
         }];
         LOG("perf logger on: %s/perf.log", g_docs.c_str());
     }
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification*) { pcache_checkpoint_background(); }];
 #ifdef PURPLISH_HAVE_GLES
     NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
     for (NSNotificationName n in @[UIApplicationWillResignActiveNotification, UIApplicationDidEnterBackgroundNotification])
@@ -1264,8 +1513,10 @@ static void try_self_jit(void) {
     int rc_root = 0;
     if (rc != 0 && !cs_debugged()) rc_root = spawn_jit_helper(true);
     // rc: posix_spawn error (1 EPERM = sandboxed, not a TrollStore install) or the helper's exit (ptrace errno, 2 = no detach).
-    snprintf(g_selfjit, sizeof g_selfjit, "self-jit: helper rc=%d root rc=%d -> %s", rc, rc_root,
-             cs_debugged() ? "JIT ON" : "no JIT (needs Open with JIT / StikDebug)");
+    uint32_t csf = 0;
+    csops(getpid(), 0 /* CS_OPS_STATUS */, &csf, sizeof csf);   // logged: what a jailbreak leaves set, for JIT checks
+    snprintf(g_selfjit, sizeof g_selfjit, "self-jit: helper rc=%d root rc=%d csflags=%#x -> %s", rc, rc_root, csf,
+             cs_debugged() ? "JIT ON" : "no JIT (needs built-in JIT / StikDebug)");
     stage(g_selfjit);
 }
 
@@ -1273,12 +1524,15 @@ static void try_self_jit(void) {
 // Tier by RAM, then cap so the pool plus the rest of the emulator (~1.2 GB measured with Citadel, PERFORMANCE.md R3)
 // stays under what jetsam allows this app now (os_proc_available_memory: includes increased-memory-limit), with
 // 300 MB spare for GL and the UI.
-static int auto_pool_mb(void) {
+static int auto_pool_mb(bool is64) {
     uint64_t ram = 0; size_t n = sizeof ram;
     sysctlbyname("hw.memsize", &ram, &n, nullptr, 0);
     const int gb = (int)((ram + (512ull << 20)) >> 30);
     // hw.memsize is below the marketed size (8 GB iPhone 16 Pro: ~7.4 GiB), so tiers start at marketed - 1.
     int mb = gb >= 7 ? 384 : gb >= 6 ? 256 : gb >= 4 ? 192 : 128;
+    // 64-bit guests (A7 profiles, iOS 7/8): ~90 tasks and a 156 MB shared-cache space at Home; 384 MB ran out
+    // after a few minutes. Pool pages cost memory only once used.
+    if (is64) mb += mb / 3 * 2;
     const long avail = (long)(os_proc_available_memory() >> 20);
     if (avail > 0) {
         const long room = avail - 1200 - 300;
@@ -1348,12 +1602,15 @@ __attribute__((constructor(101))) static void early_ctor(void) {
     // Pool size: launch env, else Documents/purplish.env (Settings > Performance > JIT Cache; main() reads the
     // rest of that file later, after static init has already set up the pool), else from RAM (auto_pool_mb).
     const char* pm = getenv("PURPLISH_POOL_MB");
-    char saved[16] = {};
+    char saved[16] = {}, prof[64] = {};
+    if (const char* p = getenv("PURPLISH_PROFILE")) strlcpy(prof, p, sizeof prof);
     if ((!pm || !*pm) && h) {
         if (FILE* ef = fopen((std::string(h) + "/Documents/purplish.env").c_str(), "r")) {
             char ln[256];
-            while (fgets(ln, sizeof ln, ef))
+            while (fgets(ln, sizeof ln, ef)) {
                 if (strncmp(ln, "PURPLISH_POOL_MB=", 17) == 0) { strlcpy(saved, ln + 17, sizeof saved); saved[strcspn(saved, "\r\n")] = 0; }
+                if (strncmp(ln, "PURPLISH_PROFILE=", 17) == 0) strlcpy(prof, ln + 17, sizeof prof);
+            }
             fclose(ef);
         }
         if (atoi(saved) > 0) pm = saved;
@@ -1362,7 +1619,7 @@ __attribute__((constructor(101))) static void early_ctor(void) {
     sysctlbyname("hw.memsize", &ram, &rn, nullptr, 0);
     const char* src = pm == saved ? "Settings" : pm && *pm ? "launch env" : "Automatic";
     if (pm && *pm && atoi(pm) > 0) strlcpy(g_pool_mb, pm, sizeof g_pool_mb);
-    else snprintf(g_pool_mb, sizeof g_pool_mb, "%d", auto_pool_mb());
+    else snprintf(g_pool_mb, sizeof g_pool_mb, "%d", auto_pool_mb(strstr(prof, "n51ap") || strstr(prof, "n53ap")));
     snprintf(g_pool_why, sizeof g_pool_why, "JIT cache %s MB (%s; RAM %.1f GB, app may use %ld MB)", g_pool_mb, src,
              ram / 1073741824.0, (long)(os_proc_available_memory() >> 20));
     setenv("IOSUSER_JIT_POOL_MB", g_pool_mb, 1);
@@ -1375,4 +1632,32 @@ int main(int argc, char* argv[]) {
     footprint(&g_main_fp, &g_main_av);
     stage("main");
     @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass([AD class])); }
+}
+
+// ---- Settings > Storage ----
+// Where a profile's iOS package lives (it may not exist). false = profile unknown.
+extern "C" bool purplish_package_dir(const char* profile, char* buf, int n) {
+    if (!profile || !ipsw::known_firmware(profile) || n <= 0) return false;
+    snprintf(buf, (size_t)n, "%s", pkg_dir_for(profile).c_str());
+    return true;
+}
+// Deletes another device's / version's iOS (not the picked one: that goes through purplish_erase_device / _ios,
+// which power it off first). user_only: its user data (overlay) only, so it starts fresh like Erase iPhone; else
+// the whole package. 1 = done, 0 = refused (the picked one, unknown, pushed rootfs).
+extern "C" int purplish_delete_package(const char* profile, bool user_only) {
+    if (!profile || !ipsw::known_firmware(profile) || rootfs_pushed()) return 0;
+    std::string dir = pkg_dir_for(profile);
+    if (dir == ipsw_pkg_dir()) return 0;
+    if (user_only) {
+        // As an erase found at start (prepare_package): no overlay, not primed; the next start makes it again.
+        remove_tree(dir + "/overlay");
+        unlink((dir + "/overlay.primed").c_str());
+        unlink((dir + "/.erase").c_str());
+        unlink((dir + "/.jailbreak").c_str());
+        LOG("Storage: user data of %s erased", profile);
+    } else {
+        remove_tree(dir);
+        LOG("Storage: %s deleted", profile);
+    }
+    return 1;
 }

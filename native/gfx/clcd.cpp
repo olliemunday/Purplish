@@ -32,7 +32,7 @@ struct ClcdClient : UserClient {
         std::mutex mu;
         std::condition_variable cv;
         bool notifyPortSet = false, stop = false, running = false;
-        uint32_t cb = 0, refcon = 0;  // guest callback + refcon from selector 9 (0 = disarmed)
+        uint64_t cb = 0, refcon = 0;  // guest callback + refcon from selector 9 (0 = disarmed); >= 4 GB: 64-bit client
         uint64_t count = 0;
         uint64_t tickSeq = 0, tickNs = 0;  // host display-link ticks (purplish_host_vsync), steady ns
         char who[64] = "?";                // pid.exe of the thread that armed vsync (perf [vsync] lines)
@@ -57,18 +57,33 @@ struct ClcdClient : UserClient {
     }
 
     // One vsync message body (after mach_msg_header_t; msgh_id 53). See CONTRACTS.md "Vsync notification".
-    static void buildVsync(uint8_t* b, uint32_t cb, uint32_t refcon, uint64_t count, uint64_t ts, uint64_t period) {
+    // Returns the body size: 68 (32-bit client) or 124 (64-bit: OSNotificationHeader64 with io_user_reference_t
+    // refs[8], then result and six u64 args; xnu IOUserClient::_sendAsyncResult64 msg64, pack(4)).
+    // The six args are the 32-bit message's halves, one per io_user_reference_t: the arm64 IOMobileFramebuffer
+    // callout (7.1.2, 0x18773a868) rebuilds each value as args[2k] | args[2k+1] << 32.
+    static size_t buildVsync(uint8_t* b, uint64_t cb, uint64_t refcon, uint64_t count, uint64_t ts, uint64_t period) {
+        if (cb >> 32) {   // a 64-bit task's callbacks are window addresses (kern/abi64.h)
+            memset(b, 0, 124);
+            uint32_t hdr[2] = {0x34, 150};   // content size: result + 6 u64 args; kIOAsyncCompletionNotificationType
+            memcpy(b, hdr, 8);
+            memcpy(b + 8 + 8, &cb, 8);       // reference[1]: callout
+            memcpy(b + 8 + 16, &refcon, 8);  // reference[2]: refcon
+            uint64_t args[6] = {(uint32_t)count, count >> 32, (uint32_t)ts, ts >> 32, (uint32_t)period, period >> 32};
+            memcpy(b + 76, args, 48);        // result (0) at 72
+            return 124;
+        }
         uint32_t w[17] = {};
         w[0] = 0x1c;   // content size: result + 6 args
         w[1] = 150;    // kIOAsyncCompletionNotificationType
         w[2] = 0;      // ref[0]: kernel cookie, unused by the guest
-        w[3] = cb;     // ref[1]: kIOAsyncCalloutFuncIndex
-        w[4] = refcon; // ref[2]: kIOAsyncCalloutRefconIndex
+        w[3] = (uint32_t)cb;     // ref[1]: kIOAsyncCalloutFuncIndex
+        w[4] = (uint32_t)refcon; // ref[2]: kIOAsyncCalloutRefconIndex
         w[10] = 0;     // result
         w[11] = (uint32_t)count; w[12] = (uint32_t)(count >> 32);   // A: frame counter
         w[13] = (uint32_t)ts;    w[14] = (uint32_t)(ts >> 32);      // B: vblank host time
         w[15] = (uint32_t)period; w[16] = (uint32_t)(period >> 32); // C: frame period (ticks)
         memcpy(b, w, 68);
+        return 68;
     }
 
     // PURPLISH_VSYNC_STAMP (Mac also IOSUSER_VSYNC_STAMP): 1 (default) = the message carries the tick's own
@@ -90,7 +105,7 @@ struct ClcdClient : UserClient {
         const uint64_t period = (uint64_t)(1e9 / g->cfg.vsyncHz);
         const uint64_t t0 = kern::timerq::steady_ns();
         kern::timerq::run_at(t0 + period, [] { return kern::timerq::steady_ns(); }, [v, g, period](uint64_t dl) -> uint64_t {
-            uint32_t cb, rc;
+            uint64_t cb, rc;
             uint64_t n;
             std::function<void(uint32_t, int32_t, const void*, size_t)> send;
             {
@@ -108,9 +123,9 @@ struct ClcdClient : UserClient {
                     uint64_t lt = (uint64_t)((double)late * (double)tps / 1e9);
                     ts = ts > lt ? ts - lt : 0;
                 }
-                uint8_t body[68];
-                buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / g->cfg.vsyncHz));
-                send(0, 53 /* kOSNotificationMessageID */, body, sizeof body);
+                uint8_t body[124];
+                size_t bn = buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / g->cfg.vsyncHz));
+                send(0, 53 /* kOSNotificationMessageID */, body, bn);
             }
             uint64_t now = kern::timerq::steady_ns(), next = dl + period;
             if (next <= now) next += ((now - next) / period + 1) * period;
@@ -187,7 +202,7 @@ struct ClcdClient : UserClient {
                 if (ext && next <= now) next += ((now - next) / period + 1) * period;   // after a stall: skip, no burst
             }
             if (!(v->cb && v->notifyPortSet) || v->stop) continue;
-            uint32_t cb = v->cb, rc = v->refcon;
+            uint64_t cb = v->cb, rc = v->refcon;
             uint64_t n = ++v->count;
             auto send = v->send;
             char who[64];
@@ -203,9 +218,9 @@ struct ClcdClient : UserClient {
                 ts = ts > lt ? ts - lt : 0;
             }
             if (perf::on) perf::vsync_stamp(v.get(), who, (uint64_t)((double)ts * 1e9 / (double)tps), late);
-            uint8_t body[68];
-            buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / g->cfg.vsyncHz));
-            if (send) send(0, 53 /* kOSNotificationMessageID */, body, sizeof body);
+            uint8_t body[124];
+            size_t bn = buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / g->cfg.vsyncHz));
+            if (send) send(0, 53 /* kOSNotificationMessageID */, body, bn);
             lk.lock();
         }
     }
@@ -214,7 +229,8 @@ struct ClcdClient : UserClient {
 
     int externalMethod(uint32_t sel, const uint64_t* sIn, uint32_t nIn, const void* stIn, size_t stInSize,
                        uint64_t* sOut, uint32_t* nOut, void* stOut, size_t* stOutSize) override {
-        if (g->cfg.trace) fprintf(stderr, "[gfx] AppleCLCD sel %u nIn=%u st=%zu\n", sel, nIn, stInSize);
+        if (g->cfg.trace) fprintf(stderr, "[gfx] AppleCLCD sel %u nIn=%u st=%zu outcap=%u stcap=%zu\n", sel, nIn, stInSize,
+                                  nOut ? *nOut : 0, stOutSize ? *stOutSize : (size_t)0);
         uint32_t outCap = nOut ? *nOut : 0;
         if (nOut) *nOut = 0;
         size_t stCap = stOutSize ? *stOutSize : 0;
@@ -232,14 +248,16 @@ struct ClcdClient : UserClient {
             case 4:  // SwapBegin
                 return ret({++swapId});
             case 5:  // SwapEnd(swap block)
-                if (!stIn || stInSize < 140) return kIOReturnBadArgument;
+                // iPhone OS 1.x sends 128 bytes: the iOS 4 layout (ids +4, src +0x10, dst +0x40, mask +0x70,
+                // bg +0x78) without its last 12. Later releases send 140 or more.
+                if (!stIn || (stInSize < 140 && stInSize != 128)) return kIOReturnBadArgument;
                 if (g->cfg.trace && stInSize > 140) {
                     std::string h;
                     char b[16];
                     for (uint32_t i = 0; i + 4 <= stInSize; i += 4) { snprintf(b, sizeof b, "%s%08x", i ? " " : "", *(const uint32_t*)((const uint8_t*)stIn + i)); h += b; }
                     fprintf(stderr, "[gfx] swap block (%u): %s\n", (unsigned)stInSize, h.c_str());
                 }
-                g->composeAndPresent((const uint8_t*)stIn);
+                g->composeAndPresent((const uint8_t*)stIn, stInSize);
                 return kIOReturnSuccess;
             case 6:   // SwapWait: SwapEnd presents synchronously, so every swap is already done
             case 20:  // SwapSignal (EAGL's per-swap signal)
@@ -251,8 +269,8 @@ struct ClcdClient : UserClient {
             case 9: {  // Enable/DisableVSyncNotifications(cb, refcon)
                 if (nIn < 2) return kIOReturnBadArgument;
                 std::lock_guard<std::mutex> lk(vs->mu);
-                vs->cb = (uint32_t)sIn[0];
-                vs->refcon = (uint32_t)sIn[1];
+                vs->cb = sIn[0];
+                vs->refcon = sIn[1];
 #ifdef __APPLE__
                 if (perf::on) {   // host thread name pid.exe.tid -> pid.exe
                     pthread_getname_np(pthread_self(), vs->who, sizeof vs->who);

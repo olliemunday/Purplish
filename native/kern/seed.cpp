@@ -2,6 +2,7 @@
 // overlay keeps what the guest changed): fake disk nodes, the guest time zone.
 #include "kern/seed.h"
 
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -10,9 +11,14 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <vector>
 
 #include <CoreFoundation/CoreFoundation.h>
+#ifdef IOS_USER_ROOTCA
+#include <sqlite3.h>
+#endif
 
+#include "hid/gps.h"
 #include "kern/vfs.h"
 #include "profile/profile.h"
 
@@ -125,15 +131,16 @@ static void seed_itdbprep(const std::string& root, const std::string& overlay) {
 // with telephony = false makes SBTelephonyManager's cellularRadioCapabilityIsActive NO: the
 // carrier slot shows the model name ("iPhone"), like a Wi-Fi-only device, next to the Wi-Fi bars.
 // any-telephony stays true, so Phone and Messages stay on the Home screen.
-// Written when absent; IOSUSER_TELEPHONY=1 leaves the stock plist.
-static void seed_no_telephony(const std::string& root, const std::string& overlay) {
-    if (getenv("IOSUSER_TELEPHONY") || !profile::os().gfx_v6) return;
-    std::string rel = std::string("/System/Library/CoreServices/SpringBoard.app/") + profile::dev().hw_model + ".plist";
-    std::string dir = overlay + "/System/Library/CoreServices/SpringBoard.app", path = overlay + rel;
-    struct stat st;
-    if (stat(path.c_str(), &st) == 0) return;
-    FILE* f = fopen((root + rel).c_str(), "rb");
-    if (!f) return;
+// The same copy drops display-mirroring: N94AP (iPhone 4S) says true, and iOS 5 SpringBoard's
+// -[SBTVOutController addClone:stevenoteAllowed:] then hands CAWindowServer's "TVOut" display to
+// -[CAWindowServerDisplay addClone:options:] unchecked. No TV-out framebuffer is emulated, so that display is nil
+// and SpringBoard faults reading address 4 at launch (fastmem hid it: page 0 shares a host page with the image).
+// SBPlatformController's infoForCapability: only tests for nil, so false would not do: the key goes.
+// iOS 5 only (iOS 6 moved the window server to backboardd; N41AP says true there and boots). Written when absent or
+// when it still has display-mirroring; IOSUSER_TELEPHONY=1 keeps telephony stock.
+static CFPropertyListRef read_plist(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return nullptr;
     std::string buf;
     char tmp[16384];
     for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
@@ -142,11 +149,31 @@ static void seed_no_telephony(const std::string& root, const std::string& overla
     CFPropertyListFormat fmt = kCFPropertyListBinaryFormat_v1_0;
     CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, &fmt, nullptr);
     CFRelease(in);
-    if (!pl) return;
-    CFMutableDictionaryRef caps = CFGetTypeID(pl) == CFDictionaryGetTypeID()
+    return pl;
+}
+static CFMutableDictionaryRef plist_caps(CFPropertyListRef pl) {
+    CFMutableDictionaryRef caps = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()
         ? (CFMutableDictionaryRef)CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("capabilities")) : nullptr;
-    if (caps && CFGetTypeID(caps) == CFDictionaryGetTypeID()) {
-        CFDictionarySetValue(caps, CFSTR("telephony"), kCFBooleanFalse);
+    return caps && CFGetTypeID(caps) == CFDictionaryGetTypeID() ? caps : nullptr;
+}
+static void seed_no_telephony(const std::string& root, const std::string& overlay) {
+    const bool telephony = getenv("IOSUSER_TELEPHONY") != nullptr;
+    const bool no_mirroring = atoi(profile::os().version) == 5;
+    if (atoi(profile::os().version) < 4 || (telephony && !no_mirroring)) return;
+    std::string rel = std::string("/System/Library/CoreServices/SpringBoard.app/") + profile::dev().hw_model + ".plist";
+    std::string dir = overlay + "/System/Library/CoreServices/SpringBoard.app", path = overlay + rel;
+    if (CFPropertyListRef cur = read_plist(path)) {   // overlay copy: keep it unless it still asks for mirroring
+        CFMutableDictionaryRef c = plist_caps(cur);
+        bool ok = !c || !no_mirroring || !CFDictionaryContainsKey(c, CFSTR("display-mirroring"));
+        CFRelease(cur);
+        if (ok) return;
+    }
+    CFPropertyListRef pl = read_plist(root + rel);
+    if (!pl) return;
+    CFMutableDictionaryRef caps = plist_caps(pl);
+    if (caps) {
+        if (!telephony) CFDictionarySetValue(caps, CFSTR("telephony"), kCFBooleanFalse);
+        if (no_mirroring) CFDictionaryRemoveValue(caps, CFSTR("display-mirroring"));
         if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
             for (const char* d : {"/System", "/System/Library", "/System/Library/CoreServices"}) mkdir((overlay + d).c_str(), 0755);
             mkdir(dir.c_str(), 0755);
@@ -157,12 +184,466 @@ static void seed_no_telephony(const std::string& root, const std::string& overla
     CFRelease(pl);
 }
 
+// iPhone OS 2.x has no Wi-Fi-only mode to switch on: SpringBoard's -[SBPlatformController hasCapability:] is only
+// "key present", and without the telephony key the Phone and Text icons go (MobilePhone's SBAppTags = telephony).
+// With telephony and no baseband, CommCenter reports not registered, so the status bar's carrier slot is an
+// SBStatusBarNoServiceView with +displayStringForRegistrationStatus: (Searching… / No Service, SpringBoard.strings
+// keys SEARCHING and NO_SERVICE). An overlay copy of each SpringBoard.strings with both set to "iPhone" makes that
+// slot read like a Wi-Fi-only device (as iOS 6 does here). An empty string would not do: SpringBoard then drops the
+// no-service view and shows the empty-carrier and no-signal ("-----") views instead.
+// Written when absent; IOSUSER_TELEPHONY=1 leaves the stock strings.
+static void seed_ios2_carrier_label(const std::string& root, const std::string& overlay) {
+    if (getenv("IOSUSER_TELEPHONY") || profile::os().version[0] != '2' || profile::os().version[1] != '.') return;
+    const std::string app = "/System/Library/CoreServices/SpringBoard.app";
+    DIR* d = opendir((root + app).c_str());
+    if (!d) return;
+    while (dirent* e = readdir(d)) {
+        size_t n = strlen(e->d_name);
+        if (n < 7 || strcmp(e->d_name + n - 6, ".lproj") != 0) continue;
+        std::string rel = app + "/" + e->d_name + "/SpringBoard.strings", path = overlay + rel;
+        struct stat st;
+        if (stat(path.c_str(), &st) == 0) continue;
+        FILE* f = fopen((root + rel).c_str(), "rb");
+        if (!f) continue;
+        std::string buf;
+        char tmp[16384];
+        for (size_t k; (k = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, k);
+        fclose(f);
+        CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
+        CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, nullptr, nullptr);
+        CFRelease(in);
+        if (!pl) continue;
+        if (CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
+            CFMutableDictionaryRef s = (CFMutableDictionaryRef)pl;
+            bool hit = false;
+            for (CFStringRef k : {CFSTR("NO_SERVICE"), CFSTR("SEARCHING")})
+                if (CFDictionaryContainsKey(s, k)) { CFDictionarySetValue(s, k, CFSTR("iPhone")); hit = true; }
+            if (hit) if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+                for (const char* p : {"/System", "/System/Library", "/System/Library/CoreServices", "/System/Library/CoreServices/SpringBoard.app"})
+                    mkdir((overlay + p).c_str(), 0755);
+                mkdir((overlay + app + "/" + e->d_name).c_str(), 0755);
+                if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+                CFRelease(out);
+            }
+        }
+        CFRelease(pl);
+    }
+    closedir(d);
+}
+
+// iPhone OS 1.x SpringBoard shows "Waiting for AT&T activation" until lockdown has SBLockdownEverRegisteredKey
+// (NULL domain, a CFBoolean SpringBoard sets on the first network registration). With no baseband that never
+// happens, so the data ark (key "-SBLockdownEverRegisteredKey") gets it, as on a phone that once registered.
+// Merged into an existing ark; lockdownd keeps keys it does not own when it rewrites the file.
+// A fixed device key pair (lockdownd's PKCS#1 PEM files). Without one, lockdownd's first boot makes its own and,
+// with no activation record, answers ActivationState "Unactivated": SpringBoard then clears EverRegistered and shows
+// "Activate iPhone". With keys present it answers from the ark's cache ("Activated"). The keys only serve iTunes
+// pairing, so every install sharing them costs nothing here.
+static const char kIos1DevicePrivateKey[] =
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "MIICWwIBAAKBgQC0+8tpM6lasL4vs96YldkFBCOtKbRvo9B+pMtx4A1cUdxUgp22\n"
+    "Xpt9DIJ0LsaZrqXpwj3/RR5L9BsI21HSvSaehRWGBqjLB9q84ArCXGaTBF2/HXH0\n"
+    "47JDhzEi7BjmGJBr3sSRsfCsipMPWfHOsxBTeU//rkrg51GliOcf1MWPTQIDAQAB\n"
+    "AoGAJ1dMojOurp4Y2Xm5+2UnZaW+s5eLN3FekwjziG9xuA27XUt/SPNLzWT4vpSk\n"
+    "ayfBvQySOXkm2s/XSJeUM8EWMaVQkKEizNOOIh5GBo4G26uIZ4N+CBuQcd7t1nCU\n"
+    "clHUSZ59ZUs2m+gwq1CNSZeJsh1I2ZPji3oLldX46VnTnYECQQDo/8toCCrZIgYa\n"
+    "jeyAC4SFYNpy/Vg8SVjNUOjvONPTE3nD2zztrZWUTeaubLWyLVWbYJO2mgNk2IiT\n"
+    "y74s6wvxAkEAxtl+pCwlJ19fibeL3Arztrq1g7hwD01cc4LCFbGe72/fnje4Tyvs\n"
+    "nEQpVLbV/yNwLJcjSKSxazNtgbn15QGFHQJAAtDUjHVMz0Lx//AnI4UAHPyGp00Y\n"
+    "e+IHCLQpnHp7VNmvZwaHPfgTDq/CUelOaNDTcAVCw7oowFc9j0uvCKvugQJAZeGF\n"
+    "m0Pq/VNGNd9OzzzlRZg/6+8RqyVt2tkB6++HiRH+tqfBzP6qSh46Nuc+mWxkytPd\n"
+    "BhkrtcsxrifDLsQqmQJAKe/3fom6jw/Lar1RwG/b2lDptB3sZEhPZnT9fSE13R5p\n"
+    "dELD2GRuyvDVVcm4Uym+sRzNIl5MlXZLy1/q1oDRZA==\n"
+    "-----END RSA PRIVATE KEY-----\n";
+static const char kIos1DevicePublicKey[] =
+    "-----BEGIN RSA PUBLIC KEY-----\n"
+    "MIGJAoGBALT7y2kzqVqwvi+z3piV2QUEI60ptG+j0H6ky3HgDVxR3FSCnbZem30M\n"
+    "gnQuxpmupenCPf9FHkv0GwjbUdK9Jp6FFYYGqMsH2rzgCsJcZpMEXb8dcfTjskOH\n"
+    "MSLsGOYYkGvexJGx8KyKkw9Z8c6zEFN5T/+uSuDnUaWI5x/UxY9NAgMBAAE=\n"
+    "-----END RSA PUBLIC KEY-----\n";
+
+static void seed_ios1_lockdown(const std::string& overlay) {
+    // iPhone OS 2.x / iOS 3.x SpringBoard (SBLockdownManager) reads the same key and, with no EverRegistered, shows
+    // "Waiting for activation" over Home until the phone registers on a network, which never happens here.
+    const char v = profile::os().version[0];
+    if ((v != '1' && v != '2' && v != '3') || profile::os().version[1] != '.') return;
+    std::string dir = overlay + "/private/var/root/Library/Lockdown", path = dir + "/data_ark.plist";
+    for (const char* d : {"/private", "/private/var", "/private/var/root", "/private/var/root/Library", "/private/var/root/Library/Lockdown"}) mkdir((overlay + d).c_str(), 0755);
+    if (v == '1' || v == '2') for (auto [name, pem] : {std::pair<const char*, const char*>{"/device_private_key.pem", kIos1DevicePrivateKey}, {"/device_public_key.pem", kIos1DevicePublicKey}}) {
+        std::string kp = dir + name;
+        struct stat st;
+        if (stat(kp.c_str(), &st) == 0) continue;   // a key lockdownd made on an earlier boot stays
+        if (FILE* o = fopen(kp.c_str(), "wb")) { fwrite(pem, 1, strlen(pem), o); fclose(o); }
+    }
+    CFMutableDictionaryRef ark = nullptr;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        std::string buf;
+        char tmp[16384];
+        for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
+        fclose(f);
+        CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
+        CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, nullptr, nullptr);
+        CFRelease(in);
+        if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) ark = (CFMutableDictionaryRef)pl;
+        else if (pl) CFRelease(pl);
+    }
+    const CFStringRef kAct = CFSTR("com.apple.mobile.lockdown_cache-ActivationState");
+    if (ark && CFDictionaryGetValue(ark, CFSTR("-SBLockdownEverRegisteredKey")) == kCFBooleanTrue) {
+        CFTypeRef a = CFDictionaryGetValue(ark, kAct);
+        CFTypeRef b = CFDictionaryGetValue(ark, CFSTR("-BrickState"));
+        // 2.x lockdownd's first boot writes -BrickState true, and SpringBoard then shows "Connect to iTunes".
+        bool brick_ok = v != '2' || (b && CFGetTypeID(b) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)b));
+        if (a && CFEqual(a, CFSTR("Activated")) && brick_ok) { CFRelease(ark); return; }
+    }   // false (a first boot's SpringBoard writes it) is put right too
+    if (!ark) ark = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(ark, CFSTR("-SBLockdownEverRegisteredKey"), kCFBooleanTrue);
+    CFDictionarySetValue(ark, kAct, CFSTR("Activated"));
+    if (v == '2') CFDictionarySetValue(ark, CFSTR("-BrickState"), kCFBooleanFalse);
+    if (CFDataRef out = CFPropertyListCreateData(nullptr, ark, kCFPropertyListXMLFormat_v1_0, 0, nullptr)) {
+        for (const char* d : {"/private", "/private/var", "/private/var/root", "/private/var/root/Library"}) mkdir((overlay + d).c_str(), 0755);
+        mkdir(dir.c_str(), 0755);
+        if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+        CFRelease(out);
+    }
+    CFRelease(ark);
+}
+
+#ifdef IOS_USER_GUEST_VD
+#include "purplishvd.inc"
+#include "purplishcam.inc"
+#endif
+
+// iPhone OS 1.x-3.x: the guest video decoder plugin (media/guest/purplishvd.c) at the paths VideoToolbox loads
+// decoders from, over Apple's hardware-specific ones. Rewritten whenever it differs, so a new build replaces it.
+static void seed_video_decoders(const std::string& overlay) {
+#ifdef IOS_USER_GUEST_VD
+    if (!profile::vt_plugins()) return;
+    std::string dir = overlay;
+    for (const char* d : {"/System", "/System/Library", "/System/Library/VideoDecoders"}) {
+        dir = overlay + d;
+        mkdir(dir.c_str(), 0755);
+    }
+    for (const char* name : {"H264H1.videodecoder", "MP4VH1.videodecoder"}) {
+        std::string path = dir + "/" + name;
+        bool same = false;
+        if (FILE* f = fopen(path.c_str(), "rb")) {
+            std::string cur(kPurplishVdSize + 1, '\0');
+            same = fread(&cur[0], 1, cur.size(), f) == kPurplishVdSize && !memcmp(cur.data(), kPurplishVd, kPurplishVdSize);
+            fclose(f);
+        }
+        if (same) continue;
+        if (FILE* f = fopen(path.c_str(), "wb")) {
+            fwrite(kPurplishVd, 1, kPurplishVdSize, f);
+            fclose(f);
+            chmod(path.c_str(), 0755);
+        }
+    }
+#else
+    (void)overlay;
+#endif
+}
+
+// The iPhone 5's gyro video stabilization (a GPU warp in mediaserverd) fails here, and back-camera video mode then
+// restarts the session for ever: an overlay copy of AVCaptureSession.plist says the camera has none.
+static void seed_no_stabilization(const std::string& root, const std::string& overlay) {
+    std::string board = profile::dev().hw_model;
+    if (board.size() > 2) board.resize(board.size() - 2);   // N41AP -> N41
+    const std::string rel = "/System/Library/Frameworks/MediaToolbox.framework/" + board + "/AVCaptureSession.plist";
+    struct stat st;
+    if (!stat((overlay + rel).c_str(), &st)) return;
+    CFPropertyListRef pl = read_plist(root + rel);
+    if (!pl) return;
+    bool changed = false;
+    auto dict = [](const void* v) { return v && CFGetTypeID(v) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)v : nullptr; };
+    auto array = [&](CFDictionaryRef d, CFStringRef key) {
+        const void* v = d ? CFDictionaryGetValue(d, key) : nullptr;
+        return v && CFGetTypeID(v) == CFArrayGetTypeID() ? (CFArrayRef)v : nullptr;
+    };
+    CFArrayRef devs = array(dict(pl), CFSTR("AVCaptureDevices"));
+    for (CFIndex i = 0; devs && i < CFArrayGetCount(devs); i++) {
+        CFMutableDictionaryRef d = dict(CFArrayGetValueAtIndex(devs, i));
+        if (!d || !CFDictionaryContainsKey(d, CFSTR("stabilizationSupported"))) continue;
+        CFDictionarySetValue(d, CFSTR("stabilizationSupported"), kCFBooleanFalse);
+        CFArrayRef formats = array(d, CFSTR("formats"));
+        for (CFIndex j = 0; formats && j < CFArrayGetCount(formats); j++)
+            if (CFMutableDictionaryRef f = dict(CFArrayGetValueAtIndex(formats, j)))
+                CFDictionaryRemoveValue(f, CFSTR("SupportedStabilizationMethod"));
+        changed = true;
+    }
+    if (changed)
+        if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+            for (size_t k = rel.find('/', 1); k != std::string::npos; k = rel.find('/', k + 1))
+                mkdir((overlay + rel.substr(0, k)).c_str(), 0755);
+            if (FILE* o = fopen((overlay + rel).c_str(), "wb")) {
+                fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o);
+                fclose(o);
+            }
+            CFRelease(out);
+        }
+    CFRelease(pl);
+}
+
+// iOS 6 camera: the guest capture plugin (media/guest/purplishcam.c) where Celestial loads the AppleH1CamIn one.
+static void seed_camera_plugin(const std::string& root, const std::string& overlay) {
+#ifdef IOS_USER_GUEST_VD
+    if (!profile::camera_plugin()) return;
+    seed_no_stabilization(root, overlay);
+    std::string dir = overlay;
+    for (const char* d : {"/System", "/System/Library", "/System/Library/MediaCapture"}) {
+        dir = overlay + d;
+        mkdir(dir.c_str(), 0755);
+    }
+    std::string path = dir + "/H1ISP.mediacapture";
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        std::string cur(kPurplishCamSize + 1, '\0');
+        bool same = fread(&cur[0], 1, cur.size(), f) == kPurplishCamSize && !memcmp(cur.data(), kPurplishCam, kPurplishCamSize);
+        fclose(f);
+        if (same) return;
+    }
+    if (FILE* f = fopen(path.c_str(), "wb")) {
+        fwrite(kPurplishCam, 1, kPurplishCamSize, f);
+        fclose(f);
+        chmod(path.c_str(), 0755);
+    }
+#else
+    (void)root, (void)overlay;
+#endif
+}
+
+// iOS 6: locationd's NMEA provider reads the host location from gps::kDevice (hid/gps.h). Its preferences are in
+// mobile's com.apple.locationd domain (locationd writes LastSystemVersion there): NmeaDeviceName is set every boot,
+// LocationServicesEnabled (the Settings > Privacy switch, normally turned on in Setup, which NOSETUP skips) only
+// when absent, so a user's "off" stays; CompassIgnoreCalibration every boot. IOSUSER_NO_GPS=1 leaves the domain alone.
+static void seed_location(const std::string& overlay) {
+    if (getenv("IOSUSER_NO_GPS") || profile::os().version[0] != '6') return;
+    const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.locationd.plist";
+    CFPropertyListRef pl = read_plist(path);
+    CFMutableDictionaryRef d = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)pl : nullptr;
+    if (!d) {
+        if (pl) CFRelease(pl);
+        d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+    CFStringRef dev = CFStringCreateWithCString(nullptr, gps::kDevice, kCFStringEncodingUTF8);
+    CFTypeRef cur = CFDictionaryGetValue(d, CFSTR("NmeaDeviceName"));
+    CFTypeRef ign = CFDictionaryGetValue(d, CFSTR("CompassIgnoreCalibration"));
+    bool changed = !cur || !CFEqual(cur, dev) || !CFDictionaryContainsKey(d, CFSTR("LocationServicesEnabled")) ||
+                   ign != kCFBooleanTrue;
+    if (changed) {
+        CFDictionarySetValue(d, CFSTR("NmeaDeviceName"), dev);
+        // The compass service (hid/, CMHIDCompass) gets the host's field already calibrated by its CoreMotion, so
+        // locationd's own calibrator (which wants a figure-eight first and shows "Compass Interference" until then)
+        // is skipped.
+        CFDictionarySetValue(d, CFSTR("CompassIgnoreCalibration"), kCFBooleanTrue);
+        if (!CFDictionaryContainsKey(d, CFSTR("LocationServicesEnabled")))
+            CFDictionarySetValue(d, CFSTR("LocationServicesEnabled"), kCFBooleanTrue);
+        if (CFDataRef out = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+            for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
+            mkdir(dir.c_str(), 0755);
+            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+            CFRelease(out);
+        }
+    }
+    CFRelease(dev);
+    CFRelease(d);
+}
+
+// iOS 6 GeoServices picks each service URL from a built-in pair by MobileGestalt InternalBuild (ReleaseType in
+// SystemVersion.plist): internal builds use Apple's test hosts (https://gsp17-3-ssl.apple.com, NXDOMAIN now). The
+// iPhone/Mac apps mark the overlay internal for unsigned App Store bags (apprt/shared/ipa_server.cpp), so geod asked
+// for japan-s3-resources there and never reached the Maps stand-in (net/maps.h). The com.apple.GEO user default of the
+// same key wins over both ([GEOConfiguration defaultForKey:defaultValue:]); it is set to the production URL, which is
+// what a non-internal build uses anyway. Written every boot; PURPLISH_MAPS=0 / IOSUSER_MAPS=0 leaves it alone.
+static void seed_geo_urls(const std::string& overlay) {
+    if (profile::os().version[0] != '6') return;
+    for (const char* e : {"PURPLISH_MAPS", "IOSUSER_MAPS"})
+        if (const char* v = getenv(e); v && !strcmp(v, "0")) return;
+    const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.GEO.plist";
+    CFPropertyListRef pl = read_plist(path);
+    CFMutableDictionaryRef d = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)pl : nullptr;
+    if (!d) {
+        if (pl) CFRelease(pl);
+        d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+    bool changed = false;
+    auto set = [&](CFStringRef k, CFStringRef v) {
+        CFTypeRef cur = CFDictionaryGetValue(d, k);
+        if (!cur || !CFEqual(cur, v)) { CFDictionarySetValue(d, k, v); changed = true; }
+    };
+    set(CFSTR("GEOVoltaireResourceManifestURL"), CFSTR("http://gspa21.ls.apple.com/config/prod-resources-%@%@-20"));
+    set(CFSTR("GEOVoltaireSearchAttributionManifestURL"), CFSTR("http://gspa21.ls.apple.com/config/search-attribution-1"));
+    set(CFSTR("GEOLocalizedCategoriesURL"), CFSTR("http://gspa21.ls.apple.com/config/com.apple.GEO.BusinessLocalizedCategories-1.plist"));
+    // Search, completions and geocoding are protobuf POSTs (PBRequester) to https://gsp-ssl.ls.apple.com, which the
+    // guest cannot trust any more; the stand-in answers them over plain HTTP (net/maps.h).
+    set(CFSTR("GEOVoltaireSearchURL"), CFSTR("http://gspa21.ls.apple.com/search.arpc"));
+    set(CFSTR("GEOVoltaireCompletionsURL"), CFSTR("http://gspa21.ls.apple.com/auto_complete.arpc"));
+    set(CFSTR("GEOForwardGeocoderURL"), CFSTR("http://gspa21.ls.apple.com/fwdgeo.arpc"));
+    set(CFSTR("GEOReverseGeocoderURL"), CFSTR("http://gspa21.ls.apple.com/revgeo.arpc"));
+    set(CFSTR("GEONetworkDefaultsURL"), CFSTR("https://configuration.apple.com/configurations/pep/config/geo/networkDefaults-5.plist"));
+    if (changed)
+        if (CFDataRef out = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+            for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
+            mkdir(dir.c_str(), 0755);
+            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+            CFRelease(out);
+        }
+    CFRelease(d);
+}
+
+// iOS 5 / 6 Siri: point assistantd at the ACE stand-in (net/siri.h). Mobile's com.apple.assistant domain
+// (AssistantServices ADPreferences) holds "Server Override" (iOS 6: the ACE base URL instead of
+// https://guzzoni.apple.com; assistantd only accepts hosts under apple.com, so the name stays and its DNS answer
+// is rewritten) and "Authentication Disabled" (skip the session certificate / validation handshake the real
+// server ran). Per account ("Accounts" -> id -> dict) the same flag, and on iOS 5, which has no Server Override,
+// the account's "Hostname". Written every boot; PURPLISH_SIRI=0 / IOSUSER_SIRI=0 leaves the domain alone.
+static void seed_assistant(const std::string& overlay) {
+    const char v = profile::os().version[0];
+    if ((v != '5' && v != '6') || profile::os().version[1] != '.') return;
+    for (const char* e : {"PURPLISH_SIRI", "IOSUSER_SIRI"})
+        if (const char* x = getenv(e); x && !strcmp(x, "0")) return;
+    const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.assistant.plist";
+    CFPropertyListRef pl = read_plist(path);
+    CFMutableDictionaryRef d = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)pl : nullptr;
+    if (!d) {
+        if (pl) CFRelease(pl);
+        d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+    static const CFStringRef kUrl = CFSTR("http://guzzoni.apple.com:4443");
+    bool changed = false;
+    auto set = [&](CFMutableDictionaryRef m, CFStringRef k, CFTypeRef val) {
+        CFTypeRef cur = CFDictionaryGetValue(m, k);
+        if (!cur || !CFEqual(cur, val)) { CFDictionarySetValue(m, k, val); changed = true; }
+    };
+    set(d, CFSTR("Authentication Disabled"), kCFBooleanTrue);
+    if (v == '6') set(d, CFSTR("Server Override"), kUrl);
+    CFTypeRef accts = CFDictionaryGetValue(d, CFSTR("Accounts"));
+    if (v == '5' && (!accts || CFGetTypeID(accts) != CFDictionaryGetTypeID() || !CFDictionaryGetCount((CFDictionaryRef)accts))) {
+        // iOS 5 keeps the account in memory (Hostname defaulting to https://guzzoni.apple.com, TLS) until a session
+        // succeeds: start it with one that has our Hostname. assistantd creates the assistant (CreateAssistant).
+        static const CFStringRef kId = CFSTR("5C1D0000-5A5E-4D1D-9A11-000000000001");
+        CFMutableDictionaryRef a = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(a, CFSTR("Hostname"), kUrl);
+        CFDictionarySetValue(a, CFSTR("Authentication Disabled"), kCFBooleanTrue);
+        CFMutableDictionaryRef m = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(m, kId, a);
+        CFDictionarySetValue(d, CFSTR("Accounts"), m);
+        CFDictionarySetValue(d, CFSTR("Active Account"), kId);
+        CFRelease(a);
+        CFRelease(m);
+        changed = true;
+        accts = nullptr;
+    }
+    if (accts && CFGetTypeID(accts) == CFDictionaryGetTypeID()) {
+        CFIndex n = CFDictionaryGetCount((CFDictionaryRef)accts);
+        std::vector<const void*> keys(n), vals(n);
+        CFDictionaryGetKeysAndValues((CFDictionaryRef)accts, keys.data(), vals.data());
+        for (CFIndex i = 0; i < n; i++)
+            if (vals[i] && CFGetTypeID(vals[i]) == CFDictionaryGetTypeID()) {
+                CFMutableDictionaryRef a = (CFMutableDictionaryRef)vals[i];   // mutable: read with MutableContainers
+                set(a, CFSTR("Authentication Disabled"), kCFBooleanTrue);
+                if (v == '5') set(a, CFSTR("Hostname"), kUrl);
+            }
+    }
+    if (changed)
+        if (CFDataRef out = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+            for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
+            mkdir(dir.c_str(), 0755);
+            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+            CFRelease(out);
+        }
+    CFRelease(d);
+}
+
+#ifdef IOS_USER_ROOTCA
+#include "truststore.inc"
+#endif
+
+// iOS 6: the roots securityd trusts are built into its binary (183 of them, from early 2013): most have expired or
+// been distrusted since, and the roots today's servers chain to (ISRG Root X1, DigiCert Global Root G2, ...) are
+// missing. securityd also trusts the certificates in its trust settings store, /var/Keychains/TrustStore.sqlite3
+// (where configuration profiles put their roots); a row with an empty settings array is an anchor for every policy.
+// Apple's current root list (tools/truststore) is merged into that store every boot: rows already there (by sha1)
+// are kept, so the user's own roots stay. The built-in roots stay trusted too (they cannot be removed from here).
+// PURPLISH_ROOTCA=0 / IOSUSER_ROOTCA=0 skips the merge (rows added before stay).
+static void seed_truststore(const std::string& overlay) {
+#ifdef IOS_USER_ROOTCA
+    if (profile::os().version[0] != '6') return;
+    for (const char* e : {"PURPLISH_ROOTCA", "IOSUSER_ROOTCA"})
+        if (const char* v = getenv(e); v && !strcmp(v, "0")) return;
+    for (const char* d : {"/private", "/private/var"}) mkdir((overlay + d).c_str(), 0755);
+    const std::string dir = overlay + "/private/var/Keychains", path = dir + "/TrustStore.sqlite3";
+    mkdir(dir.c_str(), 0755);
+    struct stat st;
+    const bool existed = stat(path.c_str(), &st) == 0;
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
+        fprintf(stderr, "[seed] TrustStore: open failed: %s\n", db ? sqlite3_errmsg(db) : "?");
+        sqlite3_close(db);
+        return;
+    }
+    if (!existed) chmod(path.c_str(), 0600);
+    // securityd's own schema (SecTrustStoreServer), so it accepts a store it did not create.
+    sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS tsettings(sha1 BLOB NOT NULL DEFAULT '',subj BLOB NOT NULL DEFAULT '',"
+                     "tset BLOB,data BLOB,PRIMARY KEY(sha1));CREATE INDEX IF NOT EXISTS isubj ON tsettings(subj);",
+                 nullptr, nullptr, nullptr);
+    static const char kTset[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<array/>\n</plist>\n";
+    sqlite3_stmt* ins = nullptr;
+    int added = 0;
+    if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO tsettings(sha1,subj,tset,data) VALUES(?,?,?,?)", -1, &ins, nullptr) == SQLITE_OK) {
+        sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr);
+        for (const RootCa& r : kRootCAs) {
+            sqlite3_bind_blob(ins, 1, r.sha1, 20, SQLITE_STATIC);
+            sqlite3_bind_blob(ins, 2, r.subj, (int)r.subj_len, SQLITE_STATIC);
+            sqlite3_bind_blob(ins, 3, kTset, (int)sizeof(kTset) - 1, SQLITE_STATIC);
+            sqlite3_bind_blob(ins, 4, r.der, (int)r.der_len, SQLITE_STATIC);
+            if (sqlite3_step(ins) == SQLITE_DONE) added += sqlite3_changes(db);
+            sqlite3_reset(ins);
+        }
+        sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
+        sqlite3_finalize(ins);
+    }
+    if (added) fprintf(stderr, "[seed] TrustStore: %d root certificates added\n", added);
+    sqlite3_close(db);
+#else
+    (void)overlay;
+#endif
+}
+
 void seed_overlay(const std::string& root, const std::string& overlay) {
     if (overlay.empty()) return;
     seed_disks(overlay);
     seed_timezone(root, overlay);
+    // iPhone OS 1.x: launchctl binds launchd's job sockets itself and never creates parent directories; lockdownd's is
+    // /var/run/lockdown/localcomm (the rootfs's /private/var has no run/lockdown). Before binding, its boot cleanup
+    // remove()s every entry of /var/run, which keeps a directory that is not empty: on a phone the socket file left
+    // by the previous boot keeps lockdown/. Seed that state (an empty stale localcomm, which launchctl unlinks before
+    // bind); without it the check-in has no socket, lockdownd exits 1 and SpringBoard waits for it forever.
+    if (profile::os().version[0] == '1') {
+        mkdir((overlay + "/private").c_str(), 0755);
+        mkdir((overlay + "/private/var").c_str(), 0755);
+        mkdir((overlay + "/private/var/run").c_str(), 0775);
+        mkdir((overlay + "/private/var/run/lockdown").c_str(), 0755);
+        std::string stale = overlay + "/private/var/run/lockdown/localcomm";
+        struct stat st;
+        if (lstat(stale.c_str(), &st) != 0)
+            if (FILE* f = fopen(stale.c_str(), "w")) fclose(f);
+        // The media tree a restore leaves under root's home (1.x apps run as root). Without iTunes_Control the
+        // iPod app stays blank (no tab bar, no "No Content" page).
+        for (const char* d : {"/private/var/root", "/private/var/root/Media", "/private/var/root/Media/iTunes_Control",
+                              "/private/var/root/Media/iTunes_Control/iTunes", "/private/var/root/Media/iTunes_Control/Music"})
+            mkdir((overlay + d).c_str(), 0755);
+    }
+    seed_ios1_lockdown(overlay);
     seed_itdbprep(root, overlay);
     seed_no_telephony(root, overlay);
+    seed_ios2_carrier_label(root, overlay);
+    seed_video_decoders(overlay);
+    seed_camera_plugin(root, overlay);
+    seed_location(overlay);
+    seed_geo_urls(overlay);
+    seed_assistant(overlay);
+    seed_truststore(overlay);
 }
 
 }  // namespace kern

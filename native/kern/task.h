@@ -118,6 +118,9 @@ struct Task {
     std::string exe;
     mem::GuestMem* mem = nullptr;
     std::vector<uint32_t> bkpt_pending;                 // IOSUSER_BKPT addresses not mapped yet (bit 31: Thumb)
+    struct RelBkpt { uint32_t len, off; char kind; };
+    std::vector<RelBkpt> bkpt_rel;                       // IOSUSER_BKPT "<kind><maplen>+<off>": at off into the next
+                                                         // executable file mapping of exactly maplen bytes (a plug-in)
     std::set<uint32_t> tracepts;                        // IOSUSER_BKPT "p<addr>": re-armed tracepoints
     std::vector<std::pair<uint32_t, uint32_t>> bkpts;   // IOSUSER_BKPT: armed {addr (bit 31: Thumb), original}
     bool bkpt_deferred = false;                         // IOSUSER_BKPT_AFTER: not armed yet
@@ -142,9 +145,11 @@ struct Task {
     int wait_status = 0;                     // wait4 status word
     uint32_t umask = 022;
     std::string cwd = "/";
+    std::string chroot_root;   // chroot(2): guest path that is this task's "/" ("" = the real root); see Vfs::set_thread_root
     FdTable fds;
     // bsdthread_register
     uint32_t threadstart = 0, wqthread = 0, pthsize = 0;
+    bool wq_fineprio = false;   // iOS 8 pthread kext ABI: thread requests carry a pthread_priority_t (kern/workq.cpp)
     uint32_t targconc = 0, dispatchqueue_offset = 0;   // bsdthread_register: targetconc_ptr, dispatchqueue_offset
     // signals
     SigAction sig[32];
@@ -211,8 +216,10 @@ struct Thread {
     std::atomic<bool> gated{false};          // parked at the fork gate (Kernel::fork_gate_wait)
     std::atomic<int32_t> in_sys{0};      // kInSysGles: in a guest GL call (main.cpp gles_service)
     uint32_t sys_r[8] = {}, sys_pc = 0, sys_lr = 0, sys_r7 = 0;
+    uint64_t sys_fp64 = 0, sys_lr64 = 0;   // arm64: x29/x30 at syscall entry (thread dump frame chain)
     uint32_t qos_epoch = 0;                  // R5b: kern::qos::g_epoch this thread last checked (owner only)
     bool qos_raised = false;                 // R5b: this host thread is user-interactive (never lowered)
+    bool qos_lowered = false;                // R5c: this host thread is at utility (a system daemon; kern/qos.h)
 #ifdef IOS_USER_COOPERATIVE
     // ios-web scheduler (web/sched/SCHED-SEAMS.md): control block, entry registers
     // for a syscall restart, state kept across restarts, slice end requests.

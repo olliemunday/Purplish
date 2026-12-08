@@ -1,7 +1,15 @@
 #include "profile/profile.h"
+#include "kern/abi64.h"
 #include "kern/iokit/registry.h"
 
+#include <CommonCrypto/CommonDigest.h>
+#include <stdlib.h>
+
 #include <algorithm>
+#include <array>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +24,7 @@
 #include "kern/iokit/user_client.h"
 #include "kern/timerq.h"
 #include "host/perf.h"
+#include "gfx/gfx.h"
 
 namespace kern::iokit {
 
@@ -373,10 +382,19 @@ void Registry::apply_battery(bool notify) {
     ps->set("AvgTimeToEmpty", Value::n(ext ? 0xffff : mah * cap / 100 * 60 / 200));
     ps->set("AvgTimeToFull", Value::n(chg ? mah * (100 - cap) / 100 * 60 / 500 : 0xffff));
     if (!notify) return;
+    size_t sent = message_interest_held(ps, kIOPMMessageBatteryStatusHasChanged, nullptr, 0);
+    if (sent) fprintf(stderr, "[iokit] battery status change -> %zu interest client(s)\n", sent);
+}
+
+size_t Registry::message_interest_held(Entry* e, uint32_t msg_type, const void* arg, size_t n) {
     // IOServiceMessageUserNotification::handler (xnu IOUserClient.cpp): complex message id 53, the
     // provider in one port descriptor (MAKE_SEND), then OSNotificationHeader64 {size, type, reference
     // as sent} and IOServiceInterestContent64 {messageType, argument (4 bytes for a 32-bit task)}.
     // size is extraSize: kIOUserNotifyMaxMessageSize + sizeof(IOServiceInterestContent64) = 76.
+    // With argument data (messageClients argSize != 0) the handler copies up to 64 bytes in place of the
+    // argument and msgh_size ends after them. IOKitLib (IODispatchCalloutFromCFMessage, 11D257 arm64) hands
+    // the callback a pointer to them when more than 8 bytes follow messageType+4, else the 8-byte value.
+    if (n > kIOUserNotifyMaxMessageSize) n = kIOUserNotifyMaxMessageSize;
     size_t sent = 0;
     for (auto it = interests_.begin(); it != interests_.end();) {
         // Gone when the wake port died or the client released the notification object (no senders).
@@ -386,7 +404,7 @@ void Registry::apply_battery(bool notify) {
             it = interests_.erase(it);
             continue;
         }
-        if (it->e != ps || it->type != "IOGeneralInterest") { ++it; continue; }
+        if (it->e != e || it->type != "IOGeneralInterest") { ++it; continue; }
         auto m = std::make_unique<Message>();
         m->bits = 0x80000000u;
         m->id = kOSNotificationMessageID;
@@ -400,7 +418,7 @@ void Registry::apply_battery(bool notify) {
         d.type = 0;
         d.off = 28;
         d.ports_type = PORT_SEND;
-        PortRef pp = port_of(ps);
+        PortRef pp = port_of(e);
         pp->srights++;
         d.right = Right{pp, PORT_SEND};
         m->descs.push_back(std::move(d));
@@ -408,9 +426,15 @@ void Registry::apply_battery(bool notify) {
         put(kIOUserNotifyMaxMessageSize + 12);
         put(kIOServiceMessageNotificationType);
         m->data.insert(m->data.end(), it->ref.begin(), it->ref.end());
-        put(kIOPMMessageBatteryStatusHasChanged);
-        put(0);
-        if (it->ref.size() == 64) put(0);   // 2869: client64, 8-byte argument
+        put(msg_type);
+        if (n) {
+            const uint8_t* a = static_cast<const uint8_t*>(arg);
+            m->data.insert(m->data.end(), a, a + n);
+            while (m->data.size() & 3) m->data.push_back(0);
+        } else {
+            put(0);
+            if (it->ref.size() == 64) put(0);   // 2869: client64, 8-byte argument
+        }
         uint32_t sz = (uint32_t)m->data.size();
         memcpy(&m->data[4], &sz, 4);
         memcpy(&m->data[20], &m->id, 4);
@@ -418,7 +442,7 @@ void Registry::apply_battery(bool notify) {
         sent++;
         ++it;
     }
-    if (sent) fprintf(stderr, "[iokit] battery status change -> %zu interest client(s)\n", sent);
+    return sent;
 }
 
 struct Conn : KObject {
@@ -427,10 +451,25 @@ struct Conn : KObject {
     uint32_t type;
     std::shared_ptr<NotifyPorts> notify = std::make_shared<NotifyPorts>();
     UserClientHost host;
+    // Task that opened the connection (host's address space) and hosts for other tasks that call through the
+    // connection's port (Registry::handle, io_connect_method), by pid; mem tells a reused pid apart.
+    int ownerPid = 0;
+    mem::GuestMem* ownerMem = nullptr;
+    struct Foreign { mem::GuestMem* mem = nullptr; std::unique_ptr<UserClientHost> host; };
+    std::map<int, Foreign> foreign;
+    std::map<uint32_t, uint32_t> mapped32;   // io_connect_map_memory (old32) views: guest address -> size
     std::unique_ptr<UserClient> client;  // declared after host: destroyed first, host still valid
+    ~Conn() { if (client) for (auto& [pid, f] : foreign) client->hostGone(f.host.get()); }
     const char* kind() const override { return "io_connect"; }
     void handle(Kernel&, Task& s, std::unique_ptr<Message> m) override { r->handle(s, std::move(m), nullptr, nullptr, this); }
 };
+
+int connect_trap(void* kobject, uint32_t index, const uint32_t* args) {
+    auto* o = static_cast<ipc::KObject*>(kobject);
+    if (!o || std::strcmp(o->kind(), "io_connect") != 0) return (int)0xe00002c2;   // kIOReturnBadArgument
+    Conn* c = static_cast<Conn*>(o);
+    return c->client ? c->client->trap(index, args) : kIOReturnUnsupported;
+}
 
 namespace {
 // Stub user client: logs and refuses every call. Used for AppleCLCD / IOCoreSurfaceRoot until
@@ -451,12 +490,329 @@ struct StubClient : UserClient {
     }
 };
 // AppleKeyStore with no passcode and no content protection keys: every call succeeds with zero
-// outputs, except selector 17 (MKBGetDeviceLockState) = 3 (kMobileKeyBagDisabled: no passcode).
+// outputs, except selector 17 (MKBGetDeviceLockState) = 3 (kMobileKeyBagDisabled: no passcode), and the
+// key wrap pair securityd uses for every keychain item (aks_wrap_key / aks_unwrap_key): selector 10 wraps
+// the item's 32-byte key (scalars: keybag, class), selector 11 unwraps it. They must round-trip: with no
+// output securityd stored an empty wrapped key, could never decrypt the item again (ks_decrypt_data: GCM
+// tag mismatch), and every keychain reader failed (ubd then exits and restarts forever, and SpringBoard's
+// delete-app alert waits on it for good). No hardware key here: the wrapped form is an 8-byte marker
+// (the RFC 3394 default IV, the size AES key wrap adds) + the key. An empty or foreign blob still fails.
+// Passcode (Touch ID devices, which register AppleEffaceableStorage below; elsewhere keybagd cannot save a passcode
+// keybag, so none of this runs and the answers stay the no-passcode ones). A software system keybag: keybagd sets the
+// passcode with aks_change_secret (15) on the system bag (aks_get_system, 14), saves it (aks_save_bag, 3) to
+// systembag.kb under a key in an effaceable locker, and at boot loads it back (aks_load_bag 6, aks_set_system 5);
+// the device is then locked until aks_unlock_bag (12) gets the passcode. No real crypto: the blob carries a SHA-256
+// of the passcode, which is all this needs to tell a right passcode from a wrong one.
+struct SoftBag { bool pass = false; std::array<uint8_t, 32> hash{}; std::array<uint8_t, 16> uuid{}; };
+struct SoftAks {
+    std::mutex mu;
+    std::map<uint64_t, SoftBag> bags;   // 0 = the system bag
+    uint64_t next = 1;
+    bool locked = false, unlocked_once = false;
+    bool bio = false;   // last unlock was a fingerprint match (extended lock state 7)
+    // The system bag survives a reboot: on a device AppleKeyStore has it loaded before keybagd starts (keybagd only
+    // asks for it, aks_get_system). Kept in <overlay>/.ios-user-systembag (the host cwd is the overlay) in the
+    // aks_save_bag blob form; a passcode bag boots locked.
+    static constexpr const char* kFile = ".ios-user-systembag";
+    SoftAks();
+    void load();
+    void save_system();
+};
+static SoftAks& soft_aks() { static SoftAks a; return a; }
+// AppleKeyStore posts com.apple.mobile.keybagd.lock_status when the lock state changes: SpringBoard's
+// SBUIBiometricEventMonitor learns "device locked" only from it (and then arms the lock-screen match), and
+// reads extended state 7 after it to treat a fingerprint unlock as the unlock event.
+static ipc::Ipc* g_aks_ipc = nullptr;
+static constexpr const char* kLockStatusNote = "com.apple.mobile.keybagd.lock_status";
+static constexpr const char* kFirstUnlockNote = "com.apple.mobile.keybagd.first_unlock";
+static std::array<uint8_t, 32> secret_hash(const uint8_t* p, size_t n) {
+    std::array<uint8_t, 32> h{};
+    CC_SHA256(p, (CC_LONG)n, h.data());
+    return h;
+}
+static constexpr char kBagMagic[8] = {'P', 'R', 'P', 'L', 'A', 'K', 'S', '1'};
+SoftAks::SoftAks() { load(); }
+void SoftAks::load() {   // boot: the saved system bag, locked if it has a passcode (mu held or not yet shared)
+    bags.clear();
+    next = 1;
+    locked = unlocked_once = bio = false;
+    arc4random_buf(bags[0].uuid.data(), 16);
+    if (FILE* f = fopen(kFile, "rb")) {
+        uint8_t b[57];
+        if (fread(b, 1, sizeof b, f) == sizeof b && memcmp(b, kBagMagic, 8) == 0) {
+            bags[0].pass = b[8];
+            memcpy(bags[0].hash.data(), b + 9, 32);
+            memcpy(bags[0].uuid.data(), b + 41, 16);
+            locked = bags[0].pass;
+            fprintf(stderr, "[aks] system keybag loaded: passcode %s\n", locked ? "on (locked)" : "off");
+        }
+        fclose(f);
+    }
+}
+void SoftAks::save_system() {   // mu held
+    uint8_t b[57];
+    memcpy(b, kBagMagic, 8);
+    b[8] = bags[0].pass;
+    memcpy(b + 9, bags[0].hash.data(), 32);
+    memcpy(b + 41, bags[0].uuid.data(), 16);
+    if (FILE* f = fopen(kFile, "wb")) { fwrite(b, 1, sizeof b, f); fclose(f); }
+}
+static constexpr uint32_t kAksNotPermitted = 0xe00002e2;   // kIOReturnNotPermitted: wrong passcode
+// AppleEffaceableStorage lockers (keybagd's storeBlastableBytes = selector 6, loadBlastableBytes = 5): small blobs by
+// id, kept in <overlay>/.ios-user-effaceable (the host cwd is the overlay) so they survive a reboot as on a device.
+struct EffaceableClient : UserClient {
+    static constexpr const char* kFile = ".ios-user-effaceable";
+    static std::mutex& mu() { static std::mutex m; return m; }
+    static std::map<uint64_t, std::vector<uint8_t>> load() {
+        std::map<uint64_t, std::vector<uint8_t>> m;
+        FILE* f = fopen(kFile, "rb");
+        if (!f) return m;
+        uint64_t id; uint32_t n;
+        while (fread(&id, 8, 1, f) == 1 && fread(&n, 4, 1, f) == 1 && n <= 65536) {
+            std::vector<uint8_t> b(n);
+            if (n && fread(b.data(), 1, n, f) != n) break;
+            m[id] = std::move(b);
+        }
+        fclose(f);
+        return m;
+    }
+    static void save(const std::map<uint64_t, std::vector<uint8_t>>& m) {
+        FILE* f = fopen(kFile, "wb");
+        if (!f) return;
+        for (auto& [id, b] : m) {
+            uint32_t n = (uint32_t)b.size();
+            fwrite(&id, 8, 1, f); fwrite(&n, 4, 1, f); fwrite(b.data(), 1, n, f);
+        }
+        fclose(f);
+    }
+    int externalMethod(uint32_t sel, const uint64_t* in, uint32_t nin, const void* sin_p, size_t sin, uint64_t*, uint32_t* nout,
+                       void* sout_p, size_t* sout) override {
+        *nout = 0;
+        std::lock_guard<std::mutex> g(mu());
+        int r = kIOReturnSuccess;
+        if (sel == 6 && nin >= 1 && sin_p && sin <= 65536) {   // store
+            auto m = load();
+            m[in[0]].assign((const uint8_t*)sin_p, (const uint8_t*)sin_p + sin);
+            save(m);
+            *sout = 0;
+        } else if (sel == 5 && nin >= 1) {   // load
+            auto m = load();
+            auto it = m.find(in[0]);
+            if (it == m.end()) { *sout = 0; r = kIOReturnNotFound; }
+            else if (!sout_p || *sout < it->second.size()) { *sout = 0; r = gfx::kIOReturnNoSpace; }
+            else { memcpy(sout_p, it->second.data(), it->second.size()); *sout = it->second.size(); }
+        } else {
+            *sout = 0;
+        }
+        fprintf(stderr, "[iokit] AppleEffaceableStorage externalMethod(selector %u, id %llx, %zu bytes) -> 0x%x\n", sel,
+                nin ? (unsigned long long)in[0] : 0ull, sel == 5 ? *sout : sin, r);
+        return r;
+    }
+};
 struct KeyStoreClient : UserClient {
-    int externalMethod(uint32_t sel, const uint64_t*, uint32_t nin, const void*, size_t sin, uint64_t* out, uint32_t* nout, void*,
-                       size_t* sout) override {
+    static constexpr uint8_t kWrapMark[8] = {0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6};
+    // The keybag calls (see SoftAks). -1: not one of them, the caller answers as before.
+    static int soft_keybag(uint32_t sel, const uint64_t* in, uint32_t nin, const void* sin_p, size_t sin, uint64_t* out,
+                           uint32_t* nout, void* sout_p, size_t* sout) {
+        SoftAks& k = soft_aks();
+        std::lock_guard<std::mutex> g(k.mu);
+        const uint8_t* p = (const uint8_t*)sin_p;
+        auto done = [&](int r, size_t outn = 0) { if (sout) *sout = outn; return r; };
+        auto bag = [&](uint64_t h) -> SoftBag* { auto it = k.bags.find(h); return it == k.bags.end() ? nullptr : &it->second; };
+        switch (sel) {
+        case 14:   // aks_get_system -> handle
+            if (*nout >= 1) out[0] = 0;
+            return done(kIOReturnSuccess);
+        case 15: {   // aks_change_secret(handle, ...; struct: u32 2, then {u32 len, bytes, pad to 4} old, new)
+            SoftBag* b = nin >= 1 ? bag(in[0]) : nullptr;
+            if (!b || !p || sin < 4) return done(kIOReturnBadArgument);
+            std::vector<std::vector<uint8_t>> parts;
+            uint32_t cnt; memcpy(&cnt, p, 4);
+            size_t o = 4;
+            for (uint32_t i = 0; i < cnt && i < 4 && o + 4 <= sin; i++) {
+                uint32_t n; memcpy(&n, p + o, 4); o += 4;
+                if (o + n > sin) return done(kIOReturnBadArgument);
+                parts.emplace_back(p + o, p + o + n);
+                o += (n + 3) & ~3u;
+            }
+            if (parts.size() < 2) return done(kIOReturnBadArgument);
+            if (b->pass && secret_hash(parts[0].data(), parts[0].size()) != b->hash) return done(kAksNotPermitted);
+            b->pass = !parts[1].empty();
+            b->hash = secret_hash(parts[1].data(), parts[1].size());
+            if (in[0] == 0) k.locked = false, k.unlocked_once = true;
+            if (*nout >= 1) out[0] = 0;
+            if (in[0] == 0) k.save_system();
+            fprintf(stderr, "[aks] change_secret on bag %llu: passcode %s\n", (unsigned long long)in[0], b->pass ? "set" : "removed");
+            return done(kIOReturnSuccess);
+        }
+        case 3: {   // aks_save_bag(handle) -> blob
+            SoftBag* b = nin >= 1 ? bag(in[0]) : nullptr;
+            if (!b) return done(kIOReturnBadArgument);
+            uint8_t blob[8 + 1 + 32 + 16];
+            memcpy(blob, kBagMagic, 8);
+            blob[8] = b->pass;
+            memcpy(blob + 9, b->hash.data(), 32);
+            memcpy(blob + 41, b->uuid.data(), 16);
+            if (!sout_p || *sout < sizeof blob) return done(gfx::kIOReturnNoSpace);
+            memcpy(sout_p, blob, sizeof blob);
+            return done(kIOReturnSuccess, sizeof blob);
+        }
+        case 6: {   // aks_load_bag(blob) -> handle
+            if (!p || sin < 57 || memcmp(p, kBagMagic, 8) != 0) return done(kIOReturnBadArgument);
+            uint64_t h = k.next++;
+            SoftBag& b = k.bags[h];
+            b.pass = p[8];
+            memcpy(b.hash.data(), p + 9, 32);
+            memcpy(b.uuid.data(), p + 41, 16);
+            if (*nout >= 1) out[0] = h;
+            return done(kIOReturnSuccess);
+        }
+        case 2: {   // aks_create_bag(type; struct passcode) -> handle
+            uint64_t h = k.next++;
+            SoftBag& b = k.bags[h];
+            b.pass = p && sin;
+            b.hash = secret_hash(p, p ? sin : 0);
+            arc4random_buf(b.uuid.data(), 16);
+            if (*nout >= 1) out[0] = h;
+            return done(kIOReturnSuccess);
+        }
+        case 5: {   // aks_set_system(handle): it becomes the system bag, locked if it has a passcode
+            SoftBag* b = nin >= 1 ? bag(in[0]) : nullptr;
+            if (!b) return done(kIOReturnBadArgument);
+            if (in[0] != 0) { k.bags[0] = *b; k.bags.erase(in[0]); }
+            k.locked = k.bags[0].pass;
+            k.save_system();
+            fprintf(stderr, "[aks] set_system: passcode %s\n", k.bags[0].pass ? "on (locked)" : "off");
+            return done(kIOReturnSuccess);
+        }
+        case 4:   // aks_unload_bag(handle)
+            if (nin >= 1 && in[0] != 0) k.bags.erase(in[0]);
+            return done(kIOReturnSuccess);
+        case 12: {   // aks_unlock_bag(handle; struct passcode)
+            SoftBag* b = nin >= 1 ? bag(in[0]) : nullptr;
+            if (!b) return done(kIOReturnBadArgument);
+            bool ok = !b->pass || secret_hash(p, p ? sin : 0) == b->hash;
+            if (ok && in[0] == 0) k.locked = false, k.unlocked_once = true, k.bio = false;
+            fprintf(stderr, "[aks] unlock_bag %llu: %s\n", (unsigned long long)in[0], ok ? "ok" : "wrong passcode");
+            return done(ok ? kIOReturnSuccess : kAksNotPermitted);
+        }
+        case 8: case 32:   // MKBLockDevice (grace period: "Require Passcode" Immediately is all we do), MKBLockDeviceNow
+            if (k.bags[0].pass && !k.locked) { k.locked = true, k.bio = false; fprintf(stderr, "[aks] device locked (sel %u)\n", sel); }
+            return done(kIOReturnSuccess);
+        case 9: {   // MKBUnlockDevice(struct passcode)
+            // Empty passcode after a fingerprint unlock (SpringBoard's unlock): the keybag is already open.
+            bool ok = !k.bags[0].pass || (!sin && !k.locked) || secret_hash(p, p ? sin : 0) == k.bags[0].hash;
+            if (ok && sin) k.locked = false, k.unlocked_once = true, k.bio = false;
+            fprintf(stderr, "[aks] unlock device (%zu bytes): %s\n", sin, ok ? "ok" : "wrong passcode");
+            return done(ok ? kIOReturnSuccess : kAksNotPermitted);
+        }
+        case 13:   // aks_lock_bag(handle)
+            if (nin >= 1 && in[0] == 0 && k.bags[0].pass) k.locked = true;
+            return done(kIOReturnSuccess);
+        case 23: {   // aks_get_bag_uuid(handle) -> 16 bytes
+            SoftBag* b = nin >= 1 ? bag(in[0]) : nullptr;
+            if (!b || !sout_p || *sout < 16) return -1;
+            memcpy(sout_p, b->uuid.data(), 16);
+            return done(kIOReturnSuccess, 16);
+        }
+        }
+        return -1;
+    }
+    int externalMethod(uint32_t sel, const uint64_t* in, uint32_t nin, const void* sin_p, size_t sin, uint64_t* out, uint32_t* nout,
+                       void* sout_p, size_t* sout) override {
         for (uint32_t i = 0; i < *nout; i++) out[i] = 0;
-        if (sel == 17 && *nout >= 1) out[0] = 3;
+        static const bool aks_log = getenv("IOSUSER_AKS_LOG") != nullptr;
+        if (aks_log) {
+            fprintf(stderr, "[aks] pid %d sel %u in[%u]", (kern::Kernel::current() ? kern::Kernel::current()->task->pid : -1), sel, nin);
+            for (uint32_t i = 0; i < nin && i < 6; i++) fprintf(stderr, " %llx", (unsigned long long)in[i]);
+            fprintf(stderr, " struct %zu, out %u scalars %zu bytes\n", sin, *nout, sout ? *sout : 0);
+        }
+        // aks_wrap_key (10: in keybag, class; struct key -> out actual class; struct wrapped) and aks_unwrap_key (11: in
+        // keybag, class; struct wrapped -> struct key). iOS 8 securityd stores the class wrap returns in every keychain
+        // item (v3 blob) and maps it to the item's protection on read: class 0 and an empty wrapped key made securityd
+        // crash (SecAccessControlCopyData(NULL)) on every boot after the first. No device keys here: the "wrap" is the
+        // RFC 3394 IV (8 bytes, the real wrap's overhead) then the key, and unwrap strips it.
+        // Soft keybag (passcode) only on Touch ID devices, which have AppleEffaceableStorage; the others answer as before.
+        static const bool soft = profile::dev().touch_id;
+        if (soft && (sel == 2 || sel == 3 || sel == 4 || sel == 5 || sel == 6 || sel == 8 || sel == 9 || sel == 12 || sel == 13 ||
+                     sel == 14 || sel == 15 || sel == 23 || sel == 32)) {
+            auto state = [] {
+                SoftAks& k = soft_aks();
+                std::lock_guard<std::mutex> g(k.mu);
+                return std::make_tuple(k.bags[0].pass, k.locked, k.unlocked_once);
+            };
+            auto before = state();
+            int r = soft_keybag(sel, in, nin, sin_p, sin, out, nout, sout_p, sout);
+            if (r != -1) {
+                auto after = state();
+                if (after != before && g_aks_ipc) {   // user client methods run under Ipc::mu
+                    bool ok = g_aks_ipc->notify_post_held(kLockStatusNote);
+                    fprintf(stderr, "[aks] lock state changed (sel %u): posted lock_status%s\n", sel, ok ? "" : " FAILED (no notifyd port yet)");
+                    // First unlock since boot of a passcode bag: biometrickitd restores its templates on it.
+                    if (std::get<0>(after) && std::get<2>(after) && !std::get<2>(before)) g_aks_ipc->notify_post_held(kFirstUnlockNote);
+                }
+                return r;
+            }
+        }
+        if (profile::ios8plus() && (sel == 10 || sel == 11) && nin >= 2) {
+            static const uint8_t iv[8] = {0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6};
+            const uint8_t* src = (const uint8_t*)sin_p;
+            uint8_t* dst = (uint8_t*)sout_p;
+            if (sel == 10) {
+                if (sin + 8 > *sout) return gfx::kIOReturnNoSpace;
+                memcpy(dst, iv, 8);
+                memcpy(dst + 8, src, sin);
+                *sout = sin + 8;
+                if (*nout >= 1) out[0] = in[1];   // the class asked for
+            } else {
+                if (sin < 8 || memcmp(src, iv, 8) != 0) return kIOReturnBadArgument;   // not ours (e.g. empty, old items)
+                if (sin - 8 > *sout) return gfx::kIOReturnNoSpace;
+                memcpy(dst, src + 8, sin - 8);
+                *sout = sin - 8;
+                *nout = 0;
+            }
+            return kIOReturnSuccess;
+        }
+        bool passcode = false, locked = false, once = false;
+        if (soft) {
+            SoftAks& k = soft_aks();
+            std::lock_guard<std::mutex> g(k.mu);
+            passcode = k.bags[0].pass, locked = k.locked, once = k.unlocked_once;
+        }
+        // MKBGetDeviceLockState: 3 kMobileKeyBagDisabled (no passcode), else 1 locked / 0 unlocked.
+        if (sel == 17 && *nout >= 1) out[0] = !passcode ? 3 : locked ? 1 : 0;
+        // Extended lock state (35; MKBGetDeviceLockState with ExtendedDeviceLockState): as 17, plus 7 after an unlock
+        // by a fingerprint match.
+        if (soft && sel == 35 && *nout >= 1) {
+            bool bio;
+            { SoftAks& k = soft_aks(); std::lock_guard<std::mutex> g(k.mu); bio = k.bio; }
+            out[0] = !passcode ? 3 : locked ? 1 : bio ? 7 : 0;
+            if (sout) *sout = 0;
+            return kIOReturnSuccess;
+        }
+        if (sel == 7 && *nout >= 1 && passcode) {   // aks_get_lock_state with a passcode: bit 0 locked, bit 2 unlocked since boot
+            out[0] = (locked ? 1 : 0) | (once ? 4 : 0);
+            *sout = 0;
+            return kIOReturnSuccess;
+        }
+        // aks_get_lock_state (selector 7): bit 2 = unlocked since boot. iOS 8 MKBDeviceUnlockedSinceBoot reads it;
+        // 0 makes datamigrator launch PreBoard (the passcode-at-boot app) and wait for it forever. With no passcode a
+        // real device is unlocked since boot on every version; iOS 7 biometrickitd restores its fingerprint templates
+        // only then (else it waits for keybagd's first_unlock, which never comes). Other iOS 7 devices keep 0 for now.
+        if (sel == 7 && *nout >= 1 && (profile::ios8plus() || profile::dev().touch_id)) out[0] = 4;
+        if (sel == 10 && sin_p && sin > 0 && sin <= 64) {   // wrap
+            if (!sout_p || *sout < sin + 8) { *sout = 0; return kIOReturnBadArgument; }
+            memcpy(sout_p, kWrapMark, 8);
+            memcpy((uint8_t*)sout_p + 8, sin_p, sin);
+            *sout = sin + 8;
+            return kIOReturnSuccess;
+        }
+        if (sel == 11) {   // unwrap
+            if (!sin_p || sin <= 8 || memcmp(sin_p, kWrapMark, 8) != 0 || !sout_p || *sout < sin - 8) { *sout = 0; return kIOReturnBadArgument; }
+            memcpy(sout_p, (const uint8_t*)sin_p + 8, sin - 8);
+            *sout = sin - 8;
+            return kIOReturnSuccess;
+        }
         *sout = 0;
         static int logged = 0;
         if (logged++ < 40) fprintf(stderr, "[iokit] AppleKeyStore externalMethod(selector %u, %u scalars, %zu struct bytes) -> ok\n", sel, nin, sin);
@@ -466,6 +822,7 @@ struct KeyStoreClient : UserClient {
 std::map<std::string, UserClientFactory>& factories() {
     static std::map<std::string, UserClientFactory> f = {
         {"AppleKeyStore", [](const std::string&, uint32_t) { return std::make_unique<KeyStoreClient>(); }},
+        {"AppleEffaceableStorage", [](const std::string&, uint32_t) { return std::make_unique<EffaceableClient>(); }},
         {"AppleCLCD", [](const std::string& c, uint32_t) { return std::make_unique<StubClient>(c); }},
         {"IOCoreSurfaceRoot", [](const std::string& c, uint32_t) { return std::make_unique<StubClient>(c); }},
     };
@@ -511,9 +868,28 @@ static std::vector<std::string> chain(std::initializer_list<const char*> head) {
     return v;
 }
 
+void aks_reboot() {
+    SoftAks& k = soft_aks();
+    std::lock_guard<std::mutex> g(k.mu);
+    k.load();
+}
+
+bool aks_biometric_unlock() {
+    {
+        SoftAks& k = soft_aks();
+        std::lock_guard<std::mutex> g(k.mu);
+        if (!k.bags[0].pass || !k.locked) return false;
+        k.locked = false, k.unlocked_once = true, k.bio = true;
+    }
+    bool ok = g_aks_ipc && g_aks_ipc->notify_post(kLockStatusNote);
+    fprintf(stderr, "[aks] fingerprint match: device unlocked, posted lock_status%s\n", ok ? "" : " FAILED");
+    return true;
+}
+
 std::unique_ptr<Registry> Registry::create(Kernel& k) { return std::make_unique<Registry>(k); }
 
 Registry::Registry(Kernel& k) : k_(k) {
+    g_aks_ipc = &k.ipc;
     main_ = k.ipc.new_port("io_main", std::make_shared<MainObj>(this));
     root_ = std::make_unique<Entry>();
     root_->name = "Root";
@@ -626,10 +1002,11 @@ void Registry::load_device_tree(const std::string& path) {
         c->classes = chain({"IOService"});
         // iBoot also fills chosen/display-scale (u32; 0 in the decrypted DeviceTree.bin). iOS 6
         // backboardd (BKDisplayStartWindowServer) divides every touch location by it, so 0 made each
-        // touch point inf/NaN and contextIdAtPosition: never found a context. Gated to iOS 6 to keep
-        // the 3.x/4.x boots byte-identical; real iBoot sets it on every version.
+        // touch point inf/NaN and contextIdAtPosition: never found a context. iOS 4.3 GraphicsServices takes
+        // the main screen scale from it (0: scale 1, a 640-point screen, so UIKit picked the iPad idiom and
+        // ~ipad artwork). Gated to iOS 4.3+ to keep the 3.x/4.2.1 boots byte-identical; real iBoot sets it on every version.
         const Value* ds = c->props.get("display-scale");
-        if (profile::os().gfx_v6 && ds && ds->str.size() >= 4 && !memcmp(ds->str.data(), "\0\0\0\0", 4)) {
+        if ((profile::os().gfx_v6 || profile::os().mfb_swap_v6) && ds && ds->str.size() >= 4 && !memcmp(ds->str.data(), "\0\0\0\0", 4)) {
             uint32_t sc = profile::dev().screen_w >= 640 ? 2 : 1;
             c->set("display-scale", Value::d(std::string((const char*)&sc, 4)));
         }
@@ -646,6 +1023,9 @@ void Registry::load_device_tree(const std::string& path) {
     }
     clcd->id = next_id_++;
     clcd->user_client = "AppleCLCDUserClient";
+    // IOMobileFramebuffer::init publishes swap_notify_trace (9A334 kernelcache); iOS 5 IOMobileFramebufferOpen
+    // CFReleases the value unchecked (CF HALT, bkpt 0xcf, in SpringBoard when it is missing).
+    if (profile::os().mfb_swap_notify_trace) clcd->set("swap_notify_trace", Value::boolean(false));
     pe->children.push_back(std::move(clcd));
     auto cs = std::make_unique<Entry>();
     cs->parent = root_.get();
@@ -687,6 +1067,19 @@ void Registry::load_device_tree(const std::string& path) {
         ks->set("IOClass", Value::s("AppleKeyStore"));
         ks->user_client = "AppleKeyStoreUserClient";
         pe->children.push_back(std::move(ks));
+        // keybagd keeps the key of a passcode keybag in an effaceable locker; without the service it cannot set a
+        // passcode. Touch ID devices only for now (Touch ID unlock needs a passcode); others keep "no passcode".
+        if (profile::dev().touch_id) {
+            auto es = std::make_unique<Entry>();
+            es->parent = pe;
+            es->name = "AppleEffaceableStorage";
+            es->classes = chain({"AppleEffaceableNAND", "AppleEffaceableStorage"});
+            es->id = next_id_++;
+            es->props.kind = Value::Dict;
+            es->set("IOClass", Value::s("AppleEffaceableNAND"));
+            es->user_client = "AppleEffaceableStorageUserClient";
+            pe->children.push_back(std::move(es));
+        }
     }
     // Battery: a full battery on external power (the PMU's IOPMPowerSource). SpringBoard's status
     // bar and the power code match IOPMPowerSource (built-in) and read these properties.
@@ -718,6 +1111,20 @@ void Registry::load_device_tree(const std::string& path) {
     ps->set("AvgTimeToFull", Value::n(0xffff));
     pe->children.push_back(std::move(ps));
     apply_battery(false);   // host state, if the app already sent one (else full on external power)
+    // iPhone OS 1.x lockdownd sets the serial number on IOIpodUSBDevice and opens AppleUSBDeviceMux (usbmux) at
+    // start; with either missing it logs and exits 1, and SpringBoard waits on its localcomm socket forever.
+    if (profile::os().version[0] == '1') {
+        for (const char* cls : {"IOIpodUSBDevice", "AppleUSBDeviceMux"}) {
+            auto u = std::make_unique<Entry>();
+            u->parent = pe;
+            u->name = cls;
+            u->classes = chain({cls});
+            u->id = next_id_++;
+            u->props.kind = Value::Dict;
+            u->set("IOClass", Value::s(cls));
+            pe->children.push_back(std::move(u));
+        }
+    }
     // Module services (hid/: CMHIDTouchscreen, CMHIDButtons).
     for (auto& x : extra_services()) {
         auto e = std::make_unique<Entry>();
@@ -845,6 +1252,27 @@ PortRef Registry::port_of(Entry* e) {
 
 // ---- MIG server (iokit subsystem 2800) ----
 
+// Point a user-client host's memory functions at `t`'s address space.
+static void bindTaskMemory(UserClientHost& h, Task& t) {
+    mem::GuestMem* gm = t.mem;
+    Task* st = &t;
+    h.is64 = gm->is64;
+    h.read = [gm](uint32_t a, void* d, size_t n) { return gm->read(a, d, n); };
+    h.write = [gm](uint32_t a, const void* s, size_t n) { return gm->write(a, s, n); };
+    h.map_anywhere = [gm, st](uint32_t size) {
+        std::lock_guard<std::recursive_mutex> g(gm->mu);
+        uint32_t len = (size + mem::kPageMask) & ~mem::kPageMask;
+        uint32_t a = gm->find_free(len, st->mmap_hint);
+        if (a) gm->map(a, len, 3);
+        return a;
+    };
+    h.map_shared = [gm](void* p, uint32_t size) { return gm->map_shared(p, size, 3); };
+    h.unmap_shared = [gm](uint32_t a, uint32_t size) { gm->unmap_shared(a, size); };
+#ifdef IOS_USER_SOFT_MMU
+    h.map_object = [gm](const std::shared_ptr<mem::MemObject>& o, uint32_t size) { return gm->map_shared(o, 0, size, 3); };
+#endif
+}
+
 void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, Iter* it, Conn* conn) {
     Message& m = *mp;
     Req q(m);
@@ -871,10 +1299,17 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
             if (plane != "IODeviceTree" || !c->dt_name.empty()) v.push_back(c.get());
         return v;
     };
-    if (k_.trace) fprintf(stderr, "[iokit] id %d %s on %s\n", m.id, k_.mig_name(m.id), target ? target->name.c_str() : it ? "iterator" : conn ? "connect" : "main");
+    // Debug: IOSUSER_IOKIT_PID=<pid> traces every IOKit MIG call of that task (as --trace does for all).
+    static const int trace_pid = [] { const char* e = getenv("IOSUSER_IOKIT_PID"); return e ? atoi(e) : -1; }();
+    if (k_.trace || k_.task().pid == trace_pid)
+        fprintf(stderr, "[iokit] %d id %d %s on %s\n", k_.task().pid, m.id, k_.mig_name(m.id), target ? target->name.c_str() : it ? "iterator" : conn ? "connect" : "main");
     perf::set_call_key(perf::kKeyMig | ((uint32_t)m.id & 0xffffffu));   // the mach_msg in progress is this routine
+    // xnu-1878 (iOS 5) has no io_connect_method_var_output: its 2872/2873 are io_service_get_matching_service(_ool),
+    // one below the numbers here (9A334 kernelcache iokit subsystem 2800..2873). Replies keep m.id.
+    int mid = m.id;
+    if (profile::os().iokit_no_var_output && (mid == 2872 || mid == 2873)) mid++;
 
-    switch (m.id) {
+    switch (mid) {
     case 2800: {  // io_object_get_class -> className
         std::string c = target ? target->classes[0] : it ? "OSIterator" : conn ? (conn->service->user_client.empty() ? "IOUserClient" : conn->service->user_client) : "IOMasterPort";
         Reply r(m); r.ndr(); r.u32(0); r.cstr(c);
@@ -913,14 +1348,14 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
     case 2873:    // io_service_get_matching_service(matching) -> service (first match, or the null port)
     case 2874: {  // ..._ool(matching OOL) -> service, result (iOS 6 IOServiceGetMatchingService)
         std::string text;
-        if (m.id == 2873) text = q.cstr(0);
+        if (mid == 2873) text = q.cstr(0);
         else if (Desc* d = q.desc(0)) text.assign(d->ool.begin(), d->ool.end());
         ValueRef md = parse_xml(text.c_str());
         std::vector<Entry*> found = md ? match(*md) : std::vector<Entry*>{};
         if (k_.trace || found.empty()) fprintf(stderr, "[iokit] get_matching_service %s -> %zu\n", text.c_str(), found.size());
         Reply r(m);
         if (found.empty()) r.port(Right{}); else r.port(send(port_of(found[0])));
-        if (m.id == 2874) { r.ndr(); r.u32(0); }
+        if (mid == 2874) { r.ndr(); r.u32(0); }
         rep = r.build();
         break;
     }
@@ -989,7 +1424,29 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         break;
     }
     case 2812:    // io_registry_create_iterator(plane, options) on the main port
-    case 2835: {  // io_registry_entry_create_iterator(plane, options)
+    case 2835: {  // io_registry_entry_create_iterator(plane, options); on the main port, io_make_matching (below)
+        if (!target && !it && !conn) {
+        // io_make_matching(of_type, options, input inband) -> result, matching (io_string_t): xnu-1504/1878 MIG 2835
+        // (a skip from xnu-2050 on).
+        // xnu IOUserClient.cpp is_io_make_matching: kIOBSDNameMatching (101) = IOService::bsdNameMatching(input),
+        // {"BSD Name": input}, serialized. iOS 5.1 IOBSDNameMatching goes through it (9B206 wifid adds en0 by BSD name;
+        // without it "No Matching Service Found" and Settings shows No Wi-Fi). kIOOFPathMatching (102) not done.
+        uint32_t off = q.args_off(), type = m.u32(off), n = std::min<uint32_t>(m.u32(off + 8), 4096);
+        std::string in;
+        if (off + 12 + n <= m.data.size()) in.assign((const char*)m.data.data() + off + 12, n);
+        in = in.c_str();   // up to the NUL
+        if (type != 101) {
+            fprintf(stderr, "[iokit] io_make_matching(type %u, \"%s\") -> unsupported\n", type, in.c_str());
+            Reply r(m); r.ndr(); r.u32(0xe00002c7); r.cstr(""); rep = r.build(); break;
+        }
+        std::string esc;
+        for (char c : in) esc += c == '&' ? "&amp;" : c == '<' ? "&lt;" : c == '>' ? "&gt;" : std::string(1, c);
+        std::string x = "<dict><key>BSD Name</key><string>" + esc + "</string></dict>";
+        fprintf(stderr, "[iokit] io_make_matching(BSD name \"%s\") -> %s\n", in.c_str(), x.c_str());
+        Reply r(m); r.ndr(); r.u32(0); r.cstr(x);
+        rep = r.build();
+        break;
+        }
         int nx = 0;
         std::string plane = q.cstr(0, &nx);
         uint32_t options = q.arg(nx);
@@ -1019,7 +1476,12 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         std::string text = d ? std::string(d->ool.begin(), d->ool.end()) : "";
         fprintf(stderr, "[iokit] set_properties(%s, %s)\n", target ? target->name.c_str() : "?", text.c_str());
         if (ValueRef v = parse_xml(text.c_str()); v && target)
-            for (auto& [k, x] : v->dict) target->set(k, x);
+            for (auto& [k, x] : v->dict) {
+                target->set(k, x);
+                // iPhone OS 1.x/2.x SpringBoard -setBacklightFactor: (1.0 0x3b1ec, IOHIDEventSystemSetProperty): 0 = off.
+                if (k == "DisplayBrightnessFactor" && profile::pre3() && target->name == "CMHIDTouchscreen" && x)
+                    gfx::display_dark.store(x->kind == Value::Number && x->num == 0, std::memory_order_relaxed);
+            }
         Reply r(m); r.ndr(); r.u32(0); r.u32(0);
         rep = r.build();
         break;
@@ -1042,22 +1504,9 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         for (auto& cls : target->classes)
             if (auto fit = factories().find(cls); fit != factories().end()) { f = fit->second; break; }
         c->client = f ? f(target->classes[0], type) : std::make_unique<StubClient>(target->classes[0]);
-        mem::GuestMem* gm = sender.mem;
-        Task* st = &sender;
-        c->host.read = [gm](uint32_t a, void* d, size_t n) { return gm->read(a, d, n); };
-        c->host.write = [gm](uint32_t a, const void* s, size_t n) { return gm->write(a, s, n); };
-        c->host.map_anywhere = [gm, st](uint32_t size) {
-            std::lock_guard<std::recursive_mutex> g(gm->mu);
-            uint32_t len = (size + mem::kPageMask) & ~mem::kPageMask;
-            uint32_t a = gm->find_free(len, st->mmap_hint);
-            if (a) gm->map(a, len, 3);
-            return a;
-        };
-        c->host.map_shared = [gm](void* p, uint32_t size) { return gm->map_shared(p, size, 3); };
-        c->host.unmap_shared = [gm](uint32_t a, uint32_t size) { gm->unmap_shared(a, size); };
-#ifdef IOS_USER_SOFT_MMU
-        c->host.map_object = [gm](const std::shared_ptr<mem::MemObject>& o, uint32_t size) { return gm->map_shared(o, 0, size, 3); };
-#endif
+        bindTaskMemory(c->host, sender);
+        c->ownerPid = sender.pid;
+        c->ownerMem = sender.mem;
         {
             std::weak_ptr<NotifyPorts> np = c->notify;
             ipc::Ipc* ipcp = &k_.ipc;
@@ -1088,6 +1537,17 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
             c->host.set_property_held = [se](const std::string& key, const std::string& xml) {
                 if (ValueRef v = parse_xml(xml)) se->set(key, v);
             };
+            c->host.get_property_held = [se](const std::string& key) -> const Value* {
+                for (Entry* e = se; e; e = e->parent)
+                    if (const Value* v = e->props.get(key)) return v;
+                return nullptr;
+            };
+            Registry* reg = this;
+            c->host.send_interest = [reg, se, ipcp](uint32_t type, const void* arg, size_t n) {
+                std::lock_guard<std::mutex> g(ipcp->mu);
+                reg->message_interest_held(se, type, arg, n);
+            };
+            c->host.send_interest_held = [reg, se](uint32_t type, const void* arg, size_t n) { reg->message_interest_held(se, type, arg, n); };
         }
         c->client->host = &c->host;
         fprintf(stderr, "[iokit] service_open_extended(%s, type %u) -> %s handler\n", target->name.c_str(), type, f ? "registered" : "stub");
@@ -1135,12 +1595,16 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         if (off + nbin <= m.data.size()) memcpy(bin.data(), m.data.data() + off, nbin);
         off += (nbin + 3) & ~3u;
         // iOS 6 (xnu-2107): ool_input, ool_input_size, ool_output, ool_output_size are 64-bit (two words each).
-        const bool w64 = profile::os().comm_base != 0x40000000;
+        // iOS 4.3 (xnu-1735, Os::iokit_inband_first): still 32-bit, but already the iOS 6 order (inband count
+        // before scalar count, and inband output before scalar output in the reply).
+        const bool w64 = profile::mig64();
+        const bool ib1 = w64 || profile::os().iokit_inband_first;
+        const uint32_t step = w64 ? 8 : 4;
         uint32_t ool_in, ool_in_size, nsout, nbout, ool_out, ool_out_size;
-        if (w64) {
-            ool_in = rd(off); ool_in_size = rd(off + 8);
-            nbout = std::min<uint32_t>(rd(off + 16), 4096); nsout = std::min<uint32_t>(rd(off + 20), 16);   // inband count first
-            ool_out = rd(off + 24); ool_out_size = rd(off + 32);
+        if (ib1) {
+            ool_in = rd(off); ool_in_size = rd(off + step);
+            nbout = std::min<uint32_t>(rd(off + 2 * step), 4096); nsout = std::min<uint32_t>(rd(off + 2 * step + 4), 16);
+            ool_out = rd(off + 2 * step + 8); ool_out_size = rd(off + 2 * step + 8 + step);
         } else {
             ool_in = rd(off); ool_in_size = rd(off + 4);
             nsout = std::min<uint32_t>(rd(off + 8), 16); nbout = std::min<uint32_t>(rd(off + 12), 4096);
@@ -1155,13 +1619,28 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         bool big = ool_out && ool_out_size && !nbout;
         std::vector<uint8_t> bout(big ? std::min<uint32_t>(ool_out_size, 16u << 20) : 4096);
         size_t bout_size = big ? bout.size() : nbout;
+        // The method runs in the caller's context: a task other than the opener (the connection's port was
+        // handed on, e.g. IOSurfaceCreateMachPort) gets a host bound to its own address space.
+        UserClientHost* caller = &conn->host;
+        if (sender.pid != conn->ownerPid || sender.mem != conn->ownerMem) {
+            auto& f = conn->foreign[sender.pid];
+            if (!f.host || f.mem != sender.mem) {
+                if (f.host) conn->client->hostGone(f.host.get());
+                f.host = std::make_unique<UserClientHost>(conn->host);
+                bindTaskMemory(*f.host, sender);
+                f.mem = sender.mem;
+            }
+            caller = f.host.get();
+        }
+        conn->client->caller = caller;
         int kr = conn->client->externalMethod(selector, sin, nsin, bin.data(), bin.size(), sout, &nsout, bout.data(), &bout_size);
+        conn->client->caller = nullptr;
         if (k_.trace) fprintf(stderr, "[iokit] connect_method(%s, sel %u, %u scalars in, %zu bytes in) -> 0x%x, %u scalars, %zu bytes\n",
                               conn->service->name.c_str(), selector, nsin, bin.size(), (uint32_t)kr, nsout, bout_size);
         if (kr) { simple(kr); break; }
         if (bout_size > bout.size()) bout_size = bout.size();
         Reply r(m); r.ndr(); r.u32(0);
-        if (w64) {   // iOS 6 reply order: inband_output, scalar_output, u64 ool_output_size
+        if (ib1) {   // iOS 6 reply order: inband_output, scalar_output, ool_output_size (u64 on iOS 6)
             if (big) {
                 sender.mem->write(ool_out, bout.data(), bout_size);
                 r.u32(0);
@@ -1170,7 +1649,8 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
             }
             r.u32(nsout);
             for (uint32_t i = 0; i < nsout; i++) r.u64(sout[i]);
-            r.u32(big ? (uint32_t)bout_size : 0); r.u32(0);
+            r.u32(big ? (uint32_t)bout_size : 0);
+            if (w64) r.u32(0);
         } else {
             r.u32(nsout);
             for (uint32_t i = 0; i < nsout; i++) r.u64(sout[i]);
@@ -1195,9 +1675,22 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         uint32_t type = q.arg(0), addr = 0, size = 0;
         int kr = conn->client->mapMemory(type, &addr, &size);
         if (kr) { simple(kr); break; }
+        if (m.id == 2819) conn->mapped32[addr] = size;
         Reply r(m); r.ndr(); r.u32(0);
-        if (m.id == 2819) { r.u32(addr); r.u32(size); } else { r.u64(addr); r.u64(size); }
+        if (m.id == 2819) { r.u32(addr); r.u32(size); } else { r.u64(abi64::out(*sender.mem, addr)); r.u64(size); }   // va for a 64-bit task
         rep = r.build();
+        break;
+    }
+    case 2853: {  // io_connect_unmap_memory (old32): type, task port, address (iPhone OS 3 IOStreamClose)
+        uint32_t addr = q.arg(1);
+        if (conn) {
+            auto mit = conn->mapped32.find(addr);
+            if (mit != conn->mapped32.end()) {
+                if (conn->host.unmap_shared) conn->host.unmap_shared(addr, mit->second);
+                conn->mapped32.erase(mit);
+            }
+        }
+        simple(0);
         break;
     }
     case 2849: case 2868: {  // io_service_add_notification(type, matching, wake_port, ref) -> notification iterator

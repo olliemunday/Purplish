@@ -3,14 +3,15 @@
 // pixels straight into the guest's output IOSurfaces. VXD-NOTES.md has the reply contract.
 //
 // AppleVXD375Framework (guest) usage, from its disassembly:
-//   sel 0  open: in 88 B {w, h, codec(2 = H.264, 1 = MPEG-4 Part 2), ..., [16] bitstream surface id, [20] user address of
-//          the config (4-byte-length-prefixed SPS/PPS NALs), [21] & 0xffffff its length}.
+//   sel 0  open: in 88 B (84 on iOS 4.2.1: every word from [16] one lower) {w, h, codec(2 = H.264, 1 = MPEG-4 Part 2), ..., [16] bitstream surface id, [20] user address of
+//          the config (length-prefixed SPS/PPS NALs), [21] & 0xffffff its length, [21] >> 24 the NAL length
+//          size of config and frames (avcC lengthSize: 4, or 2 for some streams)}.
 //          out 40 B: [0] DPB size (output pool = out[0] + 3 slots, max 18), [1..8] -> GetParameter(10),
 //          [9] context handle.
 //   sel 3  {slot, IOSurface id}: bind an output slot (slot 0x3f = the bitstream surface).
 //   sel 4  {slot}: unbind.
 //   sel 2  decode: in {user address of the frame, size, frame no, output slot, flags (bit 0 encrypted),
-//          offset in the bitstream surface, ?}. The frame is 4-byte-length-prefixed NALs. out 0x41c B:
+//          offset in the bitstream surface, ?}. The frame is length-prefixed NALs (size from sel 0). out 0x41c B (0x418 on iOS 4.3/5):
 //          [1] count + [2..] slots the decoder no longer references (the framework drops one ref each),
 //          [0x42] decode error, [0x43] decrypt error, [0x44..] frame info. The framework hands the slot it
 //          passed in to VideoToolbox right after the call (decode order), so the pixels must be there.
@@ -21,7 +22,8 @@
 // surface base, where the framework copied it) and its length at [27] & 0xffffff; [27] >> 24 is the NAL
 // length size of config and frames (the avcC lengthSize, 2 or 4). [22] = bitstream surface id. sel 2 in is
 // 88 B, words 0..5 as above ([8] = a second output slot, only with a debug pref). The bitstream surface
-// is bound as slot 0x80. Out structs are unchanged. VXD-NOTES.md has the details.
+// is bound as slot 0x80. Out structs are unchanged. iOS 5.0's AppleVXD390Framework passes a 172-byte sel 0
+// struct instead: bitstream surface id [18], config address [22], length + NAL size [23]. VXD-NOTES.md has the details.
 // Ours first: the Apple headers below #define kIOReturn* as macros (same values).
 #include "gfx/gfx.h"
 #include "kern/iokit/user_client.h"
@@ -68,7 +70,10 @@ struct VxdClient : UserClient {
     uint64_t decoded = 0, failed = 0;
 
     VxdClient(std::shared_ptr<gfx::Gfx> gg, bool is390) : g(std::move(gg)), v390(is390) {}
-    ~VxdClient() override { closeSession(); }
+    ~VxdClient() override {
+        if (decoded || failed) fprintf(stderr, "[vxd] close after %llu decoded frames (%llu failed)\n", (unsigned long long)decoded, (unsigned long long)failed);
+        closeSession();
+    }
 
     void closeSession() {
         if (session) {
@@ -258,14 +263,17 @@ struct VxdClient : UserClient {
         uint32_t* o = (uint32_t*)sout;
         switch (sel) {
             case 0: {
-                if (!o || outMax < 40 || sinSize < (v390 ? 112u : 88u)) return kIOReturnSuccess;
+                if (!o || outMax < 40 || sinSize < (v390 ? 112u : 84u)) return kIOReturnSuccess;
                 memset(o, 0, 40);
                 width = w[0];
                 height = w[1];
                 codec = w[2];
                 std::vector<uint8_t> cfg;
-                uint32_t cfgAddr = v390 ? w[26] : w[20], cfgLen = v390 ? w[27] : w[21];
-                int nal = v390 && (cfgLen >> 24) == 2 ? 2 : 4;
+                // Config address / length words: VXD375 [20]/[21] (88-byte struct), [19]/[20] (84 bytes, iOS 4.2.1 8C148);
+                // VXD390 [26]/[27] (188 bytes, iOS 5.1+), [22]/[23] (172 bytes, iOS 5.0 9A334, bitstream surface id at [18]).
+                int ci = !v390 ? (sinSize >= 88 ? 20 : 19) : sinSize >= 188 ? 26 : 22;
+                uint32_t cfgAddr = w[ci], cfgLen = w[ci + 1];
+                int nal = (cfgLen >> 24) == 2 ? 2 : 4;   // VXD375 [21] / VXD390 [27] top byte
                 if (codec == 2 && readGuest(cfgAddr, cfg, cfgLen & 0xffffff)) openH264(cfg, nal);
                 else if (codec == 1) closeSession();  // MPEG-4: config arrives with the first frame (sel 2)
                 else fprintf(stderr, "[vxd] codec %u not decoded on the host\n", codec);
@@ -283,8 +291,10 @@ struct VxdClient : UserClient {
                 if (o && outMax >= 4) { o[0] = 0; *soutSize = 4; }
                 return kIOReturnSuccess;
             case 2: {
-                if (!o || outMax < 0x41c || sinSize < 28) return kIOReturnSuccess;
-                memset(o, 0, 0x41c);
+                // iOS 6+ frameworks pass a 0x41c out struct, iOS 4.3 / 5.x 0x418 (the leading fields are the same).
+                if (!o || outMax < 0x418 || sinSize < 28) return kIOReturnSuccess;
+                size_t outSize = std::min<size_t>(outMax, 0x41c);
+                memset(o, 0, outSize);
                 uint32_t slot = w[3];
                 if (v390 && sinSize >= 36 && w[8] != 0xffffffffu) {
                     static int warned;
@@ -315,12 +325,13 @@ struct VxdClient : UserClient {
                 // VT keeps its own reference frames, so the slot is free once the framework hands it on.
                 o[1] = 1;
                 o[2] = slot;
-                *soutSize = 0x41c;
+                *soutSize = outSize;
                 return kIOReturnSuccess;
             }
             case 1:
                 if (session) VTDecompressionSessionWaitForAsynchronousFrames(session);
                 fprintf(stderr, "[vxd] flush after %llu decoded frames (%llu failed)\n", (unsigned long long)decoded, (unsigned long long)failed);
+                decoded = failed = 0;   // counts are per flush (the close line reports the rest)
                 if (o && outMax >= 8) { size_t n = std::min<size_t>(outMax, 264); memset(o, 0, n); *soutSize = n; }
                 return kIOReturnSuccess;
             default:
@@ -334,9 +345,158 @@ struct VxdClient : UserClient {
     }
     void setNotificationPort(uint32_t type, uint32_t ref) override { fprintf(stderr, "[vxd] setNotificationPort type=%u ref=%x\n", type, ref); }
 };
+
+// PurplishVideoDecoder: the host side of media/guest/purplishvd.c, the VideoToolbox decoder plugin iPhone OS 1.x-3.x
+// guests get instead of Apple's hardware-level ones (profile::vt_plugins; kern/seed.cpp installs it). Struct methods:
+//   sel 0 open   in {'PVD1', codec ('avc1' | 'mp4v'), width, height, config address, config length}: the avcC / esds
+//                atom payload. out {status (0 = ok)}.
+//   sel 1 decode in {AU address, AU length, pixel format, plane count, then per plane (3 max) {base, bytes per row,
+//                width, height}}: decodes the access unit (sample data as the stream stores it) and writes the picture
+//                into the planes ('y420' 3-plane planar, or '420v' / '420f' 2-plane). out {status, 1 if written}.
+struct PvdClient : VxdClient {
+    int nal = 4;
+    explicit PvdClient(std::shared_ptr<gfx::Gfx> gg) : VxdClient(std::move(gg), false) {}
+
+    // avcC (ISO 14496-15 AVCDecoderConfigurationRecord) -> length-prefixed SPS/PPS as openH264 takes them.
+    bool openAvcC(const std::vector<uint8_t>& c) {
+        if (c.size() < 7 || c[0] != 1) { fprintf(stderr, "[pvd] bad avcC (%zu bytes)\n", c.size()); return false; }
+        nal = (c[4] & 3) + 1;
+        if (nal != 2 && nal != 4) { fprintf(stderr, "[pvd] avcC NAL length size %d not supported\n", nal); return false; }
+        std::vector<uint8_t> cfg;
+        size_t p = 5;
+        for (int set = 0; set < 2; set++) {
+            if (p >= c.size()) return false;
+            int n = set == 0 ? (c[p] & 0x1f) : c[p];
+            p++;
+            for (int i = 0; i < n; i++) {
+                if (p + 2 > c.size()) return false;
+                size_t len = (size_t)c[p] << 8 | c[p + 1];
+                p += 2;
+                if (p + len > c.size()) return false;
+                if (nal == 4) { cfg.push_back(len >> 24); cfg.push_back(len >> 16); }
+                cfg.push_back(len >> 8); cfg.push_back(len);
+                cfg.insert(cfg.end(), c.begin() + p, c.begin() + p + len);
+                p += len;
+            }
+        }
+        return openH264(cfg, nal);
+    }
+
+    // esds (version/flags, then ES_Descriptor > DecoderConfigDescriptor > DecoderSpecificInfo) -> the DSI bytes.
+    static bool esdsDsi(const std::vector<uint8_t>& e, std::vector<uint8_t>& dsi) {
+        size_t p = 4;
+        auto desc = [&](uint8_t& tag, size_t& len) {
+            if (p >= e.size()) return false;
+            tag = e[p++];
+            len = 0;
+            for (int i = 0; i < 4 && p < e.size(); i++) {
+                uint8_t b = e[p++];
+                len = len << 7 | (b & 0x7f);
+                if (!(b & 0x80)) break;
+            }
+            return p + len <= e.size();
+        };
+        uint8_t tag; size_t len;
+        if (!desc(tag, len) || tag != 3) return false;
+        uint8_t fl = e[p + 2];
+        p += 3;
+        if (fl & 0x80) p += 2;                           // dependsOn_ES_ID
+        if (fl & 0x40) { if (p >= e.size()) return false; p += 1 + e[p]; }   // URL
+        if (fl & 0x20) p += 2;                           // OCR_ES_Id
+        if (!desc(tag, len) || tag != 4) return false;
+        p += 13;
+        if (!desc(tag, len) || tag != 5) return false;
+        dsi.assign(e.begin() + p, e.begin() + p + len);
+        return true;
+    }
+
+    // Copy the decoded 420v picture into the guest's planes.
+    bool writePlanes(CVImageBufferRef img, uint32_t fmt, const uint32_t* pl, uint32_t np) {
+        if (!host || !host->write) return false;
+        CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+        const uint8_t* y = (const uint8_t*)CVPixelBufferGetBaseAddressOfPlane(img, 0);
+        const uint8_t* uv = (const uint8_t*)CVPixelBufferGetBaseAddressOfPlane(img, 1);
+        size_t ybpr = CVPixelBufferGetBytesPerRowOfPlane(img, 0), uvbpr = CVPixelBufferGetBytesPerRowOfPlane(img, 1);
+        size_t yw = CVPixelBufferGetWidthOfPlane(img, 0), yh = CVPixelBufferGetHeightOfPlane(img, 0);
+        size_t cw = CVPixelBufferGetWidthOfPlane(img, 1), ch = CVPixelBufferGetHeightOfPlane(img, 1);
+        bool ok = y && uv;
+        auto P = [&](int i, int f) { return pl[4 * i + f]; };   // f: 0 base, 1 bpr, 2 width, 3 height
+        std::vector<uint8_t> row;
+        auto copy = [&](int i, const uint8_t* src, size_t sbpr, size_t w, size_t h) {
+            size_t rows = std::min<size_t>(h, P(i, 3)), n = std::min<size_t>({w, (size_t)P(i, 1), sbpr});
+            for (size_t r = 0; r < rows && ok; r++) ok = host->write(P(i, 0) + (uint32_t)(r * P(i, 1)), src + r * sbpr, n);
+        };
+        if (ok && fmt == 0x79343230 && np == 3) {           // 'y420': Y, Cb, Cr planes
+            copy(0, y, ybpr, yw, yh);
+            for (int c = 0; c < 2 && ok; c++) {
+                size_t rows = std::min<size_t>(ch, P(1 + c, 3)), w = std::min<size_t>(cw, P(1 + c, 1));
+                row.resize(w);
+                for (size_t r = 0; r < rows && ok; r++) {
+                    const uint8_t* s = uv + r * uvbpr + c;
+                    for (size_t x = 0; x < w; x++) row[x] = s[2 * x];
+                    ok = host->write(P(1 + c, 0) + (uint32_t)(r * P(1 + c, 1)), row.data(), w);
+                }
+            }
+        } else if (ok && np == 2) {                          // '420v' / '420f': Y, CbCr
+            copy(0, y, ybpr, yw, yh);
+            copy(1, uv, uvbpr, cw * 2, ch);
+        } else {
+            static int warned;
+            if (warned++ < 4) fprintf(stderr, "[pvd] output format %.4s with %u planes not supported\n", (const char*)&fmt, np);
+            ok = false;
+        }
+        CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+        return ok;
+    }
+
+    int externalMethod(uint32_t sel, const uint64_t*, uint32_t, const void* sin, size_t sinSize, uint64_t*, uint32_t* nout,
+                       void* sout, size_t* soutSize) override {
+        const uint32_t* w = (const uint32_t*)sin;
+        if (nout) *nout = 0;
+        size_t outMax = soutSize ? *soutSize : 0;
+        if (soutSize) *soutSize = 0;
+        uint32_t* o = (uint32_t*)sout;
+        if (!o || outMax < 4) return kIOReturnSuccess;
+        if (sel == 0 && sinSize >= 24 && w[0] == 0x50564431) {
+            codec = w[1]; width = w[2]; height = w[3];
+            std::vector<uint8_t> cfg;
+            bool ok = readGuest(w[4], cfg, std::min<uint32_t>(w[5], 1u << 16));
+            if (ok && codec == 0x61766331) ok = openAvcC(cfg);
+            else if (ok && codec == 0x6d703476) {
+                std::vector<uint8_t> dsi;
+                ok = esdsDsi(cfg, dsi) && openMP4V(dsi.data(), dsi.size());
+                if (!ok) fprintf(stderr, "[pvd] no MPEG-4 decoder config in the esds (%zu bytes)\n", cfg.size());
+            } else if (ok) { fprintf(stderr, "[pvd] codec %.4s not supported\n", (const char*)&codec); ok = false; }
+            fprintf(stderr, "[pvd] open %.4s %ux%u config %u bytes: %s\n", (const char*)&codec, width, height, w[5], ok ? "ok" : "failed");
+            o[0] = ok ? 0 : 1;
+            *soutSize = 4;
+            return kIOReturnSuccess;
+        }
+        if (sel == 1 && sinSize >= 16 + 12 * 4 && outMax >= 8) {
+            std::vector<uint8_t> au;
+            o[0] = (uint32_t)-12909; o[1] = 0;   // kVTVideoDecoderBadDataErr
+            *soutSize = 8;
+            if (!readGuest(w[0], au, std::min<uint32_t>(w[1], 16u << 20))) return kIOReturnSuccess;
+            CVImageBufferRef img = decode(au);
+            if (!img) return kIOReturnSuccess;
+            if (writePlanes(img, w[2], w + 4, std::min<uint32_t>(w[3], 3))) { o[0] = 0; o[1] = 1; decoded++; }
+            CVPixelBufferRelease(img);
+            return kIOReturnSuccess;
+        }
+        return kIOReturnUnsupported;
+    }
+};
 }  // namespace
 
 void registerUserClients(std::shared_ptr<gfx::Gfx> g) {
+    if (profile::vt_plugins()) {   // iPhone OS 1.x-3.x: the guest decoder plugin (media/guest) instead of the SoC's
+        kern::iokit::register_service("PurplishVideoDecoder", {"PurplishVideoDecoder"}, "<dict></dict>");
+        kern::iokit::register_user_client("PurplishVideoDecoder", [g](const std::string&, uint32_t type) {
+            fprintf(stderr, "[pvd] open type %u\n", type);
+            return std::make_unique<PvdClient>(g);
+        });
+        return;
+    }
     const char* cls = profile::dev().vxd_class;   // nullptr: no video decoder service
     if (!cls) return;
     bool is390 = !strcmp(cls, "AppleVXD390");     // otherwise AppleVXD375
