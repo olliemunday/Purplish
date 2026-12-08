@@ -29,6 +29,7 @@
 #include <unordered_map>
 
 #include "host/perf.h"
+#include "kern/yield.h"
 
 namespace kern::ipc {
 
@@ -116,8 +117,10 @@ public:
         Node n(key, wp);
         link(n);
         uint64_t pt = perf::wait_begin((uint32_t)wp);
+        yield::block_begin();
         if (key) n.cv.wait_for(lk, kKeyedRecheck);
         else n.cv.wait(lk);
+        yield::block_end();
         perf::wait_end(pt);
         unlink(n);
     }
@@ -125,6 +128,7 @@ public:
         Node n(key, wp);
         link(n);
         uint64_t pt = perf::wait_begin((uint32_t)wp);
+        yield::block_begin();
         std::cv_status st;
         if (key && tp - C::now() > kKeyedRecheck) {
             n.cv.wait_for(lk, kKeyedRecheck);
@@ -132,6 +136,7 @@ public:
         } else {
             st = n.cv.wait_until(lk, tp);
         }
+        yield::block_end();
         perf::wait_end(pt);
         unlink(n);
         return st;

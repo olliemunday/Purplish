@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "host/perf.h"
+#include "kern/yield.h"
 
 namespace kern::hostio {
 
@@ -121,14 +122,19 @@ inline ssize_t recvmsg(int h, msghdr* m, int fl) { uint64_t t = perf::io_begin()
 // perf: a poll / kevent that can sleep is a wait (charged to the guest's select / poll / kevent call).
 inline int poll(pollfd* p, nfds_t n, int timeout_ms) {
     uint64_t t = timeout_ms ? perf::wait_begin(perf::kKeyLabel | perf::kLabelHostPoll) : 0;
+    if (timeout_ms) yield::block_begin();
     int r = ::poll(p, n, timeout_ms);
+    if (timeout_ms) yield::block_end();
     perf::wait_end(t);
     return r;
 }
 inline int kqueue() { return ::kqueue(); }
 inline int kevent(int kq, const struct kevent* ch, int nch, struct kevent* ev, int nev, const timespec* to) {
-    uint64_t t = nev && (!to || to->tv_sec || to->tv_nsec) ? perf::wait_begin(perf::kKeyLabel | perf::kLabelHostKevent) : 0;
+    const bool can_sleep = nev && (!to || to->tv_sec || to->tv_nsec);
+    uint64_t t = can_sleep ? perf::wait_begin(perf::kKeyLabel | perf::kLabelHostKevent) : 0;
+    if (can_sleep) yield::block_begin();
     int r = ::kevent(kq, ch, nch, ev, nev, to);
+    if (can_sleep) yield::block_end();
     perf::wait_end(t);
     return r;
 }

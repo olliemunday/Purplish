@@ -23,6 +23,8 @@ extern "C" int thread_switch(unsigned int thread_name, int option, unsigned int 
 #include "kern/sync.h"
 #include "kern/host_vm.h"
 #include "host/perf.h"
+#include "kern/yield.h"
+#include "profile/profile.h"
 
 namespace kern {
 
@@ -231,6 +233,13 @@ static int32_t trap_sleep_until(Kernel& k, std::unique_lock<std::mutex>& lk, std
     return (t.exiting || k.thread().kicked) ? KERN_ABORTED : KERN_SUCCESS;
 }
 
+namespace yield {
+bool enabled() {
+    static const bool on = [] { const char* e = getenv("IOSUSER_YIELD_PARK"); return !e || atoi(e) != 0; }();
+    return on;
+}
+}  // namespace yield
+
 void Kernel::mach_trap(int num) {
     cpu::Cpu& c = cpu();
     uint32_t r0 = c.reg(0);
@@ -265,6 +274,19 @@ void Kernel::mach_trap(int num) {
 #ifdef IOS_USER_COOPERATIVE
         c.halt(); thread().yield_req = true;   // S6: run_slice returns Yield
 #else
+        // As on the device (kern/yield.h): with ncpu other guest threads runnable, the yielder blocks until
+        // they block or its quantum (10 ms) ends; thread_switch DEPRESS for its time. SWITCH_OPTION_WAIT keeps
+        // the timed wait below.
+        if (yield::enabled() && yield::others() >= (int)profile::ncpu() && (num != -61 || c.reg(1) <= 1)) {
+            uint32_t us = 10000;
+            if (num == -61 && c.reg(1) == 1 && c.reg(2)) us = std::min<uint32_t>(c.reg(2), 1000) * 1000u;
+            Thread& th = thread();
+            Task& tk = task();
+            bool o = yield::park((int)profile::ncpu(), std::chrono::microseconds(us),
+                                 [&] { return tk.exiting || th.kicked.load(std::memory_order_relaxed); });
+            c.set_reg(0, num == -61 ? (uint32_t)KERN_SUCCESS : (o ? 1u : 0u));
+            return;
+        }
 #ifdef __APPLE__
         // R5b (PURPLISH_QOS_SWITCH): the host's own traps, as xnu syscall_subr.c: swtch_pri depresses and
         // blocks only when others are runnable and returns whether they are; thread_switch(name, option, ms)

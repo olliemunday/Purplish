@@ -1,4 +1,5 @@
 #include "cpu/dynarmic_a32.h"
+#include "kern/yield.h"
 
 #include <atomic>
 #include <chrono>
@@ -164,7 +165,9 @@ struct CodeMemoryWait {
         }
         uint64_t pt = perf::wait_begin(perf::kKeyLabel | perf::kLabelJitPool);   // [jank-thr] wait "jit_pool_wait"
         dynarmic_jit_reclaim(16u << 20);
+        kern::yield::block_begin();
         std::this_thread::sleep_for(std::chrono::milliseconds(std::min(20u, 1u + n)));
+        kern::yield::block_end();
         perf::wait_end(pt);
         return true;
     }

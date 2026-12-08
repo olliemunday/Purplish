@@ -608,6 +608,8 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
 }
 
 void Kernel::run_current(Thread& th) {
+    {
+    yield::Live live;   // runnable-thread count for guest yields (kern/yield.h)
     for (;;) {
         // Also before run(): a thread created (or resumed) while fork_from shares pages must not store yet.
         if (th.task->fork_gate.load()) fork_gate_wait(th);
@@ -636,6 +638,7 @@ void Kernel::run_current(Thread& th) {
         th.cpu->resume();
         suspend_point(th);
         deliver_signals(th);
+    }
     }
     thread_exit(th);
 }
