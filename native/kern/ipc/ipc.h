@@ -207,7 +207,9 @@ public:
 
     uint64_t serial = 0;
     TraceFlag trace;
-    std::function<void()> on_enqueue;   // kqueue wakeup hook (called with mu held)
+    // kqueue wakeup hook (called with mu held): a message was queued on `port` (receive right in port->receiver's
+    // space), or nullptr: something else (a task exiting, ...), so every kqueue is looked at.
+    std::function<void(Port*)> on_enqueue;
 
 private:
     Port* pick(Task& t, uint32_t rcv_name, int32_t& err);

@@ -123,17 +123,24 @@ bool mach_any(Kq& kq) {
 // Ipc::on_enqueue (Ipc::mu held): a message was queued somewhere, or a task is exiting.
 // A direct receive in mach_ready runs with g_mu held and can queue notifications (copyout
 // releases rights): then the scan is deferred until mach_ready returns (t_defer).
+// With a port: a Mach knote names a right in its kqueue owner's space, and a port (or a set holding it) can
+// only be watched from the space with its receive right, so only the receiver's kqueues can have become
+// ready (xnu keeps the knotes on the port's klist for the same reason). Others are not scanned.
 thread_local bool t_in_ready = false, t_deferred = false;
-void on_enqueue_locked() {
+void on_enqueue_locked(ipc::Port* port = nullptr) {
+    static const bool all = getenv("IOSUSER_KQ_SCAN_ALL") != nullptr;   // debug: the old scan of every kqueue
+    Task* only = port && !all ? port->receiver : nullptr;
+    if (port && !all && !only) return;   // in transit or a kernel object: in no space, no knote can see it
     for (auto& [fd, kq] : g_kqs) {
+        if (only && kq.owner != only) continue;
         if (mach_any(kq)) trigger(fd, kReadyIdent);
         if (kq.owner && kq.owner->exiting) trigger(kq.w, kWakeIdent);
     }
 }
-void on_enqueue() {
-    if (t_in_ready) { t_deferred = true; return; }
+void on_enqueue(ipc::Port* port) {
+    if (t_in_ready) { t_deferred = true; return; }   // the deferred pass scans every kqueue
     std::lock_guard<std::mutex> g(g_mu);
-    on_enqueue_locked();
+    on_enqueue_locked(port);
 }
 
 void wake_all() {

@@ -697,7 +697,7 @@ void Kernel::exit_task_locked(Task& t, int code, bool set_status) {
 #endif
     }
     ipc.cv.notify_all();
-    if (ipc.on_enqueue) ipc.on_enqueue();
+    if (ipc.on_enqueue) ipc.on_enqueue(nullptr);
 }
 
 void Kernel::suspend_point(Thread& th) {

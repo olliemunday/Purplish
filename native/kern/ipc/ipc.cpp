@@ -622,7 +622,7 @@ void Ipc::deliver(std::unique_ptr<Message> m) {
     // Wake only receivers blocked on this port or on a set holding it (see wait.h).
     cv.notify_key(p.get());
     for (PortSet* s : p->sets) cv.notify_key(s);
-    if (on_enqueue) on_enqueue();
+    if (on_enqueue) on_enqueue(p.get());
 }
 
 Port* Ipc::pick(Task& t, uint32_t name, int32_t& err) {

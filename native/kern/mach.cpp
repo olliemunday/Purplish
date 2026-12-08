@@ -673,7 +673,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         }
         ipc.cv.notify_key(p);   // a receiver blocked on p sees RCV_PORT_CHANGED
         // Queued messages now reachable through the set: wake its receivers (was a broadcast to every thread).
-        if (m.id != 3227 && se && !p->queue.empty()) { ipc.cv.notify_key(se->pset.get()); if (ipc.on_enqueue) ipc.on_enqueue(); }
+        if (m.id != 3227 && se && !p->queue.empty()) { ipc.cv.notify_key(se->pset.get()); if (ipc.on_enqueue) ipc.on_enqueue(p); }
         simple(KERN_SUCCESS);
         break;
     }
