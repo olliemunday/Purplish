@@ -93,6 +93,9 @@ ios_user_target(ios-user
     hid/queue.cpp
     hid/hid.cpp
     hid/register.cpp
+    hid/gps.cpp
+    # Touch ID (bio/): Mesa sensor + SEP matcher stand-in (iPhone 5s)
+    bio/mesa.cpp
     # media (media/): video decoder
     media/vxd.cpp media/camera.cpp media/camera_host.mm
     # audio (audio/): iOS 6 IOAudio2Device

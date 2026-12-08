@@ -70,7 +70,7 @@ static const Device kDevices[] = {
      640, 1136, 1024, 1048576, "AppleD1972PMUPowerSource", 1560, nullptr,
      "arm64", 0, 0x37a09642, 1300000000, "AppleCS42L65Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
-     "AppleCS42L65Audio:Reference:glob=ap2x", 2, "Codec", true, true},
+     "AppleCS42L65Audio:Reference:glob=ap2x", 2, "Codec", true, nullptr, true, false, true},
 };
 
 // iOS 6.1.3 status bar % per CurrentCapacity (UIKit _UIDeviceBatteryDisplayLevel). Unplugged it is

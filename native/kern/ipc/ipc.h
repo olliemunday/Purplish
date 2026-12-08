@@ -197,6 +197,13 @@ public:
     // `dest` gets a copy of the right (dest_type PORT_SEND or PORT_SEND_ONCE); `body` follows
     // the 24-byte header. Returns false if the port is null or dead.
     bool send_from_host(const PortRef& dest, uint32_t dest_type, int32_t msgh_id, const void* body, size_t n);
+    // Darwin notify_post from host code (a kernel extension posting, e.g. AppleKeyStore's
+    // com.apple.mobile.keybagd.lock_status): libnotify's _notify_server_post_4 simpleroutine to notifyd.
+    // notifyd's server port is learnt from the first notify_ipc request any task sends it. Returns
+    // false until then. Takes mu itself.
+    bool notify_post(const char* name);
+    bool notify_post_held(const char* name);   // same, Ipc::mu already held (e.g. in a user client method)
+    std::weak_ptr<Port> notifyd;   // notifyd's server port (see notify_post)
 
     // Notifications.
     void notify_no_senders(Port& p);

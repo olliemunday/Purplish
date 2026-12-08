@@ -51,6 +51,11 @@ struct UserClientHost {
     // A registry property of the opened service, else of its provider (parent); null when neither has it.
     // Inside a handler call only (Ipc::mu held). The value stays valid until the property is next set.
     std::function<const Value*(const std::string& key)> get_property_held;
+    // IOService::messageClients on the opened service: an IOGeneralInterest notification (IOServiceAddInterestNotification)
+    // with msg_type and n bytes of argument data (0: a zero argument word; at most 64 bytes). send_interest takes
+    // Ipc::mu (any thread outside a handler call); send_interest_held is for use inside a handler call.
+    std::function<void(uint32_t msg_type, const void* arg, size_t n)> send_interest;
+    std::function<void(uint32_t msg_type, const void* arg, size_t n)> send_interest_held;
 };
 
 struct UserClient {

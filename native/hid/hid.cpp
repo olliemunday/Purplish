@@ -22,9 +22,10 @@ using kern::iokit::kIOReturnUnsupported;
 constexpr int kIOReturnError = (int)0xe00002bc;  // what real services answer to copyEvent
 constexpr int kIOReturnNoMemory = (int)0xe00002bd;
 
-enum class Kind { Touch, Buttons, Accel, Gyro };
+enum class Kind { Touch, Buttons, Accel, Gyro, Compass, Mesa };
+Kind kindOf(Sensor s) { return s == Sensor::Gyro ? Kind::Gyro : s == Sensor::Compass ? Kind::Compass : Kind::Accel; }
 const char* kindClass(Kind k) {
-    return k == Kind::Touch ? kTouchscreenClass : k == Kind::Buttons ? kButtonsClass : k == Kind::Accel ? kAccelClass : kGyroClass;
+    return k == Kind::Touch ? kTouchscreenClass : k == Kind::Buttons ? kButtonsClass : k == Kind::Accel ? kAccelClass : k == Kind::Gyro ? kGyroClass : k == Kind::Mesa ? kMesaClass : kCompassClass;
 }
 
 class Client;
@@ -327,7 +328,10 @@ std::unique_ptr<kern::iokit::UserClient> makeButtonsClient(const std::shared_ptr
     return std::make_unique<Client>(stateOf(h), Kind::Buttons);
 }
 std::unique_ptr<kern::iokit::UserClient> makeSensorClient(const std::shared_ptr<Hid>& h, Sensor s) {
-    return std::make_unique<Client>(stateOf(h), s == Sensor::Gyro ? Kind::Gyro : Kind::Accel);
+    return std::make_unique<Client>(stateOf(h), kindOf(s));
+}
+std::unique_ptr<kern::iokit::UserClient> makeMesaClient(const std::shared_ptr<Hid>& h) {
+    return std::make_unique<Client>(stateOf(h), Kind::Mesa);
 }
 
 }  // namespace hid

@@ -484,6 +484,10 @@ int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, u
 #endif
 
     int32_t rc = copyin(t, remote, bits & 0x1f, m->dest);
+    // libnotify requests (subsystem notify_ipc 78945668; notifyd's replies are +100) go to notifyd's
+    // server port: remember it for notify_post.
+    if (rc == KERN_SUCCESS && m->dest.port && !m->dest.port->kobj && m->id >= 78945668 && m->id < 78945668 + 100)
+        notifyd = m->dest.port;
     if (rc != KERN_SUCCESS || !m->dest.port) {
         if (trace || rc != KERN_SUCCESS)
             fprintf(stderr, "[ipc] pid %d %s: send id %d: invalid dest 0x%x disp %u (kr %d)\n", t.pid, t.exe.c_str(), m->id, remote, bits & 0x1f, rc);
@@ -809,6 +813,42 @@ bool Ipc::send_from_host(const PortRef& dest, uint32_t dest_type, int32_t msgh_i
     if (n) memcpy(m->data.data() + 24, body, n);
     put32(m->data, 4, (uint32_t)m->data.size());
     put32(m->data, 20, (uint32_t)msgh_id);
+    deliver(std::move(m));
+    return true;
+}
+
+bool Ipc::notify_post(const char* name) {
+    std::lock_guard<std::mutex> g(mu);
+    return notify_post_held(name);
+}
+
+bool Ipc::notify_post_held(const char* name) {
+    PortRef dest = notifyd.lock();
+    if (!dest || dest->dead || !name) return false;
+    // _notify_server_post_4(server, name: notify_name): complex simpleroutine, id 78945693. Body: one
+    // OOL descriptor holding the name, NDR record, nameCnt. Kernel (32-bit) form;
+    // copyout widens the descriptor for a 64-bit notifyd.
+    size_t len = strlen(name);                // like libnotify's notify_post: no NUL
+    auto m = std::make_unique<Message>();
+    dest->srights++;
+    m->dest = Right{dest, PORT_SEND};
+    m->id = 78945693;
+    m->bits = kComplex;
+    m->data.assign(52, 0);
+    put32(m->data, 0, kComplex);
+    put32(m->data, 4, 52);
+    put32(m->data, 20, (uint32_t)m->id);
+    put32(m->data, 24, 1);                    // descriptor count
+    put32(m->data, 32, (uint32_t)len);        // OOL size (address filled at copyout)
+    m->data[38] = 1;                          // copy: virtual
+    m->data[39] = 1;                          // MACH_MSG_OOL_DESCRIPTOR
+    m->data[44] = 1;                          // NDR_record: int_rep little endian
+    put32(m->data, 48, (uint32_t)len);        // nameCnt
+    Desc d;
+    d.type = 1;
+    d.off = 28;
+    d.ool.assign(name, name + len);
+    m->descs.push_back(std::move(d));
     deliver(std::move(m));
     return true;
 }

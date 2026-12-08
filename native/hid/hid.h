@@ -16,6 +16,8 @@ constexpr const char* kTouchscreenClass = "CMHIDTouchscreen";
 constexpr const char* kButtonsClass = "CMHIDButtons";
 constexpr const char* kAccelClass = "CMHIDAccelerometer";   // PrimaryUsage 0xFF00/3 (backboardd, locationd)
 constexpr const char* kGyroClass = "CMHIDGyro";             // PrimaryUsage 0xFF00/9 (locationd)
+constexpr const char* kCompassClass = "CMHIDCompass";       // PrimaryUsage 0xFF00/10 (locationd, iOS 6)
+constexpr const char* kMesaClass = "CMHIDMesa";             // PrimaryUsage 0x20/0x10 (Touch ID sensor; MobileGestalt asks for it)
 
 enum class Phase { Began, Moved, Ended };
 constexpr int kMaxFingers = 5;   // contact slots; finger identities/indices 2, 3, 4, 5, 1 (SpringBoard 4 drops > 5)
@@ -111,6 +113,8 @@ public:
 std::unique_ptr<kern::iokit::UserClient> makeTouchscreenClient(const std::shared_ptr<Hid>& h);
 std::unique_ptr<kern::iokit::UserClient> makeButtonsClient(const std::shared_ptr<Hid>& h);
 std::unique_ptr<kern::iokit::UserClient> makeSensorClient(const std::shared_ptr<Hid>& h, Sensor s);
+// The Touch ID sensor's HID service: opens and maps a queue like the others, never reports an event.
+std::unique_ptr<kern::iokit::UserClient> makeMesaClient(const std::shared_ptr<Hid>& h);
 
 // Main build only (register.cpp, needs kern/iokit/registry.cpp): register both factories.
 void registerUserClients(std::shared_ptr<Hid> h, bool sensors = false, bool compass = false);   // sensors: accel + gyro; compass: magnetometer

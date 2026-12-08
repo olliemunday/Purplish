@@ -20,7 +20,9 @@ struct TouchPoint {
     TouchPhase phase;
     int x, y;      // screen pixels, clamped
 };
-enum class Button { Home, Power, VolumeUp, VolumeDown, Ringer };   // Ringer: switch level (down = ring, up = silent)
+// Ringer: switch level (down = ring, up = silent). Home is a touch on the button: on Touch ID devices the guest's
+// sensor state decides whether it is a press (bio::home_touch); HomePress is a press with no finger on the sensor.
+enum class Button { Home, Power, VolumeUp, VolumeDown, Ringer, HomePress };
 
 // One CoreMotion sample in the device frame (portrait: +x right, +y up, +z out of the screen).
 struct MotionSample {

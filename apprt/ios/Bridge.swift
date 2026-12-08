@@ -7,6 +7,7 @@ final class DeviceBackend: EmulatorBackend {
     private lazy var screen: UIView = purplish_make_screen_view()
     func screenView() -> UIView { screen }
     func button(_ b: HWButton, down: Bool) { purplish_button(Int32(b.rawValue), down) }
+    func setFingerKnown(_ known: Bool) { purplish_touch_id_known(known) }
     func frameImage() -> CGImage? { purplish_copy_frame_image() }
     func touch(phase: Int, x: Int, y: Int) { purplish_touch(Int32(phase), Int32(x), Int32(y)) }
     func touches(_ t: [ScreenTouch]) {

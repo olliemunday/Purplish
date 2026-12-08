@@ -31,6 +31,7 @@
 
 #include "cpu/dynarmic_a32.h"
 #include "gfx/gfx.h"
+#include "bio/mesa.h"
 #include "hid/hid.h"
 #include "host/display.h"
 #include "host/spinner.h"
@@ -174,6 +175,7 @@ static void gles_service(mem::GuestMem& m, uint32_t rt) {
 // --script: one command per line, "<seconds since start> <command> [args]":
 //   T tap X Y | T swipe X0 Y0 X1 Y1 [ms] | T button home|power|volup|voldown [ms] | T png NAME | T quit
 //   | T restart (test: act as if launchd called reboot(RB_AUTOBOOT))
+//   | T finger on|off|known|unknown (Touch ID: a finger on/off the Home button's sensor; which finger)
 //   (button: held for ms, default 100; e.g. "button power 3000" brings up "slide to power off")
 struct ScriptCmd { double t; std::vector<std::string> w; };
 static std::vector<ScriptCmd> load_script(const std::string& path) {
@@ -543,7 +545,11 @@ int main(int argc, char** argv) {
     };
     dcb.button = [hidDev](host::Button b, bool down) {
         static const hid::Button map[] = {hid::Button::Home, hid::Button::Power, hid::Button::VolumeUp, hid::Button::VolumeDown,
-                                         hid::Button::Ringer};
+                                         hid::Button::Ringer, hid::Button::Home};
+        if (b == host::Button::Home && profile::dev().touch_id) {
+            bio::home_touch(down, [hidDev](bool d) { hidDev->button(hid::Button::Home, d); });
+            return;
+        }
         hidDev->button(map[(int)b], down);
     };
     std::unique_ptr<host::Display> display = host::Display::create((int)pdev.screen_w, (int)pdev.screen_h, "ios-user: " + exe, dcb, headless);
@@ -610,6 +616,8 @@ int main(int argc, char** argv) {
     // services (touch dead). The same empty entry is enough there.
     if (profile::dev().abm_baseband && atoi(profile::os().version) == 5)
         kern::iokit::register_service("AppleBaseband", {"AppleBaseband"}, "<dict></dict>");
+    // Touch ID (iPhone 5s): biometrickitd's sensor driver and the SEP's matcher (bio/mesa.cpp).
+    if (profile::dev().touch_id) bio::register_mesa();
     if (profile::dev().abm_baseband && atoi(profile::os().version) >= 7) {
         kern::iokit::register_service("AppleBaseband", {"AppleBaseband"}, "<dict></dict>");
         kern::iokit::register_service("AppleIPAppender", {"AppleIPAppender"}, "<dict></dict>");
@@ -869,6 +877,7 @@ int main(int argc, char** argv) {
         vfs.reset_whiteouts();
         seed_overlay_dir();
         net::reseed(overlay);   // Wi-Fi service: an erased overlay has none, and configd would write a DHCP one
+        kern::iokit::aks_reboot();   // passcode keybag: locked again, or gone after an erase
         auto nm = std::make_unique<mem::GuestMem>();
         cpu::Context c2;
         std::string e2, g2;
@@ -1041,6 +1050,14 @@ int main(int argc, char** argv) {
                     hidDev->button(b, false);
                 } else if (w[0] == "ringer" && w.size() > 1) {   // ringer <0|1>: switch level as the HID value
                     hidDev->button(hid::Button::Ringer, w[1] != "0");
+                } else if (w[0] == "hometouch") {   // hometouch [ms]: a touch on the Home button as a host UI sends it
+                    auto press = [&](bool d) { hidDev->button(hid::Button::Home, d); };
+                    bio::home_touch(true, press);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(std::max(20, num(1, 150))));
+                    bio::home_touch(false, press);
+                } else if (w[0] == "finger" && w.size() > 1) {   // finger on|off|known|unknown: Touch ID sensor (bio/mesa.cpp)
+                    if (w[1] == "on" || w[1] == "off") bio::finger(w[1] == "on");
+                    else bio::set_finger_known(w[1] == "known");
                 } else if (w[0] == "png" && w.size() > 1 && !png_dir.empty()) {
                     disp->savePNG(png_dir + "/" + w[1] + ".png");
                 } else if (w[0] == "poweroff") {   // test hook: reboot(RB_HALT) at the end of a shutdown

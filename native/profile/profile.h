@@ -59,6 +59,10 @@ struct Device {
                                                // and SpringBoard never opens Voice Control or Siri on a Home hold.
     bool arm64 = false;                        // 64-bit device (A7+): launchd and the system run arm64 (A64 JIT,
                                                // 64-bit ABI, kern/abi64.cpp); 32-bit apps still use the A32 path
+    bool audio_codec_records = false;          // I/O on the audio_class device is a recording (host microphone):
+                                               // N41, where output goes through the Speaker amp. Elsewhere the codec
+                                               // also plays, so its mics are only published (audio_codec_dsrc).
+    bool touch_id = false;                     // Touch ID home button (iPhone 5s): Mesa sensor + SEP stand-in (bio/mesa.cpp)
 };
 
 struct Os {
