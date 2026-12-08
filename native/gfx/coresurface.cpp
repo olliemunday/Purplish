@@ -236,9 +236,31 @@ struct CoreSurfaceClient : UserClient {
                 xmlInt(d, "IOCSBufferWidth", w); xmlInt(d, "IOCSBufferHeight", h); xmlInt(d, "IOCSBufferPixelFormat", f);
                 xmlInt(d, "IOCSBufferPitch", p); xmlInt(d, "IOCSBufferAllocSize", a); xmlInt(d, "IOCSBufferAddress", ad);
                 xmlInt(d, "IOCSBufferOffset", off);
-                if (g->cfg.trace) fprintf(stderr, "[gfx] CoreSurface(v1) create xml=%s\n", xml.c_str());
+                if (g->cfg.trace || getenv("IOSUSER_SURF_PLANES")) fprintf(stderr, "[gfx] CoreSurface(v1) create xml=%s\n", xml.c_str());
                 auto s = newSurfaceV1((uint32_t)w, (uint32_t)h, (uint32_t)f, (uint32_t)p, (uint32_t)a, (uint32_t)ad, xmlTrue(d, "IOCSBufferGlobal"));
                 s->offset = (uint32_t)off;
+                // IOCSBufferPlaneInfo: <array> of plane <dict>s (CoreVideo's planar 'y420' buffers; the 2.x keys are
+                // cut to 20 characters: IOCSBufferPlaneHeigh).
+                auto pit = d.find("IOCSBufferPlaneInfo");
+                if (pit != d.end()) {
+                    const std::string arr = deref(pit->second);
+                    size_t q = arr.find('>') + 1;
+                    for (uint64_t v; s->planes.size() < 16;) {
+                        size_t lt = arr.find("<dict", q);
+                        if (lt == std::string::npos) break;
+                        size_t end = skipElement(arr, lt);
+                        auto pd = parseDict(arr.substr(lt, end - lt));
+                        Surface::Plane pl;
+                        if (xmlInt(pd, "IOCSBufferPlaneWidth", v)) pl.width = (uint32_t)v;
+                        if (xmlInt(pd, "IOCSBufferPlaneHeigh", v) || xmlInt(pd, "IOCSBufferPlaneHeight", v)) pl.height = (uint32_t)v;
+                        if (xmlInt(pd, "IOCSBufferPlanePitch", v)) pl.bytesPerRow = (uint32_t)v;
+                        if (xmlInt(pd, "IOCSBufferPlaneOffset", v)) pl.offset = (uint32_t)v;
+                        if (xmlInt(pd, "IOCSBufferPlaneSize", v)) pl.size = (uint32_t)v;
+                        s->planes.push_back(pl);
+                        q = end;
+                    }
+                }
+                s->yuvShadow = s->pixelFormat == 0x79343230 && s->planes.size() >= 3 && !s->wrapped;   // 'y420' (gfx.h)
                 return idOut(s->id);
             }
             case 6: {  // create{w, h, fmt, pitch, allocSize, address}
@@ -280,7 +302,15 @@ struct CoreSurfaceClient : UserClient {
                 put(0x14, s->offset);
                 put(0x18, s->pixelFormat);
                 put(0x1c, s->bytesPerElement);
-                put(0x20, 0);
+                // Plane records (CoreSurfaceClientBufferGetBaseAddressOfPlane: base + record +0x10).
+                uint32_t np = (uint32_t)std::min<size_t>(s->planes.size(), (kInfoSizeV1 - 0x24) / 24);
+                put(0x20, np);
+                for (uint32_t i = 0; i < np; i++) {
+                    const auto& P = s->planes[i];
+                    size_t r = 0x24 + 24 * i;
+                    put(r + 0x04, P.width); put(r + 0x08, P.height); put(r + 0x0c, P.size);
+                    put(r + 0x10, P.offset); put(r + 0x14, P.bytesPerRow);
+                }
                 memcpy(stOut, info, kInfoSizeV1);
                 *stOutSize = kInfoSizeV1;
                 if (g->cfg.trace) fprintf(stderr, "[gfx] CoreSurface(v1) lock id=%u base=0x%08x %ux%u\n", s->id, base, s->width, s->height);

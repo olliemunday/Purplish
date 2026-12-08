@@ -303,6 +303,36 @@ static void seed_ios1_lockdown(const std::string& overlay) {
     CFRelease(ark);
 }
 
+// iPhone OS 1.x-3.x: the guest video decoder plugin (media/guest/purplishvd.c) at the paths VideoToolbox loads
+// decoders from, over Apple's hardware-specific ones. Rewritten whenever it differs, so a new build replaces it.
+static void seed_video_decoders(const std::string& overlay) {
+#ifdef IOS_USER_GUEST_VD
+    if (!profile::vt_plugins()) return;
+    std::string dir = overlay;
+    for (const char* d : {"/System", "/System/Library", "/System/Library/VideoDecoders"}) {
+        dir = overlay + d;
+        mkdir(dir.c_str(), 0755);
+    }
+    for (const char* name : {"H264H1.videodecoder", "MP4VH1.videodecoder"}) {
+        std::string path = dir + "/" + name;
+        bool same = false;
+        if (FILE* f = fopen(path.c_str(), "rb")) {
+            std::string cur(kPurplishVdSize + 1, '\0');
+            same = fread(&cur[0], 1, cur.size(), f) == kPurplishVdSize && !memcmp(cur.data(), kPurplishVd, kPurplishVdSize);
+            fclose(f);
+        }
+        if (same) continue;
+        if (FILE* f = fopen(path.c_str(), "wb")) {
+            fwrite(kPurplishVd, 1, kPurplishVdSize, f);
+            fclose(f);
+            chmod(path.c_str(), 0755);
+        }
+    }
+#else
+    (void)overlay;
+#endif
+}
+
 void seed_overlay(const std::string& root, const std::string& overlay) {
     if (overlay.empty()) return;
     seed_disks(overlay);
@@ -331,6 +361,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_itdbprep(root, overlay);
     seed_no_telephony(root, overlay);
     seed_ios2_carrier_label(root, overlay);
+    seed_video_decoders(overlay);
 }
 
 }  // namespace kern

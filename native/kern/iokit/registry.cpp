@@ -435,11 +435,19 @@ struct Conn : KObject {
     mem::GuestMem* ownerMem = nullptr;
     struct Foreign { mem::GuestMem* mem = nullptr; std::unique_ptr<UserClientHost> host; };
     std::map<int, Foreign> foreign;
+    std::map<uint32_t, uint32_t> mapped32;   // io_connect_map_memory (old32) views: guest address -> size
     std::unique_ptr<UserClient> client;  // declared after host: destroyed first, host still valid
     ~Conn() { if (client) for (auto& [pid, f] : foreign) client->hostGone(f.host.get()); }
     const char* kind() const override { return "io_connect"; }
     void handle(Kernel&, Task& s, std::unique_ptr<Message> m) override { r->handle(s, std::move(m), nullptr, nullptr, this); }
 };
+
+int connect_trap(void* kobject, uint32_t index, const uint32_t* args) {
+    auto* o = static_cast<ipc::KObject*>(kobject);
+    if (!o || std::strcmp(o->kind(), "io_connect") != 0) return (int)0xe00002c2;   // kIOReturnBadArgument
+    Conn* c = static_cast<Conn*>(o);
+    return c->client ? c->client->trap(index, args) : kIOReturnUnsupported;
+}
 
 namespace {
 // Stub user client: logs and refuses every call. Used for AppleCLCD / IOCoreSurfaceRoot until
@@ -1311,9 +1319,22 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         uint32_t type = q.arg(0), addr = 0, size = 0;
         int kr = conn->client->mapMemory(type, &addr, &size);
         if (kr) { simple(kr); break; }
+        if (m.id == 2819) conn->mapped32[addr] = size;
         Reply r(m); r.ndr(); r.u32(0);
         if (m.id == 2819) { r.u32(addr); r.u32(size); } else { r.u64(abi64::out(*sender.mem, addr)); r.u64(size); }   // va for a 64-bit task
         rep = r.build();
+        break;
+    }
+    case 2853: {  // io_connect_unmap_memory (old32): type, task port, address (iPhone OS 3 IOStreamClose)
+        uint32_t addr = q.arg(1);
+        if (conn) {
+            auto mit = conn->mapped32.find(addr);
+            if (mit != conn->mapped32.end()) {
+                if (conn->host.unmap_shared) conn->host.unmap_shared(addr, mit->second);
+                conn->mapped32.erase(mit);
+            }
+        }
+        simple(0);
         break;
     }
     case 2849: case 2868: {  // io_service_add_notification(type, matching, wake_port, ref) -> notification iterator

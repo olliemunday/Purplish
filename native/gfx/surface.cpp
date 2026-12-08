@@ -32,7 +32,10 @@ static inline void put_addr(uint8_t* p, uint32_t a, bool is64) { uint64_t v = is
 static inline uint32_t get32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 [[maybe_unused]] static constexpr bool kPaceDefault = true;   // P1 deferred scanout; PURPLISH_PACE=0 composes inside SwapEnd
 
+static std::atomic<Gfx*> g_current{nullptr};   // for y420_shadow (one display per emulator)
+
 Gfx::Gfx(Config c) : cfg(std::move(c)), screen(cfg.width * cfg.height, 0xff000000u) {
+    g_current = this;
     // The framebuffer's default layer surface (GetLayerDefaultSurface returns id 1). Backing is
     // allocated lazily in the first task that looks it up.
     auto s = std::make_shared<Surface>();
@@ -208,6 +211,8 @@ void Gfx::transferEnd(uint32_t) {}
 #endif
 
 Gfx::~Gfx() {
+    Gfx* self = this;
+    g_current.compare_exchange_strong(self, nullptr);
     v1stop_ = true;
     if (v1scan_.joinable()) v1scan_.join();
 }
@@ -248,6 +253,8 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
             const uint32_t hp = 0x4000;
             uint32_t px = ((s.allocSize ? s.allocSize : 0x1000) + hp - 1) & ~(hp - 1);
             uint32_t total = px + hp;
+            if (s.yuvShadow && total <= kYuvShadowOff) total = kYuvShadowOff + ((s.width * s.height * 4 + hp - 1) & ~(hp - 1));
+            else s.yuvShadow = false;
             s.memObj = mem::MemObject::contig(mem::default_pool(), total / 4096);
             if (!s.memObj || !s.memObj->host_ptr()) { s.memObj.reset(); return false; }
             s.hostSize = total;
@@ -261,6 +268,8 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
             const uint32_t hp = 0x4000;
             uint32_t px = ((s.allocSize ? s.allocSize : 0x1000) + hp - 1) & ~(hp - 1);
             uint32_t total = px + hp;
+            if (s.yuvShadow && total <= kYuvShadowOff) total = kYuvShadowOff + ((s.width * s.height * 4 + hp - 1) & ~(hp - 1));
+            else s.yuvShadow = false;
             void* p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
             if (p == MAP_FAILED) return false;
             s.hostMem = std::shared_ptr<uint8_t>((uint8_t*)p, [total](uint8_t* q) { munmap(q, total); });
@@ -384,13 +393,29 @@ void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
     put32(o + 0x14, s.bytesPerRow);
     put32(o + 0x18, s.offset);
     put32(o + 0x1c, s.pixelFormat);
-    put32(o + 0x24, 0);  // plane count: non-planar
     uint16_t bpe = s.bytesPerElement;
     memcpy(o + 0x2c, &bpe, 2);
     o[0x2e] = s.elemW;
     o[0x2f] = s.elemH;
     put32(o + 0x30, s.seed);
     put32(o + 0x34, state);
+    // Planes (iOS 3.1.3 / 4.2.1 / 4.3.5 IOSurfaceClientGet*OfPlane; client object = reply + 8): count @0x24, 36-byte
+    // records from 0x38: +0 state block, +4 width, +8 height, +0x10 offset from base, +0x14 bytes per row,
+    // +0x1c bytes per element (u16), +0x1e / +0x1f element width / height.
+    uint32_t np = (uint32_t)std::min<size_t>(s.planes.size(), 8);
+    put32(o + 0x24, np);
+    for (uint32_t i = 0; i < np; i++) {
+        const auto& p = s.planes[i];
+        uint8_t* r = o + 0x38 + 36 * i;
+        put32(r + 0x00, state);
+        put32(r + 0x04, p.width);
+        put32(r + 0x08, p.height);
+        put32(r + 0x10, p.offset);
+        put32(r + 0x14, p.bytesPerRow);
+        memcpy(r + 0x1c, &p.bytesPerElement, 2);
+        r[0x1e] = p.elemW;
+        r[0x1f] = p.elemH;
+    }
     o[0x4b8] = s.tiled ? 1 : 0;
 }
 
@@ -528,6 +553,41 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
 
 std::atomic<bool> display_dark{false};
 
+void y420_shadow(uint32_t id) {
+    Gfx* g = g_current.load();
+    if (!g) return;
+    std::shared_ptr<Surface> s;
+    {
+        std::lock_guard<std::mutex> lk(g->mu);
+        s = g->find(id);
+    }
+    if (!s || !s->yuvShadow || !s->hasHost() || s->planes.size() < 3) return;
+    const auto &Y = s->planes[0], &U = s->planes[1], &V = s->planes[2];
+    const uint32_t w = s->width, h = s->height;
+    if (!w || !h || w > Y.bytesPerRow || (w + 1) / 2 > U.bytesPerRow || (w + 1) / 2 > V.bytesPerRow ||
+        (uint64_t)Y.offset + (uint64_t)Y.bytesPerRow * h > s->stateOff ||
+        (uint64_t)U.offset + (uint64_t)U.bytesPerRow * ((h + 1) / 2) > s->stateOff ||
+        (uint64_t)V.offset + (uint64_t)V.bytesPerRow * ((h + 1) / 2) > s->stateOff ||
+        (uint64_t)kYuvShadowOff + (uint64_t)w * h * 4 > s->hostSize)
+        return;
+    uint8_t* base = s->hostBase();
+    // BT.601 video range, as transferCsc (gfx/register.cpp).
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t* yp = base + Y.offset + (size_t)y * Y.bytesPerRow;
+        const uint8_t* up = base + U.offset + (size_t)(y / 2) * U.bytesPerRow;
+        const uint8_t* vp = base + V.offset + (size_t)(y / 2) * V.bytesPerRow;
+        uint8_t* o = base + kYuvShadowOff + (size_t)y * w * 4;
+        for (uint32_t x = 0; x < w; x++) {
+            int c = ((int)yp[x] - 16) * 298, d = (int)up[x / 2] - 128, e = (int)vp[x / 2] - 128;
+            int r = (c + 409 * e + 128) >> 8, gg = (c - 100 * d - 208 * e + 128) >> 8, b = (c + 516 * d + 128) >> 8;
+            o[4 * x] = (uint8_t)std::clamp(b, 0, 255);
+            o[4 * x + 1] = (uint8_t)std::clamp(gg, 0, 255);
+            o[4 * x + 2] = (uint8_t)std::clamp(r, 0, 255);
+            o[4 * x + 3] = 0xff;
+        }
+    }
+}
+
 void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
     uint32_t paceMax = 0;   // [pace]: newest game frame among the composed layers
     static const Layer kNone[3] = {};
@@ -535,7 +595,10 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
     std::vector<uint32_t> out(cfg.width * cfg.height, bg);
     std::vector<uint8_t> row;
     std::vector<uint32_t> conv;
-    for (int L = 0; L < 3; L++) {
+    // Z order 0, 2, 1: during a movie the render server puts the video on layer 2 and the UI (movie
+    // controls, alpha) on layer 1, with layer 0 off (3.1.3 and 6.1.3 swap traces); the UI goes on top.
+    static const int kOrder[3] = {0, 2, 1};
+    for (int L : kOrder) {
         uint32_t id = cur[L].id;
         if (!id) continue;
         int sx = cur[L].src[0], sy = cur[L].src[1], sW = cur[L].src[2], sH = cur[L].src[3];
@@ -561,6 +624,7 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
         uint32_t bpe = s.bytesPerElement ? s.bytesPerElement : 4;
         const bool fullRange = s.pixelFormat == 0x34323066;  // '420f'; '420v' is video range
         const bool nv12 = (s.pixelFormat == 0x34323076 || fullRange) && s.planes.size() >= 2;
+        const bool y420 = s.pixelFormat == 0x79343230 && s.planes.size() >= 3;  // 'y420' (iPhone OS 1-3 decoder output)
         row.resize((size_t)sW * bpe);
         conv.resize(sW);
         int lastSrcY = -1;
@@ -581,6 +645,24 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
                 if (!readSrc(C.offset + (uint32_t)(syy / 2) * C.bytesPerRow + (uint32_t)x0, row.data() + n, (size_t)((n + 1) & ~1)))
                     break;
                 nv12Row(fullRange, row.data(), row.data() + n, sx - x0, conv.data(), sW);
+                lastSrcY = syy;
+            }
+            if (syy != lastSrcY && y420) {
+                // Planar 4:2:0: luma row + half-width Cb and Cr rows, interleaved into an NV12 row (video range).
+                const auto& Y = s.planes[0];
+                const auto& B = s.planes[1];
+                const auto& R = s.planes[2];
+                int x0 = sx & ~1, n = std::min<int>(sW + (sx - x0) + 1, (int)Y.width - x0);
+                if (n <= 0) break;
+                int h = (n + 1) / 2;
+                row.resize((size_t)n + 4 * (size_t)h);
+                uint8_t *cb = row.data() + n + 2 * h, *cr = cb + h;
+                if (!readSrc(Y.offset + (uint32_t)syy * Y.bytesPerRow + (uint32_t)x0, row.data(), (size_t)n)) break;
+                if (!readSrc(B.offset + (uint32_t)(syy / 2) * B.bytesPerRow + (uint32_t)x0 / 2, cb, (size_t)h)) break;
+                if (!readSrc(R.offset + (uint32_t)(syy / 2) * R.bytesPerRow + (uint32_t)x0 / 2, cr, (size_t)h)) break;
+                uint8_t* il = row.data() + n;
+                for (int i = 0; i < h; i++) { il[2 * i] = cb[i]; il[2 * i + 1] = cr[i]; }
+                nv12Row(false, row.data(), il, sx - x0, conv.data(), sW);
                 lastSrcY = syy;
             }
             if (syy != lastSrcY) {

@@ -71,7 +71,14 @@ struct Surface {
     // IOSurfacePlaneInfo (planar formats such as '420v'): offsets are from the surface base.
     struct Plane { uint32_t width = 0, height = 0, bytesPerRow = 0, offset = 0, size = 0; uint16_t bytesPerElement = 1; uint8_t elemW = 1, elemH = 1; };
     std::vector<Plane> planes;
+    // iPhone OS 1-3 CoreSurface v1 'y420' (a movie frame): QuartzCore's software renderer reads surface contents as
+    // BGRA (Kernel::patch_quartzcore2), so these surfaces also get a BGRA copy at kYuvShadowOff, which y420_shadow()
+    // fills from the planes when the renderer draws the surface.
+    bool yuvShadow = false;
 };
+constexpr uint32_t kYuvShadowOff = 0x100000;
+// Convert surface `id`'s y420 planes into its BGRA shadow (no-op for any other surface). Called by the kernel.
+void y420_shadow(uint32_t id);
 
 // [pace] (perf on only): newest game frame serial held by `s`: a tag from an accel transfer into it, else a
 // game present into one of its guest mappings (same size). 0 = none. Defined in surface.cpp.

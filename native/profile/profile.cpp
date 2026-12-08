@@ -45,7 +45,7 @@ static const Device kDevices[] = {
      320, 480, 128, 262144, "ApplePCF50635PMUPowerSource", 1150, "AppleH1CLCD",
      "armv6", 6, 0x8ff620d8, 412000000, "AppleWM8991Audio", nullptr,
      // UID from Celestial.framework/N82/RouteNameToAudioDeviceUID.plist ("Default"; WM1817 = Apple's WM8991 part).
-     "AppleBasebandOutput:Baseband Output;AppleBasebandInput:Baseband Input", 1, "WM1817 Output Device audio0"},
+     "AppleBasebandOutput:Baseband;AppleBasebandInput:Baseband Input", 1, "Codec"},
     // iPhone 5s (GSM), 16 GB space grey (A7 bring-up, branch ios-versions). 640x1136, 1 GB, S5L8960X (Cyclone, arm64,
     // 2 cores, 1.3 GHz). The system is arm64-only on this device (launchd, SpringBoard, daemons); 32-bit apps use the
     // armv7s cache. PMU, codec and video decoder class names are the iPhone 5 ones until read from an n51 kernelcache.
@@ -136,7 +136,8 @@ static const Os kOses[] = {
     // iOS 3.1.3 (xnu-1357), bring-up on branch ios-versions (iPhone 3GS). Same syscall numbers as the iOS 4 table for everything it calls so far;
     // threads come from Mach thread_create_running, not bsdthread_create; no libdispatch.
     {"ios3.1.3", "7E18", "3.1.3", "10.0.0d3", 199506, "xnu-1357.5.30~6", &kern::ios3_table,
-     2, 1, 1, true, false, 0, true, true},
+     2, 1, 1, true, false, 0, true, true, 0x40000000, false, false,
+     true},   // audio_v6: mediaserverd's IOAudio2Device ("Codec"); without it a movie with sound never starts its clock
     // iPhone OS 1.0 (build 1A543a, Darwin 9.0.0d1), bring-up on branch ios-versions (iPhone 2G). Boots to Home
     // (no GL needed), stock apps run. Starts from the iOS 3 flags and the iOS 4 syscall numbering (kern/syscalls_ios4.cpp ios1_table). No dyld shared cache (it came with
     // 3.1); armv6 binaries. The xnu string is a guess until a kernel from the IPSW is read.

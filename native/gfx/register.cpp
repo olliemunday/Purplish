@@ -1,4 +1,5 @@
 // Glue into the iokit server. Built only into the main ios-user target (needs kern/iokit/registry.cpp).
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -170,6 +171,48 @@ struct AccelClient : UserClient {
                 }
             }
         }
+        std::lock_guard<std::mutex> lk(g->mu);
+        if (auto pd = g->find(dstId)) { pd->seed++; g->writeState(*pd); }
+        return true;
+    }
+    // Colour conversion ("CSC"): bi-planar 4:2:0 ('420v' video range / '420f' full range) into a 32-bit 'BGRA' or
+    // 'ARGB' surface, BT.601, rotated or scaled like the copies. iPhone OS 3 mediaserverd sends every movie frame
+    // through it (the H.264 output to a BGRA surface).
+    bool transferCsc(const Surface& s, const Surface& d, uint32_t dstId) {
+        const auto& Y = s.planes[0];
+        const auto& C = s.planes[1];
+        bool full = s.pixelFormat == 0x34323066, argb = d.pixelFormat == 0x41524742;
+        if (!Y.width || !Y.height || Y.width > Y.bytesPerRow || C.bytesPerRow < (Y.width + 1) / 2 * 2 || !d.width || !d.height ||
+            d.width * 4 > d.bytesPerRow)
+            return false;
+        if ((uint64_t)Y.offset + (uint64_t)Y.bytesPerRow * Y.height > s.stateOff ||
+            (uint64_t)C.offset + (uint64_t)C.bytesPerRow * ((Y.height + 1) / 2) > s.stateOff ||
+            (uint64_t)d.offset + (uint64_t)d.bytesPerRow * d.height > d.stateOff)
+            return false;
+        const uint8_t* yp = s.hostBase() + Y.offset;
+        const uint8_t* cp = s.hostBase() + C.offset;
+        uint8_t* dp = d.hostBase() + d.offset;
+        bool rot = d.width == Y.height && d.height == Y.width && Y.width != Y.height;
+        g->transferBegin(dstId);
+        for (uint32_t y = 0; y < d.height; y++) {
+            uint8_t* drow = dp + (size_t)y * d.bytesPerRow;
+            for (uint32_t x = 0; x < d.width; x++) {
+                uint32_t sr, sc;
+                if (rot) { sr = Y.height - 1 - x; sc = y; }
+                else { sr = (uint32_t)((uint64_t)y * Y.height / d.height); sc = (uint32_t)((uint64_t)x * Y.width / d.width); }
+                const uint8_t* c = cp + (size_t)(sr / 2) * C.bytesPerRow + (size_t)(sc & ~1u);
+                int Cb = c[0] - 128, Cr = c[1] - 128, v = yp[(size_t)sr * Y.bytesPerRow + sc];
+                int l = full ? v * 256 : (v - 16) * 298, r, gg, b;
+                if (full) { r = l + 359 * Cr; gg = l - 88 * Cb - 183 * Cr; b = l + 454 * Cb; }
+                else { r = l + 409 * Cr; gg = l - 100 * Cb - 208 * Cr; b = l + 516 * Cb; }
+                uint8_t R8 = (uint8_t)std::clamp((r + 128) >> 8, 0, 255), G8 = (uint8_t)std::clamp((gg + 128) >> 8, 0, 255),
+                        B8 = (uint8_t)std::clamp((b + 128) >> 8, 0, 255);
+                uint8_t* o = drow + (size_t)x * 4;
+                if (argb) { o[0] = 255; o[1] = R8; o[2] = G8; o[3] = B8; }
+                else { o[0] = B8; o[1] = G8; o[2] = R8; o[3] = 255; }
+            }
+        }
+        g->transferEnd(dstId);
         std::lock_guard<std::mutex> lk(g->mu);
         if (auto pd = g->find(dstId)) { pd->seed++; g->writeState(*pd); }
         return true;

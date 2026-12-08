@@ -200,6 +200,9 @@ static Ret map_file_tiger(Kernel& k, const uint32_t* a, uint32_t slide_p) {
             static const std::string lk = "/LayerKit.framework/LayerKit";
             if (f && f->gpath.size() >= lk.size() && f->gpath.compare(f->gpath.size() - lk.size(), lk.size(), lk) == 0)
                 k.patch_layerkit1(k.mem(), at, at + m.size);
+            static const std::string qc = "/QuartzCore.framework/QuartzCore";
+            if (f && f->gpath.size() >= qc.size() && f->gpath.compare(f->gpath.size() - qc.size(), qc.size(), qc) == 0)
+                k.patch_quartzcore2(k.mem(), at, at + m.size);
             if (!k.task().bkpt_pending.empty() || !k.task().bkpts.empty()) k.rearm_breakpoints(k.task(), at, at + m.size);
         }
         k.invalidate(k.task(), at, m.size, Kernel::Inval::Mmap);

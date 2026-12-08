@@ -165,8 +165,9 @@ struct CodecClient : UserClient {
             bool run = sel == 0;
             std::thread([h, run] { h->set_property("is running", run ? "<true/>" : "<false/>"); }).detach();
             // iPhone OS 1.x HAL caches "is running" (IOA2_Device::IsHWRunning, +0x108) and only changes it on
-            // 'goin' / 'halt' (HandleDeviceNotification); its IO thread spins until the device says it runs.
-            if (profile::os().version[0] == '1' && profile::os().version[1] == '.') notify({{0, fourcc(run ? "goin" : "halt"), 0, 0, 0}});
+            // 'goin' / 'halt' (HandleDeviceNotification); its IO thread spins until the device says it runs. iPhone OS 2.x
+            // likewise (IOA2_HWDevice +0x1b8, set only by ConnectionNotificationPortCallBack; StartIOCycleTimingServices waits).
+            if ((profile::os().version[0] == '1' || profile::os().version[0] == '2') && profile::os().version[1] == '.') notify({{0, fourcc(run ? "goin" : "halt"), 0, 0, 0}});
         } else if (sel == 5 && nin == 1) {
             // Request a stream format (VirtualAudio's 'sfmt'). Like the real driver, nothing changes
             // yet: the device announces a configuration change ('conf'), and the HAL stops I/O and
@@ -395,7 +396,12 @@ std::string device_props(const char* uid = "Codec", uint32_t first_id = kCodecDe
         controls += ctl(fourcc("slct"), fourcc("dsrc"), scope, 0, ids.empty() ? 0 : ids[0],
                         kv("selectors", items + "</array>") + (multi ? kv("multi-selector", "<true/>") : ""), multi ? all + "</array>" : "");
     }
-    return "<dict>" + kv("device name", std::string("<string>") + uid + "</string>") + kv("device UID", std::string("<string>") + uid + "</string>") +
+    // iPhone OS 2 CoreAudio loads a device's HAL plug-in lazily, by the bundle the device names (there is no
+    // AudioDriverPlugIns scan as on 3.x): without it mediaserverd never opens the codec and nothing plays.
+    std::string plugin;
+    if (profile::os().version[0] == '2' && profile::os().version[1] == '.')
+        plugin = kv("plug-in bundle ID", "<string>com.apple.audio.CoreAudio.VirtualAudio</string>");
+    return "<dict>" + plugin + kv("device name", std::string("<string>") + uid + "</string>") + kv("device UID", std::string("<string>") + uid + "</string>") +
            kv("device manufacturer", "<string>Apple Inc.</string>") + kv("transport type", num(fourcc("bltn"))) +
            kv("clock domain", num(0)) + kv("is private", "<false/>") + kv("is running", "<false/>") +
            kv("exclusive access owner", num(0xffffffff)) + kv("sample rate", num((uint64_t)kRate << 32, 64)) +

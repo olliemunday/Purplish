@@ -59,6 +59,8 @@ struct UserClient {
     // With the client's reference word (IOConnectSetNotificationPort's last argument, e.g. the
     // IOAudio2 HAL's device object, which its notifications must carry back). Default: drop it.
     virtual void setNotificationPort(uint32_t type, uint32_t reference) { setNotificationPort(type); }
+    // iokit_user_client_trap (Mach trap -100, IOConnectTrap0-6): index and its six arguments. Ipc::mu held.
+    virtual int trap(uint32_t index, const uint32_t* args) { return kIOReturnUnsupported; }
     UserClientHost* host = nullptr;
     // The task making the current externalMethod call: `host` when it is the task that opened the connection;
     // another task's host when the connection's port was handed on (IOSurfaceCreateMachPort ->
@@ -78,5 +80,8 @@ void register_service(const std::string& name, const std::vector<std::string>& c
 // service class name -> factory(connect type). Later registrations win.
 using UserClientFactory = std::function<std::unique_ptr<UserClient>(const std::string& service_class, uint32_t type)>;
 void register_user_client(const std::string& service_class, UserClientFactory f);
+
+// Mach trap -100 on an io_connect port's kernel object (null or another kind: kIOReturnBadArgument-like error).
+int connect_trap(void* kobject, uint32_t index, const uint32_t* args);
 
 }  // namespace kern::iokit

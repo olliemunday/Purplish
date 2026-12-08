@@ -35,6 +35,7 @@
 #include "host/display.h"
 #include "host/spinner.h"
 #include "audio/audio.h"
+#include "audio/amc.h"
 #include "net/net.h"
 #include "net/wifi.h"
 #include "kern/iokit/registry.h"
@@ -504,6 +505,8 @@ int main(int argc, char** argv) {
     // publishes the Wi-Fi IOKit entries (before load_device_tree). --net off: lo0 only.
     // Audio (audio/): iOS 6 IOAudio2Device probe. Opt-in while it is a probe (IOSUSER_AUDIO=1).
     if (profile::os().audio_v6) audio::register_ios6();
+    // iPhone OS 2.x / 3.x: the hardware AAC decoder movie playback needs.
+    if (profile::os().version[1] == '.' && (profile::os().version[0] == '2' || profile::os().version[0] == '3')) audio::register_amc();
     net::config().known_network = profile::os().wifi_known_network;
     if (profile::os().version[0] == '1' && profile::os().version[1] == '.') {
         net::config().sc_prefs_dir = "/private/var/root/Library/Preferences/SystemConfiguration";

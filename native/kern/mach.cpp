@@ -16,6 +16,7 @@ extern "C" int thread_switch(unsigned int thread_name, int option, unsigned int 
 #endif
 
 #include "kern/ipc/mig.h"
+#include "kern/iokit/user_client.h"
 #include "kern/qos.h"
 #include "kern/kernel.h"
 #include "kern/abi64.h"
@@ -370,6 +371,17 @@ void Kernel::mach_trap(int num) {
         Task* target = (c.reg(1) == 0) ? &t : find_task((int)c.reg(1));
         if (target && !target->zombie && target->self) { mem().w32(c.reg(2), give_send(*this, t, target->self)); ret = 0; }
         else ret = KERN_FAILURE;
+        break;
+    }
+    case -100: {  // iokit_user_client_trap(connect, index, p1..p6) (IOConnectTrap0-6)
+        Entry* e = t.space.find(r0);
+        uint32_t a[6] = {c.reg(2), c.reg(3), c.reg(4), c.reg(5), c.reg(6), c.reg(8)};
+        ret = iokit::connect_trap(e && e->port ? e->port->kobj.get() : nullptr, c.reg(1), a);
+        if (ret == (int)0xe00002c7 || ret == (int)0xe00002c2) {   // no trap there (only AMC streams have one): as before
+            fprintf(stderr, "[mach] UNIMPLEMENTED trap -100 iokit_user_client_trap(0x%x, 0x%x, 0x%x) lr=0x%08x -> KERN_FAILURE\n", r0,
+                    c.reg(1), c.reg(2), c.reg(14));
+            ret = KERN_FAILURE;
+        }
         break;
     }
     case -46: {  // pid_for_task(task, *pid)

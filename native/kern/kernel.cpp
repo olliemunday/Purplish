@@ -21,6 +21,7 @@
 #include "kern/hostio.h"
 #include "host/perf.h"
 #include "kern/qos.h"
+namespace gfx { void y420_shadow(uint32_t id); }   // gfx/surface.cpp
 #include <signal.h>
 #include <pthread.h>
 #include <algorithm>
@@ -871,6 +872,7 @@ bool Kernel::on_unmapped_read(uint32_t addr, int size, uint64_t& out) {
 constexpr uint32_t kSvcSwap = 0x5a;
 constexpr uint32_t kSvcUnlock = 0x5b;
 constexpr uint32_t kSvcFence = 0x5c;   // OSMemoryBarrier: host fence, then return to lr
+constexpr uint32_t kSvcYuvShadow = 0x5d;   // r0 = CoreSurface id: refresh its BGRA copy (patch_quartzcore2, gfx::y420_shadow)
 // No code signing here: libmis' _MISValidateSignatureAndCopyInfo (installd's signature check for
 // IPA installs) becomes `movs r0,#0; str r0,[r2]; bx lr` (success, no info dict; installd copes with
 // NULL info). Address is per OS build and cache arch, checked against the original prologue. IOSUSER_REAL_MIS=1 skips.
@@ -1013,6 +1015,109 @@ void Kernel::patch_layerkit1(mem::GuestMem& m, uint32_t lo, uint32_t hi) {
     m.w32(kHook + 8, b(kHook + 8, kSkip, 0));   // beq skip
     m.w32(kHook + 12, 0xE1A00000u);      // nop
     if (trace) fprintf(stderr, "[kern] LayerKit 1A543a: software render-client fallback, surface contents in the bitmap renderer\n");
+}
+// iPhone OS 2.x (5A347, 5H11) QuartzCore draws with the software renderer here (CA_ENABLE_MBX2D=0, kern/proc.cpp). When
+// an app closes, UIKit renders its window into a CoreSurface (CARenderServerRenderClient) and shows that as layer
+// contents (render image type 16, +4 width, +8 height, +0x14 surface id) for the zoom-out. Only the MBX2D
+// renderer samples type 16: sw_context::retain_image gives it no pixel data, so draw_elements falls back to its
+// untextured sampler and the app zoomed out as a white rectangle. The type-16 branch's exit (5A347 0x31ed9270,
+// 5H11 0x31e27f74; same code, layout and callee offsets in both builds, only the image base moved) now jumps to a helper placed over blit_persp (MBX2D-only code, dead here) that, once per ogl_image, sets its data
+// (+8) to a type-3 image (CARenderImageNew, format 1 = BGRA) over the surface's own memory: lookup, lock, base,
+// bytes per row, held by a data reference as for type 3; the image's release callback unlocks and releases the surface. Checked against the original words;
+// IOSUSER_NO_QCPATCH=1 turns it off.
+void Kernel::patch_quartzcore2(mem::GuestMem& m, uint32_t lo, uint32_t hi) {
+    struct Addrs { const char* build; uint32_t hook, back, help, lookup, lock, unlock, base, bpr, cfrel, image_new, retain_data, release; };
+    static const Addrs kTab[] = {
+        // sw_context::retain_image type-16 exit, its join, blit_persp; CoreSurfaceBuffer{Lookup,Lock,Unlock,
+        // GetBaseAddress,GetBytesPerRow} and CFRelease stubs; CARenderImageNew, CARenderImageRetainData, CARenderRelease
+        {"5A347", 0x31ed9270, 0x31ed9284, 0x31ee57ec, 0x31ef5090, 0x31ef5080, 0x31ef50b0, 0x31ef5000, 0x31ef5010,
+         0x31ef43a0, 0x31e8ec90, 0x31e9149c, 0x31e8b4cc},
+        {"5H11", 0x31e27f74, 0x31e27f88, 0x31e34530, 0x31e440b4, 0x31e440a4, 0x31e440d4, 0x31e44024, 0x31e44034,
+         0x31e433c4, 0x31ddd7b8, 0x31ddffc4, 0x31dd9ff4},
+    };
+    const Addrs* t = nullptr;
+    for (const Addrs& e : kTab) if (!strcmp(profile::os().build, e.build)) t = &e;
+    if (!t) return;
+    const uint32_t kHook = t->hook, kBack = t->back, kHelp = t->help;
+    if (kHook < lo || kHelp + 58 * 4 > hi || getenv("IOSUSER_NO_QCPATCH")) return;
+    uint32_t chk[4] = {};
+    if (!m.read(kHook - 0x38, &chk[0], 4) || !m.read(kHook, &chk[1], 4) || !m.read(kBack, &chk[2], 4) || !m.read(kHelp, &chk[3], 4)) return;
+    // ldr r3,[r4] (type-16 branch); b 0x31ed9284; mov r0,r4; push {r4,r5,r7,lr} (blit_persp)
+    if (chk[0] != 0xE5943000u || chk[1] != 0xEA000003u || chk[2] != 0xE1A00004u || chk[3] != 0xE92D40B0u) return;
+    auto bl = [](uint32_t pc, uint32_t to) { return 0xEB000000u | (((to - (pc + 8)) >> 2) & 0xFFFFFFu); };
+    auto b = [](uint32_t pc, uint32_t to, uint32_t cond) { return cond | 0x0A000000u | (((to - (pc + 8)) >> 2) & 0xFFFFFFu); };
+    const uint32_t Lookup = t->lookup, Lock = t->lock, Unlock = t->unlock, Base = t->base, Bpr = t->bpr;
+    const uint32_t CFRel = t->cfrel, ImageNew = t->image_new, RetainData = t->retain_data, Release = t->release;
+    constexpr uint32_t AL = 0xE0000000u, NE = 0x10000000u, EQ = 0x00000000u;
+    constexpr int kN = 58;   // blit_persp holds 92 words
+    const uint32_t relAt = kHelp + 4 * 42, relOnlyAt = kHelp + 4 * 45, outAt = kHelp + 4 * 47, doneAt = kHelp + 4 * 49,
+                   cbAt = kHelp + 4 * 50;
+    uint32_t c[kN];
+    uint32_t a = kHelp;
+    int i = 0;
+    auto put = [&](uint32_t v) { c[i++] = v; a += 4; };
+    put(0xE5940014u);                    // ldr r0, [r4, #0x14]  surface id
+    put(0xEF00005Du);                    // svc #0x5d            a y420 movie frame: host refreshes its BGRA copy
+    put(0xE5953008u);                    // ldr r3, [r5, #8]     data already made
+    put(0xE3530000u);                    // cmp r3, #0
+    put(b(a, doneAt, NE));               // bne done
+    put(0xE92D4570u);                    // push {r4, r5, r6, r8, r10, lr}
+    put(0xE24DD010u);                    // sub sp, sp, #16
+    put(0xE5940014u);                    // ldr r0, [r4, #0x14]  surface id
+    put(bl(a, Lookup));
+    put(0xE2506000u);                    // subs r6, r0, #0
+    put(b(a, outAt, EQ));                // beq out
+    put(0xE3A01001u);                    // mov r1, #1
+    put(bl(a, Lock));
+    put(0xE3500000u);                    // cmp r0, #0
+    put(b(a, relOnlyAt, NE));            // bne relonly
+    put(0xE1A00006u);                    // mov r0, r6
+    put(bl(a, Base));
+    put(0xE1A08000u);                    // mov r8, r0
+    put(0xE1A00006u);                    // mov r0, r6
+    put(bl(a, Bpr));
+    put(0xE1A0A000u);                    // mov r10, r0
+    put(0xE5943004u);                    // ldr r3, [r4, #4]     width
+    put(0xE15A0103u);                    // cmp r10, r3, lsl #2  fewer bytes per row than BGRA: planar y420
+    put(0xB2888601u);                    // addlt r8, r8, #0x100000   its BGRA copy (gfx::kYuvShadowOff)
+    put(0xB1A0A103u);                    // movlt r10, r3, lsl #2
+    put(0xE58DA000u);                    // str r10, [sp]        bytes per row
+    put(0xE28F3000u | ((cbAt - (a + 8)) & 0xFFu));   // add r3, pc, #cb
+    put(0xE58D3004u);                    // str r3, [sp, #4]     release callback
+    put(0xE58D6008u);                    // str r6, [sp, #8]     its info: the surface
+    put(0xE3A00001u);                    // mov r0, #1           BGRA
+    put(0xE5941004u);                    // ldr r1, [r4, #4]     width
+    put(0xE5942008u);                    // ldr r2, [r4, #8]     height
+    put(0xE1A03008u);                    // mov r3, r8           pixels
+    put(bl(a, ImageNew));
+    put(0xE3500000u);                    // cmp r0, #0
+    put(b(a, relAt, EQ));                // beq rel
+    put(0xE1A08000u);                    // mov r8, r0
+    put(bl(a, RetainData));              // the ogl_image's data reference (dropped by CARenderImageReleaseData)
+    put(0xE1A00008u);                    // mov r0, r8
+    put(bl(a, Release));                 // drop CARenderImageNew's object reference
+    put(0xE5858008u);                    // str r8, [r5, #8]
+    put(b(a, outAt, AL));                // b out
+    put(0xE1A00006u);                    // rel: mov r0, r6
+    put(0xE3A01001u);                    // mov r1, #1
+    put(bl(a, Unlock));
+    put(0xE1A00006u);                    // relonly: mov r0, r6
+    put(bl(a, CFRel));
+    put(0xE28DD010u);                    // out: add sp, sp, #16
+    put(0xE8BD4570u);                    // pop {r4, r5, r6, r8, r10, lr}
+    put(b(a, kBack, AL));                // done: b back
+    put(0xE92D4010u);                    // cb(data, info): push {r4, lr}
+    put(0xE1A04001u);                    // mov r4, r1
+    put(0xE1A00001u);                    // mov r0, r1
+    put(0xE3A01001u);                    // mov r1, #1
+    put(bl(a, Unlock));
+    put(0xE1A00004u);                    // mov r0, r4
+    put(bl(a, CFRel));
+    put(0xE8BD8010u);                    // pop {r4, pc}
+    if (i != kN || a != kHelp + kN * 4) return;
+    for (int k = 0; k < kN; k++) m.w32(kHelp + 4 * k, c[k]);
+    m.w32(kHook, b(kHook, kHelp, AL));
+    if (trace) fprintf(stderr, "[kern] QuartzCore %s: CoreSurface contents as images in the software renderer\n", t->build);
 }
 void Kernel::patch_swp(mem::GuestMem& m, uint32_t lo, uint32_t hi) {
     int n = 0, u = 0, f = 0;
@@ -1284,6 +1389,7 @@ void Kernel::on_svc(uint32_t imm) {
         c.set_reg(15, lr & ~1u);
         return;
     }
+    if (imm == kSvcYuvShadow) { gfx::y420_shadow(c.reg(0)); return; }
     if (imm == kSvcUnlock) {  // str r1, [r0] with release semantics (_spin_unlock)
         uint32_t a = c.reg(0);
         if ((a & 3) || !mem().is_mapped(a)) { c.on_fault(c.reg(15), "spin unlock"); return; }

@@ -96,6 +96,8 @@ ios_user_target(ios-user
     media/vxd.cpp
     # audio (audio/): iOS 6 IOAudio2Device
     audio/audio.cpp
+    audio/amc.cpp
+    audio/aac_host.cpp
     audio/host_out.cpp
 )
 target_include_directories(ios-user PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
