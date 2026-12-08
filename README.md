@@ -6,14 +6,14 @@
 
 <p align="center">
   <b>Classic iOS, running on your iPhone.</b><br>
-  <sub>iOS 6</sub>
+  <sub>iPhone OS 1 to iOS 8</sub>
 </p>
 
 <br>
 
-Purplish brings back the iPhone as it used to be. It boots real iOS 6
-inside an app on a modern iPhone: the lock screen, the Home screen,
-the built-in apps and the App Store games of the time.
+Purplish brings back the iPhone as it used to be. It boots real iOS inside an
+app on a modern iPhone, from the very first iPhone OS 1.0 to iOS 8: the lock
+screen, the Home screen, the built-in apps and the App Store games of the time.
 
 Point it at an Apple firmware file and Purplish builds the system for you on
 the device. Then slide to unlock, press the Home button and use it like the
@@ -23,6 +23,49 @@ Purplish uses JIT to run at full speed on most devices, with full graphics
 performance for games.
 
 Not every app works yet, but most do. Each update makes it more stable.
+
+## Devices and iOS versions
+
+Pick a phone in the device carousel, then its iOS version. Each phone has its
+own 3D model, in its original colours.
+
+| Device | iOS versions | Status |
+| --- | --- | --- |
+| iPhone 4 | **6.1.3**, 4.2.1, 4.3.5, 5.0, 5.1.1, 7.1.2 | 6.1.3 is the main target; the others are beta |
+| iPhone 5 | **6.1.3**, 7.1.2 | Beta |
+| iPhone 4S | **5.0**, 5.1.1 | Beta |
+| iPhone 3GS | **3.1.3**, 4.3.5, 5.1.1 | Beta |
+| iPhone 3G | **2.0**, 2.2.1 | Beta |
+| iPhone (2007) | **1.0** | Beta |
+| iPhone 5s | **7.1.2**, 7.0.1, 8.0 | Beta (64-bit) |
+
+Beta versions boot to the Home screen and most built-in apps open, but expect
+more broken apps than on iOS 6.1.3. Bold is the version each phone starts with.
+
+## What works
+
+- **Apps from the App Store era.** Install `.ipa` files on any version from
+  iPhone OS 2 on. Apps that need a newer iOS than the one running are refused
+  with a message instead of crashing.
+- **Siri** on the iPhone 5 (iOS 6) and iPhone 4S (iOS 5.1.1). Hold the Home
+  button and talk: Purplish answers in place of Apple's old Siri servers, with
+  your phone's speech recognition.
+- **Weather, Stocks and Maps** work again on iOS 6, with live forecasts, quotes,
+  map tiles and search from free public sources.
+- **Your location and heading.** Your phone's GPS and compass feed the guest, so
+  Maps and the Compass app follow you.
+- **Camera** on iOS 6: preview, photos into the Camera Roll, front and back.
+  Video recording is not supported yet.
+- **Microphone** for Voice Memos, Voice Control and Siri.
+- **Motion**: the accelerometer and gyroscope come from your phone.
+- **Touch ID** on the iPhone 5s: enrol a finger, unlock and set a passcode.
+- **Old movies and music** play on iPhone OS 1 to 3, including the video
+  decoder and AAC audio.
+- **Secure websites** work on old Safari: Purplish brings an up-to-date list of
+  trusted certificates.
+- **Jailbreak tools**: file owners and permissions, `setuid` programs and `#!`
+  scripts behave as on a jailbroken phone, so tools like Terminal run.
+- **Faster start-up**: system code is compiled once and shared between apps.
 
 ## Demos
 
@@ -38,7 +81,11 @@ Not every app works yet, but most do. Each update makes it more stable.
 ## Requirements
 
 - iPhone or iPad on **iOS 17.4 or later**
-- [StikDebug](https://github.com/StikDebug/StikDebug/), which turns on JIT so Purplish can run
+- JIT, which Purplish needs to run. Use one of:
+  - the built-in JIT helper: choose your pairing file in **Settings > JIT**
+    (needs LocalDevVPN on)
+  - [StikDebug](https://github.com/StikDebug/StikDebug/)
+  - a jailbreak, TrollStore or LiveContainer that already gives JIT
 
 So far Purplish has only been tested on an iPhone 16 Pro. It should run best
 on an iPhone 15 Pro or newer. Older devices may hit problems. If yours does,
@@ -76,6 +123,9 @@ Purplish stands on the work of these projects:
 | Project | Used for |
 | --- | --- |
 | [dynarmic](https://github.com/azahar-emu/dynarmic) by MerryMage, Azahar fork | ARM CPU recompiler |
+| [StikJIT](https://github.com/StikDebug/StikJIT) ([MPL-2.0](https://www.mozilla.org/MPL/2.0/)) | Built-in JIT helper |
+| [Speex](https://github.com/xiph/speex) | Siri audio decoder |
+| [Open-Meteo](https://open-meteo.com) · [Yahoo Finance](https://finance.yahoo.com) · [Esri](https://www.arcgis.com) · [Photon](https://photon.komoot.io) / [OpenStreetMap](https://www.openstreetmap.org/copyright) | Weather, Stocks, map tiles and search |
 | [qemu-ios](https://github.com/devos50/qemu-ios) | OpenGL ES bridge (GPL-2) |
 | [PowerVR Native SDK](https://github.com/powervr-graphics/Native_SDK) | PVRTC texture decoder |
 | [XNU](https://github.com/apple-oss-distributions/xnu) | Kernel reference |
