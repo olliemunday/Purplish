@@ -185,6 +185,7 @@ Task* Kernel::create_task(mem::GuestMem* m, const std::string& exe, Task* parent
         t->ppid = parent->pid;
         t->pgid = parent->pgid;
         t->cwd = parent->cwd;
+        t->chroot_root = parent->chroot_root;
         t->umask = parent->umask;
         t->uid = parent->uid; t->euid = parent->euid; t->gid = parent->gid; t->egid = parent->egid;
         // XNU fork/spawn: only the special ports carry over (bootstrap, ...).
@@ -1418,6 +1419,7 @@ static const char* name_of(const std::map<int, const char*>& m, int n) {
 }
 
 void Kernel::bsd(int num, const uint32_t* a) {
+    Vfs::set_thread_root(task().chroot_root);   // guest absolute paths resolve under the caller's chroot
     auto it = table.bsd.find(num);
     Ret r;
     cpu::Cpu& c = cpu();

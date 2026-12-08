@@ -298,17 +298,22 @@ bool Vfs::root_link(const std::string& h, std::string& target) const {
     }
     return link;
 }
+static thread_local std::string tl_root;
+void Vfs::set_thread_root(const std::string& root) { if (!(tl_root.empty() && root.empty())) tl_root = root; }
 
 std::string Vfs::canonical(const std::string& g, const std::string& cwd, bool follow_last) const {
-    std::string in = (!g.empty() && g[0] == '/') ? g : (cwd + "/" + g);
+    const bool rooted = !tl_root.empty();
+    auto under_root = [&](const std::string& p) { return p.compare(0, tl_root.size(), tl_root) == 0 && (p.size() == tl_root.size() || p[tl_root.size()] == '/'); };
+    std::string in = (!g.empty() && g[0] == '/') ? (rooted && !under_root(g) ? tl_root + g : g) : (cwd + "/" + g);
     if (g.size() > 1 && g.back() == '/') follow_last = true;   // "link/" names the target (POSIX), e.g. lstat("/tmp/")
     if (!overlay.empty()) wh_ensure();
     std::vector<std::string> todo = split(in);
     std::vector<std::string> done;
+    const size_t rootdepth = rooted ? split(tl_root).size() : 0;   // ".." stops at the chroot
     int links = 0;
     for (size_t i = 0; i < todo.size(); i++) {
         const std::string& p = todo[i];
-        if (p == "..") { if (!done.empty()) done.pop_back(); continue; }
+        if (p == "..") { if (done.size() > rootdepth) done.pop_back(); continue; }
         done.push_back(p);
         bool last = i + 1 == todo.size();
         if (last && !follow_last) break;
@@ -340,7 +345,7 @@ std::string Vfs::canonical(const std::string& g, const std::string& cwd, bool fo
         done.pop_back();
         std::vector<std::string> rest(todo.begin() + i + 1, todo.end());
         std::vector<std::string> t = split(target);
-        if (!target.empty() && target[0] == '/') done.clear();
+        if (!target.empty() && target[0] == '/') { done.clear(); if (rooted) for (auto& d : split(tl_root)) done.push_back(d); }
         t.insert(t.end(), rest.begin(), rest.end());
         // Restart the walk over the link target plus the remaining components.
         std::vector<std::string> nt;

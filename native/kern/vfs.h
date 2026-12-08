@@ -33,6 +33,11 @@ public:
     // Lexical normalisation against `cwd` (no symlinks).
     std::string normalize(const std::string& guest, const std::string& cwd = "/") const;
     // Guest path with every symlink resolved (the last one only if follow_last).
+    // chroot: absolute guest paths of the calling host thread are taken under `root` (set per syscall by Kernel::bsd).
+    // The canonical paths this returns are real guest paths (they include the prefix), and vfs.resolve() takes
+    // canonical paths again, so a path already under the prefix is left alone (a chrooted process cannot name
+    // "<root>/<root>/..." directly).
+    static void set_thread_root(const std::string& root);
     std::string canonical(const std::string& guest, const std::string& cwd = "/", bool follow_last = true) const;
     // Host path for reading (overlay wins if the file exists there).
     std::string resolve(const std::string& guest, const std::string& cwd = "/", bool follow_last = true,

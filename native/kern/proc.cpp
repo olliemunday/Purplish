@@ -179,6 +179,43 @@ int check_exec(Kernel& k, Task& t, const std::string& path) {
     return 0;
 }
 
+// xnu imgact_shell_script: a file starting "#!interp [arg]" runs as execve(interp, [interp, arg, path, argv[1..]]).
+// The line is at most 512 bytes; blanks around the interpreter and the argument are skipped, and the argument
+// is the rest of the line (one string). One level only: the interpreter must be an image (check_exec).
+// Returns 0 (path/argv rewritten, or untouched when the file is no script) or an errno.
+static int expand_shebang(Kernel& k, Task& t, std::string& path, std::vector<std::string>& argv) {
+    std::string host = k.vfs.resolve(k.vfs.canonical(path, t.cwd));
+    struct stat st;
+    if (stat(host.c_str(), &st) < 0 || !S_ISREG(st.st_mode)) return 0;
+    int fd = open(host.c_str(), O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[515];
+    ssize_t n = pread(fd, buf, sizeof buf - 1, 0);
+    close(fd);
+    if (n < 2 || buf[0] != '#' || buf[1] != '!') return 0;
+    std::string line(buf + 2, (size_t)n - 2);
+    size_t nl = line.find('\n');
+    if (nl == std::string::npos) { if (line.size() > 512 - 2) return ENOEXEC; } else line.resize(nl);
+    auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\r'; };
+    size_t i = 0;
+    while (i < line.size() && isws(line[i])) i++;
+    size_t j = i;
+    while (j < line.size() && !isws(line[j])) j++;
+    if (j == i) return ENOEXEC;
+    std::string interp = line.substr(i, j - i);
+    while (j < line.size() && isws(line[j])) j++;
+    size_t e = line.size();
+    while (e > j && isws(line[e - 1])) e--;
+    std::string arg = line.substr(j, e - j);
+    std::vector<std::string> nv{interp};
+    if (!arg.empty()) nv.push_back(arg);
+    nv.push_back(path);
+    for (size_t a = 1; a < argv.size(); a++) nv.push_back(argv[a]);
+    argv = std::move(nv);
+    path = interp;
+    return 0;
+}
+
 // xnu exec_handle_sugid: a set-user-ID image runs with its owner as effective (and saved) uid. File
 // ownership is not tracked (chown is not stored), so the owner is taken to be root, which it is for the
 // setuid binaries on the device (login, su, passwd, cydo; on the stock rootfs only scselect).
@@ -318,7 +355,9 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
 
 Ret sys_execve(Kernel& k, const uint32_t* a) {
     std::string path = k.str(a[0]);
-    return exec_in_place(k, path, read_strv(k, a[1]), read_strv(k, a[2]), "execve");
+    std::vector<std::string> argv = read_strv(k, a[1]);
+    if (int e = expand_shebang(k, k.task(), path, argv)) return Ret::fail(e);
+    return exec_in_place(k, path, argv, read_strv(k, a[2]), "execve");
 }
 
 // --- posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* ad, char** argv, char** envp) ---
@@ -435,6 +474,7 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     Task& p = k.task();
     std::string path = k.str(a[1]);
     std::vector<std::string> argv = read_strv(k, a[3]), envp = read_strv(k, a[4]);
+    if (int e = expand_shebang(k, p, path, argv)) return Ret::fail(e);
     uint32_t ad[6] = {};
     if (a[2] && k.mem().is64) {   // _posix_spawn_args_desc: size_t / pointer fields, 8 bytes each
         uint64_t ad64[6] = {};

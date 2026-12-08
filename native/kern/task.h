@@ -142,6 +142,7 @@ struct Task {
     int wait_status = 0;                     // wait4 status word
     uint32_t umask = 022;
     std::string cwd = "/";
+    std::string chroot_root;   // chroot(2): guest path that is this task's "/" ("" = the real root); see Vfs::set_thread_root
     FdTable fds;
     // bsdthread_register
     uint32_t threadstart = 0, wqthread = 0, pthsize = 0;
