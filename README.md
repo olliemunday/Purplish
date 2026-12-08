@@ -48,8 +48,9 @@ more broken apps than on iOS 6.1.3. Bold is the version each phone starts with.
   iPhone OS 2 on. Apps that need a newer iOS than the one running are refused
   with a message instead of crashing.
 - **Siri** on the iPhone 5 (iOS 6) and iPhone 4S (iOS 5.1.1). Hold the Home
-  button and talk: Purplish answers in place of Apple's old Siri servers, with
-  your phone's speech recognition.
+  button and ask out loud: your phone's speech recognition hears you, and
+  Purplish answers in place of Apple's old Siri servers, including share
+  prices and how the markets are doing.
 - **Weather, Stocks and Maps** work again on iOS 6, with live forecasts, quotes,
   map tiles and search from free public sources.
 - **Your location and heading.** Your phone's GPS and compass feed the guest, so
