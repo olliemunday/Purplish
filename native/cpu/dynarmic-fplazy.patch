@@ -1,0 +1,386 @@
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -192,6 +192,83 @@
+     }
+ }
+ 
++// Purplish (FpsrManager lazy standard FPCR): ops that may run while the host FPCR holds the ASIMD standard value
++// instead of the guest's. Either they go through MaybeStandardFPSCRValue (which picks the FPCR they need), or
++// they never read FPCR and make no host call except through RegAlloc::PrepareForCall or the memory slow paths,
++// which both switch back. Anything not listed returns to the guest FPCR first.
++static bool IsStandardHelperOp(IR::Opcode op) {
++    switch (op) {
++    case IR::Opcode::FPVectorAdd32:
++    case IR::Opcode::FPVectorAdd64:
++    case IR::Opcode::FPVectorSub32:
++    case IR::Opcode::FPVectorSub64:
++    case IR::Opcode::FPVectorMul32:
++    case IR::Opcode::FPVectorMul64:
++    case IR::Opcode::FPVectorMulAdd32:
++    case IR::Opcode::FPVectorMulAdd64:
++        return FpsrManager::LazyOn();  // each emits one FP instruction inside MaybeStandardFPSCRValue, nothing after
++    default:
++        return false;
++    }
++}
++
++static bool KeepsStandardFpcr(IR::Opcode op) {
++    if (IsStandardHelperOp(op)) {
++        return true;
++    }
++    switch (op) {
++    case IR::Opcode::Void:
++    case IR::Opcode::Identity:
++    case IR::Opcode::A32GetRegister:
++    case IR::Opcode::A32SetRegister:
++    case IR::Opcode::A32GetExtendedRegister32:
++    case IR::Opcode::A32GetExtendedRegister64:
++    case IR::Opcode::A32SetExtendedRegister32:
++    case IR::Opcode::A32SetExtendedRegister64:
++    case IR::Opcode::A32GetVector:
++    case IR::Opcode::A32SetVector:
++    case IR::Opcode::A32ReadMemory8:
++    case IR::Opcode::A32ReadMemory16:
++    case IR::Opcode::A32ReadMemory32:
++    case IR::Opcode::A32ReadMemory64:
++    case IR::Opcode::A32WriteMemory8:
++    case IR::Opcode::A32WriteMemory16:
++    case IR::Opcode::A32WriteMemory32:
++    case IR::Opcode::A32WriteMemory64:
++    case IR::Opcode::Pack2x32To1x64:
++    case IR::Opcode::LeastSignificantWord:
++    case IR::Opcode::MostSignificantWord:
++    case IR::Opcode::Add32:
++    case IR::Opcode::Add64:
++    case IR::Opcode::Sub32:
++    case IR::Opcode::Sub64:
++    case IR::Opcode::And32:
++    case IR::Opcode::And64:
++    case IR::Opcode::Or32:
++    case IR::Opcode::Or64:
++    case IR::Opcode::Eor32:
++    case IR::Opcode::Eor64:
++    case IR::Opcode::LogicalShiftLeft32:
++    case IR::Opcode::LogicalShiftLeft64:
++    case IR::Opcode::LogicalShiftRight32:
++    case IR::Opcode::LogicalShiftRight64:
++    case IR::Opcode::ZeroExtendWordToLong:
++    case IR::Opcode::VectorZeroUpper:
++    case IR::Opcode::VectorOr:
++    case IR::Opcode::VectorAnd:
++    case IR::Opcode::VectorEor:
++    case IR::Opcode::VectorBroadcastElement32:
++    case IR::Opcode::VectorBroadcastElementLower32:
++    case IR::Opcode::VectorGetElement32:
++    case IR::Opcode::VectorGetElement64:
++    case IR::Opcode::VectorSetElement32:
++    case IR::Opcode::VectorSetElement64:
++        return FpsrManager::LazyOn();
++    default:
++        return false;
++    }
++}
++
+ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
+     if (conf.very_verbose_debugging_output) {
+         std::puts(IR::DumpBlock(block).c_str());
+@@ -202,6 +279,7 @@
+     FpsrManager fpsr_manager{code, conf.state_fpsr_offset};
+     RegAlloc reg_alloc{code, fpsr_manager, GPR_ORDER, FPR_ORDER};
+     EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}};
++    fpsr_manager.SetFpcr(ctx.FPCR().Value(), ctx.FPCR(false).Value());
+ 
+     ebi.entry_point = code.xptr<CodePtr>();
+ 
+@@ -227,6 +305,7 @@
+ 
+         if (!ctx.deferred_emits.empty() && code.xptr<CodePtr>() - deferred_base > 128 * 1024) {
+             oaknut::Label skip;
++            fpsr_manager.LeaveStandard();  // deferred code may change the manager's state; start the flush from guest FPCR
+             code.B(skip);
+             for (const auto& deferred_emit : ctx.deferred_emits) {
+                 deferred_emit();
+@@ -236,6 +315,11 @@
+             deferred_base = code.xptr<CodePtr>();
+         }
+ 
++        if (fpsr_manager.StandardActive() && !KeepsStandardFpcr(inst->GetOpcode())) {
++            fpsr_manager.LeaveStandard();
++        }
++        fpsr_manager.SetStayAllowed(IsStandardHelperOp(inst->GetOpcode()));
++
+         switch (inst->GetOpcode()) {
+ #define OPCODE(name, type, ...)                    \
+     case IR::Opcode::name:                         \
+@@ -266,6 +350,7 @@
+         }
+     }
+ 
++    fpsr_manager.LeaveStandard();  // linked blocks and the dispatcher expect the guest FPCR
+     fpsr_manager.Spill();
+ 
+     reg_alloc.AssertNoMoreUses();
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -408,8 +408,56 @@
+     }
+ 
+     return fastmem_location;
++}
++
++// Purplish (FpsrManager::LazyOn): the inline page-table paths keep FPSR live across the access and spill it only on
++// the slow path, around the host call; the lazy standard FPCR is switched back to the guest value there too. The
++// state is captured when the access is emitted: deferred code runs after the rest of the block.
++struct SlowPathFpState {
++    bool fpsr_live = false, fpcr_standard = false;
++    u32 guest_fpcr = 0, standard_fpcr = 0;
++    size_t fpsr_offset = 0;
++};
++
++static SlowPathFpState CaptureSlowPathFp(EmitContext& ctx) {
++    SlowPathFpState st;
++    if (!FpsrManager::LazyOn()) {
++        ctx.fpsr.Spill();
++        return st;
++    }
++    st.fpsr_live = ctx.fpsr.IsLoaded();
++    st.fpcr_standard = ctx.fpsr.StandardActive();
++    st.guest_fpcr = ctx.FPCR().Value();
++    st.standard_fpcr = ctx.FPCR(false).Value();
++    st.fpsr_offset = ctx.conf.state_fpsr_offset;
++    return st;
++}
++
++static void SlowPathFpBeforeCall(oaknut::CodeGenerator& code, const SlowPathFpState& st) {
++    if (st.fpsr_live) {
++        code.LDR(Wscratch0, Xstate, st.fpsr_offset);
++        code.MRS(Xscratch1, oaknut::SystemReg::FPSR);
++        code.ORR(Wscratch0, Wscratch0, Wscratch1);
++        code.STR(Wscratch0, Xstate, st.fpsr_offset);
++    }
++    if (st.fpcr_standard) {
++        code.MOV(Wscratch0, st.guest_fpcr);
++        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++    }
+ }
+ 
++// After the call and after the result has left Xscratch0. A memory abort exit that follows returns through
++// ReturnFromRunCode, which restores the host FPCR; the cumulative flags are already in the state.
++static void SlowPathFpAfterCall(oaknut::CodeGenerator& code, const SlowPathFpState& st) {
++    if (st.fpcr_standard) {
++        code.MOV(Wscratch0, st.standard_fpcr);
++        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++    }
++    if (st.fpsr_live) {
++        code.MSR(oaknut::SystemReg::FPSR, XZR);
++    }
++}
++
+ template<size_t bitsize>
+ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+@@ -422,7 +470,7 @@
+         }
+     }();
+     const bool ordered = IsOrdered(args[2].GetImmediateAccType());
+-    ctx.fpsr.Spill();
++    const SlowPathFpState fp = CaptureSlowPathFp(ctx);
+     ctx.reg_alloc.SpillFlags();
+     RegAlloc::Realize(Xaddr, Rvalue);
+ 
+@@ -431,8 +479,9 @@
+     const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
+     EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
+ 
+-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
++    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fp] {
+         code.l(*fallback);
++        SlowPathFpBeforeCall(code, fp);
+         code.MOV(Xscratch0, Xaddr);
+         EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
+         if (ordered) {
+@@ -443,6 +492,7 @@
+         } else {
+             code.MOV(Rvalue.toX(), Xscratch0);
+         }
++        SlowPathFpAfterCall(code, fp);
+         ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
+         code.B(*end);
+     });
+@@ -462,7 +512,7 @@
+         }
+     }();
+     const bool ordered = IsOrdered(args[3].GetImmediateAccType());
+-    ctx.fpsr.Spill();
++    const SlowPathFpState fp = CaptureSlowPathFp(ctx);
+     ctx.reg_alloc.SpillFlags();
+     RegAlloc::Realize(Xaddr, Rvalue);
+ 
+@@ -471,8 +521,9 @@
+     const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, true);
+     EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
+ 
+-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
++    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fp] {
+         code.l(*fallback);
++        SlowPathFpBeforeCall(code, fp);
+         if constexpr (bitsize == 128) {
+             code.MOV(Xscratch0, Xaddr);
+             code.MOV(Q0.B16(), Rvalue.B16());
+@@ -487,6 +538,7 @@
+         if (ordered) {
+             code.DMB(oaknut::BarrierOp::ISH);
+         }
++        SlowPathFpAfterCall(code, fp);
+         ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
+         code.B(*end);
+     });
+@@ -541,6 +593,7 @@
+         }
+     }();
+     const bool ordered = IsOrdered(args[2].GetImmediateAccType());
++    ctx.fpsr.LeaveStandard();  // Purplish: the fastmem fault path calls host code; keep upstream FPCR there
+     ctx.fpsr.Spill();
+     ctx.reg_alloc.SpillFlags();
+     RegAlloc::Realize(Xaddr, Rvalue);
+@@ -591,6 +644,7 @@
+         }
+     }();
+     const bool ordered = IsOrdered(args[3].GetImmediateAccType());
++    ctx.fpsr.LeaveStandard();  // Purplish: the fastmem fault path calls host code; keep upstream FPCR there
+     ctx.fpsr.Spill();
+     ctx.reg_alloc.SpillFlags();
+     RegAlloc::Realize(Xaddr, Rvalue);
+--- a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+@@ -48,6 +48,14 @@
+ 
+ template<typename EmitFn>
+ static void MaybeStandardFPSCRValue(oaknut::CodeGenerator& code, EmitContext& ctx, bool fpcr_controlled, EmitFn emit) {
++    if (FpsrManager::LazyOn()) {
++        if (ctx.fpsr.StayAllowed() && ctx.FPCR(fpcr_controlled) != ctx.FPCR()) {
++            ctx.fpsr.EnterStandard();  // stays on; EmitArm64 / PrepareForCall switch back when needed
++            emit();
++            return;
++        }
++        ctx.fpsr.LeaveStandard();  // other ops: upstream switch-and-restore below, from the guest FPCR
++    }
+     if (ctx.FPCR(fpcr_controlled) != ctx.FPCR()) {
+         code.MOV(Wscratch0, ctx.FPCR(fpcr_controlled).Value());
+         code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+--- a/src/dynarmic/backend/arm64/fpsr_manager.cpp
++++ b/src/dynarmic/backend/arm64/fpsr_manager.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include "dynarmic/backend/arm64/fpsr_manager.h"
+ 
++#include <cstdlib>
++
+ #include <oaknut/oaknut.hpp>
+ 
+ #include "dynarmic/backend/arm64/abi.h"
+@@ -37,6 +39,27 @@
+     fpsr_loaded = true;
+ }
+ 
++bool FpsrManager::LazyOn() {
++    static const bool on = [] { const char* e = std::getenv("IOSUSER_JIT_FPLAZY"); return !(e && e[0] == '0'); }();
++    return on;
++}
++
++void FpsrManager::EnterStandard() {
++    if (standard_active)
++        return;
++    code.MOV(Wscratch0, standard_fpcr);
++    code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++    standard_active = true;
++}
++
++void FpsrManager::LeaveStandard() {
++    if (!standard_active)
++        return;
++    code.MOV(Wscratch0, guest_fpcr);
++    code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
++    standard_active = false;
++}
++
+ void FpsrManager::GetFpsr(oaknut::WReg dest) {
+     code.LDR(dest, Xstate, state_fpsr_offset);
+ 
+--- a/src/dynarmic/backend/arm64/fpsr_manager.h
++++ b/src/dynarmic/backend/arm64/fpsr_manager.h
+@@ -23,8 +23,26 @@
+     void Overwrite() { fpsr_loaded = false; }
+ 
+     void GetFpsr(oaknut::WReg);
++    bool IsLoaded() const { return fpsr_loaded; }
+ 
++    // Purplish: lazy ASIMD "standard FPSCR" mode. A32 NEON float ops run with FZ+DN+RN instead of the guest's
++    // FPSCR; upstream switches FPCR to that value and back around every op (two MSR FPCR each). Here the
++    // block stays in standard mode across a run of such ops and only goes back to the guest FPCR before an op
++    // that needs it, before any host call (RegAlloc::PrepareForCall) and before the terminal.
++    // IOSUSER_JIT_FPLAZY=0: upstream behaviour (also keeps the FPSR spill before every memory access).
++    static bool LazyOn();
++    void SetFpcr(u32 guest, u32 standard) { guest_fpcr = guest; standard_fpcr = standard; }
++    void EnterStandard();
++    void LeaveStandard();
++    bool StandardActive() const { return standard_active; }
++    // Set by EmitArm64 per op: only the listed helper ops (KeepsStandardFpcr) may leave standard mode on.
++    void SetStayAllowed(bool v) { stay_allowed = v; }
++    bool StayAllowed() const { return stay_allowed; }
++
+ private:
++    u32 guest_fpcr = 0, standard_fpcr = 0;
++    bool standard_active = false;
++    bool stay_allowed = false;
+     oaknut::CodeGenerator& code;
+     size_t state_fpsr_offset;
+     bool fpsr_loaded = false;
+--- a/src/dynarmic/backend/arm64/reg_alloc.cpp
++++ b/src/dynarmic/backend/arm64/reg_alloc.cpp
+@@ -145,6 +145,7 @@
+ }
+ 
+ void RegAlloc::PrepareForCall(std::optional<Argument::copyable_reference> arg0, std::optional<Argument::copyable_reference> arg1, std::optional<Argument::copyable_reference> arg2, std::optional<Argument::copyable_reference> arg3) {
++    fpsr_manager.LeaveStandard();  // host code runs with the guest FPCR, as upstream
+     fpsr_manager.Spill();
+     SpillFlags();
+ 
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -9,6 +9,7 @@
+ #include "dynarmic/backend/arm64/abi.h"
+ #include "dynarmic/backend/arm64/devirtualize.h"
+ #include "dynarmic/backend/arm64/emit_arm64.h"
++#include "dynarmic/backend/arm64/fpsr_manager.h"
+ #include "dynarmic/backend/arm64/stack_layout.h"
+ #include "dynarmic/common/cast_util.h"
+ #include "dynarmic/common/fp/fpcr.h"
+@@ -481,6 +482,7 @@
+         (conf.define_unpredictable_behaviour ? 128u : 0u) | (conf.hook_hint_instructions ? 256u : 0u) |
+         (conf.hook_isb ? 512u : 0u) | (conf.wall_clock_cntpct ? 1024u : 0u) | (conf.always_little_endian ? 2048u : 0u) |
+         (conf.fastmem_exclusive_access ? 4096u : 0u) | (conf.very_verbose_debugging_output ? 8192u : 0u));
++    mix(FpsrManager::LazyOn() ? 0x46504c415a59ull : 0);  // Purplish: lazy standard FPCR / FPSR changes emitted code
+     mix(static_cast<u64>(conf.page_table_pointer_mask_bits) | (static_cast<u64>(conf.detect_misaligned_access_via_page_table) << 32));
+     for (u32 a = pc & ~3u; a <= (end & ~3u); a += 4) {
+         const auto w = conf.callbacks->MemoryReadCode(a);
+--- a/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -9,6 +9,7 @@
+ #include "dynarmic/backend/arm64/abi.h"
+ #include "dynarmic/backend/arm64/devirtualize.h"
+ #include "dynarmic/backend/arm64/emit_arm64.h"
++#include "dynarmic/backend/arm64/fpsr_manager.h"
+ #include "dynarmic/backend/arm64/stack_layout.h"
+ #include "dynarmic/common/cast_util.h"
+ #include "dynarmic/frontend/A64/a64_location_descriptor.h"
+@@ -666,6 +667,9 @@
+     }
+     u64 h = 0xcbf29ce484222325ull ^ desc;
+     const auto mix = [&h](u64 v) { h = (h ^ v) * 0x100000001b3ull; };
++    if (FpsrManager::LazyOn()) {
++        mix(0x46504c415a59ull);  // Purplish: lazy FPSR spill changes emitted code
++    }
+     for (u64 a = pc; a <= end; a += 4) {
+         const auto w = conf.callbacks->MemoryReadCode(a);
+         if (!w) {

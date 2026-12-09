@@ -1447,7 +1447,7 @@ struct Phone3DScene: NSViewRepresentable {
         configure(v, context.coordinator)
         return v
     }
-    func updateNSView(_ v: SCNView, context: Context) { update(context.coordinator, self); setActive(v, active) }
+    func updateNSView(_ v: SCNView, context: Context) { update(context.coordinator, self); setActive(v, active); setRate(v, mode) }
 }
 #else
 typealias PlatformColor = UIColor
@@ -1533,11 +1533,23 @@ struct Phone3DScene: UIViewRepresentable {
         return v
     }
     func updateUIView(_ v: SCNView, context: Context) {
-        update(context.coordinator, self); setActive(v, active)
+        update(context.coordinator, self); setActive(v, active); setRate(v, mode)
         v.isUserInteractionEnabled = active
     }
 }
 #endif
+
+/// Real Size: the model holds still, so 60 Hz shows every frame of a 60 fps guest at half the SceneKit work. Free and
+/// the picker move the model (turn, zoom, sway, carousel) and keep the display's full rate (120 Hz on ProMotion).
+private func setRate(_ v: SCNView, _ m: StageMode) {
+#if os(iOS)
+    let full = UIScreen.main.maximumFramesPerSecond >= 120 ? 120 : 60
+#else
+    let full = 120
+#endif
+    let want = m == .real ? 60 : full
+    if v.preferredFramesPerSecond != want { v.preferredFramesPerSecond = want }
+}
 
 /// Hidden under Adaptive: stop drawing once the fade-out is over; drawing again at once when it comes back, so the
 /// first frame of the fade-in already has the live screen.

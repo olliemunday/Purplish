@@ -1,0 +1,40 @@
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -26,6 +26,7 @@
+ #include "dynarmic/common/cast_util.h"
+ #include "dynarmic/common/fp/fpcr.h"
+ #include "dynarmic/common/llvm_disassemble.h"
++#include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/interface/exclusive_monitor.h"
+ #include "dynarmic/interface/halt_reason.h"
+ 
+@@ -781,8 +782,29 @@
+     const IR::Terminal pc_term = block.GetTerminal();
+     const bool pc_interp = (boost::get<IR::Term::Interpret>(&pc_term) != nullptr);
+     const size_t start_off = static_cast<size_t>(code.offset());
++    // Purplish profiling (IOSUSER_JIT_BLOCKMAP=<file>): one line per emitted block, "host size guest_desc ir_insts",
++    // to map sampled host PCs back to guest code. IOSUSER_JIT_DUMPPC=<hex pc>[,<hex pc>...]: those blocks' IR and
++    // host code on stderr.
++    static FILE* blockmap = [] { const char* e = std::getenv("IOSUSER_JIT_BLOCKMAP"); return e ? std::fopen(e, "w") : nullptr; }();
++    static const std::vector<u32> dump_pcs = [] {
++        std::vector<u32> v;
++        if (const char* e = std::getenv("IOSUSER_JIT_DUMPPC")) for (char* q = const_cast<char*>(e); *q;) { v.push_back((u32)std::strtoul(q, &q, 16)); while (*q == ',') q++; }
++        return v;
++    }();
++    const bool dump_this = !dump_pcs.empty() && std::find(dump_pcs.begin(), dump_pcs.end(), static_cast<u32>(pc_desc)) != dump_pcs.end();
++    if (dump_this) std::fprintf(stderr, "[jitdump] block %08x (desc %llx)\n%s\n", (u32)pc_desc, (unsigned long long)pc_desc, IR::DumpBlock(block).c_str());
+     EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
+     const size_t used = static_cast<size_t>(code.offset()) - start_off;
++    if (blockmap) {
++        static std::mutex bm_mu;
++        std::lock_guard<std::mutex> g(bm_mu);
++        std::fprintf(blockmap, "%llx %zx %llx %zu\n", (unsigned long long)reinterpret_cast<u64>(block_info.entry_point), used, (unsigned long long)pc_desc, n_inst);
++        std::fflush(blockmap);
++    }
++    if (dump_this) {
++        const u32* w = reinterpret_cast<const u32*>(block_info.entry_point);
++        for (size_t i = 0; i < used / 4; i++) std::fprintf(stderr, "[jitdump] %08x %s\n", w[i], Common::DisassembleAArch64(w[i], reinterpret_cast<u64>(w + i)).c_str());
++    }
+     if (static_cast<size_t>(code.offset()) > cur_chunk_size) {
+         std::fprintf(stderr, "[jit] block of %zu bytes (%zu IR insts) overran its chunk (offset %zx > %zx)\n", used, n_inst, (size_t)code.offset(), cur_chunk_size);
+         ASSERT_FALSE("JIT block overran its chunk");

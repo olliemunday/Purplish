@@ -22,7 +22,7 @@
 //                        the download when present; PURPLISH_IPSW=<url or path> overrides both.
 //                      pushed = pre-made package (PURPLISH_PKG, default "Library/Application Support/purplish/ios6",
 //                        pushed by ios-device-rootfs/tools/push.sh), for testing
-//   PURPLISH_NET       --net (default on: --net off also drops the AMFI IOKit service, net.cpp:335);  PURPLISH_PNG_EVERY  seconds between Documents/png/ frames (default 10)
+//   PURPLISH_NET       --net (default on: --net off also drops the AMFI IOKit service, net.cpp:335);  PURPLISH_PNG_EVERY  seconds between Documents/png/ frames (default 0 = none)
 //   PURPLISH_PROFILE   --profile value (default ios6.1.3)
 //   PURPLISH_GL        boot mode --gl on|off (default on; only has an effect when libios-user.a was built with
 //                      IOS_USER_GLES=ON: guest GL on the phone GPU through EAGL, blocked while the app is not active)
@@ -1294,7 +1294,7 @@ static void* boot_thread(void*) {
                 "--profile", profile_name(), "--net", env_or("PURPLISH_NET", "on"),
                 "--gl", env_or("PURPLISH_GL", os_major() == "1" || os_major() == "2" ? "off" : "on"),   // iPhone OS 1.x/2.x: no GL override (armv6, no shared cache)
                 "--on-reboot", "warm",
-                "--png-dir", g_docs + "/png", "--png-every", env_or("PURPLISH_PNG_EVERY", "10")};
+                "--png-dir", g_docs + "/png", "--png-every", env_or("PURPLISH_PNG_EVERY", "0")};   // debug frames off by default: a PNG encode every 10 s is CPU and flash for nothing
         std::string script = env_or("PURPLISH_SCRIPT", "");
         if (!script.empty()) { args.push_back("--script"); args.push_back(g_docs + "/" + script); }
         args.push_back("/sbin/launchd");

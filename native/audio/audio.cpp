@@ -357,9 +357,14 @@ struct CodecClient : UserClient {
 #endif
             for (uint64_t wrap = 0; running; wrap++) {
                 uint64_t when = t0 + (uint64_t)(wrap * kRingFrames * ticks_per_frame);
-                while (running && mach_absolute_time() < when) {
+                // Polls every 2 ms only while a mic-only start waits for the HAL's first output; otherwise it
+                // sleeps to the wrap (at most 50 ms a nap, so stop_io's join stays quick): one wakeup per
+                // ~20 ms instead of 500 a second.
+                for (uint64_t now; running && (now = mach_absolute_time()) < when;) {
                     if (!owns_out && st[4] != out0 && !audio::host::capture_starting()) take_output(ring, t0, ticks_per_frame);   // mic start that now plays too (once the host input is up)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    const double left_ms = (double)(when - now) / ticks_per_frame * 1000.0 / kRate;
+                    const double nap = owns_out ? std::min(left_ms, 50.0) : 2.0;
+                    std::this_thread::sleep_for(std::chrono::microseconds((int64_t)(nap * 1000) + 50));
                 }
                 if (!running) break;
                 st[0] = wrap * kRingFrames;
