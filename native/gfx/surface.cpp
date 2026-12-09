@@ -592,6 +592,61 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
     uint32_t paceMax = 0;   // [pace]: newest game frame among the composed layers
     static const Layer kNone[3] = {};
     if (display_dark.load(std::memory_order_relaxed)) cur = kNone, bg = 0xff000000u;
+    // Direct present: one opaque full-screen BGRA layer (a game, or the render server's framebuffer) whose pixels
+    // are host memory goes to the display as is, with no fill, row copy or conversion (every display path ignores
+    // alpha). Anything else (other layers on, scaling, wrapped surfaces, other formats, iPhone OS 1.x scanout)
+    // composes below. PURPLISH_COMPOSE_FAST=0 turns it off; PURPLISH_COMPOSE_VERIFY=1 composes too and compares.
+    static const bool kFast = [] { const char* e = getenv("PURPLISH_COMPOSE_FAST"); return !e || atoi(e) != 0; }();
+    static const bool kVerify = [] { const char* e = getenv("PURPLISH_COMPOSE_VERIFY"); return e && atoi(e) != 0; }();
+    static std::atomic<uint64_t> nDirect{0}, nComposed{0}, nMismatch{0};
+    Surface direct;   // holds the surface's host memory until the present returns
+    const uint32_t* directPx = nullptr;
+    const char* why = "off";
+    if (kFast && !cfg.v1 && !cfg.trace && !display_dark.load(std::memory_order_relaxed)) {
+        const Layer& l = cur[0];
+        const int W = (int)cfg.width, H = (int)cfg.height;
+        if (!l.id || cur[1].id || cur[2].id) why = "layers";
+        else if (l.src[0] || l.src[1] || l.src[2] != W || l.src[3] != H || l.dst[0] || l.dst[1] || l.dst[2] != W || l.dst[3] != H) why = "rect";
+        else {
+            std::lock_guard<std::mutex> lk(mu);
+            auto p = find(l.id);
+            if (!p) why = "gone";
+            else if (!p->hasHost()) why = "wrapped";
+            else if ((p->bytesPerElement ? p->bytesPerElement : 4) != 4 || p->pixelFormat == 0x41524742u || !p->planes.empty() || p->yuvShadow) why = "format";
+            else if (p->width != (uint32_t)W || p->bytesPerRow != (uint32_t)W * 4 || p->height < (uint32_t)H) why = "size";
+            else if ((uint64_t)p->offset + (uint64_t)p->bytesPerRow * (uint64_t)H > p->stateOff) why = "bounds";
+            else { direct = *p; why = nullptr; }
+        }
+        if (!why) directPx = reinterpret_cast<const uint32_t*>(direct.hostBase() + direct.offset);
+    }
+    if (directPx && !kVerify) {
+        if (perf::on) { perf::pace_note(2, (uint32_t)(cur[0].id & 0xffffff)); perf::pace_swap_slow(paceSerial(direct)); }
+        if (timed) perf::swap_composed();
+        {
+            std::lock_guard<std::mutex> lk(screenMu);
+            frames++;
+            if (cfg.present) cfg.present(directPx, cfg.width, cfg.height);
+        }
+        if (timed) perf::swap_presented();
+        const uint64_t k = ++nDirect;
+        if ((k & (k - 1)) == 0 && k >= 64) fprintf(stderr, "[gfx] direct present: %llu frames, composed %llu\n", (unsigned long long)k, (unsigned long long)nComposed.load());
+        return;
+    }
+    {
+        static std::atomic<uint64_t> nWhy[8];
+        static const char* const kWhy[8] = {"off", "layers", "rect", "gone", "wrapped", "format", "size", "bounds"};
+        int wi = 0;
+        for (int i = 0; i < 8; i++) if (why && !strcmp(why, kWhy[i])) wi = i;
+        if (why) nWhy[wi]++;
+        const uint64_t k = ++nComposed;
+        if ((k & (k - 1)) == 0 && k >= 64) {
+            char b[160]; int o = 0;
+            for (int i = 0; i < 8; i++) if (nWhy[i]) o += snprintf(b + o, sizeof b - o, " %s %llu", kWhy[i], (unsigned long long)nWhy[i].load());
+            if (!o) b[0] = 0;
+            fprintf(stderr, "[gfx] composed: %llu frames (why:%s), direct %llu; layers now %u/%u/%u\n", (unsigned long long)k, b,
+                    (unsigned long long)nDirect.load(), cur[0].id, cur[1].id, cur[2].id);
+        }
+    }
     // Reuse the previous frame's buffer (2.4 MB at 640x960): a fresh vector every compose was a large
     // allocation plus zero-filled page faults 60 times a second.
     std::vector<uint32_t> out;
@@ -680,10 +735,15 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
                 lastSrcY = syy;
             }
             uint32_t* o = &out[(size_t)oy * cfg.width];
+            const bool unscaled = sW == dW;
+            if (unscaled && L == 0 && dx >= 0 && dx + dW <= (int)cfg.width) {   // opaque bottom layer, 1:1
+                for (int x = 0; x < dW; x++) o[dx + x] = conv[x] | 0xff000000u;
+                continue;
+            }
             for (int x = 0; x < dW; x++) {
                 int ox = dx + x;
                 if (ox < 0 || ox >= (int)cfg.width) continue;
-                uint32_t p = conv[(int64_t)x * sW / dW];
+                uint32_t p = conv[unscaled ? x : (int)((int64_t)x * sW / dW)];
                 if (L == 0) { o[ox] = p | 0xff000000u; continue; }  // bottom layer is opaque
                 uint32_t a = p >> 24;                               // upper layers: premultiplied over
                 if (a == 255) { o[ox] = p; continue; }
@@ -699,6 +759,13 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
     }
     if (timed) perf::swap_composed();
     if (perf::on) perf::pace_swap_slow(paceMax);
+    if (directPx) {   // PURPLISH_COMPOSE_VERIFY: the composed frame against the direct pixels (RGB)
+        size_t bad = 0;
+        for (size_t i = 0, n = (size_t)cfg.width * cfg.height; i < n; i++) bad += ((out[i] ^ directPx[i]) & 0xffffffu) != 0;
+        if (bad && nMismatch++ < 8) fprintf(stderr, "[gfx] compose verify: %zu pixels differ\n", bad);
+        const uint64_t k = nDirect++;
+        if ((k & (k - 1)) == 0 && k >= 64) fprintf(stderr, "[gfx] compose verify: %llu frames, %llu mismatched\n", (unsigned long long)k, (unsigned long long)nMismatch.load());
+    }
     std::lock_guard<std::mutex> lk(screenMu);
     // The 1.x scanout thread composes every refresh: an unchanged frame is not presented again (on the
     // iPhone host each present cost a main-queue copy and upload, 60 times a second while idle).

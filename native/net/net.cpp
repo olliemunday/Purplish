@@ -1,4 +1,5 @@
 // Guest networking glue (see net.h). Guest layouts are xnu-1504 armv7 (ILP32), little endian.
+#include <filesystem>
 #include "net/net.h"
 #include "net/weather.h"
 #include "net/siri.h"
@@ -351,7 +352,36 @@ std::string b64(const uint8_t* p, size_t n) {
     return o;
 }
 
-void register_iokit() {
+// RequestedFiles on AppleBCMWLANCore: the driver lists the firmware/NVRAM pairs it can load (paths relative to
+// /usr/share/firmware/wifi/) and wifiFirmwareLoader (launchd KeepAlive SuccessfulExit=false, RunAtLoad) uploads the
+// first pair whose files exist, then exits 0. Without it the loader exits 1 and launchd respawns it every 10 s for
+// the whole run. Built from the rootfs: every .bin (not -wapi.bin) or .trx with every .txt in the same directory.
+static std::string requested_files(const std::string& root) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path base = fs::path(root) / "usr/share/firmware/wifi";
+    std::vector<std::pair<std::string, fs::path>> dirs = {{"", base}};
+    for (auto& e : fs::directory_iterator(base, ec)) if (e.is_directory(ec)) dirs.push_back({e.path().filename().string() + "/", e.path()});
+    std::string arr;
+    for (auto& [pre, d] : dirs) {
+        std::vector<std::string> bins, txts;
+        for (auto& e : fs::directory_iterator(d, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            const std::string n = e.path().filename().string();
+            auto ends = [&](const char* x) { size_t l = strlen(x); return n.size() > l && n.compare(n.size() - l, l, x) == 0; };
+            if ((ends(".bin") && !ends("-wapi.bin")) || ends(".trx")) bins.push_back(n);
+            else if (ends(".txt")) txts.push_back(n);
+        }
+        std::sort(bins.begin(), bins.end());
+        std::sort(txts.begin(), txts.end());
+        for (auto& b : bins)
+            for (auto& t : txts)
+                arr += "<dict><key>Firmware</key><string>" + pre + b + "</string><key>NVRAM</key><string>" + pre + t + "</string></dict>";
+    }
+    return arr.empty() ? "" : "<key>RequestedFiles</key><array>" + arr + "</array>";
+}
+
+void register_iokit(const std::string& root) {
     using kern::iokit::register_service;
     auto num = [](long long v, int bits = 32) { return "<integer size=\"" + std::to_string(bits) + "\">" + std::to_string(v) + "</integer>"; };
     std::string mac = "<data>" + b64(kMac, 6) + "</data>";
@@ -365,6 +395,7 @@ void register_iokit() {
     ctl += "<key>IOFeatures</key>" + num(0);
     ctl += "<key>IO80211Locale</key><string>FCC</string><key>IO80211CountryCode</key><string>US</string>";
     ctl += "<key>IOBuiltin</key><true/>";
+    ctl += requested_files(root);
     ctl += "</dict>";
     register_service("AppleBCMWLANCore", {"AppleBCMWLANCore", "AppleBCMWLAN", "IO80211Controller", "IOEthernetController", "IONetworkController"}, ctl);
     std::string ifx = "<dict>";
@@ -419,7 +450,7 @@ void setup(const std::string& overlay, const std::string& root, bool trace) {
     if (c.dns.empty()) c.dns = host_dns();
     dns_follow_init();
     reseed(overlay);
-    register_iokit();
+    register_iokit(root);
     wifi::register_iokit();
     std::string d;
     for (auto& x : c.dns) d += (d.empty() ? "" : ",") + x;

@@ -6,10 +6,13 @@
 #include <AudioToolbox/AudioToolbox.h>
 
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <pthread.h>
 
 namespace audio::host {
 namespace {
@@ -72,7 +75,28 @@ void report() {
 
 // The output unit is opened on the first start and then left running (silent while no guest I/O
 // runs): opening one per sound lost short sounds (the lock click) while the device woke up,
-// especially on Bluetooth outputs.
+// especially on Bluetooth outputs. After kIdlePause with no guest I/O it is paused (AudioOutputUnitStop: the
+// render callback and the host's audio I/O thread stop, as an idle iPhone's audio hardware does) and started
+// again by the next start(); it stays initialized, so a restart is quick. IOSUSER_AUDIO_IDLE_PAUSE_S=0 = never.
+bool g_running = false;                          // (g_mu) AudioOutputUnitStart done, not paused
+std::chrono::steady_clock::time_point g_quiet{};  // (g_mu) when guest I/O last stopped
+void idle_watch() {
+    static const int secs = [] { const char* e = getenv("IOSUSER_AUDIO_IDLE_PAUSE_S"); return e ? atoi(e) : 30; }();
+    if (secs <= 0) return;
+    std::thread([] {
+        pthread_setname_np("audio idle");
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            std::lock_guard<std::mutex> g(g_mu);
+            if (g_unit && g_running && !g_active.load() && std::chrono::steady_clock::now() - g_quiet >= std::chrono::seconds(secs)) {
+                if (AudioOutputUnitStop(g_unit) == noErr) {
+                    g_running = false;
+                    if (getenv("IOSUSER_AUDIO_TRACE")) fprintf(stderr, "[audio] host: output paused (no guest audio for %d s)\n", secs);
+                }
+            }
+        }
+    }).detach();
+}
 bool open_unit_locked(uint32_t rate) {
     if (g_unit) return true;
     prepare_session();
@@ -103,6 +127,18 @@ bool open_unit_locked(uint32_t rate) {
         g_unit = nullptr;
         return false;
     }
+    g_running = true;
+    g_quiet = std::chrono::steady_clock::now();
+    idle_watch();
+    return true;
+}
+
+// A paused unit (idle_watch) back on for guest I/O.
+bool resume_locked() {
+    if (g_running) return true;
+    if (AudioOutputUnitStart(g_unit) != noErr) return false;
+    g_running = true;
+    if (getenv("IOSUSER_AUDIO_TRACE")) fprintf(stderr, "[audio] host: output resumed\n");
     return true;
 }
 
@@ -118,7 +154,7 @@ void start(int16_t* ring, uint32_t ring_frames, uint32_t rate, uint64_t t0, doub
     }
     g_active.store(false, std::memory_order_release);
     g_state = State{ring, ring_frames, t0, ticks_per_frame, delay_frames};
-    if (open_unit_locked(rate)) g_active.store(true, std::memory_order_release);
+    if (open_unit_locked(rate) && resume_locked()) g_active.store(true, std::memory_order_release);
 }
 
 void open(uint32_t rate) {
@@ -129,6 +165,7 @@ void open(uint32_t rate) {
 void stop() {
     std::lock_guard<std::mutex> g(g_mu);
     if (g_active.exchange(false)) report();
+    g_quiet = std::chrono::steady_clock::now();
 }
 
 void set_gain(float g) { g_gain.store(g, std::memory_order_relaxed); }

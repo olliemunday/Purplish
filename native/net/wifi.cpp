@@ -30,11 +30,29 @@ namespace {
 
 const uint8_t kBssid[6] = {0x00, 0x26, 0x08, 0x5a, 0x10, 0xfe};
 
+// User client type 'WiFi' (wifiFirmwareLoader, AppleBCMWLANV2 FirmwareLoader/WiFiUserClient.c): 0 open, 1 close,
+// 2 PrepareMapping (in: 8-byte struct; out: 36-byte mapping: u64 firmware buffer, u64 its length, u32 flags,
+// u64 NVRAM buffer, u64 its length, buffers mapped into the caller), 3 CompleteMapping (in: that struct back; the
+// driver would now push the firmware to the chip). There is no chip: the buffers are accepted and dropped, and the
+// loader exits 0 instead of failing and being respawned by launchd every 10 s.
 struct WlanClient : kern::iokit::UserClient {
-    int externalMethod(uint32_t sel, const uint64_t*, uint32_t nin, const void*, size_t sin, uint64_t*, uint32_t* nout, void*,
+    uint32_t fw = 0, nv = 0;
+    static constexpr uint32_t kFwLen = 4u << 20, kNvLen = 64u << 10;
+    int externalMethod(uint32_t sel, const uint64_t*, uint32_t nin, const void*, size_t sin, uint64_t*, uint32_t* nout, void* so,
                        size_t* sout) override {
         if (config().trace) fprintf(stderr, "[wifi] AppleBCMWLANCore externalMethod(selector %u, %u scalars, %zu struct bytes) -> ok\n", sel, nin, sin);
         if (nout) *nout = 0;
+        if (sel == 2 && so && sout && *sout >= 36 && host && host->map_anywhere) {
+            if (!fw) fw = host->map_anywhere(kFwLen);
+            if (!nv) nv = host->map_anywhere(kNvLen);
+            if (!fw || !nv) { *sout = 0; return (int)0xe00002bd; }   // kIOReturnNoMemory
+            uint8_t m[36] = {};
+            const uint64_t f = fw, fl = kFwLen, n = nv, nl = kNvLen;
+            memcpy(m + 0, &f, 8); memcpy(m + 8, &fl, 8); memcpy(m + 20, &n, 8); memcpy(m + 28, &nl, 8);
+            memcpy(so, m, 36);
+            *sout = 36;
+            return kern::iokit::kIOReturnSuccess;
+        }
         if (sout) *sout = 0;
         return kern::iokit::kIOReturnSuccess;
     }
