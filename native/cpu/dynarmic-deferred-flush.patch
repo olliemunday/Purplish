@@ -1,0 +1,29 @@
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
+index 1ecb542..72d66ae 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -217,9 +218,24 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+         code.l(pass);
+     }
+ 
++    // Purplish: slow paths (deferred_emits) are reached by B.cond / CBZ / CBNZ, +-1 MB. A huge guest block (Minecraft PE
++    // world generation: well over 1 MB of host code) put them out of range: OaknutException at the label, whole app
++    // aborts. Every 128 KB of main code, branch over and emit the pending ones there. Smaller blocks are unchanged.
++    CodePtr deferred_base = code.xptr<CodePtr>();
+     for (auto iter = block.begin(); iter != block.end(); ++iter) {
+         IR::Inst* inst = &*iter;
+ 
++        if (!ctx.deferred_emits.empty() && code.xptr<CodePtr>() - deferred_base > 128 * 1024) {
++            oaknut::Label skip;
++            code.B(skip);
++            for (const auto& deferred_emit : ctx.deferred_emits) {
++                deferred_emit();
++            }
++            ctx.deferred_emits.clear();
++            code.l(skip);
++            deferred_base = code.xptr<CodePtr>();
++        }
++
+         switch (inst->GetOpcode()) {
+ #define OPCODE(name, type, ...)                    \
+     case IR::Opcode::name:                         \
