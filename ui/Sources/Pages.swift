@@ -31,6 +31,11 @@ struct StartNav: View {
 struct SettingsPage: View {
     @EnvironmentObject var m: EmuModel
 
+    static var versionText: String {
+        let info = Bundle.main.infoDictionary
+        return "Purplish \(info?["CFBundleShortVersionString"] as? String ?? "?")"
+    }
+
     var body: some View {
         Form {
             if !Phone3DController.available { DeviceStatusSection() }   // else the picker panel shows it
@@ -70,6 +75,13 @@ struct SettingsPage: View {
                 }
             }
 
+            Section {
+            } footer: {
+                Text(Self.versionText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
         }
         .formStyle(.grouped)
         .navigationTitle("Settings")
