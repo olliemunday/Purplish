@@ -708,6 +708,7 @@ struct JITPage: View {
     @EnvironmentObject var m: EmuModel
     @State private var picking = false
     @State private var result: String?
+    @State private var restartNote = false
     var body: some View {
         Form {
         Section {
@@ -719,7 +720,7 @@ struct JITPage: View {
             Text("JIT")
         } footer: {
             if let result { Text(result) }
-            else if m.builtIn.supported && m.builtIn.hasPairing && !m.jitUseStikDebug { Text("Purplish enables JIT itself with your pairing file.") }
+            else if m.builtIn.supported && m.builtIn.hasPairing && !m.jitUseStikDebug { Text("JIT turns on with your pairing file.") }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.propertyList, .data], allowsMultipleSelection: false) { r in
             guard case .success(let urls) = r, let u = urls.first else { return }
@@ -736,8 +737,14 @@ struct JITPage: View {
         } header: {
             Text("Performance")
         } footer: {
-            Text(m.settingsChanged ? "Saved. Quit Purplish and open it again to use the new settings."
-                 : "Memory for translated code. Bigger means fewer slowdowns in big games; unused memory goes back to iOS, and Purplish keeps the rest within what iOS allows. Automatic picks from this iPhone's \(JitCache.ramGB) GB of RAM. Takes effect the next time Purplish starts.")
+            Text(m.settingsChanged ? "Saved. Quit Purplish and open it again to use it."
+                 : "Memory for translated code. Bigger means fewer slowdowns in big games. Unused memory goes back to iOS.")
+        }
+        .onChange(of: m.jitCacheMB) { _, _ in restartNote = true }
+        .alert("Restart Purplish", isPresented: $restartNote) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("The new JIT cache size is used the next time Purplish opens. Quit Purplish and open it again.")
         }
         if m.precompileAvailable {
             Section {
@@ -745,7 +752,7 @@ struct JITPage: View {
             } header: {
                 Text("Default for All Devices")
             } footer: {
-                Text("Keeps each iOS version's translated system code after its first start, so later starts use less CPU. Each device can turn it on or off for itself in Settings. Applies the next time iOS starts.")
+                Text("Keeps translated system code after the first start, so later starts use less CPU. Each device can override this.")
             }
         }
         #endif
