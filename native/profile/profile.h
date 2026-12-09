@@ -111,6 +111,11 @@ struct Os {
     // The 216-byte iOS 6 IOMobileFramebuffer swap block without gfx_v6's IOSurface info block (iOS 4.3: 8L1
     // IOSurfaceClient getters read the iOS 4 block, IOMobileFramebuffer sends 216 bytes).
     bool mfb_swap_v6 = false;
+    // One CPU: a thread made by bsdthread_create runs before its creator goes on, until it first blocks, yields or
+    // exits (at most one 10 ms quantum). On the A4 the new thread is queued ahead of the creator, which wakes from
+    // its next Mach IPC behind it. iOS 4.0 Celestial (FigRecorderServerStart) reads the run loop its new thread
+    // stores without waiting (fixed in 4.2.1); with host threads in parallel mediaserverd reads NULL and halts.
+    bool new_thread_first = false;
 };
 
 struct Profile {

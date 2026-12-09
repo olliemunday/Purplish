@@ -386,10 +386,14 @@ static int store_install(const char* name) {
             ((void (*)(void*, void*, const void*, const void*))objc_msgSend)(md, sel_registerName("setValue:forMetadataKey:"), v, mkstr(0, "bundleVersion", 0x08000100));
         if (!ios4) dl = msg1(msg0(c_dl, "alloc"), "initWithDownloadMetadata:", md);
         else if (c_as) {
-            // iOS 4's asset type is an int (StoreServices' SSDownloadKindForAssetType table): 9 = software. Any
-            // other value makes itunesstored finish it as media (iTunes DB import) and delete the IPA.
+            // iOS 4's asset type is an int (StoreServices' SSDownloadKindForAssetType table): software is 9 on 4.2.1
+            // and 4.3.5 but 10 on 4.0 (9 = podcast there: "cannot be played on this iPhone"), so ask StoreServices.
+            // Any non-software value makes itunesstored finish it as media (iTunes DB import) and delete the IPA.
+            int (*type_for_kind)(CFTypeRef) = ss ? dlsym(ss, "SSAssetTypeForDownloadKind") : 0;
+            int sw = type_for_kind ? type_for_kind(mkstr(0, "software", 0x08000100)) : 9;
+            if (sw <= 0) sw = 9;
             void* as = ((void* (*)(void*, void*, void*, int))objc_msgSend)(c_as, sel_registerName("assetWithURL:type:"),
-                msg1(c_url, "URLWithString:", pkg), 9);
+                msg1(c_url, "URLWithString:", pkg), sw);
             const void* one[1] = { as };
             dl = as ? ((void* (*)(void*, void*, CFTypeRef, void*))objc_msgSend)(msg0(c_dl, "alloc"),
                 sel_registerName("initWithAssets:metadata:"), amake(0, one, 1, acb), md) : 0;

@@ -6,6 +6,7 @@
 #endif
 
 #include <algorithm>
+#include <cstring>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -63,7 +64,7 @@ public:
         switch (sel) {
             case 0:                                           // open(options)
                 open_ = true;
-                if (kind_ == Kind::Buttons && profile::pre3()) ringerPending_ = true, reportRinger();
+                if (kind_ == Kind::Buttons && reportRingerAtOpen()) ringerPending_ = true, reportRinger();
                 return kIOReturnSuccess;
             case 1: open_ = false; return kIOReturnSuccess;   // close(options)
             case 2: return kIOReturnError;                    // copyEvent: no polled state
@@ -94,6 +95,10 @@ public:
         if (type == 0) notify_ = true;
         reportRinger();
     }
+
+    // SpringBoards that never poll the switch (see State::ringer): iPhone OS 1.x/2.x and iOS 4.0 (8A293: the
+    // ringer state stays silent, so mediaserverd vibrates instead of playing lock/unlock sounds; 4.2.1 polls).
+    static bool reportRingerAtOpen() { return profile::pre3() || std::strcmp(profile::os().version, "4.0") == 0; }
 
     // Called with st_->m held: the switch level once the client is open and can be woken (see State::ringer).
     void reportRinger() {

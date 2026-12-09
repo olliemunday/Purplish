@@ -2,6 +2,7 @@
 // pthread support syscalls (bsdthread_*, thread_selfid, __semwait_signal, cancel state) and
 // minimal signals (sigaction / sigprocmask stored; nothing is delivered yet).
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 
@@ -9,6 +10,7 @@
 #include "profile/profile.h"
 #include "kern/abi64.h"
 #include "kern/sync.h"
+#include "kern/yield.h"
 
 namespace kern {
 namespace {
@@ -79,8 +81,23 @@ Ret sys_bsdthread_create(Kernel& k, const uint32_t* a) {
     uint32_t entry = t.threadstart;
     const uint64_t arg64 = k.cpu().is64() ? k.cpu().xreg(1) : arg;   // 64-bit task: the whole func_arg (any value)
     auto kport = std::make_shared<uint32_t>(0);
+    // Os::new_thread_first: wait (after ipc.mu is released) until the new thread first blocks, yields or exits.
+    std::shared_ptr<yield::FirstRun> fr = profile::os().new_thread_first ? std::make_shared<yield::FirstRun>() : nullptr;
+    struct FirstRunWait {
+        std::shared_ptr<yield::FirstRun>& f;
+        ~FirstRunWait() {
+            if (!f) return;
+            yield::block_begin();
+            {
+                std::unique_lock<std::mutex> lk(f->mu);
+                f->cv.wait_for(lk, std::chrono::milliseconds(10), [&] { return f->done; });   // one quantum at most
+            }
+            yield::block_end();
+        }
+    } first_run_wait{fr};
     std::lock_guard<std::mutex> g(k.ipc.mu);
     Thread* nt = k.create_thread(t, true, [=](cpu::Cpu& c) {
+        if (fr) yield::t_first_run = fr;   // runs on the new host thread
         if (c.is64()) {   // A64 thread_start(pthread, kport, func, arg, stacksize, flags) (kern/abi64.h)
             c.set_xreg(0, abi64::va(th_pthread));
             c.set_xreg(1, *kport);

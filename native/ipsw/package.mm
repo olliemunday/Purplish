@@ -140,6 +140,15 @@ static const Firmware kFirmware[] = {
      "b2ee5018ef7d02e45ef67449d9e2ed5f876efae949de64a9a93dbcf7ff9ed84e041e9167",
      "91fb8c543820ad313578a175d28e74caac973759a766167e423d872dae361ca7",
      "ea8153bd8ef0b7965e1855959f8706ed"},
+    // iOS 4.0 on the iPhone 4, bring-up. Keys (RootFS 018-6303-385.dmg, DeviceTree) from api.ipsw.me/v4/keys/ipsw/iPhone3,1/8A293;
+    // URL and size from api.ipsw.me/v4/ipsw/iPhone3,1/8A293. Its SHA-1 there is wrong: the download (MD5
+    // 8717be79fb38cd83aa5e5956eb0608b7, as listed) has SHA-1 171c2a3995fa149f2a369ccd87f82c5c30da3f88.
+    {"ios4.0", "iPhone3,1", "4.0", "8A293", "n90ap",
+     "https://secure-appldnld.apple.com/iPhone4/061-7380.20100621,Vfgb5/iPhone3,1_4.0_8A293_Restore.ipsw",
+     "iPhone3,1_4.0_8A293_Restore.ipsw", 607363121ull,
+     "8b2915719d9f90ba5521faad1eadbb3d942991bd55e5a0709f26e9db3931517e054afa50",
+     "713f68ac63cc25ab91d8d1eab951b2d32dd3e7a4be3a9cab13f2d71c7017225e",
+     "3fbb3880298f43dfb7d1bd258b58163d"},
     // iOS 4.3.5 on the iPhone 4, bring-up (branch ios-versions). Keys "Durango_8L1_(iPhone3,1)" from
     // api.ipsw.me/v4/keys/ipsw/iPhone3,1/8L1 (RootFS 038-2288-002.dmg); URL, size, SHA-1
     // (7099307319c669356955e9aff11a3129d6b8d8b4, checked on the download) from api.ipsw.me/v4/ipsw/iPhone3,1/8L1.

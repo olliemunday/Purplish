@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 
 namespace kern::yield {
@@ -25,9 +26,24 @@ inline thread_local int t_guest = 0;    // 1: a guest thread (Live); 2+: also in
 
 bool enabled();   // IOSUSER_YIELD_PARK (default on); kern/mach.cpp
 
+// Os::new_thread_first: the creator waits on FirstRun until the new thread first blocks, parks or exits.
+struct FirstRun {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+};
+inline thread_local std::shared_ptr<FirstRun> t_first_run;   // set on a new thread while its creator waits
+inline void first_run_done() {
+    if (!t_first_run) return;
+    std::shared_ptr<FirstRun> f = std::move(t_first_run);
+    { std::lock_guard<std::mutex> g(f->mu); f->done = true; }
+    f->cv.notify_all();
+}
+
 // Around a blocking wait.
 // Host service threads are not counted (t_guest 0). Nested waits count once.
 inline void block_begin() {
+    first_run_done();
     if (t_guest++ != 1) return;
     g_blocked.fetch_add(1, std::memory_order_relaxed);
     if (g_parked.load(std::memory_order_relaxed)) {
@@ -42,6 +58,7 @@ inline void block_end() {
 struct Live {
     Live() { t_guest = 1; g_live.fetch_add(1, std::memory_order_relaxed); }
     ~Live() {
+        first_run_done();
         t_guest = 0;
         g_live.fetch_sub(1, std::memory_order_relaxed);
         if (g_parked.load(std::memory_order_relaxed)) { std::lock_guard<std::mutex> g(g_mu); g_cv.notify_all(); }
@@ -58,6 +75,7 @@ inline int others() {
 // `stop()` (exit / kick). Returns others() > 0 afterwards (swtch_pri's result: were others runnable).
 template <class Stop>
 inline bool park(int ncpu, std::chrono::microseconds max, Stop stop) {
+    first_run_done();   // a yield gives the CPU up too
     if (others() < ncpu) return others() > 0;
     auto until = std::chrono::steady_clock::now() + max;
     std::unique_lock<std::mutex> lk(g_mu);

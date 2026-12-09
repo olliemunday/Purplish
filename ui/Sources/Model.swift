@@ -325,6 +325,7 @@ final class EmuModel: ObservableObject {
         // iPhone 4 (GSM shell): black and white (3d/iphone4_black, 3d/iphone4_white; built from 3d/iphone4-4s/iphone4.blend).
         DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4_black", profile: "ios6.1.3", spec: .iphone4,
                   extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2", beta: true),
+                                   FirmwareDef(os: "4.0", profile: "ios4.0:n90ap", beta: true),
                                    FirmwareDef(os: "4.2.1", profile: "ios4.2.1", beta: true),
                                    FirmwareDef(os: "4.3.5", profile: "ios4.3.5:n90ap", beta: true),
                                    FirmwareDef(os: "5.0", profile: "ios5.0", beta: true),

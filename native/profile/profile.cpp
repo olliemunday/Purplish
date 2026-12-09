@@ -116,6 +116,12 @@ static const Os kOses[] = {
     // iOS 4.2.1 (xnu-1504), the first bring-up target; back in bring-up on branch ios-versions (untested).
     {"ios4.2.1", "8C148", "4.2.1", "10.4.0", 199506, "xnu-1504.58.28~3", &kern::ios4_table,
      2, 1, 1, true, true, 108037ull * 8192, false, false, 0x40000000, false, false, true},
+    // iOS 4.0 (build 8A293, xnu-1504, Darwin 10.3.1), bring-up (iPhone 4). Same kernel family as 4.2.1: its table and
+    // flags; rootfs volume size from the image (root_disk_bytes 0). Kernel strings are a guess until read from the kernelcache.
+    {"ios4.0", "8A293", "4.0", "10.3.1", 199506, "xnu-1504.50.73~2", &kern::ios4_table,
+     2, 1, 1, true, true, 0, false, false, 0x40000000, false, false, true, nullptr, nullptr, 0x2fe00000,
+     false, false, false, false, false, false, false,
+     true},   // new_thread_first (mediaserverd: FigRecorderServerStart race)
     // iOS 4.3.5 (build 8L1, xnu-1735.47, Darwin 11.0.0 like iOS 5), bring-up on branch ios-versions (iPhone 4, iPhone 3GS).
     // Starts from the 4.2.1 row; kern::ios43_table is the iOS 4 table with 428..437 renumbered as in xnu-1878 (from the
     // 8L1 kernelcache syscallnames[]). Rootfs volume size comes from the mounted image (root_disk_bytes 0). Halfway to
