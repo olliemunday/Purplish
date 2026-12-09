@@ -51,6 +51,7 @@
 #include <spawn.h>
 #include <algorithm>
 #include <atomic>
+#include <malloc/malloc.h>
 #include <mutex>
 #include <unordered_map>
 #include <sys/ucontext.h>
@@ -153,6 +154,40 @@ static void footprint_line(const char* tag) {
         fclose(f);
     }
     fprintf(stderr, "[app %7.2f] footprint %.1f MB, available %.1f MB%s%s\n", now_s() - g_t0, fp, av, tag ? " " : "", tag ? tag : "");
+}
+
+// Background / memory warning: a suspended app is jetsammed by footprint, so shrink it first. The guest kills the
+// apps it has suspended (as jetsam would) and its running apps get a memory warning; their freed frames go back
+// to the host (MADV_FREE_REUSABLE, out of phys_footprint at once). Off the main thread: it takes the kernel lock.
+extern "C" int ios_user_memory_pressure(const char* why);   // native/main.cpp
+extern "C" void ios_user_pool_line(char* buf, size_t n);
+extern "C" void ios_user_network_resume(void);   // native/main.cpp
+static void relieve_memory(const char* why) {
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true)) return;
+    __block UIBackgroundTaskIdentifier bt = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"memory" expirationHandler:^{
+        [UIApplication.sharedApplication endBackgroundTask:bt]; bt = UIBackgroundTaskInvalid;
+    }];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        char b[256], tag[300];
+        ios_user_pool_line(b, sizeof b);
+        snprintf(tag, sizeof tag, "%s: before (%s)", why, b);
+        footprint_line(tag);
+        int killed = ios_user_memory_pressure(why);
+        if (killed >= 0) {
+            usleep(2500 * 1000);   // killed tasks unmap and apps drop caches on their own threads
+            // Host heap: libmalloc keeps freed large blocks and empty regions (tens of MB after the kills).
+            size_t trimmed = malloc_zone_pressure_relief(nullptr, 0);
+            ios_user_pool_line(b, sizeof b);
+            snprintf(tag, sizeof tag, "%s: after, %d suspended app(s) killed, malloc trim %.1f MB (%s)", why, killed,
+                     trimmed / 1048576.0, b);
+            footprint_line(tag);
+        }
+        busy = false;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (bt != UIBackgroundTaskInvalid) { [UIApplication.sharedApplication endBackgroundTask:bt]; bt = UIBackgroundTaskInvalid; }
+        });
+    });
 }
 
 static bool is_traced(void) {
@@ -1370,7 +1405,7 @@ static void* footprint_thread(void*) {
     LOG("%s", g_selfjit);
     LOG("%s", g_pool_why);
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil
-        queue:nil usingBlock:^(NSNotification*) { footprint_line("MEMORY WARNING from iOS"); }];
+        queue:nil usingBlock:^(NSNotification*) { footprint_line("MEMORY WARNING from iOS"); relieve_memory("memory warning"); }];
     // Documents/purplish.env: KEY=VALUE lines set before the emulator starts (A/B switches run.sh does not
     // forward, e.g. PURPLISH_HOSTVSYNC=0). Missing or empty: nothing.
     if (FILE* f = fopen((g_docs + "/purplish.env").c_str(), "r")) {
@@ -1405,7 +1440,13 @@ static void* footprint_thread(void*) {
         LOG("perf logger on: %s/perf.log", g_docs.c_str());
     }
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue
-                                                usingBlock:^(NSNotification*) { pcache_checkpoint_background(); }];
+                                                usingBlock:^(NSNotification*) { pcache_checkpoint_background(); relieve_memory("background"); }];
+    // Back in the foreground after a suspension: the host network may have changed and iOS may have defuncted the
+    // guest's sockets (net::network_resume). Off the main thread: it takes the kernel lock.
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification*) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ ios_user_network_resume(); });
+    }];
 #ifdef PURPLISH_HAVE_GLES
     NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
     for (NSNotificationName n in @[UIApplicationWillResignActiveNotification, UIApplicationDidEnterBackgroundNotification])

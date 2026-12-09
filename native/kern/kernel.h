@@ -97,6 +97,9 @@ public:
     // JIT code pool full (cpu::set_pool_victim): SIGKILL the installed app (/var/mobile/Applications) with the most
     // translated code, as jetsam would. Never system processes. False: nothing to kill.
     bool kill_for_code_pool();
+    // Host memory pressure (app backgrounded / memory warning): SIGKILL guest-suspended apps as jetsam would, then
+    // post EVFILT_VM pressure to the rest. Returns apps killed. Takes Ipc::mu.
+    int relieve_memory_pressure(const char* why);
     // Job control and pid_suspend (Ipc::mu held). stop_task: default action of SIGSTOP/TSTP/TTIN/TTOU, parks every
     // thread at its next safe point and tells the parent (SIGCHLD CLD_STOPPED). continue_task: SIGCONT.
     // hold_task: pid_suspend / pid_resume / POSIX_SPAWN_START_SUSPENDED, invisible to wait4. Native only
@@ -232,6 +235,8 @@ void kq_fd_closed(FdTable* fdt, int gfd, int hostfd);   // guest fd closed: drop
 void kq_post_signal(Task& t, int sig);
 void kq_post_proc(int pid, uint32_t note, int32_t data);
 void kq_wake_all();
+// Guest memory pressure (EVFILT_VM NOTE_VM_PRESSURE) to every kqueue that asked, or only `only`'s. Returns kqueues hit.
+int kq_post_vm_pressure(const Task* only = nullptr);
 
 #ifdef IOS_USER_COOPERATIVE
 // Restart helpers for blocking sites (SCHED-SEAMS.md): the state lives in Thread::restart, begun

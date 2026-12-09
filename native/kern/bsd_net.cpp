@@ -359,6 +359,7 @@ Ret sys_recvfrom(Kernel& k, const uint32_t* a) {
     mem::GuestSpan buf(k.mem(), a[1], a[2], false, true);
     ssize_t n = hostio::recvfrom(s, buf.data(), a[2], (int)a[3], (sockaddr*)&sa, &l);
     if (n < 0) return Ret::fail(errno);
+    net::rewrite_from(&sa, l);   // DNS answer from the host's current server: the source the guest asked
     if (n > 0) n = (ssize_t)net::dns_reply(k.task().pid, (uint8_t*)buf.data(), (size_t)n, a[2], &sa, l);   // update hosts: NXDOMAIN
     buf.done(n);   // soft-MMU GuestSpan is a bounce buffer: copy the data back (no-op for the native direct mapping)
     if (a[4]) sa_out(k, a[4], a[5], sa, l);
@@ -458,6 +459,7 @@ Ret sys_recvmsg(Kernel& k, const uint32_t* a) {
     std::vector<uint8_t> ctl(g.controllen + 64);
     if (g.controllen) { m.msg_control = ctl.data(); m.msg_controllen = g.controllen; }
     ssize_t n = hostio::recvmsg(s, &m, (int)a[2]);
+    if (n >= 0) net::rewrite_from(&sa, m.msg_namelen);
     if (n > 0 && g.iovlen && (size_t)n <= v[0].iov_len)   // one-buffer datagram (mDNSResponder): update hosts -> NXDOMAIN
         n = (ssize_t)net::dns_reply(k.task().pid, (uint8_t*)v[0].iov_base, (size_t)n, v[0].iov_len, &sa, m.msg_namelen);
     iovs_done(sp, v, n);

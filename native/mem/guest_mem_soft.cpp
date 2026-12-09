@@ -39,12 +39,15 @@ alignas(16384) uint8_t g_zero[16384];
 struct ChunkHdr {
     std::atomic<uint32_t> ref[256];
     uint16_t freecnt[256];   // per host-page group of frames: free frames
+    uint8_t released[256];   // group given back with MADV_FREE_REUSABLE (not yet taken again)
 };
 
 struct Pool {
     std::mutex mu;
     std::vector<uint8_t*> freelist;
     std::atomic<size_t> in_use{0};
+    size_t chunks = 0;           // under mu
+    size_t released_pages = 0;   // host pages given back with MADV_FREE_REUSABLE (under mu)
     size_t fpg;   // frames per host page
     Pool() { size_t hp = (size_t)getpagesize(); fpg = hp > 4096 ? hp / 4096 : 1; }
 
@@ -58,6 +61,7 @@ struct Pool {
         if (b > m) munmap(m, b - m);
         if (b + kChunk < m + 2 * kChunk) munmap(b + kChunk, (m + 2 * kChunk) - (b + kChunk));
         ChunkHdr* h = (ChunkHdr*)b;
+        chunks++;
         for (size_t g = 0; g < 256; g++) h->freecnt[g] = (uint16_t)fpg;
         h->freecnt[0] = (uint16_t)(fpg - 1);   // frame 0 is the header
         for (size_t i = 255; i >= 1; i--) freelist.push_back(b + i * 4096);
@@ -70,7 +74,13 @@ struct Pool {
             p = freelist.back();
             freelist.pop_back();
             ChunkHdr* h = hdr(p);
-            h->freecnt[idx(p) / fpg]--;
+            size_t grp = idx(p) / fpg;
+            if (h->released[grp]) {   // host page was given back (unref): take it again first
+                madvise((uint8_t*)h + grp * fpg * 4096, fpg * 4096, MADV_FREE_REUSE);
+                h->released[grp] = 0;
+                released_pages--;
+            }
+            h->freecnt[grp]--;
             h->ref[idx(p)].store(1, std::memory_order_relaxed);
         }
         memset(p, 0, 4096);
@@ -99,13 +109,44 @@ struct Pool {
         }
         freelist.push_back(p);
         size_t grp = idx(p) / fpg;
-        if (++h->freecnt[grp] == fpg && grp != 0)   // whole host page free: give it back
-            madvise((uint8_t*)h + grp * fpg * 4096, fpg * 4096, MADV_FREE);
+        // Whole host page free: give it back. MADV_FREE_REUSABLE (what libmalloc uses), not MADV_FREE: Darwin
+        // takes REUSABLE pages out of phys_footprint at once, MADV_FREE ones stay counted until the kernel
+        // reclaims them, and iOS jetsams a suspended app by footprint. alloc() pairs it with MADV_FREE_REUSE.
+        if (++h->freecnt[grp] == fpg && grp != 0) {
+            madvise((uint8_t*)h + grp * fpg * 4096, fpg * 4096, MADV_FREE_REUSABLE);
+            h->released[grp] = 1;
+            released_pages++;
+        }
         in_use.fetch_sub(1, std::memory_order_relaxed);
     }
 };
 
 Pool& pool() { static Pool* p = new Pool; return *p; }
+
+}  // namespace
+
+// Frame pool use, for the host app's footprint log (background / memory warning).
+void pool_stats(PoolStats& o) {
+    Pool& p = pool();
+    std::lock_guard<std::mutex> g(p.mu);
+    o.frames_in_use = p.in_use.load(std::memory_order_relaxed);
+    o.frames_free = p.freelist.size();
+    o.chunks = p.chunks;
+    o.host_page = p.fpg * 4096;
+    o.released_host_pages = p.released_pages;
+    // Host pages with some free frames that cannot go back (another frame of the same page is in use).
+    size_t partial = 0;
+    if (p.fpg > 1) {
+        for (uint8_t* f : p.freelist) {
+            ChunkHdr* h = Pool::hdr(f);
+            size_t grp = Pool::idx(f) / p.fpg;
+            if (h->freecnt[grp] != p.fpg) partial++;
+        }
+    }
+    o.frames_free_stuck = partial;
+}
+
+namespace {
 
 inline uintptr_t ld(const uintptr_t* e) { return __atomic_load_n(e, __ATOMIC_RELAXED); }
 inline void st(uintptr_t* e, uintptr_t v) { __atomic_store_n(e, v, __ATOMIC_RELAXED); }

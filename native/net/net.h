@@ -92,6 +92,13 @@ bool ioctl_hook(kern::Kernel& k, kern::HostFile& f, uint32_t req, uint32_t arg, 
 void rewrite_bind(void* sockaddr, unsigned len);       // guest en0 address -> INADDR_ANY
 void rewrite_connect(void* sockaddr, unsigned len);    // guest en0 address -> 127.0.0.1
 void rewrite_local(void* sockaddr, unsigned len);      // host local address -> guest en0 address
+// DNS servers follow the host (net.cpp): rewrite_connect sends port-53 traffic for the servers the guest was given to
+// the host's current ones; rewrite_from maps an answer's source back. dns_follow_init: setup(), after config().dns.
+void rewrite_from(void* sockaddr, unsigned len);       // recvfrom/recvmsg source
+void dns_follow_init();
+// The host app came back to the foreground (iPhone host: it may have been suspended, and the network may have
+// changed). Re-reads the host's DNS servers and logs guest sockets the host defuncted while suspended (TN2277).
+void network_resume(kern::Kernel& k);
 
 // A datagram the guest received (recvfrom/recvmsg) from `from`: a DNS answer (source port 53) for an
 // Apple OTA / asset host becomes NXDOMAIN (PURPLISH_NET_BLOCK_UPDATES, default on), and answers are

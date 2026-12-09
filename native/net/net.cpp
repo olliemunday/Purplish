@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <set>
 
@@ -409,7 +410,14 @@ void setup(const std::string& overlay, const std::string& root, bool trace) {
         std::string s = e;
         for (size_t p = 0; p <= s.size();) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); if (q > p) c.dns.push_back(s.substr(p, q - p)); p = q + 1; }
     }
+    // Test hook: seed the guest with these (comma-separated) instead, as a guest booted on an older network would
+    // be; queries to them follow the host's servers (dns_follow_init).
+    if (const char* e = getenv("IOSUSER_NET_GUEST_DNS"); e && c.dns.empty()) {
+        std::string s = e;
+        for (size_t p = 0; p <= s.size();) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); if (q > p) c.dns.push_back(s.substr(p, q - p)); p = q + 1; }
+    }
     if (c.dns.empty()) c.dns = host_dns();
+    dns_follow_init();
     reseed(overlay);
     register_iokit();
     wifi::register_iokit();
@@ -735,12 +743,88 @@ void rewrite_bind(void* sa, unsigned len) {
     if (ntohl(be) == config().addr) { be = 0; memcpy(p + 4, &be, 4); }
 }
 
+// --- DNS servers follow the host ---------------------------------------------------------------
+//
+// The guest's Wi-Fi service is seeded once with the host's DNS servers at boot (setup), but the host's
+// network can change under a running guest (another Wi-Fi, mobile data, a VPN such as Tailscale on or
+// off), and the old servers may no longer answer: every guest lookup then hangs. So queries to the
+// servers the guest was given (UDP/TCP port 53) go to the host's current ones (same slot, wrapping),
+// and answers from those come back with the address the guest asked (mDNSResponder drops an answer
+// whose source is not the server it queried). Identity while the host's list is unchanged. The host
+// list is re-read at most every 5 s from a query, and at once on network_resume. IOSUSER_NET_DNS
+// (fixed servers) turns it off.
+namespace {
+std::mutex g_follow_mu;
+std::vector<uint32_t> g_guest_dns, g_cur_dns;   // host order
+std::chrono::steady_clock::time_point g_dns_checked;
+bool g_follow = false;
+
+std::vector<uint32_t> v4_list(const std::vector<std::string>& v) {
+    std::vector<uint32_t> o;
+    for (auto& s : v) { in_addr a; if (inet_pton(AF_INET, s.c_str(), &a) == 1) o.push_back(ntohl(a.s_addr)); }
+    return o;
+}
+std::string list_str(const std::vector<uint32_t>& v) {
+    std::string s;
+    for (uint32_t a : v) s += (s.empty() ? "" : ",") + ip(a);
+    return s;
+}
+void refresh_dns_locked(bool force) {
+    auto now = std::chrono::steady_clock::now();
+    if (!force && now - g_dns_checked < std::chrono::seconds(5)) return;
+    g_dns_checked = now;
+    std::vector<uint32_t> cur = v4_list(host_dns());
+    if (cur.empty() || cur == g_cur_dns) return;
+    fprintf(stderr, "[net] host DNS now %s (was %s; guest asks %s)\n", list_str(cur).c_str(), list_str(g_cur_dns).c_str(), list_str(g_guest_dns).c_str());
+    g_cur_dns = std::move(cur);
+}
+bool port53(const uint8_t* p) { return p[2] == 0 && p[3] == 53; }
+}  // namespace
+
+void dns_follow_init() {
+    std::lock_guard<std::mutex> g(g_follow_mu);
+    g_guest_dns = v4_list(config().dns);
+    g_cur_dns = g_guest_dns;
+    g_dns_checked = getenv("IOSUSER_NET_GUEST_DNS") ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
+    g_follow = !getenv("IOSUSER_NET_DNS") && !g_guest_dns.empty();
+}
+
+void rewrite_from(void* sa, unsigned len) {
+    if (!enabled() || len < 8) return;
+    uint8_t* p = (uint8_t*)sa;
+    if (p[1] != AF_INET || !port53(p)) return;
+    uint32_t be;
+    memcpy(&be, p + 4, 4);
+    const uint32_t a = ntohl(be);
+    std::lock_guard<std::mutex> g(g_follow_mu);
+    if (!g_follow || g_cur_dns == g_guest_dns) return;
+    if (std::find(g_guest_dns.begin(), g_guest_dns.end(), a) != g_guest_dns.end()) return;
+    auto it = std::find(g_cur_dns.begin(), g_cur_dns.end(), a);
+    if (it == g_cur_dns.end()) return;
+    be = htonl(g_guest_dns[(size_t)(it - g_cur_dns.begin()) % g_guest_dns.size()]);
+    memcpy(p + 4, &be, 4);
+}
+
 void rewrite_connect(void* sa, unsigned len) {
     if (!enabled() || len < 8) return;
     uint8_t* p = (uint8_t*)sa;
     if (p[1] != AF_INET) return;
     uint32_t be;
     memcpy(&be, p + 4, 4);
+    if (port53(p)) {   // a DNS server the guest was given -> the host's current one in that slot
+        std::lock_guard<std::mutex> g(g_follow_mu);
+        if (g_follow) {
+            refresh_dns_locked(false);
+            auto it = std::find(g_guest_dns.begin(), g_guest_dns.end(), ntohl(be));
+            if (it != g_guest_dns.end()) {
+                if (g_cur_dns != g_guest_dns) {
+                    be = htonl(g_cur_dns[(size_t)(it - g_guest_dns.begin()) % g_cur_dns.size()]);
+                    memcpy(p + 4, &be, 4);
+                }
+                return;
+            }
+        }
+    }
     if (ntohl(be) == config().addr) { be = htonl(0x7f000001); memcpy(p + 4, &be, 4); }
     else if (ntohl(be) == weather::kAddr) {   // Weather's YQL host -> the stand-in server (weather.h)
         uint16_t port = weather::port();
@@ -957,6 +1041,52 @@ void log_connect(int pid, const void* sa, unsigned len, int r, int err) {
     }
     fprintf(stderr, "[net] connect %d %s:%u%s%s -> %s\n", pid, addr, be16(p + 2), name.empty() ? "" : " ", name.c_str(),
             r < 0 && err != EINPROGRESS ? strerror(err) : "ok");
+}
+
+void network_resume(kern::Kernel& k) {
+    if (!enabled()) return;
+    {
+        std::lock_guard<std::mutex> g(g_follow_mu);
+        if (g_follow) refresh_dns_locked(true);
+    }
+    // iOS defuncts a suspended app's sockets (TN2277): every call on one then fails (EPIPE / ENOTCONN, xnu
+    // SOF_DEFUNCT). Guest daemons are not suspended on a real device, so they do not expect it. Log them.
+#ifndef SO_ISDEFUNCT
+#define SO_ISDEFUNCT 0x1101   // xnu sys/socket.h (private)
+#endif
+    int total = 0;
+    std::lock_guard<std::mutex> lk(k.ipc.mu);
+    for (auto& tp : k.tasks) {
+        kern::Task& t = *tp;
+        if (t.zombie) continue;
+        std::string what;
+        int n = 0;
+        {
+            std::lock_guard<std::mutex> fg(t.fds.mu);
+            for (size_t gfd = 0; gfd < t.fds.v.size(); gfd++) {
+                auto& f = t.fds.v[gfd].f;
+                if (!f || f->fd < 0 || f->net) continue;
+                int dom = 0, type = 0, isdef = 0;
+                socklen_t l = sizeof dom;
+                sockaddr_storage ss{};
+                socklen_t sl = sizeof ss;
+                if (getsockname(f->fd, (sockaddr*)&ss, &sl) < 0 || (ss.ss_family != AF_INET && ss.ss_family != AF_INET6)) continue;
+                dom = ss.ss_family;
+                l = sizeof isdef;
+                if (getsockopt(f->fd, SOL_SOCKET, SO_ISDEFUNCT, &isdef, &l) < 0 || !isdef) continue;
+                l = sizeof type;
+                getsockopt(f->fd, SOL_SOCKET, SO_TYPE, &type, &l);
+                unsigned port = dom == AF_INET ? ntohs(((sockaddr_in*)&ss)->sin_port) : ntohs(((sockaddr_in6*)&ss)->sin6_port);
+                char b[48];
+                snprintf(b, sizeof b, " fd %zu %s/%u", gfd, type == SOCK_DGRAM ? "udp" : type == SOCK_STREAM ? "tcp" : "?", port);
+                if (n < 8) what += b;
+                n++;
+            }
+        }
+        if (n) fprintf(stderr, "[net] resume: pid %d (%s): %d defunct socket(s):%s%s\n", t.pid, t.exe.c_str(), n, what.c_str(), n > 8 ? " ..." : "");
+        total += n;
+    }
+    fprintf(stderr, "[net] resume: %d defunct guest socket(s)\n", total);
 }
 
 }  // namespace net

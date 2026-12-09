@@ -51,6 +51,7 @@
 #include "kern/stats.h"
 #include "host/perf.h"
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #ifndef IOSUSER_SOFTMEM
 #include <mach/mach_vm.h>
 #endif
@@ -107,6 +108,33 @@ extern "C" bool ios_user_request_reboot(int howto) {
     if (!g_host_reboot) return false;
     g_host_reboot(howto);
     return true;
+}
+
+// ios_user_memory_pressure: the host app was backgrounded or got a memory warning. Kills the apps the guest
+// has suspended (as jetsam would) and posts EVFILT_VM pressure to the rest. -1 before the kernel is up.
+static std::function<int(const char*)> g_host_pressure;
+extern "C" int ios_user_memory_pressure(const char* why) { return g_host_pressure ? g_host_pressure(why) : -1; }
+// ios_user_network_resume: the host app is in the foreground again (net::network_resume). No-op before the kernel is up.
+static std::function<void()> g_net_resume;
+extern "C" void ios_user_network_resume(void) { if (g_net_resume) g_net_resume(); }
+
+// ios_user_pool_line: one line of soft-table frame pool use (MB) for the host app's footprint log.
+extern "C" void ios_user_pool_line(char* buf, size_t n) {
+    mem::PoolStats p;
+    mem::pool_stats(p);
+    const double mb = 4096.0 / (1 << 20);
+    snprintf(buf, n, "pool: %.1f MB in use, %.1f MB free (%.1f MB stuck in part-used host pages), %.1f MB given back, %zu MB mapped",
+             p.frames_in_use * mb, p.frames_free * mb, p.frames_free_stuck * mb,
+             p.released_host_pages * (p.host_page / 4096) * mb, p.chunks);
+}
+
+static void poolstat_glue(const char* tag) {   // script poolstat / pressure: pool use + this process's footprint
+    char b[256];
+    ios_user_pool_line(b, sizeof b);
+    task_vm_info_data_t vi{};
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    double fp = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS ? vi.phys_footprint / 1048576.0 : -1;
+    fprintf(stderr, "[glue] %s: phys_footprint %.1f MB, %s\n", tag, fp, b);
 }
 
 using Clock = std::chrono::steady_clock;
@@ -664,6 +692,8 @@ int main(int argc, char** argv) {
     }
     static kern::Kernel* s_pool_k = &k;   // JIT cache full: kill one guest app instead of ending the run
     cpu::set_pool_victim([] { return s_pool_k->kill_for_code_pool(); });
+    g_host_pressure = [](const char* why) { return s_pool_k->relieve_memory_pressure(why); };
+    g_net_resume = [] { net::network_resume(*s_pool_k); };
     k.registry->load_device_tree(devicetree);
     net::wifi::attach(k);   // net/: entitlement lookups by pid (AppleMobileFileIntegrity)
     cpu::Context ctx;
@@ -1088,6 +1118,16 @@ int main(int argc, char** argv) {
                             fprintf(stderr, "[glue] kill pid %d (%s) sig %d\n", tp->pid, tp->exe.c_str(), sig);
                             k.post_signal(*tp, sig);
                         }
+                } else if (w[0] == "pressure") {   // test hook: what the iPhone app does on background / memory warning
+                    poolstat_glue("before pressure");
+                    k.relieve_memory_pressure("script");
+                } else if (w[0] == "trim") {   // test hook: the iPhone app's malloc trim after `pressure`
+                    size_t got = malloc_zone_pressure_relief(nullptr, 0);
+                    fprintf(stderr, "[glue] malloc_zone_pressure_relief: %.1f MB\n", got / 1048576.0);
+                } else if (w[0] == "netresume") {   // test hook: what the iPhone app does back in the foreground
+                    net::network_resume(k);
+                } else if (w[0] == "poolstat") {
+                    poolstat_glue(w.size() > 1 ? w[1].c_str() : "-");
                 } else if (w[0] == "mark") {   // IOSUSER_STATS: one cumulative [stats] line
                     if (stats::on) stats_line("mark", w.size() > 1 ? w[1] : "-", true);
                 } else if (w[0] == "memscan") {   // IOSUSER_STATS: physical page census (slow, holds ipc.mu)

@@ -403,5 +403,7 @@ std::string GuestMem::read_cstr(uint32_t a, size_t max) const {
     return s;
 }
 
+void pool_stats(PoolStats& out) { out = PoolStats{}; }
+
 }  // namespace mem
 #endif

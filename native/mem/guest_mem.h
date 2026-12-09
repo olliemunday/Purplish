@@ -251,4 +251,10 @@ private:
 };
 #endif
 
+// Soft-table frame pool (IOS_USER_SOFTMEM; all zero in the window build, whose freed pages go back via mmap).
+struct PoolStats {
+    size_t frames_in_use = 0, frames_free = 0, frames_free_stuck = 0, chunks = 0, host_page = 0, released_host_pages = 0;
+};
+void pool_stats(PoolStats& out);
+
 }  // namespace mem

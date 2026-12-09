@@ -2105,4 +2105,48 @@ bool Kernel::kill_for_code_pool() {
     return true;
 }
 
+int Kernel::relieve_memory_pressure(const char* why) {
+    std::lock_guard<std::mutex> lk(ipc.mu);
+    // Host memory pressure (the app went to the background, or iOS sent it a memory warning): iOS jetsams a
+    // suspended app largest footprint first, and all of iOS here is one app. Do what jetsam would do in the
+    // guest (xnu kern_memorystatus.c: suspended apps go before anything that is running): SIGKILL the apps the
+    // guest has suspended (pid_suspend: SpringBoard's background apps), never the frontmost one, daemons or
+    // SpringBoard. Their pool frames go back to the host as the tasks end. Then every task still running gets
+    // the pressure note (UIKit: didReceiveMemoryWarning, caches dropped).
+    std::vector<Task*> victims;
+    for (auto& tp : tasks) {
+        Task& t = *tp;
+        if (t.zombie || t.exiting || t.pid <= 1 || !t.pid_suspended) continue;
+        const std::string& e = t.exe;
+        const bool app = e.rfind("/Applications/", 0) == 0 || e.find("/var/mobile/Applications/") != std::string::npos ||
+                         e.find("/Containers/Bundle/Application/") != std::string::npos;
+        if (app) victims.push_back(&t);
+    }
+    int killed = 0;
+    for (Task* t : victims) {   // collected first: exit may change `tasks`
+        if (t->zombie || t->exiting) continue;
+        fprintf(stderr, "[jetsam] %s: killing suspended pid %d (%s)\n", why, t->pid, t->exe.c_str());
+        // Release the pid_suspend hold first so the parked threads can run to their exit.
+        t->pid_suspended = false;
+        hold_task(*t, 2, false);
+        terminate_by_signal(*this, *t, kSIGKILL);
+        killed++;
+    }
+    // Pressure note to the running apps only. xnu-2050 vm_pressure_notify wakes one candidate at a time, and on a
+    // device memory warnings go to apps (UIKit); a broadcast to every daemon's libdispatch kqueue at once is
+    // nothing a real system does (the first background on the iPhone host, 53 kqueues, came just before guest
+    // networking stopped; cause not proven).
+    int noted = 0;
+    for (auto& tp : tasks) {
+        Task& t = *tp;
+        if (t.zombie || t.exiting || t.pid <= 1 || t.pid_suspended) continue;
+        const std::string& e = t.exe;
+        if (e.rfind("/Applications/", 0) == 0 || e.find("/var/mobile/Applications/") != std::string::npos ||
+            e.find("/Containers/Bundle/Application/") != std::string::npos)
+            noted += kq_post_vm_pressure(&t);
+    }
+    fprintf(stderr, "[jetsam] %s: %d suspended app(s) killed, pressure note to %d kqueue(s)\n", why, killed, noted);
+    return killed;
+}
+
 }  // namespace kern

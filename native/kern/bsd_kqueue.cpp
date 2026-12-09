@@ -58,7 +58,10 @@ constexpr uint32_t kMachRcvOptMask = kMachRcvMsg | kMachRcvLarge | 0xff000000u; 
 
 struct MachKnote { uint32_t name; uint16_t flags; uint32_t fflags; uint64_t udata; bool enabled = true; uint64_t ext0 = 0, ext1 = 0; bool direct = false; };
 // EVFILT_SIGNAL / EVFILT_PROC: guest signals and pids are not host ones, so these are kept here
-// and fired by the kernel's signal and exit paths.
+// and fired by the kernel's signal and exit paths. EVFILT_VM (libdispatch DISPATCH_SOURCE_TYPE_VM, UIKit's
+// memory warning) too: guest memory pressure is the host app's, fired by kq_post_vm_pressure.
+constexpr int16_t kEVFILT_VM = -12;
+constexpr uint32_t kNOTE_VM_PRESSURE = 0x80000000u;
 struct SoftKnote {
     int16_t filter; uint64_t ident; uint16_t flags; uint32_t fflags; uint64_t udata; bool enabled = true;
     uint32_t pend_fflags = 0; int64_t data = 0; bool pending = false;
@@ -344,7 +347,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
             if ((err || (c.flags & EV_RECEIPT)) && !emit(GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, err, c.udata}, err)) break;
             continue;
         }
-        if (c.filter == EVFILT_PROC || c.filter == EVFILT_SIGNAL) {
+        if (c.filter == EVFILT_PROC || c.filter == EVFILT_SIGNAL || c.filter == kEVFILT_VM) {
             int32_t err = 0;
             if (c.filter == EVFILT_PROC && (c.flags & EV_ADD)) {
                 std::lock_guard<std::mutex> g(k.ipc.mu);
@@ -360,6 +363,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
                     if (it == v.end() && (c.flags & EV_ADD)) { v.push_back(SoftKnote{c.filter, c.ident}); it = v.end() - 1; }
                     if (it != v.end()) {
                         it->flags = c.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH);
+                        if (c.filter == kEVFILT_VM) it->flags |= EV_CLEAR;   // xnu filt_vmattach
                         it->fflags = c.fflags;
                         it->udata = c.udata;
                         if (c.flags & EV_DISABLE) it->enabled = false;
@@ -367,7 +371,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
                     } else err = ENOENT;
                 }
             }
-            if (k.trace) fprintf(stderr, "[kq] %d soft knote %s %llu flags 0x%x fflags 0x%x -> %d\n", k.task().pid, c.filter == EVFILT_PROC ? "proc" : "signal", (unsigned long long)c.ident, c.flags, c.fflags, err);
+            if (k.trace) fprintf(stderr, "[kq] %d soft knote %s %llu flags 0x%x fflags 0x%x -> %d\n", k.task().pid, c.filter == EVFILT_PROC ? "proc" : c.filter == kEVFILT_VM ? "vm" : "signal", (unsigned long long)c.ident, c.flags, c.fflags, err);
             if ((err || (c.flags & EV_RECEIPT)) && !emit(GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, err, c.udata}, err)) break;
             continue;
         }
@@ -599,6 +603,21 @@ void kq_post_proc(int pid, uint32_t note, int32_t data) {
             }
         if (hit) wake_one(fd);
     }
+}
+
+int kq_post_vm_pressure(const Task* only) {
+    std::lock_guard<std::mutex> g(g_mu);
+    int n = 0;
+    for (auto& [fd, kq] : g_kqs) {
+        if (only && kq.owner != only) continue;
+        bool hit = false;
+        for (auto& kn : kq.soft)   // xnu filt_vm: NOTE_VM_PRESSURE for knotes that asked for it
+            if (kn.filter == kEVFILT_VM && (kn.fflags & kNOTE_VM_PRESSURE)) {
+                kn.pending = true; kn.pend_fflags |= kNOTE_VM_PRESSURE; hit = true;
+            }
+        if (hit) { wake_one(fd); n++; }
+    }
+    return n;
 }
 
 void kq_wake_all() { wake_all(); }
