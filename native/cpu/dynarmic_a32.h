@@ -30,9 +30,11 @@ void set_guest_service(GuestServiceFn fn);
 GuestServiceFn guest_service();
 // arm64 guests trap with `svc #kSvcGuestService` instead (x0 = call struct VA, low 32 bits = window offset).
 constexpr uint32_t kSvcGuestService = 0x4751;
-// JIT code pool still full after a running thread waited 30 s: kill one guest task to free code memory (the kernel
-// picks it). Returns false when there is nothing to kill; the run then ends (code_pool_exhausted).
-using PoolVictimFn = bool (*)();
+// JIT code pool still full: kill one guest app to free code memory (the kernel picks it). suspended_only: only an
+// app the guest has suspended (a background app, as jetsam would pick first); tried after a short wait. Without it
+// (after 30 s) any installed app, the front one included. Returns false when there is nothing to kill; with
+// suspended_only false the run then ends (code_pool_exhausted).
+using PoolVictimFn = bool (*)(bool suspended_only);
 void set_pool_victim(PoolVictimFn fn);
 // One wait for code memory by a running thread (reclaim, back off; after 30 s the pool victim, as A32 does).
 // `n` counts waits since code memory was last there (reset it to 0 then), `since_ticks` is internal state.

@@ -1,0 +1,90 @@
+Pool pressure: reclaim the space idle longest first (last_active stamp in EnterActive), then biggest;
+growing task spaces take bigger chunks (a quarter of what they hold, up to 512 KB); log the terminal
+AddChunk failure with the size really asked.
+Apply after dynarmic-lookup-noflush.patch.
+
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <time.h>
+ #include <cstdlib>
+ #include <cstring>
+ #include <mutex>
+@@ -555,6 +556,11 @@
+     const void* hint = reinterpret_cast<const void*>(cur_ref.rx + cur_ref.size);
+     const auto round64k = [](size_t x) { return (x + 0xffff) & ~size_t(0xffff); };
+     size_t n = code_cache_size;
++    if (reclaimable) {
++        // Purplish: a growing task space takes bigger chunks (a quarter of what it holds, up to 512 KB): fewer
++        // pool slices, a shorter free-list scan, fewer helper copies. Unused tails go back with the space.
++        n = std::max(n, std::min(round64k(reserved_bytes.load() / 4), size_t(512) << 10));
++    }
+     if (min_size > n) {
+         n = round64k(min_size);  // oversized block: a one-off larger chunk
+     }
+@@ -578,6 +584,13 @@
+                 n = std::max(floor, round64k(n / 2));
+                 ++g_small_chunks;
+                 continue;
++            }
++            // Purplish: the terminal failure (1st, 2nd, 4th, ...), with what was really asked last.
++            static std::atomic<u64> terminal{0};
++            const u64 k = ++terminal;
++            if ((k & (k - 1)) == 0) {
++                std::fprintf(stderr, "[jit] no code memory: %s space wanted %zu KB (block needs %zu KB) after reclaim and halving; failure %llu\n",
++                             reclaimable ? "task" : "shared", n >> 10, min_size >> 10, (unsigned long long)k);
+             }
+             return false;
+         }
+@@ -631,6 +644,11 @@
+ }
+ 
+ void AddressSpace::EnterActive() {
++#ifdef __APPLE__
++    last_active.store((long long)clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX), std::memory_order_relaxed);   // commpage read, no syscall
++#else
++    last_active.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
++#endif
+     for (;;) {
+         active_threads.fetch_add(1, std::memory_order_seq_cst);
+         if (!reclaiming.load(std::memory_order_seq_cst)) {
+@@ -689,17 +707,20 @@
+ 
+ size_t AddressSpace::ReclaimIdleSpaces(size_t want, const AddressSpace* except) {
+     std::lock_guard<std::mutex> g(g_spaces_mu);
+-    std::vector<std::pair<size_t, AddressSpace*>> cand;
++    struct Cand { size_t r; long long t; AddressSpace* a; };
++    std::vector<Cand> cand;
+     for (AddressSpace* a : g_spaces) {
+         const size_t r = a->reserved_bytes.load();
+         if (a != except && a->reclaimable && r > a->code_cache_size && a->active_threads.load() == 0) {
+-            cand.emplace_back(r, a);
++            cand.push_back({r, a->last_active.load(std::memory_order_relaxed), a});
+         }
+     }
+-    std::sort(cand.begin(), cand.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
++    // Idle longest first (its code is the least likely to be needed soon), then biggest.
++    std::sort(cand.begin(), cand.end(), [](const Cand& x, const Cand& y) { return x.t != y.t ? x.t < y.t : x.r > y.r; });
+     size_t freed = 0;
+     size_t n = 0;
+-    for (auto& [r, a] : cand) {
++    for (auto& [r, t, a] : cand) {
++        (void)t;
+         if (freed >= want) {
+             break;
+         }
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -108,6 +108,9 @@
+     // pcache.h role: the A64 role, else the A32 one; 0 = this space neither records nor installs cached blocks.
+     int PcacheRole() const { return role64 ? role64 : role32; }
+     std::atomic<int> active_threads{0};
++    // Purplish: time (ns, coarse) of the last EnterActive (relaxed): ReclaimIdleSpaces empties the space idle
++    // longest first (a suspended app's space before one that ran a moment ago).
++    std::atomic<long long> last_active{0};
+     std::atomic<bool> reclaiming{false};
+     std::atomic<u64> reclaim_gen{0};
+     std::atomic<size_t> reserved_bytes{0};  // chunk 0 + growth chunks

@@ -113,7 +113,15 @@ extern "C" bool ios_user_request_reboot(int howto) {
 // ios_user_memory_pressure: the host app was backgrounded or got a memory warning. Kills the apps the guest
 // has suspended (as jetsam would) and posts EVFILT_VM pressure to the rest. -1 before the kernel is up.
 static std::function<int(const char*)> g_host_pressure;
-extern "C" int ios_user_memory_pressure(const char* why) { return g_host_pressure ? g_host_pressure(why) : -1; }
+extern "C" void purplish_jit_pool_trim(void);   // cpu/dual_map.cpp (no-op without the pool)
+extern "C" void purplish_jit_pool_probe(const char* docs);   // cpu/dual_map.cpp
+extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), bool (*kill)(bool));   // cpu/dual_map.cpp
+extern "C" int ios_user_memory_pressure(const char* why) {
+#ifdef OAKNUT_DUAL_MAP
+    purplish_jit_pool_trim();
+#endif
+    return g_host_pressure ? g_host_pressure(why) : -1;
+}
 // ios_user_network_resume: the host app is in the foreground again (net::network_resume). No-op before the kernel is up.
 static std::function<void()> g_net_resume;
 extern "C" void ios_user_network_resume(void) { if (g_net_resume) g_net_resume(); }
@@ -691,7 +699,15 @@ int main(int argc, char** argv) {
         cpu::jit_pcache_init(pc);
     }
     static kern::Kernel* s_pool_k = &k;   // JIT cache full: kill one guest app instead of ending the run
-    cpu::set_pool_victim([] { return s_pool_k->kill_for_code_pool(); });
+#ifdef OAKNUT_DUAL_MAP
+    // IOSUSER_JIT_PROBE=<dir>: the device give-back probe (the iPhone app runs it after the debugger detaches).
+    if (const char* pd = getenv("IOSUSER_JIT_PROBE")) purplish_jit_pool_probe(pd);
+#endif
+    cpu::set_pool_victim([](bool suspended_only) { return s_pool_k->kill_for_code_pool(suspended_only); });
+#ifdef OAKNUT_DUAL_MAP
+    purplish_jit_governor_hooks([](const char* why) { return s_pool_k->relieve_memory_pressure(why); },
+                                [](bool suspended_only) { return s_pool_k->kill_for_code_pool(suspended_only); });
+#endif
     g_host_pressure = [](const char* why) { return s_pool_k->relieve_memory_pressure(why); };
     g_net_resume = [] { net::network_resume(*s_pool_k); };
     k.registry->load_device_tree(devicetree);

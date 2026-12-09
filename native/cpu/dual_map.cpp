@@ -8,10 +8,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
 #include <mach/mach.h>
+#include <atomic>
+#include <os/proc.h>
 #include <sys/mman.h>
 #include <TargetConditionals.h>
 
@@ -108,6 +111,8 @@ bool map_region(size_t size, void** rx, void** rw) {
 #endif
 }
 
+void gov_start();   // JIT memory governor (below), started once the pool is up
+
 // Shared pool: prepared once (iOS: before the debugger detaches), handed out in slices.
 // IOSUSER_JIT_POOL_MB: pool size (iOS default 192; macOS default off = one region per chunk).
 // Any size works: every JIT chunk has helpers within B/BL range and far block links fall back to
@@ -122,6 +127,21 @@ struct Pool {
     size_t size = 0, bump = 0, top = 0, nalloc = 0, nfree = 0, live = 0, peak = 0, next_report = 0;
     struct Slice { size_t off, len; };
     std::vector<Slice> freed;   // sorted by offset, coalesced, never touching `bump` or `top`
+    // Freed code pages go back to the OS (IOSUSER_JIT_POOL_RELEASE=0: keep them). MADV_FREE_REUSABLE on
+    // the RW alias, like libmalloc: Darwin drops the pages from phys_footprint at once (plain MADV_FREE
+    // and MADV_DONTNEED leave it unchanged on this shared, twice-mapped object; REUSABLE on the RX view
+    // fails). The RX mapping stays as it is. alloc() takes pages back with MADV_FREE_REUSE first.
+    // A page goes back only after it has been free for kGiveAfter seconds (IOSUSER_JIT_POOL_RELEASE_SECS),
+    // so code freed and soon reused (task exit + respawn, reclaim + refill) never takes that path; under
+    // host memory pressure (purplish_jit_pool_trim) for kPressureWindow seconds, at once.
+    static constexpr size_t kPg = 0x4000;   // slices are 16 KB aligned (oaknut_dual_map_alloc)
+    static constexpr uint32_t kPressureWindow = 15;
+    bool give_back = true;
+    uint32_t give_after = 30;
+    std::vector<uint8_t> given;              // per 16 KB page: 1 = given back, not taken again yet
+    std::vector<uint32_t> freed_at;          // per page: whole seconds since t0 + 1 when freed, 0 = in use
+    size_t given_bytes = 0, refaulted = 0, next_refault_log = 1;
+    uint32_t last_sweep = 0, pressure_until = 0;
     std::chrono::steady_clock::time_point t0;
 
     void setup() {
@@ -134,15 +154,28 @@ struct Pool {
 #endif
         if (const char* e = getenv("IOSUSER_JIT_POOL_MB")) mb = (size_t)atol(e);
         stats = getenv("IOSUSER_JIT_STATS") != nullptr;
+        if (const char* e = getenv("IOSUSER_JIT_POOL_RELEASE")) give_back = atoi(e) != 0;
+        if (const char* e = getenv("IOSUSER_JIT_POOL_RELEASE_SECS")) give_after = (uint32_t)atol(e);
         t0 = std::chrono::steady_clock::now();
         if (!mb) return;
         size = mb << 20;
         top = size;
         void *x, *w;
-        if (!map_region(size, &x, &w)) { fprintf(stderr, "[jit] pool of %zu MB failed\n", mb); return; }
+        // The reservation must fit the address space (RX + RW alias): retry at 3/4 and 1/2.
+        bool mapped = map_region(size, &x, &w);
+        for (int i = 0; !mapped && i < 2; i++) {
+            fprintf(stderr, "[jit] pool of %zu MB failed, trying %zu MB\n", size >> 20, (size * 3 / 4) >> 20);
+            size = (size * 3 / 4) & ~(size_t)0x3fff;
+            mapped = map_region(size, &x, &w);
+        }
+        if (!mapped) { fprintf(stderr, "[jit] pool of %zu MB failed\n", mb); return; }
+        mb = size >> 20;
+        top = size;
         rx = (char*)x; rw = (char*)w; on = true;
+        if (give_back) { given.assign(size / kPg, 0); freed_at.assign(size / kPg, 0); }
         next_report = 8u << 20;
         fprintf(stderr, "[jit] pool %zu MB ready\n", mb);
+        gov_start();
         if (stats) {
             // IOSUSER_JIT_STATS_SECS: report interval (default 10 s).
             double every = 10;
@@ -155,15 +188,16 @@ struct Pool {
                     unsigned long long rc = 0, rb = 0, af = 0, sm = 0, bl = 0;
                     dynarmic_jit_pressure_stats(&rc, &rb, &af, &sm, &bl);
                     std::lock_guard<std::mutex> g(mu);
+                    sweep(false);
                     size_t largest = 0;
                     for (auto& f : freed) largest = f.len > largest ? f.len : largest;
                     if (top > bump && top - bump > largest) largest = top - bump;
                     fprintf(stderr, "[jit] pool @%.0f s: live %.1f MB, high-water %.1f MB of %zu MB, %zu free slices (largest free %.1f MB), far links %llu, "
                                     "chunk tails %.1f MB live (%.1f MB total); SC space %.1f MB, %zu task spaces %.1f MB; "
-                                    "reclaims %llu (%.1f MB), alloc failures %llu, smaller chunks %llu, CodeMemoryLow exits %llu\n",
+                                    "reclaims %llu (%.1f MB), alloc failures %llu, smaller chunks %llu, CodeMemoryLow exits %llu; given back %.1f MB, refaulted %zu pages; governor level %d, refusals %llu\n",
                             secs(), live / 1048576.0, hw() / 1048576.0, size >> 20, freed.size(), largest / 1048576.0, dynarmic_jit_far_links(),
                             tails / 1048576.0, dynarmic_jit_tail_waste() / 1048576.0, sc / 1048576.0, nt, task / 1048576.0,
-                            rc, rb / 1048576.0, af, sm, bl);
+                            rc, rb / 1048576.0, af, sm, bl, given_bytes / 1048576.0, refaulted, gov_level.load(), gov_refusals);
                     size_t s64 = 0, t64 = 0, nt64 = 0, th64 = 0, nth64 = 0;
                     dynarmic_jit_space_stats64(&s64, &t64, &nt64, &th64, &nth64);
                     if (s64 | t64 | th64)
@@ -172,6 +206,71 @@ struct Pool {
                 }
             }).detach();
         }
+    }
+
+    uint32_t now_s() const { return (uint32_t)secs() + 1; }
+    // Give back every free page that has waited long enough (all free pages when forced), one madvise per run.
+    void sweep(bool force) {
+        if (given.empty()) return;
+        const uint32_t now = now_s();
+        if (!force && now < pressure_until) force = true;
+        if (!force && now - last_sweep < 5) return;
+        last_sweep = now;
+        const size_t n = given.size();
+        auto ready = [&](size_t p) { return freed_at[p] && !given[p] && (force || now - freed_at[p] >= give_after); };
+        for (size_t p = 0; p < n;) {
+            if (!ready(p)) { p++; continue; }
+            size_t q = p;
+            while (q < n && ready(q)) q++;
+            if (madvise(rw + p * kPg, (q - p) * kPg, MADV_FREE_REUSABLE) == 0) {
+                for (size_t i = p; i < q; i++) given[i] = 1;
+                given_bytes += (q - p) * kPg;
+            }
+            p = q;
+        }
+    }
+    // Every page not handed out (bump area and free slices): given back at once, counted as free since now.
+    void give_unused() {
+        if (given.empty()) return;
+        const uint32_t now = now_s();
+        auto mark = [&](size_t o, size_t l) { for (size_t p = o / kPg, e = (o + l) / kPg; p < e; p++) if (!freed_at[p]) freed_at[p] = now; };
+        if (top > bump) mark(bump, top - bump);
+        for (auto& f : freed) mark(f.off, f.len);
+        sweep(true);
+    }
+    void pressure() {
+        pressure_until = now_s() + kPressureWindow;
+        sweep(true);
+    }
+    // [off, off+len) freed / handed out again (taken back with MADV_FREE_REUSE where given).
+    void give(size_t off, size_t len) {
+        if (given.empty()) return;
+        const uint32_t now = now_s();
+        for (size_t p = off / kPg, e = (off + len) / kPg; p < e; p++) freed_at[p] = now;
+        sweep(false);
+    }
+    void take(size_t off, size_t len) {
+        if (given.empty()) return;
+        size_t p = off / kPg;
+        const size_t e = (off + len) / kPg;
+        while (p < e) {
+            freed_at[p] = 0;
+            if (!given[p]) { p++; continue; }
+            size_t q = p;
+            while (q < e && given[q]) {
+                // Not resident: iOS took the page, the next write gets a new physical page (the TXM question).
+                char v = 0;
+                if (mincore(rw + q * kPg, 1, &v) == 0 && !(v & MINCORE_INCORE)) refaulted++;
+                freed_at[q] = 0; given[q++] = 0; given_bytes -= kPg;
+            }
+            madvise(rw + p * kPg, (q - p) * kPg, MADV_FREE_REUSE);
+            if (refaulted >= next_refault_log) {
+                fprintf(stderr, "[jit] pool: %zu given-back pages were taken by iOS and are now reused for code\n", refaulted);
+                next_refault_log = refaulted * 2;
+            }
+            p = q;
+        }
+        sweep(false);
     }
 
     size_t hw() const { return bump + (size - top); }   // bytes ever handed out from the two bump ends
@@ -188,13 +287,38 @@ struct Pool {
                 live >> 20, size >> 20, secs(), hw() >> 20, freed.size());
     }
 
-    // Pick the free slice (or the bump end for this size class) whose placement is nearest to `hint`
-    // (offset or SIZE_MAX).
+    // JIT memory governor level (gov_loop): 0 green, 1 yellow, 2 red, 3 critical. In red and above, new code
+    // memory comes only from pages that are still resident (freed, not given back), so it costs no footprint;
+    // below kBootFloor of live code the pool is never refused (iOS itself needs ~140 MB at Home).
+    std::atomic<int> gov_level{0};
+    static constexpr size_t kBootFloor = 160u << 20;
+    unsigned long long gov_refusals = 0;
+    bool resident_range(size_t off, size_t len) const {
+        if (given.empty()) return true;
+        for (size_t p = off / kPg, e = (off + len) / kPg; p < e; p++) if (given[p]) return false;
+        return true;
+    }
+
+    // Placement. Candidates: a place in each free slice (the end nearest `hint`) and the bump ends. Among those
+    // within branch reach of the hint (kReach: links stay direct), the smallest slice that fits (best fit keeps
+    // big holes whole), then the nearest; with none in reach, the nearest. Without a hint (a new space's first
+    // chunk): best fit anywhere. Bump ends: big chunks (>= 2 MB) take the top, small ones the bottom, and a chunk
+    // whose hint lies in the top region (a shared-cache space whose chunk was halved below 2 MB) may take the
+    // top too, so shared-cache code stays together and away from per-task code.
+    static constexpr size_t kReach = 120u << 20;
     bool alloc(size_t len, size_t hint, size_t* out) {
-        size_t best_i = SIZE_MAX, best_off = 0, best_d = SIZE_MAX;
-        auto consider = [&](size_t i, size_t off) {
-            size_t d = hint == SIZE_MAX ? off : (off > hint ? off - hint : hint - off);
-            if (d < best_d) { best_d = d; best_i = i; best_off = off; }
+        size_t best_i = SIZE_MAX, best_off = 0, best_d = SIZE_MAX, best_len = SIZE_MAX;
+        bool best_in = false;
+        const bool tight = gov_level.load(std::memory_order_relaxed) >= 2 && live >= kBootFloor;
+        auto consider = [&](size_t i, size_t off, size_t slice_len) {
+            if (tight && !resident_range(off, len)) return;   // would need new resident pages
+            const size_t d = hint == SIZE_MAX ? 0 : (off > hint ? off - hint : hint - off);
+            const bool in = d <= kReach;
+            bool better;
+            if (in != best_in) better = in;
+            else if (in) better = slice_len < best_len || (slice_len == best_len && d < best_d);
+            else better = d < best_d;
+            if (best_i == SIZE_MAX || better) { best_i = i; best_off = off; best_d = d; best_len = slice_len; best_in = in; }
         };
         for (size_t i = 0; i < freed.size(); i++) {
             const Slice& f = freed[i];
@@ -202,16 +326,27 @@ struct Pool {
             // Within the slice, take the end that is closest to the hint.
             if (hint != SIZE_MAX && hint > f.off) {
                 size_t off = hint >= f.off + f.len - len ? f.off + f.len - len : hint;
-                consider(i, off);
+                consider(i, off, f.len);
             } else {
-                consider(i, f.off);
+                consider(i, f.off, f.len);
             }
         }
         const bool big = len >= (2u << 20);
-        if (bump + len <= top) consider(SIZE_MAX - 1, big ? top - len : bump);
-        if (best_i == SIZE_MAX) return false;
-        if (best_i == SIZE_MAX - 1) {
-            if (big) top -= len; else bump += len;
+        const bool top_class = big || (hint != SIZE_MAX && hint >= top);
+        if (bump + len <= top) {
+            const size_t open = top - bump;   // the bump area counts as one big slice: holes go first
+            if (top_class) consider(SIZE_MAX - 2, top - len, open);
+            if (!big) consider(SIZE_MAX - 1, bump, open);
+        }
+        if (best_i == SIZE_MAX) {
+            if (tight) gov_refusals++;
+            return false;
+        }
+        if (best_i == SIZE_MAX - 2) {
+            top -= len;
+            nalloc++;
+        } else if (best_i == SIZE_MAX - 1) {
+            bump += len;
             nalloc++;
         } else {
             Slice f = freed[best_i];
@@ -222,6 +357,7 @@ struct Pool {
             if (tail) freed.insert(freed.begin() + at, Slice{best_off + len, tail});
         }
         *out = best_off;
+        take(best_off, len);
         live += len;
         report_growth();
         return true;
@@ -230,6 +366,7 @@ struct Pool {
     void release(size_t off, size_t len) {
         nfree++;
         live -= len;
+        give(off, len);
         auto it = std::lower_bound(freed.begin(), freed.end(), off, [](const Slice& s, size_t o) { return s.off < o; });
         it = freed.insert(it, Slice{off, len});
         // Merge with the next, then the previous neighbour.
@@ -252,6 +389,94 @@ struct Pool {
     }
 };
 Pool g_pool;
+
+// ---- JIT memory governor ----
+// One thread polls the memory iOS still lets this app use (os_proc_available_memory: covers JIT code, guest
+// memory, GL and everything else) every 250 ms and acts in stages before jetsam would:
+//   yellow (< 1000 MB): free JIT pages go back at once (Pool::pressure); below 800 MB also the host pressure path
+//                      (relieve_memory_pressure: suspended guest apps are killed, the rest get the pressure note);
+//   red    (< 600 MB, left only above 800 MB): new code memory only from still-resident pages (Pool::alloc), the
+//                      normal reclaim / wait / kill path in dynarmic handles the rest;
+//   critical (< 300 MB): kill a guest app now (suspended first, else the biggest installed one, frontmost too):
+//                      one guest app is cheaper than jetsam of the whole emulator.
+// 0 from os_proc_available_memory means unknown: no limit. macOS (no jetsam): IOSUSER_JIT_BUDGET_MB=<n> fakes a
+// limit of n MB of phys_footprint, for tests. IOSUSER_JIT_GOVERNOR=0: off.
+int (*g_gov_pressure)(const char*) = nullptr;   // host pressure path (native/main.cpp)
+bool (*g_gov_kill)(bool) = nullptr;             // Kernel::kill_for_code_pool(suspended_only)
+
+double gov_footprint_mb() {
+    task_vm_info_data_t i; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &n) != KERN_SUCCESS) return 0;
+    return i.phys_footprint / 1048576.0;
+}
+
+long gov_avail_mb() {
+    static const char* fake = getenv("IOSUSER_JIT_BUDGET_MB");
+    if (fake) return atol(fake) - (long)gov_footprint_mb();
+#if TARGET_OS_IPHONE
+    return (long)(os_proc_available_memory() >> 20);
+#else
+    return 0;
+#endif
+}
+
+void gov_loop() {
+    using clk = std::chrono::steady_clock;
+    const char* names[] = {"green", "yellow", "red", "critical"};
+    long prev = 0, max_drop = 0;
+    int level = 0;
+    clk::time_point last_trim{}, last_pressure{}, next_kill{};
+    bool said_nothing = false;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        const long a = gov_avail_mb();
+        if (a <= 0) { if (level) { level = 0; g_pool.gov_level.store(0); } prev = 0; continue; }
+        // Largest drop in one tick: the margins below must stay well above it (game loads, GL allocations).
+        if (prev && prev - a > max_drop) {
+            max_drop = prev - a;
+            if (max_drop >= 32) fprintf(stderr, "[jitgov] largest drop so far: %ld MB in 250 ms (available %ld MB)\n", max_drop, a);
+        }
+        prev = a;
+        // Margins: the largest 250 ms drop seen on an iPhone 16 Pro (iOS 6 boot, Epic Citadel) was ~300 MB, so red
+        // starts at twice that.
+        int l = a < 300 ? 3 : a < 600 ? 2 : a < 1000 ? 1 : 0;
+        if (level >= 2 && l < 2 && a < 800) l = 2;   // hysteresis: leave red only above 800 MB
+        if (l != level) {
+            size_t live, given;
+            { std::lock_guard<std::mutex> g(g_pool.mu); live = g_pool.live; given = g_pool.given_bytes; }
+            fprintf(stderr, "[jitgov] %s -> %s: available %ld MB, footprint %.0f MB, JIT live %.1f MB, given back %.1f MB\n",
+                    names[level], names[l], a, gov_footprint_mb(), live / 1048576.0, given / 1048576.0);
+            level = l;
+            g_pool.gov_level.store(l, std::memory_order_relaxed);
+        }
+        const auto now = clk::now();
+        if (l >= 1 && now - last_trim > std::chrono::seconds(10)) {
+            last_trim = now;
+            std::lock_guard<std::mutex> g(g_pool.mu);
+            g_pool.pressure();
+        }
+        if (a < 800 && g_gov_pressure && now - last_pressure > std::chrono::seconds(10)) {
+            last_pressure = now;
+            g_gov_pressure("JIT memory governor");
+        }
+        if (l == 3 && g_gov_kill && now >= next_kill) {
+            const bool killed = g_gov_kill(true) || g_gov_kill(false);
+            // Nothing to kill: try again in 10 s (and say so once per critical spell).
+            next_kill = now + std::chrono::seconds(killed ? 1 : 10);
+            if (killed || !said_nothing) fprintf(stderr, "[jitgov] critical (available %ld MB): %s\n", a, killed ? "killed a guest app" : "no guest app left to kill");
+            said_nothing = !killed;
+        }
+        if (l < 3) said_nothing = false;
+    }
+}
+
+void gov_start() {
+    static bool started = false;
+    if (started) return;
+    started = true;
+    if (const char* e = getenv("IOSUSER_JIT_GOVERNOR"); e && atoi(e) == 0) return;
+    std::thread([] { pthread_setname_np("jit governor"); gov_loop(); }).detach();
+}
 
 #if TARGET_OS_IPHONE
 // Prepare the pool during image init, while the launch debugger is attached (apprt detaches it before
@@ -316,4 +541,159 @@ extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t
     if (!g_pool.on) return false;
     *live = g_pool.live; *high_water = g_pool.hw(); *size = g_pool.size;
     return true;
+}
+
+// Host memory pressure (app backgrounded / memory warning): give free JIT pages back now, and pages freed in
+// the next few seconds (the guest apps the pressure kills) as soon as they are freed.
+extern "C" void purplish_jit_pool_trim(void) {
+    std::lock_guard<std::mutex> g(g_pool.mu);
+    if (g_pool.on) g_pool.pressure();
+}
+
+// ---- JIT pool probe (device test for give-back under iOS 26 TXM) ----
+// Runs once at launch after the debugger detached, before the guest boots (apprt/ios/main.mm). Answers:
+//  - does MADV_FREE_REUSABLE on the RW alias lower phys_footprint on this device?
+//  - does code written into a page iOS replaced (new physical page after MADV_PAGEOUT / MADV_ZERO / reclaim) still
+//    run through the RX view?
+//  - address-space headroom (largest free hole, PROT_NONE reservations that still fit).
+// Then (IOSUSER_JIT_POOL_GIVE_INITIAL, default 1) gives every never-used pool page back: prepare dirtied them all.
+// Crash safety: <docs>/jitprobe.marker is written before each risky step and removed after; a marker left by a
+// crash turns the probe and all give-back off for the next launches (delete the file to try again).
+#include <csetjmp>
+#include <csignal>
+#include <string>
+#include <libkern/OSCacheControl.h>
+namespace {
+double probe_fp() {
+    task_vm_info_data_t i; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &n) != KERN_SUCCESS) return -1;
+    return i.phys_footprint / 1048576.0;
+}
+sigjmp_buf g_probe_jb;
+volatile sig_atomic_t g_probe_sig = 0;
+void probe_handler(int s) { g_probe_sig = s; siglongjmp(g_probe_jb, 1); }
+bool resident(const void* p) {
+    char v = 0;
+    return mincore(p, 1, &v) == 0 && (v & MINCORE_INCORE);
+}
+// Write `mov w0, #k; ret` at page p through RW, call it through RX. Returns k, or -signal.
+int probe_call(char* rw, char* rx, int k) {
+    uint32_t code[2] = {0x52800000u | ((uint32_t)k << 5), 0xd65f03c0u};
+    memcpy(rw, code, sizeof code);
+    sys_icache_invalidate(rx, sizeof code);
+    struct sigaction sa = {}, o1, o2, o3, o4;
+    sa.sa_handler = probe_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS, &sa, &o1); sigaction(SIGSEGV, &sa, &o2); sigaction(SIGILL, &sa, &o3); sigaction(SIGTRAP, &sa, &o4);
+    int r;
+    g_probe_sig = 0;
+    if (sigsetjmp(g_probe_jb, 1) == 0) r = reinterpret_cast<int (*)()>(rx)();
+    else r = -(int)g_probe_sig;
+    sigaction(SIGBUS, &o1, nullptr); sigaction(SIGSEGV, &o2, nullptr); sigaction(SIGILL, &o3, nullptr); sigaction(SIGTRAP, &o4, nullptr);
+    return r;
+}
+void probe_va() {
+    task_vm_info_data_t i; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &n);
+    vm_address_t a = (vm_address_t)i.min_address, prev_end = (vm_address_t)i.min_address;
+    uint64_t free_total = 0, largest = 0;
+    for (;;) {
+        vm_size_t sz = 0; natural_t depth = 0;
+        vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_64_t)&info, &cnt) != KERN_SUCCESS) break;
+        if (a > prev_end) { uint64_t h = a - prev_end; free_total += h; if (h > largest) largest = h; }
+        prev_end = a + sz;
+        a += sz;
+    }
+    if (i.max_address > prev_end) { uint64_t h = i.max_address - prev_end; free_total += h; if (h > largest) largest = h; }
+    char fits[128] = {}; size_t fl = 0;
+    for (size_t mb : {4096, 3072, 2048, 1536, 1024, 768}) {
+        void* p = mmap(nullptr, mb << 20, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        const bool ok = p != MAP_FAILED;
+        if (ok) munmap(p, mb << 20);
+        fl += snprintf(fits + fl, sizeof fits - fl, " %zu:%s", mb, ok ? "ok" : "no");
+    }
+    fprintf(stderr, "[jitprobe] VA: range %.1f GB, used (virtual_size) %.1f GB, free %.1f GB, largest hole %.1f GB; PROT_NONE MB fits%s\n",
+            (i.max_address - i.min_address) / 1073741824.0, i.virtual_size / 1073741824.0, free_total / 1073741824.0,
+            largest / 1073741824.0, fits);
+}
+}  // namespace
+
+extern "C" void purplish_jit_pool_probe(const char* docs) {
+    if (const char* e = getenv("IOSUSER_JIT_POOL_PROBE"); e && atoi(e) == 0) return;   // A/B: no probe
+    const std::string marker = std::string(docs ? docs : ".") + "/jitprobe.marker";
+    auto mark = [&](const char* step) { if (FILE* f = fopen(marker.c_str(), "w")) { fputs(step, f); fclose(f); } };
+    if (FILE* f = fopen(marker.c_str(), "r")) {
+        char step[64] = {}; fgets(step, sizeof step, f); fclose(f);
+        fprintf(stderr, "[jitprobe] a previous launch died in step '%s': probe and pool give-back OFF (delete %s to retry)\n", step, marker.c_str());
+        std::lock_guard<std::mutex> g(g_pool.mu);
+        g_pool.give_back = false; g_pool.given.clear(); g_pool.freed_at.clear();
+        return;
+    }
+    probe_va();
+    size_t off = 0;
+    const size_t len = 64u << 20;
+    {
+        std::lock_guard<std::mutex> g(g_pool.mu);
+        g_pool.setup();
+        if (!g_pool.on || !g_pool.alloc(len, SIZE_MAX, &off)) { fprintf(stderr, "[jitprobe] no pool slice\n"); return; }
+    }
+    char* const rw = g_pool.rw + off;
+    char* const rx = g_pool.rx + off;
+    const size_t P = Pool::kPg;
+    mark("control");
+    const int c0 = probe_call(rw, rx, 1);   // a page prepared by the debugger
+    const double fu = probe_fp();
+    for (size_t i = P; i < len; i += P) rw[i] = 1;   // make the slice resident (already is on iOS 26: prepare wrote it)
+    const double f0 = probe_fp();
+    fprintf(stderr, "[jitprobe] touching the 64 MB slice raised footprint %.1f -> %.1f MB (~0 = prepare already dirtied it)\n", fu, f0);
+    int rr = madvise(rw, len, MADV_FREE_REUSABLE);
+    const double f1 = probe_fp();
+    const bool res_after = resident(rw + 8 * P);
+    madvise(rw, len, MADV_FREE_REUSE);
+    const double f2 = probe_fp();
+    fprintf(stderr, "[jitprobe] control call %d; REUSABLE 64 MB ret %d: footprint %.1f -> %.1f MB (-%.1f), REUSE -> %.1f MB; page still resident %d\n",
+            c0, rr, f0, f1, f0 - f1, f2, (int)res_after);
+    // Fresh physical pages: MADV_PAGEOUT (compress now, refault = new frame) and MADV_ZERO.
+    char* const pg_out = rw + 16 * P;
+    char* const pg_out_x = rx + 16 * P;
+    const int po = madvise(pg_out, P, MADV_PAGEOUT);
+    const bool po_res = resident(pg_out);
+    mark("pageout");
+    const int c1 = probe_call(pg_out, pg_out_x, 2);
+    char* const pg_z = rw + 32 * P;
+    const int z = madvise(pg_z, P, MADV_ZERO);
+    mark("zero");
+    const int c2 = probe_call(pg_z, rx + 32 * P, 3);
+    // REUSABLE, then memory pressure has not taken the page: emulate the reclaim path the best we can by
+    // REUSABLE + PAGEOUT on one page (non-resident REUSABLE page refaults as a fresh zero page).
+    char* const pg_r = rw + 48 * P;
+    madvise(pg_r, P, MADV_FREE_REUSABLE);
+    const int po2 = madvise(pg_r, P, MADV_PAGEOUT);
+    const bool r_res = resident(pg_r);
+    madvise(pg_r, P, MADV_FREE_REUSE);
+    mark("reusable-pageout");
+    const int c3 = probe_call(pg_r, rx + 48 * P, 4);
+    remove(marker.c_str());
+    fprintf(stderr, "[jitprobe] fresh pages: PAGEOUT ret %d (resident after %d) call %d; ZERO ret %d call %d; REUSABLE+PAGEOUT ret %d (resident after %d) call %d\n",
+            po, (int)po_res, c1, z, c2, po2, (int)r_res, c3);
+    const bool all_ok = c0 == 1 && c1 == 2 && c2 == 3 && c3 == 4;
+    fprintf(stderr, "[jitprobe] RESULT: %s\n", all_ok ? "code runs from re-faulted pages" : "FAILED: some call did not return");
+    std::lock_guard<std::mutex> g(g_pool.mu);
+    g_pool.release(off, len);   // goes back through give(): freed, given back after the delay
+    if (!all_ok) { g_pool.give_back = false; g_pool.given.clear(); g_pool.freed_at.clear(); return; }
+    const char* gi = getenv("IOSUSER_JIT_POOL_GIVE_INITIAL");
+    if (gi && atoi(gi) == 0) return;
+    // Never-used pages: prepare dirtied them, nothing will free them. Give them back now.
+    const double g0 = probe_fp();
+    const size_t before = g_pool.given_bytes;
+    g_pool.give_unused();
+    fprintf(stderr, "[jitprobe] initial give-back %.1f MB: footprint %.1f -> %.1f MB\n",
+            (g_pool.given_bytes - before) / 1048576.0, g0, probe_fp());
+}
+
+// The governor's hooks into the guest kernel (native/main.cpp, once the kernel is up).
+extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), bool (*kill)(bool suspended_only)) {
+    g_gov_pressure = pressure;
+    g_gov_kill = kill;
 }

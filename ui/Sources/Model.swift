@@ -659,10 +659,11 @@ final class EmuModel: ObservableObject {
 }
 
 /// JIT cache sizes for Settings. Automatic matches auto_pool_mb() in apprt/ios/main.mm: tier by RAM
-/// (7 GB+ 384 (8 GB phones report ~7.4), 6 GB 256, 4 GB 192, less 128), capped so pool + ~1.2 GB emulator + 300 MB spare fit under the
-/// memory iOS lets the app use (os_proc_available_memory).
+/// (7 GB+ 768 (8 GB phones report ~7.4), 6 GB 512, 4 GB 256, less 128; 64-bit guests more). The size is a
+/// reservation: unused pages are given back to iOS, and the JIT memory governor keeps what is resident under
+/// the memory iOS lets the app use (os_proc_available_memory).
 enum JitCache {
-    static let choices = [128, 192, 256, 384, 512]
+    static let choices = [128, 192, 256, 384, 512, 768, 1024]
     static var ramGB: Int { Int((ProcessInfo.processInfo.physicalMemory + (512 << 20)) >> 30) }
     static var availableMB: Int {
         #if os(iOS)
@@ -671,12 +672,7 @@ enum JitCache {
         return 0
         #endif
     }
-    static var auto: Int {
-        var mb = ramGB >= 7 ? 384 : ramGB >= 6 ? 256 : ramGB >= 4 ? 192 : 128
-        let avail = availableMB
-        if avail > 0 { while mb > 96 && mb > avail - 1500 { mb -= 32 } }
-        return mb
-    }
-    /// A fixed size that leaves less than 300 MB spare now: may be killed by iOS (jetsam) under load.
-    static func risky(_ mb: Int) -> Bool { availableMB > 0 && mb > availableMB - 1500 }
+    static var auto: Int { ramGB >= 7 ? 768 : ramGB >= 6 ? 512 : ramGB >= 4 ? 256 : 128 }
+    /// A fixed size whose reservation may not fit the address space (more than twice Automatic).
+    static func risky(_ mb: Int) -> Bool { mb > 2 * auto }
 }

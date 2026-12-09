@@ -1,0 +1,79 @@
+Lookup cache: flush only on a full clear, not on every range invalidation.
+Every drop bumps the space's lookup_gen (unique across spaces), so stale entries already miss;
+the full-clear path keeps the flush (it may follow a shared-range change or space swap).
+IOSUSER_JIT_LOOKUP_FLUSH=1 brings back the flush on every invalidation (A/B).
+Apply after dynarmic-inline-dispatch.patch and dynarmic-a64-shared.patch.
+
+--- a/src/dynarmic/backend/arm64/a32_interface.cpp
++++ b/src/dynarmic/backend/arm64/a32_interface.cpp
+@@ -19,6 +19,12 @@
+ #include "dynarmic/common/atomic.h"
+ #include "dynarmic/interface/A32/a32.h"
+ 
++#include <cstdlib>
++static bool LookupFlushOnRange() {
++    static const bool on = [] { const char* e = std::getenv("IOSUSER_JIT_LOOKUP_FLUSH"); return e && std::atoi(e) != 0; }();
++    return on;
++}
++
+ namespace Dynarmic::A32 {
+ 
+ using namespace Backend::Arm64;
+@@ -229,13 +235,18 @@
+             std::unique_lock lock{invalidation_mutex};
+ 
+             ClearHalt(HaltReason::CacheInvalidation);
+-            // Owning thread, outside Run(): drop this Jit's lookup cache too (generations already make
+-            // stale entries miss; this keeps the cache from outliving any invalidation it saw).
+-            if (current_state.lookup_cache) {
+-                current_state.lookup_cache->Flush();
+-            }
+ 
++            if (!invalidate_entire_cache && LookupFlushOnRange() && current_state.lookup_cache) {
++                current_state.lookup_cache->Flush();   // IOSUSER_JIT_LOOKUP_FLUSH=1: the old flush on every invalidation (A/B)
++            }
+             if (invalidate_entire_cache) {
++                // Owning thread, outside Run(). A full clear may follow a shared-range change or a space
++                // swap (entries' genp could then name a space this Jit no longer routes to), so drop the
++                // lookup cache here. Range invalidations need no flush: every drop bumps the space's
++                // lookup_gen (unique across spaces), so stale entries already miss.
++                if (current_state.lookup_cache) {
++                    current_state.lookup_cache->Flush();
++                }
+                 current_address_space.ClearCache();
+ 
+                 invalidate_entire_cache = false;
+--- a/src/dynarmic/backend/arm64/a64_interface.cpp
++++ b/src/dynarmic/backend/arm64/a64_interface.cpp
+@@ -19,6 +19,12 @@
+ #include "dynarmic/interface/A64/a64.h"
+ #include "dynarmic/interface/A64/config.h"
+ 
++#include <cstdlib>
++static bool LookupFlushOnRange() {
++    static const bool on = [] { const char* e = std::getenv("IOSUSER_JIT_LOOKUP_FLUSH"); return e && std::atoi(e) != 0; }();
++    return on;
++}
++
+ namespace Dynarmic::A64 {
+ 
+ using namespace Backend::Arm64;
+@@ -214,11 +220,15 @@
+             std::unique_lock lock{invalidation_mutex};
+ 
+             ClearHalt(HaltReason::CacheInvalidation);
+-            if (current_state.lookup_cache) {
+-                current_state.lookup_cache->Flush();
+-            }
+ 
++            if (!invalidate_entire_cache && LookupFlushOnRange() && current_state.lookup_cache) {
++                current_state.lookup_cache->Flush();   // IOSUSER_JIT_LOOKUP_FLUSH=1: the old flush on every invalidation (A/B)
++            }
+             if (invalidate_entire_cache) {
++                // Range invalidations need no lookup-cache flush (drops bump lookup_gen); a full clear does.
++                if (current_state.lookup_cache) {
++                    current_state.lookup_cache->Flush();
++                }
+                 current_address_space.ClearCache();
+ 
+                 invalidate_entire_cache = false;

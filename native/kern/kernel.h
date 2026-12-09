@@ -96,7 +96,7 @@ public:
     void post_signal(Task& t, int sig, const SigInfoRec* info = nullptr, Thread* only = nullptr);
     // JIT code pool full (cpu::set_pool_victim): SIGKILL the installed app (/var/mobile/Applications) with the most
     // translated code, as jetsam would. Never system processes. False: nothing to kill.
-    bool kill_for_code_pool();
+    bool kill_for_code_pool(bool suspended_only);
     // Host memory pressure (app backgrounded / memory warning): SIGKILL guest-suspended apps as jetsam would, then
     // post EVFILT_VM pressure to the rest. Returns apps killed. Takes Ipc::mu.
     int relieve_memory_pressure(const char* why);

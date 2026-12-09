@@ -730,7 +730,7 @@ struct JITPage: View {
             Picker("JIT Cache", selection: $m.jitCacheMB) {
                 Text("Automatic (\(JitCache.auto) MB)").tag(0)
                 ForEach(JitCache.choices, id: \.self) { mb in
-                    Text(JitCache.risky(mb) ? "\(mb) MB (may run out of memory)" : "\(mb) MB").tag(mb)
+                    Text(JitCache.risky(mb) ? "\(mb) MB (may not fit)" : "\(mb) MB").tag(mb)
                 }
             }
         } header: {

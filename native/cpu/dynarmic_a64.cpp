@@ -7,6 +7,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -482,12 +484,23 @@ std::shared_ptr<A64::Jit> DynarmicA64::task_jit(mem::GuestMem& m, const A64::Use
 void set_shared_code_range64(uint64_t lo, uint64_t hi) { g_sc64_lo = lo; g_sc64_hi = hi; }
 void set_shared_dyld_range64(uint64_t lo, uint64_t hi) { g_dl64_lo = lo; g_dl64_hi = hi; }
 
+extern "C" size_t dynarmic_jit_reclaim(size_t want);
+
 std::unique_ptr<Cpu> make_dynarmic_a64(mem::GuestMem& mem, bool trace, std::shared_ptr<ExclusiveMonitorHandle>, size_t) {
-    try {
-        return std::make_unique<DynarmicA64>(mem, trace);
-    } catch (const std::bad_alloc&) {
-        fprintf(stderr, "[jit64] no code memory for a new thread\n");
-        return nullptr;
+    // A new thread's spaces take their first chunk from the pool: on exhaustion reclaim idle task spaces and
+    // retry for up to 10 s (as A32 new_jit does), then give up (the kernel kills only the task that wanted it).
+    const auto t0 = std::chrono::steady_clock::now();
+    for (unsigned n = 0;; n++) {
+        try {
+            return std::make_unique<DynarmicA64>(mem, trace);
+        } catch (const std::bad_alloc&) {
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) {
+                fprintf(stderr, "[jit64] no code memory for a new thread\n");
+                return nullptr;
+            }
+            dynarmic_jit_reclaim(16u << 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(20u, 1u + n)));
+        }
     }
 }
 

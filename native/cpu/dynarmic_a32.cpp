@@ -143,20 +143,32 @@ void set_pool_victim(PoolVictimFn fn) { g_pool_victim = fn; }
 // When the last JIT-cache kill happened (steady_clock ticks; 0 = never): one kill per window for all threads.
 static std::atomic<std::chrono::steady_clock::rep> g_last_pool_kill{0};
 // Waits for code memory: reclaim idle task spaces, back off. again() returns false once `limit` has
-// passed without code memory (the caller gives up). A zero limit (running thread): after 30 s kill one guest
-// task (the kernel picks the biggest app) and wait again; only with nothing left to kill does the run end.
+// passed without code memory (the caller gives up). A zero limit (running thread): after 2 s kill a suspended
+// (background) guest app if there is one, after 30 s any installed app (the kernel picks the biggest), and wait
+// again; only with nothing left to kill does the run end.
 struct CodeMemoryWait {
     std::chrono::steady_clock::time_point since{};
+    std::chrono::steady_clock::time_point next_bg_try{};
     unsigned n = 0;
     bool again(const char* what, std::chrono::seconds limit = std::chrono::seconds(0)) {
         auto now = std::chrono::steady_clock::now();
         if (n++ == 0) since = now;
-        else if (now - since > (limit.count() ? limit : std::chrono::seconds(30))) {
+        else if (!limit.count() && g_pool_victim && now - since > std::chrono::seconds(2) &&
+                 now - since <= std::chrono::seconds(30) && now >= next_bg_try) {
+            next_bg_try = now + std::chrono::seconds(1);   // the kernel scan takes ipc.mu: at most once a second
+            const auto last = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_last_pool_kill.load()));
+            if (g_last_pool_kill.load() != 0 && last > since) {
+                since = last;   // another thread already killed a task during this wait
+            } else if (g_pool_victim(true)) {
+                g_last_pool_kill.store(now.time_since_epoch().count());
+                since = now;    // a background app went: give its code memory a fresh window
+            }
+        } else if (now - since > (limit.count() ? limit : std::chrono::seconds(30))) {
             if (limit.count()) return false;
             const auto last = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_last_pool_kill.load()));
             if (g_last_pool_kill.load() != 0 && last > since) {
                 since = last;   // another thread already killed a task during this wait: give that a full window
-            } else if (g_pool_victim && g_pool_victim()) {
+            } else if (g_pool_victim && g_pool_victim(false)) {
                 g_last_pool_kill.store(now.time_since_epoch().count());
                 since = now;
             } else {

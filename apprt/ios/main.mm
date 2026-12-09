@@ -83,6 +83,7 @@ extern "C" void oaknut_dual_map_free(void* rx, void* rw, size_t size);
 extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t* size);
 extern "C" bool purplish_jit_pool_setup_late(void);   // native/cpu/dual_map.cpp
 namespace perf {   // native/host/perf.h (not on this target's include path)
+extern "C" void purplish_jit_pool_probe(const char* docs);   // native/cpu/dual_map.cpp
 extern bool on;
 void init();
 void note(const char* line);
@@ -1219,6 +1220,8 @@ static void* emu_thread(void*) {
 
 // After JIT: the device's package, the pick, the boot. Also the start of a run for another device (switch_device).
 static void* boot_thread(void*) {
+    purplish_jit_pool_probe(g_docs.c_str());   // give-back / TXM device probe, then initial give-back (run.log [jitprobe])
+    footprint_line("after-probe");
     pthread_setname_np("emu main");
     // 3b. iOS package (may download ~0.9 GB), after JIT: the app is back in front once StikDebug has attached and the
     // debugger is gone, so the download runs in the foreground and the restore flows straight into the first boot.
@@ -1562,24 +1565,18 @@ static void try_self_jit(void) {
 }
 
 // Automatic JIT pool size (MB). Keep in step with JitCache.auto in ui/Sources/Model.swift.
-// Tier by RAM, then cap so the pool plus the rest of the emulator (~1.2 GB measured with Citadel, PERFORMANCE.md R3)
-// stays under what jetsam allows this app now (os_proc_available_memory: includes increased-memory-limit), with
-// 300 MB spare for GL and the UI.
+// The pool is a reservation, not RAM: purplish_jit_pool_probe gives every page prepare dirtied back to iOS, and
+// pages count again only while they hold code. How much may be resident is the JIT memory governor's job
+// (native/cpu/dual_map.cpp: os_proc_available_memory, refuses new code memory before jetsam would act), so
+// the size is set by address space (RX + RW alias = 2x; ~7 GB free VA on an 8 GB phone) and RAM tier only.
 static int auto_pool_mb(bool is64) {
     uint64_t ram = 0; size_t n = sizeof ram;
     sysctlbyname("hw.memsize", &ram, &n, nullptr, 0);
     const int gb = (int)((ram + (512ull << 20)) >> 30);
     // hw.memsize is below the marketed size (8 GB iPhone 16 Pro: ~7.4 GiB), so tiers start at marketed - 1.
-    int mb = gb >= 7 ? 384 : gb >= 6 ? 256 : gb >= 4 ? 192 : 128;
-    // 64-bit guests (A7 profiles, iOS 7/8): ~90 tasks and a 156 MB shared-cache space at Home; 384 MB ran out
-    // after a few minutes. Pool pages cost memory only once used.
-    if (is64) mb += mb / 3 * 2;
-    const long avail = (long)(os_proc_available_memory() >> 20);
-    if (avail > 0) {
-        const long room = avail - 1200 - 300;
-        while (mb > 96 && mb > room) mb -= 32;
-    }
-    return mb;
+    // 64-bit guests (A7 profiles, iOS 7/8): ~90 tasks and a 156 MB shared-cache space at Home.
+    if (is64) return gb >= 7 ? 1024 : gb >= 6 ? 512 : gb >= 4 ? 384 : 192;
+    return gb >= 7 ? 768 : gb >= 6 ? 512 : gb >= 4 ? 256 : 128;
 }
 
 __attribute__((constructor(101))) static void early_ctor(void) {
