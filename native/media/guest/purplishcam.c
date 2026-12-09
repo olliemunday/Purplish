@@ -173,6 +173,9 @@ static const Fmt kFront[] = {{640, 480, 30}, {352, 288, 30}, {320, 240, 30}};
 // iPhone 5 (MediaToolbox N41/AVCaptureSession.plist).
 static const Fmt kBack5[] = {{3264, 2448, 20}, {2592, 1936, 20}, {1920, 1080, 30}, {1280, 720, 30}, {960, 540, 30}, {640, 480, 30}, {480, 360, 30}};
 static const Fmt kFront5[] = {{1280, 960, 30}, {1280, 720, 30}, {960, 540, 30}, {640, 480, 30}, {480, 360, 30}, {352, 288, 30}, {320, 240, 30}};
+// iPhone 4S (MediaToolbox N94/AVCaptureSession.plist; 720p60 left out as on the iPhone 5).
+static const Fmt kBack4S[] = {{3264, 2448, 20}, {2592, 1936, 20}, {2048, 1536, 20}, {1920, 1080, 30}, {1280, 720, 30}, {960, 540, 30}, {640, 480, 30}, {480, 360, 30}};
+static const Fmt kFront4S[] = {{640, 480, 30}, {480, 360, 30}, {352, 288, 30}, {320, 240, 30}};
 #define COUNT(a) (int)(sizeof(a) / sizeof *(a))
 
 typedef struct {
@@ -488,11 +491,19 @@ static CFTypeRef make_stream(CFTypeRef alloc, int front, u32 conn) {
     memset(s, 0, sizeof *s);
     s->self = obj;
     s->front = front;
-    u32 in = 0, board = 0;   // 5 = iPhone 5, else iPhone 4
+    u32 in = 0, board = 0;   // 5 = iPhone 5, 41 = iPhone 4S (iPhone4,1), else iPhone 4
     size_t boardSize = sizeof board;
-    int five = !F.IOConnectCallStructMethod(conn, 4, &in, sizeof in, &board, &boardSize) && board == 5;
-    s->fmts = five ? (front ? kFront5 : kBack5) : (front ? kFront : kBack);
-    s->nfmt = five ? (front ? COUNT(kFront5) : COUNT(kBack5)) : (front ? COUNT(kFront) : COUNT(kBack));
+    if (F.IOConnectCallStructMethod(conn, 4, &in, sizeof in, &board, &boardSize)) board = 4;
+    if (board == 5) {
+        s->fmts = front ? kFront5 : kBack5;
+        s->nfmt = front ? COUNT(kFront5) : COUNT(kBack5);
+    } else if (board == 41) {
+        s->fmts = front ? kFront4S : kBack4S;
+        s->nfmt = front ? COUNT(kFront4S) : COUNT(kBack4S);
+    } else {
+        s->fmts = front ? kFront : kBack;
+        s->nfmt = front ? COUNT(kFront) : COUNT(kBack);
+    }
     s->fps = 30;
     s->conn = conn;
     const void* cb = F.CMBufferQueueGetCallbacksForUnsortedSampleBuffers();

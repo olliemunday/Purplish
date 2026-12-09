@@ -313,7 +313,7 @@ struct AsyncSender {
 };
 AsyncSender& async_sender() { static AsyncSender* s = new AsyncSender; return *s; }  // never destroyed
 
-struct ExtraService { std::string name; std::vector<std::string> classes; std::string xml; };
+struct ExtraService { std::string name; std::vector<std::string> classes; std::string xml; std::vector<std::string> hidden_from; };
 std::vector<ExtraService>& extra_services() { static std::vector<ExtraService> v; return v; }
 
 // Latest host battery state (set_host_battery) and the registry that shows it. `mu` is a leaf lock.
@@ -833,8 +833,9 @@ std::map<std::string, UserClientFactory>& factories() {
 void register_user_client(const std::string& service_class, UserClientFactory f) { factories()[service_class] = std::move(f); }
 void clear_services() { extra_services().clear(); }
 
-void register_service(const std::string& name, const std::vector<std::string>& classes, const std::string& props_xml) {
-    extra_services().push_back({name, classes, props_xml});
+void register_service(const std::string& name, const std::vector<std::string>& classes, const std::string& props_xml,
+                      const std::vector<std::string>& hidden_from) {
+    extra_services().push_back({name, classes, props_xml, hidden_from});
 }
 
 std::string serialize_xml(const Value& v) { std::string o; ser(v, o); return o; }
@@ -1140,6 +1141,7 @@ void Registry::load_device_tree(const std::string& path) {
         e->name = nm;
         e->classes = x.classes;
         e->classes.insert(e->classes.end(), kService.begin(), kService.end());
+        e->hidden_from = x.hidden_from;
         e->id = next_id_++;
         e->props.kind = Value::Dict;
         if (ValueRef v = parse_xml(x.xml); v && v->kind == Value::Dict) e->props = *v;
@@ -1214,8 +1216,11 @@ std::vector<Entry*> Registry::match(const Value& m) {
     // IOService::matchInternal propMatch: kIOBSDNameKey/MajorKey/MinorKey/UnitKey compare the entry's own
     // property (IOBSDNameMatching gives {"BSD Name": "en0"}; ignoring it matched every service).
     static const char* const kBsdKeys[] = {"BSD Name", "BSD Major", "BSD Minor", "BSD Unit"};
+    const std::string& exe = k_.task().exe;
+    const std::string exe_name = exe.substr(exe.rfind('/') + 1);
     for (Entry* e : all) {
         if (cls ? !e->conforms(cls->str) : !e->conforms("IOService")) continue;
+        if (std::find(e->hidden_from.begin(), e->hidden_from.end(), exe_name) != e->hidden_from.end()) continue;
         if (name) {
             std::vector<std::string> want;
             if (name->kind == Value::String) want.push_back(name->str);

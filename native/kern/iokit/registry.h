@@ -55,6 +55,7 @@ struct Entry {
     ipc::PortRef port;            // kobject port (created on first use)
     uint64_t id = 0;
     std::string user_client;      // class of the user client opened by service_open_extended
+    std::vector<std::string> hidden_from;   // executable file names that matching never shows it to (register_service)
     void set(const std::string& k, ValueRef v);
     bool conforms(const std::string& cls) const;
 };

@@ -67,6 +67,7 @@ cp "$ROOT/3d/iphone3g/iphone3g.usdz" "$R/iphone3g.usdz"
 cp "$ROOT/3d/iphone2g/iphone2g.usdz" "$R/iphone2g.usdz"
 cp "$ROOT/native/tools/ios6/GSCapabilities.plist" "$R/GSCapabilities.plist"
 cp "$ROOT/native/tools/ios6/GSCapabilities-n41ap.plist" "$R/GSCapabilities-n41ap.plist"
+cp "$ROOT/native/tools/ios6/GSCapabilities-n94ap.plist" "$R/GSCapabilities-n94ap.plist"
 if [ -f "$GLES_OVERRIDE" ]; then cp "$GLES_OVERRIDE" "$R/OpenGLES.guest"
 else echo "warning: no guest OpenGLES override at $GLES_OVERRIDE: packages built by the app get no guest GL" >&2; fi
 if command -v ldid >/dev/null && "$ROOT/apprt/ios/guest/build.sh" "$GUEST"; then

@@ -530,9 +530,10 @@ void register_ios6() {
     if ((profile::os().version[0] == '3' || profile::os().version[0] == '2') && profile::os().version[1] == '.')
         codec_dsrc.push_back({fourcc("inpt"), false, {fourcc("imic"), fourcc("emic"), fourcc("line")}});
     // Device::audio_codec_dsrc (the built-in mics, which VirtualAudio's InitializeInputDataSources reads).
-    // iOS 6 video recording asks for the iPhone 4's second mic ('smic'); without it the camera's video mode fails
-    // to start its audio, over and over.
-    if (const char* x = profile::camera_plugin() && !strcmp(profile::dev().id, "n90ap") ? "inpt*=imic/smic" : codec_mics())
+    // iOS 6 video recording asks for the iPhone 4's (and 4S's) second mic ('smic'); without it the camera's video
+    // mode fails to start its audio, over and over.
+    const bool smic = profile::camera_plugin() && (!strcmp(profile::dev().id, "n90ap") || !strcmp(profile::dev().id, "n94ap"));
+    if (const char* x = smic ? "inpt*=imic/smic" : codec_mics())
         for (const char* p = x; *p;) {
             const char* e = p + strcspn(p, " ");
             parse_dsrc(std::string(p, e), codec_dsrc);

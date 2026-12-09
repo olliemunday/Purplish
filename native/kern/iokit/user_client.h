@@ -85,7 +85,9 @@ struct UserClient {
 // IOService/IORegistryEntry/OSObject are appended) and properties as IOCFSerialize XML <dict>.
 // Drops every register_service() entry: a new run (host app device switch) registers its own device's set.
 void clear_services();
-void register_service(const std::string& name, const std::vector<std::string>& classes, const std::string& props_xml);
+// hidden_from: executable file names (e.g. "CommCenter") whose matching calls never find this service.
+void register_service(const std::string& name, const std::vector<std::string>& classes, const std::string& props_xml,
+                      const std::vector<std::string>& hidden_from = {});
 
 // service class name -> factory(connect type). Later registrations win.
 using UserClientFactory = std::function<std::unique_ptr<UserClient>(const std::string& service_class, uint32_t type)>;

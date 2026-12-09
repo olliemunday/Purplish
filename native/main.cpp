@@ -621,9 +621,17 @@ int main(int argc, char** argv) {
     // iPhone 4S on iOS 5 (9A334): locationd's libUSBControl (USBQMIControl.cpp notificationThread) asserts
     // gConfig.fBasebandController when TelephonyBasebandController finds no AppleBaseband, so locationd
     // crash-loops and SpringBoard blocks in its com.apple.locationd.synchronous call before it opens the HID
-    // services (touch dead). The same empty entry is enough there.
+    // services (touch dead). The same empty entry is enough there. iOS 6.1.3 on the 4S asserts the same way
+    // (the iPhone 5 on iOS 6 does not, and stays without it). There CommCenter must not see the entry: with
+    // an AppleBaseband it drives the modem (get reset, power cycle or reset + HSIC, firmware from
+    // /usr/local/standalone/firmware/Baseband, which a rootfs does not have) and, when that fails, crashes on
+    // purpose (*(int*)1 = 1; 'creationSuccess' on the reset path). launchd respawns it every ~10 s: twice the
+    // boot CPU, UI frames cut by 60%, and on a fresh data partition DataMigrator's WiFi step waits on it
+    // (first-boot progress bar). Hidden from CommCenter it takes the no-baseband path, like the iPhone 5.
+    const bool n94_ios6 = atoi(profile::os().version) == 6 && !strcmp(profile::dev().id, "n94ap");
     if (profile::dev().abm_baseband && atoi(profile::os().version) == 5)
         kern::iokit::register_service("AppleBaseband", {"AppleBaseband"}, "<dict></dict>");
+    if (n94_ios6) kern::iokit::register_service("AppleBaseband", {"AppleBaseband"}, "<dict></dict>", {"CommCenter"});
     // Touch ID (iPhone 5s): biometrickitd's sensor driver and the SEP's matcher (bio/mesa.cpp).
     if (profile::dev().touch_id) bio::register_mesa();
     if (profile::dev().abm_baseband && atoi(profile::os().version) >= 7) {

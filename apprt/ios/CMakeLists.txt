@@ -43,7 +43,8 @@ if(GLES_OVERRIDE STREQUAL "$ENV{HOME}/Developer/ios-web-assets/OpenGLES" AND EXI
 endif()
 set(GSCAP_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities.plist")
 set(GSCAP_N41_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-n41ap.plist")
-set(PKG_RESOURCES "${GSCAP_PLIST}" "${GSCAP_N41_PLIST}")
+set(GSCAP_N94_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-n94ap.plist")
+set(PKG_RESOURCES "${GSCAP_PLIST}" "${GSCAP_N41_PLIST}" "${GSCAP_N94_PLIST}")
 if(EXISTS "${GLES_OVERRIDE}")
     # Renamed to OpenGLES.guest (a Resources file named like a framework binary confuses tools); main.mm looks it up.
     # Wrapped (guest/wrap.sh): not a Mach-O at rest, so sideload re-signers leave it alone.

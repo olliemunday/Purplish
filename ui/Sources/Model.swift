@@ -330,10 +330,11 @@ final class EmuModel: ObservableObject {
                                    FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n90ap", beta: true)],
                   colors: [DeviceColor(name: "Black", model: "iphone4_black", swatch: 0x1a1a1a, front: 0x0a0a0a),
                            DeviceColor(name: "White", model: "iphone4_white", swatch: 0xe6e6e6, front: 0xf4f4f4)]),
-        // iPhone 4S: iOS 5.0 and 5.1.1 (bring-up). Own models (3d/iphone4s_*, from 3d/iphone4-4s/iphone4s.blend: band gaps,
+        // iPhone 4S: iOS 5.0, 5.1.1 and 6.1.3 (bring-up). Own models (3d/iphone4s_*, from 3d/iphone4-4s/iphone4s.blend: band gaps,
         // mute, screws differ), same sizes as the 4.
-        DeviceDef(id: "n94ap", name: "iPhone 4S", os: "5.0", model: "iphone4s_black", profile: "ios5.0:n94ap", spec: .iphone4,
-                  extraFirmwares: [FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n94ap", beta: true)],
+        DeviceDef(id: "n94ap", name: "iPhone 4S", os: "5.1.1", model: "iphone4s_black", profile: "ios5.1.1:n94ap", spec: .iphone4,
+                  extraFirmwares: [FirmwareDef(os: "5.0", profile: "ios5.0:n94ap"),
+                                   FirmwareDef(os: "6.1.3", profile: "ios6.1.3:n94ap", beta: true)],
                   colors: [DeviceColor(name: "Black", model: "iphone4s_black", swatch: 0x1a1a1a, front: 0x0a0a0a),
                            DeviceColor(name: "White", model: "iphone4s_white", swatch: 0xe6e6e6, front: 0xf4f4f4)]),
         // iPhone 5: two colourways (3d/iphone5_slate, 3d/iphone5_white; built from 3d/iphone5-5s/iphone5.blend).

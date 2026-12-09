@@ -30,7 +30,7 @@ static const Device kDevices[] = {
      // DT spi3/audio-codec: mic3a-intmic 'imic' (bottom), mic4a-intmic 'smic', mic4b-intmic 'fmic'.
      // Multi-select: Siri (AVVoiceController) selects the smic + fmic pair at once ("!siz" from the HAL on a single-selector).
      "inpt*=imic/smic/fmic", false, true},
-    // iPhone 4S (GSM/CDMA), 16 GB black (iOS 5.0 bring-up, branch ios-versions). 640x960 retina, 512 MB, A5 (S5L8940X,
+    // iPhone 4S (GSM/CDMA), 16 GB black (iOS 5.0, 5.1.1 and 6.1.3 bring-up). 640x960 retina, 512 MB, A5 (S5L8940X,
     // dual Cortex-A9, armv7, 800 MHz, 1 MB L2 PL310). From the 9A334 n94ap DeviceTree (pmu,d1881, audio-control,cs42l63,
     // vxd,s5l8940x) and kernelcache (AppleD1881PMUPowerSource, AppleCS42L63Audio, AppleVXD390). hw.cpufamily
     // CPUFAMILY_ARM_14 0x96077ef1: the 9A334 kernelcache cpuid code (file offset 0x7e65a) maps MIDR part 0xC09
