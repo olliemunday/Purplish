@@ -728,16 +728,16 @@ struct JITPage: View {
         #if os(iOS)
         Section {
             Picker("JIT Cache", selection: $m.jitCacheMB) {
-                Text("Automatic (\(JitCache.auto) MB)").tag(0)
+                Text(verbatim: "Automatic (\(JitCache.auto) MB)").tag(0)   // verbatim: no "1,024"
                 ForEach(JitCache.choices, id: \.self) { mb in
-                    Text(JitCache.risky(mb) ? "\(mb) MB (may not fit)" : "\(mb) MB").tag(mb)
+                    Text(verbatim: JitCache.risky(mb) ? "\(mb) MB (may not fit)" : "\(mb) MB").tag(mb)
                 }
             }
         } header: {
             Text("Performance")
         } footer: {
             Text(m.settingsChanged ? "Saved. Quit Purplish and open it again to use the new settings."
-                 : "Memory for translated code. Bigger means fewer slowdowns in big games; too big and iOS may close Purplish. Automatic picks from this iPhone's \(JitCache.ramGB) GB of RAM. Takes effect the next time Purplish starts.")
+                 : "Memory for translated code. Bigger means fewer slowdowns in big games; unused memory goes back to iOS, and Purplish keeps the rest within what iOS allows. Automatic picks from this iPhone's \(JitCache.ramGB) GB of RAM. Takes effect the next time Purplish starts.")
         }
         if m.precompileAvailable {
             Section {
