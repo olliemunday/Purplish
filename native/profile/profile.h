@@ -137,7 +137,8 @@ inline bool vt_plugins() { const char* v = os().version; return v[0] >= '1' && v
 // iOS 6.1.3 on the iPhone 4, 4S and 5: the guest camera capture plugin (media/guest/purplishcam.c) + AppleH1CamIn.
 inline bool camera_plugin() {
     return os().version[0] == '6' && os().version[1] == '.' &&
-           (!strcmp(dev().id, "n90ap") || !strcmp(dev().id, "n41ap") || !strcmp(dev().id, "n94ap"));
+           (!strcmp(dev().id, "n90ap") || !strcmp(dev().id, "n41ap") || !strcmp(dev().id, "n94ap") ||
+            !strcmp(dev().id, "n88ap"));
 }
 // 64-bit MIG layouts: iOS 6+ (commpage moved off 0x40000000) or Os::mig64.
 inline bool mig64() { return os().comm_base != 0x40000000 || os().mig64; }

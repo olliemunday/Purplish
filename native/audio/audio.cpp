@@ -542,7 +542,12 @@ void register_ios6() {
     kern::iokit::register_service(profile::dev().audio_class, {profile::dev().audio_class, "IOAudio2Device"},
                                   device_props(profile::dev().audio_uid, kCodecDev, codec_dsrc));
     g_first_id[profile::dev().audio_class] = kCodecDev;
-    if (const char* x = profile::dev().audio_extra) {   // "Class:UID[:scope=id/id...]... ..."
+    // iPhone 3GS on iOS 6: RoutingHandler_Base_N88::ClearRouting looks up UID "Codec", then "Baseband"; with no
+    // Baseband IOAudio2Device it throws ("error getting the baseband device"), routing fails ('nort'), and
+    // SpringBoard's InitializeSystemSoundPorts times out on mediaserverd and kills itself every 25 s. Earlier
+    // 3GS releases do not ask for it.
+    const bool n88_bb = atoi(profile::os().version) == 6 && !strcmp(profile::dev().id, "n88ap");
+    if (const char* x = n88_bb ? "AppleBasebandAudio:Baseband" : profile::dev().audio_extra) {   // "Class:UID[:scope=id/id...]... ..."
         uint32_t first_id = kExtraDev;
         const char* sep = strchr(x, ';') ? ";" : " ";   // ';' between entries when a UID has spaces (1.x "Baseband Output")
         for (const char* p = x; *p;) {

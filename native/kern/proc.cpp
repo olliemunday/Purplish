@@ -1941,7 +1941,7 @@ Ret proc_pidfdinfo(Kernel& k, int pid, uint32_t flavor, int fd, uint32_t buf, ui
 }  // namespace
 
 Ret sys_proc_info(Kernel& k, const uint32_t* a) {
-    std::lock_guard<std::mutex> g(k.ipc.mu);
+    std::unique_lock<std::mutex> lk(k.ipc.mu);
     uint32_t call = a[0], buf = a[5], size = a[6];
     int pid = (int)a[1];
     uint64_t arg = (uint64_t)a[3] | ((uint64_t)a[4] << 32);
@@ -1986,6 +1986,16 @@ Ret sys_proc_info(Kernel& k, const uint32_t* a) {
             t->p_dirty |= TERM;
             int sig = (t->p_dirty & (TRACK | DIRTY | SHUT)) == TRACK ? 9 /* SIGKILL */ : 15 /* SIGTERM */;
             kill_it(sig);
+            // On the device the victim dies before the caller runs on: its threads are woken at a higher
+            // priority than launchd's and exit at once. Here the task lingers until every host thread
+            // stops, so launchd went on and handled the next request first. backboardd stops an early
+            // SpringBoard and starts it again right away; that StartJob found the job still running
+            // ("Tried to dispatch an already active job") and was dropped, and SpringBoard never came
+            // back. Wait (bounded) for the death, so the NOTE_EXIT is queued before launchd returns.
+            if (t != &me && t->exiting) {
+                auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                k.ipc.cv.wait_until(lk, until, [&] { Task* x = k.find_task(pid); return !x || x->zombie; });
+            }
             return Ret::ok((uint32_t)sig);
         }
         uint32_t pc = a[3];

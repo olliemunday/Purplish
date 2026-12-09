@@ -317,10 +317,11 @@ final class EmuModel: ObservableObject {
         // iPhone 3G: iOS 2.0 and 2.2.1 (bring-up). Same shell as the 3GS: own model (3d/iphone3g, grey back print), 3GS sizes.
         DeviceDef(id: "n82ap", name: "iPhone 3G", os: "2.0", model: "iphone3g", profile: "ios2.0:n82ap", spec: .iphone3gs,
                   extraFirmwares: [FirmwareDef(os: "2.2.1", profile: "ios2.2.1:n82ap", beta: true)]),
-        // iPhone 3GS: iOS 3.1.3, 4.3.5 and 5.1.1 (bring-up).
+        // iPhone 3GS: iOS 3.1.3, 4.3.5, 5.1.1 and 6.1.3 (bring-up).
         DeviceDef(id: "n88ap", name: "iPhone 3GS", os: "3.1.3", model: "iphone3gs", profile: "ios3.1.3:n88ap", spec: .iphone3gs,
                   extraFirmwares: [FirmwareDef(os: "4.3.5", profile: "ios4.3.5:n88ap", beta: true),
-                                   FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n88ap", beta: true)]),
+                                   FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n88ap", beta: true),
+                                   FirmwareDef(os: "6.1.3", profile: "ios6.1.3:n88ap", beta: true)]),
         // iPhone 4 (GSM shell): black and white (3d/iphone4_black, 3d/iphone4_white; built from 3d/iphone4-4s/iphone4.blend).
         DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4_black", profile: "ios6.1.3", spec: .iphone4,
                   extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2", beta: true),

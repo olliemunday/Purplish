@@ -977,6 +977,18 @@ void Registry::load_device_tree(const std::string& path) {
     dtstr("region-info", profile::dev().region_info);
     dtstr("platform-name", profile::dev().platform_name);
     pe->set("IOPlatformSerialNumber", Value::s("ios-user0001"));
+    // iBoot also fills product/product-id (20 bytes, zero in the decrypted DeviceTree.bin): libMobileGestalt's
+    // MGIsDeviceOfType compares it against a SHA-1 the caller passes. iOS 6 GraphicsServices (font cache pick)
+    // asks MGIsDeviceOfType for the 3GS and then loads CGFontCacheUR (_UH_ fonts, the only ones its rootfs has);
+    // with zeros it took CGFontCache (_H_ fonts, absent), every font came back nil and SpringBoard threw on a nil
+    // NSParagraphStyle. Value is that hash. Only the 3GS on iOS 6+ for now.
+    if (!strcmp(profile::dev().id, "n88ap") && atoi(profile::os().version) >= 6)
+        for (auto& c : pe->children)
+            if (c->dt_name == "product") {
+                static const unsigned char id[20] = {0x87, 0x84, 0xae, 0x8d, 0x70, 0x66, 0xb0, 0xf0, 0x13, 0x6b,
+                                                     0xe9, 0x1d, 0xcf, 0xe6, 0x32, 0xa4, 0x36, 0xff, 0xd6, 0xfb};
+                c->set("product-id", Value::d(std::string((const char*)id, 20)));
+            }
     pe->set("IOPlatformUUID", Value::s("00000000-0000-1000-8000-000000000001"));
 
     // IODTNVRAM on the "options" node (synthesized if missing). Variables are this host's fakes.
