@@ -46,7 +46,9 @@ own 3D model, in its original colours.
 
 | Device | iOS version |
 | --- | --- |
+| iPhone 3GS | 6.1.3 |
 | iPhone 4 | 6.1.3 |
+| iPhone 4S | 6.1.3 |
 | iPhone 5 | 6.1.3 |
 
 ### Beta
