@@ -65,3 +65,6 @@ CLAUDE.local.md
 
 # Blender backups
 *.blend1
+
+# Own App Store app (proof of concept, will be split off into its own repo)
+/appstore/
