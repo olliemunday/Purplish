@@ -439,6 +439,20 @@ static void convertRow(uint32_t fmt, uint16_t bpe, const uint8_t* src, uint32_t*
     memcpy(dst, src, n * 4);  // 'BGRA' and anything else 32-bit
 }
 
+// An upper layer's 1:1 row, premultiplied "over" an opaque row: the same pixels as the per-pixel loop in
+// composeLayers (a == 255 gives p, a == 0 gives d), branch-free so the compiler vectorizes it.
+// (t + 1 + (t >> 8)) >> 8 == t / 255 for every t <= 255 * 255 (checked exhaustively).
+static void blendOverRow(uint32_t* o, const uint32_t* src, int n) {
+    for (int x = 0; x < n; x++) {
+        const uint32_t p = src[x], d = o[x], ia = 255 - (p >> 24);
+        const uint32_t tr = ((d >> 16) & 255) * ia, tg = ((d >> 8) & 255) * ia, tb = (d & 255) * ia;
+        const uint32_t r = ((p >> 16) & 255) + ((tr + 1 + (tr >> 8)) >> 8);
+        const uint32_t g = ((p >> 8) & 255) + ((tg + 1 + (tg >> 8)) >> 8);
+        const uint32_t b = (p & 255) + ((tb + 1 + (tb >> 8)) >> 8);
+        o[x] = 0xff000000u | std::min(r, 255u) << 16 | std::min(g, 255u) << 8 | std::min(b, 255u);
+    }
+}
+
 // One NV12 row (luma bytes + interleaved CbCr for the same 2-pixel pairs) to 0xAARRGGBB, BT.601.
 // `skip` = pixels of the read row before the first wanted one (0 or 1).
 static void nv12Row(bool full, const uint8_t* yr, const uint8_t* cr, int skip, uint32_t* dst, int n) {
@@ -738,6 +752,10 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
             const bool unscaled = sW == dW;
             if (unscaled && L == 0 && dx >= 0 && dx + dW <= (int)cfg.width) {   // opaque bottom layer, 1:1
                 for (int x = 0; x < dW; x++) o[dx + x] = conv[x] | 0xff000000u;
+                continue;
+            }
+            if (unscaled && L != 0 && dx >= 0 && dx + dW <= (int)cfg.width) {   // upper layer, 1:1, on screen
+                blendOverRow(o + dx, conv.data(), dW);
                 continue;
             }
             for (int x = 0; x < dW; x++) {
