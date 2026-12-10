@@ -568,6 +568,15 @@ struct TaskShared final : A32::UserCallbacks {
 // perf (host/perf.cpp): the shared-cache Jit, published once it exists, for purplish_jit_sc_blocks().
 static std::atomic<A32::Jit*> g_sc_jit_stats{nullptr};
 
+// A new thread's FPSCR. XNU gives 32-bit user threads DN|FZ ("RunFast": FPCR_DEFAULT_32 in arm64/proc_reg.h, the
+// AArch32 view of the same default as the 32-bit kernels), not 0. It is also the ASIMD standard value, so NEON and
+// VFP code no longer need an FPCR switch between them. Fork, signal and set_context paths still load the saved value.
+// IOSUSER_FPSCR_DEFAULT=<hex>: override (0 = the old behaviour).
+static uint32_t default_fpscr() {
+    static const uint32_t v = [] { const char* e = getenv("IOSUSER_FPSCR_DEFAULT"); return e ? (uint32_t)strtoul(e, nullptr, 16) : 0x03000000u; }();
+    return v;
+}
+
 // A new Jit (its space's first chunk comes from the pool): on exhaustion reclaim idle task spaces and
 // retry for up to 10 s, then rethrow bad_alloc (make_dynarmic_a32 returns null: the kernel kills only
 // the task that wanted the thread).
@@ -576,7 +585,9 @@ static std::unique_ptr<A32::Jit> new_jit(A&&... a) {
     CodeMemoryWait wait;
     for (;;) {
         try {
-            return std::make_unique<A32::Jit>(std::forward<A>(a)...);
+            auto j = std::make_unique<A32::Jit>(std::forward<A>(a)...);
+            j->SetFpscr(default_fpscr());
+            return j;
         } catch (const std::bad_alloc&) {
             if (!wait.again("new thread", std::chrono::seconds(10))) throw;
         }

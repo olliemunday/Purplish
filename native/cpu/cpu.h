@@ -69,7 +69,7 @@ private:
 struct Context {
     uint32_t r[16] = {};
     uint32_t cpsr = 0x10;
-    uint32_t fpscr = 0;
+    uint32_t fpscr = 0x03000000;   // DN|FZ: XNU's default for 32-bit threads (see default_fpscr, dynarmic_a32.cpp)
     uint32_t ext[64] = {};   // VFP/NEON s0..s63 (= d0..d31)
     uint32_t tls = 0;
     // arm64 threads (Cpu::is64): the full A64 state. r[]/cpsr above are unused for them.
