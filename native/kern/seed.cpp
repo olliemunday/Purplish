@@ -138,6 +138,11 @@ static void seed_itdbprep(const std::string& root, const std::string& overlay) {
 // SBPlatformController's infoForCapability: only tests for nil, so false would not do: the key goes.
 // iOS 5 only (iOS 6 moved the window server to backboardd; N41AP says true there and boots). Written when absent or
 // when it still has display-mirroring; IOSUSER_TELEPHONY=1 keeps telephony stock.
+// iOS 4.0 keeps telephony stock: it has no any-telephony key, so telephony = false hides Phone (SBAppTags telephony), and
+// with no baseband its status bar shows the model name anyway. It gets cellular-data = true instead: its UIKit
+// (+[UIImage getDefaultDesktopImage:...]) picks DefaultWallpaper-iPhone or -iPod by GSSystemGetCellularDataCapability,
+// which SpringBoard otherwise only sets from a live baseband. Without it the iPod image is asked for, which iPhone
+// firmware lacks (no @2x), and the default wallpaper is black.
 static CFPropertyListRef read_plist(const std::string& path) {
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return nullptr;
@@ -156,15 +161,59 @@ static CFMutableDictionaryRef plist_caps(CFPropertyListRef pl) {
         ? (CFMutableDictionaryRef)CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("capabilities")) : nullptr;
     return caps && CFGetTypeID(caps) == CFDictionaryGetTypeID() ? caps : nullptr;
 }
+// iOS 4.0 UIKit asks for cellular-data (default wallpaper) about 4 s before SpringBoard rewrites the GSCapabilities shm
+// file (u32 LE length + binary plist), so that boot reads what the last boot left in the overlay: on the first boot
+// after seed_no_telephony changed N90AP.plist it would still say no cellular data (black wallpaper). Set it there too,
+// creating the file if absent (SpringBoard replaces it with the full set).
+static void seed_ios40_gscap(const std::string& overlay) {
+    if (getenv("IOSUSER_TELEPHONY") || strcmp(profile::os().version, "4.0") != 0) return;
+    std::string dir = overlay + "/private/var/shm", path = dir + "/GSCapabilities";
+    CFMutableDictionaryRef caps = nullptr;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        std::string buf;
+        char tmp[16384];
+        for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
+        fclose(f);
+        uint32_t len = 0;
+        if (buf.size() >= 4) memcpy(&len, buf.data(), 4);
+        if (len && 4 + (size_t)len <= buf.size()) {
+            CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data() + 4, (CFIndex)len);
+            CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, nullptr, nullptr);
+            CFRelease(in);
+            if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) caps = (CFMutableDictionaryRef)pl;
+            else if (pl) CFRelease(pl);
+        }
+    }
+    if (caps && CFDictionaryGetValue(caps, CFSTR("cellular-data")) == kCFBooleanTrue &&
+        CFDictionaryGetValue(caps, CFSTR("telephony")) != kCFBooleanFalse) { CFRelease(caps); return; }
+    if (!caps) caps = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(caps, CFSTR("cellular-data"), kCFBooleanTrue);
+    CFDictionarySetValue(caps, CFSTR("telephony"), kCFBooleanTrue);
+    if (CFDataRef out = CFPropertyListCreateData(nullptr, caps, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+        for (const char* d : {"/private", "/private/var", "/private/var/shm"}) mkdir((overlay + d).c_str(), 0755);
+        if (FILE* o = fopen(path.c_str(), "wb")) {
+            uint32_t len = (uint32_t)CFDataGetLength(out);
+            fwrite(&len, 4, 1, o);
+            fwrite(CFDataGetBytePtr(out), 1, len, o);
+            fclose(o);
+        }
+        CFRelease(out);
+    }
+    CFRelease(caps);
+}
 static void seed_no_telephony(const std::string& root, const std::string& overlay) {
     const bool telephony = getenv("IOSUSER_TELEPHONY") != nullptr;
     const bool no_mirroring = atoi(profile::os().version) == 5;
+    const bool ios40 = strcmp(profile::os().version, "4.0") == 0;
+    const bool cellular_data = !telephony && ios40, no_telephony = !telephony && !ios40;
     if (atoi(profile::os().version) < 4 || (telephony && !no_mirroring)) return;
     std::string rel = std::string("/System/Library/CoreServices/SpringBoard.app/") + profile::dev().hw_model + ".plist";
     std::string dir = overlay + "/System/Library/CoreServices/SpringBoard.app", path = overlay + rel;
     if (CFPropertyListRef cur = read_plist(path)) {   // overlay copy: keep it unless it still asks for mirroring
         CFMutableDictionaryRef c = plist_caps(cur);
-        bool ok = !c || !no_mirroring || !CFDictionaryContainsKey(c, CFSTR("display-mirroring"));
+        bool ok = !c || ((!no_mirroring || !CFDictionaryContainsKey(c, CFSTR("display-mirroring"))) &&
+                         (!cellular_data || (CFDictionaryContainsKey(c, CFSTR("cellular-data")) &&
+                                             CFDictionaryGetValue(c, CFSTR("telephony")) != kCFBooleanFalse)));
         CFRelease(cur);
         if (ok) return;
     }
@@ -172,8 +221,9 @@ static void seed_no_telephony(const std::string& root, const std::string& overla
     if (!pl) return;
     CFMutableDictionaryRef caps = plist_caps(pl);
     if (caps) {
-        if (!telephony) CFDictionarySetValue(caps, CFSTR("telephony"), kCFBooleanFalse);
+        if (no_telephony) CFDictionarySetValue(caps, CFSTR("telephony"), kCFBooleanFalse);
         if (no_mirroring) CFDictionaryRemoveValue(caps, CFSTR("display-mirroring"));
+        if (cellular_data) CFDictionarySetValue(caps, CFSTR("cellular-data"), kCFBooleanTrue);
         if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
             for (const char* d : {"/System", "/System/Library", "/System/Library/CoreServices"}) mkdir((overlay + d).c_str(), 0755);
             mkdir(dir.c_str(), 0755);
@@ -637,6 +687,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_ios1_lockdown(overlay);
     seed_itdbprep(root, overlay);
     seed_no_telephony(root, overlay);
+    seed_ios40_gscap(overlay);
     seed_ios2_carrier_label(root, overlay);
     seed_video_decoders(overlay);
     seed_camera_plugin(root, overlay);

@@ -82,8 +82,8 @@ extern "C" bool oaknut_dual_map_alloc(size_t size, const void* near_hint, void**
 extern "C" void oaknut_dual_map_free(void* rx, void* rw, size_t size);
 extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t* size);
 extern "C" bool purplish_jit_pool_setup_late(void);   // native/cpu/dual_map.cpp
-namespace perf {   // native/host/perf.h (not on this target's include path)
 extern "C" void purplish_jit_pool_probe(const char* docs);   // native/cpu/dual_map.cpp
+namespace perf {   // native/host/perf.h (not on this target's include path)
 extern bool on;
 void init();
 void note(const char* line);
@@ -1215,13 +1215,13 @@ static void* emu_thread(void*) {
         return nullptr;
     }
     footprint_line("after-detach");
+    purplish_jit_pool_probe(g_docs.c_str());   // give-back / TXM device probe, then initial give-back (run.log [jitprobe])
+    footprint_line("after-probe");
     return boot_thread(nullptr);
 }
 
 // After JIT: the device's package, the pick, the boot. Also the start of a run for another device (switch_device).
 static void* boot_thread(void*) {
-    purplish_jit_pool_probe(g_docs.c_str());   // give-back / TXM device probe, then initial give-back (run.log [jitprobe])
-    footprint_line("after-probe");
     pthread_setname_np("emu main");
     // 3b. iOS package (may download ~0.9 GB), after JIT: the app is back in front once StikDebug has attached and the
     // debugger is gone, so the download runs in the foreground and the restore flows straight into the first boot.
