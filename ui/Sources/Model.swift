@@ -341,7 +341,8 @@ final class EmuModel: ObservableObject {
                            DeviceColor(name: "White", model: "iphone4s_white", swatch: 0xe6e6e6, front: 0xf4f4f4)]),
         // iPhone 5: two colourways (3d/iphone5_slate, 3d/iphone5_white; built from 3d/iphone5-5s/iphone5.blend).
         DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5_slate", profile: "ios6.1.3:n41ap", spec: .iphone5,
-                  extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2:n41ap", beta: true)],
+                  extraFirmwares: [FirmwareDef(os: "6.1.4", profile: "ios6.1.4:n41ap"),
+                                   FirmwareDef(os: "7.1.2", profile: "ios7.1.2:n41ap", beta: true)],
                   colors: [DeviceColor(name: "Black & Slate", model: "iphone5_slate", swatch: 0x3a3f45, front: 0x0a0a0a),
                            DeviceColor(name: "White & Silver", model: "iphone5_white", swatch: 0xd6d8d9, front: 0xf4f4f5)]),
         // iPhone 5s: iOS 7.1.2 and 7.0.1 (A7 / arm64 bring-up). Own models (3d/iphone5s_*, from 3d/iphone5-5s/iphone5s.blend),

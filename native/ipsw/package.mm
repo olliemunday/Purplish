@@ -46,6 +46,15 @@ static const Firmware kFirmware[] = {
      "4bcdd29f167775f32fd7c6bfec2e1f2ffec9b8d7bf72832092a8be71501e347c459e9bc5",
      "996a2c74eb22cc2d8ee043143a6cf3bfc2562b9e9c2501ba2edfbf205442e054",
      "4f1b8e51a7c8d8c4eec033057b12c02e"},
+    // iOS 6.1.4 on the iPhone 5 (GSM); 6.1.4 shipped for the iPhone 5 only. Keys "BrightonMaps_10B350_(iPhone5,1)" from
+    // api.ipsw.me/v4/keys/ipsw/iPhone5,1/10B350 (RootFS 048-2939-001.dmg; DeviceTree key/IV same as 10B329); URL, size,
+    // SHA-1 (53b6aa61ee9c258ea66d8c28bb5bfe3fd4ba7939) from api.ipsw.me/v4/ipsw/iPhone5,1/10B350.
+    {"ios6.1.4", "iPhone5,1", "6.1.4", "10B350", "n41ap",
+     "https://secure-appldnld.apple.com/iOS6.1/091-3403.20130502.Xerz1/iPhone5,1_6.1.4_10B350_Restore.ipsw",
+     "iPhone5,1_6.1.4_10B350_Restore.ipsw", 1037550400ull,
+     "1ab23a9c9e6c04f64cb817f3340e34bfba08f1d600c95cf568c8af0d97e9f8d25dabd066",
+     "2654f2831d53b29305f058aa6b10c56d89746f40c9aeb49e5b98d8babd405011",
+     "808ad8f82e5c0fa986dc52fd1c0e1b01"},
     // iOS 7.1.2 on the iPhone 4, bring-up, incomplete (branch ios-versions). "Keys:Sochi_11D257_(iPhone3,1)"; URL, size, SHA-1
     // (81da17b3e893a61508fe203849b7e1f60e2127b1) from api.ipsw.me.
     {"ios7.1.2", "iPhone3,1", "7.1.2", "11D257", "n90ap",

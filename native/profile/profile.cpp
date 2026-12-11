@@ -99,6 +99,10 @@ static const Os kOses[] = {
     // (they fall back to MIG), launchd with XPC. The only supported profile, and the default.
     {"ios6.1.3", "10B329", "6.1.3", "13.0.0", 199506, "xnu-2107.2.34~4", &kern::ios6_table,
      0, 0, 0, true, true, 0, false, false, 0xffff1000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging},
+    // iOS 6.1.4 (10B350), iPhone 5 only (Apple shipped it for iPhone5,1/5,2 alone). Same kernel family and userland
+    // as 6.1.3: its table and flags.
+    {"ios6.1.4", "10B350", "6.1.4", "13.0.0", 199506, "xnu-2107.2.34~4", &kern::ios6_table,
+     0, 0, 0, true, true, 0, false, false, 0xffff1000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging},
     // iOS 7.1.2 (xnu-2423), bring-up, incomplete (branch ios-versions). Starts from the iOS 6 table and flags;
     // deltas get added as the boot finds them.
     {"ios7.1.2", "11D257", "7.1.2", "14.0.0", 199506, "xnu-2423.10.71~1", &kern::ios7_table,
@@ -261,7 +265,9 @@ bool select(const std::string& spec, const std::string& root, const std::string&
             const Device* d2g = find_dev("m68ap");   // iPhone OS 1.0 was brought up on the iPhone 2G
             const Device* d3g = find_dev("n82ap");   // iPhone OS 2.0 was brought up on the iPhone 3G
             d = !strcmp(o->build, "7E18") && d3gs ? d3gs : !strcmp(o->build, "1A543a") && d2g ? d2g
-                : (!strcmp(o->build, "5A347") || !strcmp(o->build, "5H11")) && d3g ? d3g : &kDevices[0];
+                : (!strcmp(o->build, "5A347") || !strcmp(o->build, "5H11")) && d3g ? d3g
+                : !strcmp(o->build, "10B350") ? find_dev("n41ap")   // iOS 6.1.4 shipped for the iPhone 5 only
+                : &kDevices[0];
             if (!compat.empty()) fprintf(stderr, "ios-user: DeviceTree \"%s\" has no device profile; using %s\n", compat.c_str(), d->id);
         }
     }
