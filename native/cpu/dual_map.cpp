@@ -44,9 +44,11 @@ extern "C" bool purplish_jit_granted(void) {
     if (csops(getpid(), 0 /* CS_OPS_STATUS */, &f, sizeof f) != 0 || !(f & 0x10000000u /* CS_DEBUGGED */)) return false;
     char v[32] = {}; size_t vn = sizeof v - 1;
     if (sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26) return false;
+    // Pre-TXM, CS_DEBUGGED alone lets the RX + RW-alias pool run code. The MAP_JIT probe is only a hint: TrollStore
+    // ldid-signed builds (iOS 16, self-JIT helper) have CS_DEBUGGED but MAP_JIT RWX still fails there.
     void* p = mmap(nullptr, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-    if (p == MAP_FAILED) return false;
-    munmap(p, 0x4000);
+    if (p == MAP_FAILED) fprintf(stderr, "[jit] MAP_JIT probe failed (%s); CS_DEBUGGED is enough before iOS 26\n", strerror(errno));
+    else munmap(p, 0x4000);
     cached = true;
     fprintf(stderr, "[jit] JIT already granted (CS_DEBUGGED, iOS %s): no debugger needed\n", v);
     return true;
@@ -78,7 +80,11 @@ bool map_region(size_t size, void** rx, void** rw) {
     }
     void* x = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (x == MAP_FAILED) return false;
-    if (traced) purplish_jit_prepare(x, size);   // granted JIT (no debugger): no prepare needed
+    // Only iOS 26+ (TXM) needs the debugger to prepare the region. Before that CS_DEBUGGED is enough, and the brk
+    // would kill us under a debugger that does not speak the protocol (self-JIT helper, TrollStore "Open with JIT").
+    static const bool txm = [] { char v[32] = {}; size_t vn = sizeof v - 1;
+                                 return sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26; }();
+    if (traced && txm) purplish_jit_prepare(x, size);
     vm_address_t w = 0;
     vm_prot_t cur, max;
     kern_return_t kr = vm_remap(mach_task_self(), &w, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
@@ -606,12 +612,19 @@ void probe_va() {
         a += sz;
     }
     if (i.max_address > prev_end) { uint64_t h = i.max_address - prev_end; free_total += h; if (h > largest) largest = h; }
-    char fits[128] = {}; size_t fl = 0;
+    char fits[320] = {}; size_t fl = 0;
     for (size_t mb : {4096, 3072, 2048, 1536, 1024, 768}) {
         void* p = mmap(nullptr, mb << 20, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
         const bool ok = p != MAP_FAILED;
         if (ok) munmap(p, mb << 20);
         fl += snprintf(fits + fl, sizeof fits - fl, " %zu:%s", mb, ok ? "ok" : "no");
+    }
+    for (size_t mb : {4096, 2048, 1536}) {   // does a heap VM tag get a different (bigger) range? (iOS 16 test)
+        void* p = mmap(nullptr, mb << 20, PROT_NONE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(VM_MEMORY_MALLOC_LARGE), 0);
+        const bool ok = p != MAP_FAILED;
+        if (ok) munmap(p, mb << 20);
+        fl += snprintf(fits + fl, sizeof fits - fl, " tagged%zu:%s%s", mb, ok ? "ok" : "no", ok ? "" : "");
+        if (ok) { fl += snprintf(fits + fl, sizeof fits - fl, "@%p", p); }
     }
     fprintf(stderr, "[jitprobe] VA: range %.1f GB, used (virtual_size) %.1f GB, free %.1f GB, largest hole %.1f GB; PROT_NONE MB fits%s\n",
             (i.max_address - i.min_address) / 1073741824.0, i.virtual_size / 1073741824.0, free_total / 1073741824.0,

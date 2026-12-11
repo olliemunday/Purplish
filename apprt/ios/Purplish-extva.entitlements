@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Test builds for old hosts (iPhone 8 Plus, iOS 16): APP_ENTITLEMENTS=extva. Paid team only; never the shipped app.
+     iOS 16 gives an app ~7.5 GB of range, 4.4 GB of it the host shared cache and nano malloc: not enough for the guest. -->
+<plist version="1.0"><dict>
+<key>get-task-allow</key><true/>
+<key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>
+</dict></plist>

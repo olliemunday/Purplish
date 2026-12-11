@@ -20,6 +20,13 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <sys/stat.h>
+#include <map>
+#include <tuple>
+#include <memory>
+#include <mutex>
+#include <fcntl.h>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -27,6 +34,13 @@
 #include <deque>
 
 namespace mem {
+
+static void dump_host_vm(const char* why);
+
+// Host address space held per kind (bytes), printed by dump_host_vm: who uses the host VA budget.
+enum VaKind { VA_PT, VA_POOL, VA_FILE_SH, VA_FILE_PRIV, VA_ANON_SH, VA_SHARE, VA_REMAP, VA_N };
+static std::atomic<int64_t> g_va[VA_N], g_va_n[VA_N];
+static inline void va_add(int k, int64_t b) { g_va[k] += b; g_va_n[k] += b > 0 ? 1 : -1; }
 
 namespace {
 
@@ -56,7 +70,8 @@ struct Pool {
 
     void new_chunk() {   // under mu
         uint8_t* m = (uint8_t*)mmap(nullptr, 2 * kChunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (m == MAP_FAILED) { perror("[mem] frame pool mmap"); abort(); }
+        if (m == MAP_FAILED) { perror("[mem] frame pool mmap"); dump_host_vm("frame pool"); abort(); }
+        va_add(VA_POOL, (int64_t)kChunk);
         uint8_t* b = (uint8_t*)(((uintptr_t)m + kChunk - 1) & ~(uintptr_t)(kChunk - 1));
         if (b > m) munmap(m, b - m);
         if (b + kChunk < m + 2 * kChunk) munmap(b + kChunk, (m + 2 * kChunk) - (b + kChunk));
@@ -154,7 +169,6 @@ inline uint8_t* hp_of(uintptr_t e) { return (uint8_t*)(e & ~F_MASK); }
 
 }  // namespace
 
-static void dump_host_vm(const char* why);
 
 // Host memory kept alive by Mapping records (munmap when the last record goes).
 struct GuestMem::Region {
@@ -163,7 +177,8 @@ struct GuestMem::Region {
     uint32_t gaddr = 0;      // guest address base maps at (linear: guest a -> base + (a - gaddr))
     bool shared = false;     // writable, shared with other mappers (not a private file map)
     bool fork_copy = false;  // share_range: private memory another task maps; a fork child gets a copy
-    ~Region() { if (base) munmap(base, len); }
+    int kind = -1;           // VaKind for the host VA counters
+    ~Region() { if (base) { munmap(base, len); if (kind >= 0) va_add(kind, -(int64_t)len); } }
 };
 
 size_t GuestMem::frames_in_use() { return pool().in_use.load(); }
@@ -207,11 +222,13 @@ GuestMem::GuestMem() : prot_(kPages) {
     void* t = mmap(nullptr, (size_t)kPages * sizeof(uintptr_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (t == MAP_FAILED) { perror("mmap page table"); dump_host_vm("page table"); abort(); }
     pt_ = (uintptr_t*)t;
+    va_add(VA_PT, (int64_t)kPages * (int64_t)(sizeof(uintptr_t) + 1));   // page table + prot table
 }
 
 GuestMem::~GuestMem() {
     clear();
     munmap(pt_, (size_t)kPages * sizeof(uintptr_t));
+    va_add(VA_PT, -(int64_t)kPages * (int64_t)(sizeof(uintptr_t) + 1));
 }
 
 void GuestMem::release_pages(uint32_t addr, uint32_t len) {
@@ -456,6 +473,24 @@ static void dump_host_vm(const char* why) {
     fprintf(stderr, "[mem] host VM at %s: %llu regions, %llu MB mapped, top 0x%llx\n", why, (unsigned long long)nreg, (unsigned long long)(total >> 20), (unsigned long long)hi);
     for (int i = 0; i < 12 && big_s[i]; i++) fprintf(stderr, "[mem]   0x%llx %llu MB tag %d\n", (unsigned long long)big_a[i], (unsigned long long)(big_s[i] >> 20), big_t[i]);
     for (int t = 0; t < 256; t++) if (bytag[t] >= (32ull << 20) || ntag[t] >= 500) fprintf(stderr, "[mem]   tag %d: %llu MB in %llu regions\n", t, (unsigned long long)(bytag[t] >> 20), (unsigned long long)ntag[t]);
+    {
+        task_vm_info_data_t ti; mach_msg_type_number_t tn = TASK_VM_INFO_COUNT;
+        uint64_t inrange = 0;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&ti, &tn) == KERN_SUCCESS) {
+            for (vm_address_t b = (vm_address_t)ti.min_address;;) {
+                vm_size_t z = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o;
+                if (vm_region_64(mach_task_self(), &b, &z, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &c, &o) != KERN_SUCCESS) break;
+                if (b >= ti.max_address) break;
+                inrange += std::min<uint64_t>(b + z, ti.max_address) - b;
+                b += z;
+            }
+            fprintf(stderr, "[mem]   task range 0x%llx-0x%llx (%llu MB): %llu MB mapped inside\n", (unsigned long long)ti.min_address,
+                    (unsigned long long)ti.max_address, (unsigned long long)((ti.max_address - ti.min_address) >> 20), (unsigned long long)(inrange >> 20));
+        }
+        static const char* nm[VA_N] = {"page tables", "frame pool", "file shared", "file private", "anon shared", "share_range", "vm_remap"};
+        for (int k = 0; k < VA_N; k++)
+            fprintf(stderr, "[mem]   ours: %-12s %6lld MB in %lld\n", nm[k], (long long)(g_va[k].load() >> 20), (long long)g_va_n[k].load());
+    }
     fprintf(stderr, "[mem]   sizes <=16K %llu, <=64K %llu, <=256K %llu, <=1M %llu, <=4M %llu, <=16M %llu, <=64M %llu, more %llu\n", (unsigned long long)hist[0], (unsigned long long)hist[1], (unsigned long long)hist[2], (unsigned long long)hist[3], (unsigned long long)hist[4], (unsigned long long)hist[5], (unsigned long long)hist[6], (unsigned long long)hist[7]);
 }
 
@@ -465,6 +500,25 @@ bool GuestMem::map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int ho
     if ((addr & (hp - 1)) || (off & (int64_t)(hp - 1))) return false;
     uint64_t hlen = ((uint64_t)len + hp - 1) & ~(hp - 1);
     uintptr_t flags = 0;
+    // One host mapping per (file, offset, length), shared by every task that maps it MAP_SHARED: the same file
+    // pages either way, and each task's own copy cost host VA (iOS 16: 61 maps, 315 MB, ran the range out).
+    struct stat sb;
+    const int acc = fcntl(hostfd, F_GETFL) & O_ACCMODE;   // a read-only fd asking for write keeps the old path
+    const bool keyed = fstat(hostfd, &sb) == 0 && (acc == O_RDWR || !(prot & W));
+    const std::tuple<uint64_t, uint64_t, int64_t, uint64_t> key{(uint64_t)sb.st_dev, (uint64_t)sb.st_ino, off, hlen};
+    static std::mutex cmu;
+    static std::map<std::tuple<uint64_t, uint64_t, int64_t, uint64_t>, std::weak_ptr<Region>> cache;
+    if (keyed) {
+        std::lock_guard<std::mutex> cg(cmu);
+        auto it = cache.find(key);
+        if (it != cache.end()) {
+            if (auto r = it->second.lock()) {
+                install(addr, r, r->base, (uint32_t)hlen, prot, 0);
+                return true;
+            }
+            cache.erase(it);
+        }
+    }
     void* p = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_SHARED, hostfd, off);
     if (p == MAP_FAILED && errno == EACCES) {   // read-only fd: stores become private copies (the old build faulted)
         p = mmap(nullptr, hlen, PROT_READ, MAP_SHARED, hostfd, off);
@@ -472,8 +526,9 @@ bool GuestMem::map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int ho
     }
     if (p == MAP_FAILED) { fprintf(stderr, "[mem] mmap MAP_SHARED %llu KB off 0x%llx: %s\n", (unsigned long long)(hlen >> 10), (unsigned long long)off, strerror(errno)); if (errno == ENOMEM) dump_host_vm("MAP_SHARED"); return false; }
     auto r = std::make_shared<Region>();
-    r->base = (uint8_t*)p; r->len = hlen; r->shared = !flags;
-    install(addr, r, r->base, (uint32_t)hlen, prot, flags);
+    r->base = (uint8_t*)p; r->len = hlen; r->shared = !flags; r->kind = VA_FILE_SH; va_add(VA_FILE_SH, (int64_t)hlen);
+    if (keyed && !flags) { std::lock_guard<std::mutex> cg(cmu); cache[key] = r; }   // read-only maps: not shared (a later
+    install(addr, r, r->base, (uint32_t)hlen, prot, flags);                       // writable fd needs its own RW map)
     return true;
 }
 
@@ -485,9 +540,9 @@ bool GuestMem::map_private_file(uint32_t addr, uint32_t len, uint8_t prot, int h
     if ((uint64_t)addr + hlen > (1ull << 32)) return false;
     // Clean pages stay file-backed and droppable, shared by every task mapping them; a store copies the 4K.
     void* p = mmap(nullptr, hlen, PROT_READ, MAP_PRIVATE, hostfd, off);
-    if (p == MAP_FAILED) { perror("[mem] mmap MAP_PRIVATE"); return false; }
+    if (p == MAP_FAILED) { perror("[mem] mmap MAP_PRIVATE"); if (errno == ENOMEM) dump_host_vm("MAP_PRIVATE"); return false; }
     auto r = std::make_shared<Region>();
-    r->base = (uint8_t*)p; r->len = hlen;
+    r->base = (uint8_t*)p; r->len = hlen; r->kind = VA_FILE_PRIV; va_add(VA_FILE_PRIV, (int64_t)hlen);
     uint32_t n4 = (uint32_t)((((uint64_t)len + kPageMask) & ~(uint64_t)kPageMask));
     install(addr, r, r->base, n4, prot, F_NOWRITE);
     return true;
@@ -499,9 +554,9 @@ bool GuestMem::map_shared_anon(uint32_t addr, uint32_t len, uint8_t prot) {
     if (addr & (hp - 1)) return false;
     uint64_t hlen = ((uint64_t)len + hp - 1) & ~(hp - 1);
     void* p = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
-    if (p == MAP_FAILED) return false;
+    if (p == MAP_FAILED) { if (errno == ENOMEM) dump_host_vm("MAP_SHARED|MAP_ANON"); return false; }
     auto r = std::make_shared<Region>();
-    r->base = (uint8_t*)p; r->len = hlen; r->shared = true;
+    r->base = (uint8_t*)p; r->len = hlen; r->shared = true; r->kind = VA_ANON_SH; va_add(VA_ANON_SH, (int64_t)hlen);
     install(addr, r, r->base, (uint32_t)hlen, prot, 0);
     return true;
 }
@@ -523,7 +578,7 @@ uint32_t GuestMem::map_shared(void* host_ptr, uint32_t size, uint8_t prot, uint3
         return 0;
     }
     auto r = std::make_shared<Region>();
-    r->base = (uint8_t*)d; r->len = hlen; r->shared = true;
+    r->base = (uint8_t*)d; r->len = hlen; r->shared = true; r->kind = VA_REMAP; va_add(VA_REMAP, (int64_t)hlen);
     install(addr, r, r->base, (uint32_t)hlen, prot, 0);
     return addr;
 }
@@ -547,6 +602,7 @@ uint8_t* GuestMem::share_range(uint32_t addr, uint32_t len) {
     if (p == MAP_FAILED) return nullptr;
     auto r = std::make_shared<Region>();
     r->base = (uint8_t*)p; r->len = len; r->shared = true; r->gaddr = addr; r->fork_copy = true;
+    r->kind = VA_SHARE; va_add(VA_SHARE, (int64_t)len);
     for (uint32_t o = 0; o < len; o += kPageSize) {
         uintptr_t e = ld(&pt_[(addr + o) >> 12]);
         if (e) memcpy(r->base + o, hp_of(e), kPageSize);

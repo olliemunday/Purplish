@@ -116,6 +116,11 @@ if(EXISTS "${GLES_BUILD}/libios_user_gles.a")
         "-framework OpenGLES" "-framework IOSurface" "-framework Foundation")
 endif()
 
+set(APP_ENTITLEMENTS "" CACHE STRING "Entitlements variant: empty = free-team default, extva = test build with extended-virtual-addressing (paid team)")
+if(APP_ENTITLEMENTS)
+    set(APP_ENT_SUFFIX "-${APP_ENTITLEMENTS}")
+endif()
+set(APP_MIN_IOS 17.0 CACHE STRING "App deployment target (16.0 for iOS 16 TrollStore builds; core EMU_BUILD must match)")
 set_target_properties(Purplish PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist"
     XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${BUNDLE_ID}"
@@ -124,9 +129,9 @@ set_target_properties(Purplish PROPERTIES
     XCODE_ATTRIBUTE_CODE_SIGN_STYLE Automatic
     XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${TEAM}"
     XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "Apple Development"
-    XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "${CMAKE_CURRENT_SOURCE_DIR}/Purplish.entitlements"
+    XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "${CMAKE_CURRENT_SOURCE_DIR}/Purplish${APP_ENT_SUFFIX}.entitlements"
     XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
-    XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET 17.0
+    XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET ${APP_MIN_IOS}
     XCODE_ATTRIBUTE_ENABLE_BITCODE NO
     XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC YES
     XCODE_ATTRIBUTE_SWIFT_OBJC_BRIDGING_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/Bridge.h"
@@ -143,9 +148,9 @@ endif()
 
 # Built-in StikJIT helper (apprt/ios/STIKDEBUG.md): PlugIns/PurplishJIT.appex, started by BuiltInJIT.swift. StikJIT
 # (external-sources/StikJIT, MPL-2.0; prebuilt idevice FFI under MIT) is compiled from source straight into it: no
-# xcframework, no xcodegen, and the app itself never links it (deployment 17.0; the helper is 17.4+).
+# xcframework, no xcodegen, and the app itself never links it (deployment APP_MIN_IOS; the helper is 17.4+).
 set(STIKJIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../external-sources/StikJIT" CACHE PATH "StikJIT checkout (github.com/StikDebug/StikJIT)")
-if(EXISTS "${STIKJIT_DIR}/Sources/StikJIT.swift" AND NOT TROLLSTORE)
+if(EXISTS "${STIKJIT_DIR}/Sources/StikJIT.swift" AND NOT TROLLSTORE AND APP_MIN_IOS VERSION_GREATER_EQUAL 17.4)
     get_filename_component(STIKJIT_DIR "${STIKJIT_DIR}" ABSOLUTE)
     file(GLOB STIKJIT_SOURCES "${STIKJIT_DIR}/Sources/*.swift")
     set(STIKJIT_SCRIPTS "${STIKJIT_DIR}/Scripts/universal.js" "${STIKJIT_DIR}/Scripts/legacy.js")

@@ -740,7 +740,7 @@ struct JITPage: View {
             Text(m.settingsChanged ? "Saved. Quit Purplish and open it again to use it."
                  : "Memory for translated code. Bigger means fewer slowdowns in big games. Unused memory goes back to iOS.")
         }
-        .onChange(of: m.jitCacheMB) { _, _ in restartNote = true }
+        .onChange(of: m.jitCacheMB) { _ in restartNote = true }
         .alert("Restart Purplish", isPresented: $restartNote) {
             Button("OK", role: .cancel) {}
         } message: {

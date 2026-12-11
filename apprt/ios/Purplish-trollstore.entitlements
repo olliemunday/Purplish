@@ -4,7 +4,10 @@
      JIT: main.mm try_self_jit spawns the app as a ptrace helper (no-sandbox to spawn, task_for_pid-allow +
      cs.debugger to attach, persona-mgmt for the root retry); the attach sets CS_DEBUGGED.
      dynamic-codesigning: lets the MAP_JIT probe in purplish_jit_granted() succeed once CS_DEBUGGED is set (JIT itself
-     comes from CS_DEBUGGED: dual_map.cpp maps plain RX regions). No no-container: the app keeps its data container. -->
+     comes from CS_DEBUGGED: dual_map.cpp maps plain RX regions). No no-container: the app keeps its data container.
+     iokit-user-client-class: platform-application + no-sandbox puts the app under the System Policy, which denies
+     the GPU's user clients (AGXDeviceUserClient, IOSurfaceRoot, AppleJPEG): no Metal device, SceneKit falls back to
+     GL and the 3D phone and screen stay black. These classes open them again. -->
 <plist version="1.0"><dict>
 <key>get-task-allow</key><true/>
 <key>dynamic-codesigning</key><true/>
@@ -15,4 +18,24 @@
 <key>com.apple.private.persona-mgmt</key><true/>
 <key>com.apple.developer.kernel.increased-memory-limit</key><true/>
 <key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>
+<key>com.apple.security.iokit-user-client-class</key><array>
+    <string>AGXDeviceUserClient</string>
+    <string>AGXSharedUserClient</string>
+    <string>AGXCommandQueue</string>
+    <string>IOSurfaceRootUserClient</string>
+    <string>IOSurfaceAcceleratorClient</string>
+    <string>IOAccelDevice</string>
+    <string>IOAccelDevice2</string>
+    <string>IOAccelSharedUserClient</string>
+    <string>IOAccelSharedUserClient2</string>
+    <string>IOAccelSubmitter2</string>
+    <string>IOAccelContext</string>
+    <string>IOAccelContext2</string>
+    <string>IOMobileFramebufferUserClient</string>
+    <string>AppleJPEGDriverUserClient</string>
+    <string>IOHIDLibUserClient</string>
+    <string>IOHIDEventServiceFastPathUserClient</string>
+    <string>AppleKeyStoreUserClient</string>
+    <string>RootDomainUserClient</string>
+</array>
 </dict></plist>

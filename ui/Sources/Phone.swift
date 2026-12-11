@@ -28,7 +28,8 @@ struct RootView: View {
         }
         .phoneChrome(hidden: m.showPhone)
         // The 2D screen view is only drawn while it is seen (Adaptive, or no 3D model): under the 3D phone it is not.
-        .onChange(of: !Phone3DController.available || (m.showPhone && m.adaptive), initial: true) { _, on in
+        .onAppear { m.backend.setScreenShown(!Phone3DController.available || (m.showPhone && m.adaptive)) }
+        .onChange(of: !Phone3DController.available || (m.showPhone && m.adaptive)) { on in   // 1-arg form: iOS 16
             m.backend.setScreenShown(on)
         }
         .sheet(isPresented: $m.showSettings) { StartNav(inSheet: true).environmentObject(m).sheetFrame() }

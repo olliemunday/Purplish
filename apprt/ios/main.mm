@@ -37,6 +37,7 @@
 // IPA installs: Library/Application Support/purplish/ipa-queue (picked, not yet handed to iOS), then the overlay's
 // /private/var/mobile/Media/Purplish (inbox/, status, log; see apprt/ios/guest/appinstalld.c).
 #import <UIKit/UIKit.h>
+#import <Metal/Metal.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <filesystem>
@@ -1191,7 +1192,8 @@ static void* emu_thread(void*) {
                        : "Waiting for JIT: no debugger yet (StikDebug, a pairing file, or apprt/ios/run.sh)");
         if (how == 1) purplish_open_jit_helper();
         double w0 = now_s();
-        while (!is_traced() || !cs_debugged()) usleep(100000);
+        // Pre-iOS 26: a debugger that attaches and detaches at once (TrollStore "Open with JIT") leaves only CS_DEBUGGED.
+        while ((!is_traced() || !cs_debugged()) && !purplish_jit_granted()) usleep(100000);
         LOG("debugger attached after %.1f s", now_s() - w0);
         usleep(200000);   // let the debugger finish attaching before the first brk
     }
@@ -1204,7 +1206,12 @@ static void* emu_thread(void*) {
         LOG("JIT pool late setup: %s (%zu MB)", pool ? "on" : "FAILED", sz >> 20);
     }
     // 3. Detach the debugger (none when JIT was already granted: the brk would SIGTRAP).
-    if (is_traced()) {
+    // Before iOS 26 only jit26.py / StikDebug speak the brk protocol; TrollStore's "Open with JIT" helper does not, and
+    // its brk SIGTRAPs us (trollstorehelper "returned 3"). CS_DEBUGGED is all pre-TXM JIT needs: leave the debugger be.
+    static const bool txm = [] { char v[32] = {}; size_t vn = sizeof v - 1;
+                                 return sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26; }();
+    if (is_traced() && !txm) LOG("debugger attached, pre-iOS 26: no detach request (CS_DEBUGGED is enough)");
+    if (is_traced() && txm) {
         purplish_jit_detach();
         for (int i = 0; i < 100 && is_traced(); i++) usleep(50000);
         LOG("debugger %s", is_traced() ? "STILL ATTACHED" : "detached");
@@ -1669,6 +1676,11 @@ int main(int argc, char* argv[]) {
     g_main_t = now_s();
     footprint(&g_main_fp, &g_main_av);
     stage("main");
+    {   // A nil Metal device leaves SceneKit on GL (3D phone and screen black): say so in the log.
+        id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+        char b[160]; snprintf(b, sizeof b, "Metal device at main: %s", d ? d.name.UTF8String : "none");
+        stage(b);
+    }
     @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass([AD class])); }
 }
 

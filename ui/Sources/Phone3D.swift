@@ -107,7 +107,7 @@ struct Stage3DView: View {
             .ignoresSafeArea()
         }
         .onAppear { if !m.showPhone { intro() } }
-        .onChange(of: active) { _, on in if on && !m.showPhone { intro() } }   // back to the picker from Adaptive
+        .onChange(of: active) { on in if on && !m.showPhone { intro() } }   // back to the picker from Adaptive
     }
 
     /// Plays the phone's intro; the panel waits off the bottom and slides up halfway through it (introDone). If the

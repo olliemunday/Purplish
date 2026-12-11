@@ -40,8 +40,10 @@ extension View {
     @ViewBuilder func circleAction() -> some View {
         if #available(iOS 26, macOS 26, *) {
             buttonStyle(.glass).buttonBorderShape(.circle)
-        } else {
+        } else if #available(iOS 17, macOS 14, *) {
             buttonStyle(.bordered).buttonBorderShape(.circle)
+        } else {
+            buttonStyle(.bordered).buttonBorderShape(.capsule)   // iOS 16: no .circle
         }
     }
 }

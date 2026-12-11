@@ -1,5 +1,6 @@
 #include "profile/profile.h"
 #include "kern/kernel.h"
+#include <TargetConditionals.h>
 #include "kern/abi64.h"
 #include "kern/host_time.h"
 #include <thread>
@@ -596,7 +597,13 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
             size_t kb = e ? strtoul(e, nullptr, 0) : 0;
             // iOS 8 (64-bit): ~600 guest threads plus the 2x-mapped JIT pool ran the host out of VA at 2 MB
             // (pthread_create EAGAIN, 2026-12-06); 512 KB is the iOS default for secondary threads.
+            // iPhone host: 512 KB for every profile. iOS 16 gives an app 7.3 GB of range with 3.9 GB of it the host
+            // shared cache; ~180 guest threads at 2 MB took 369 MB and iOS 6.1.4 (iPhone 5) ran out (2026-12-11).
+#if TARGET_OS_IPHONE
+            return kb >= 256 ? kb << 10 : (size_t)512 << 10;
+#else
             return kb >= 256 ? kb << 10 : profile::ios8plus() ? (size_t)512 << 10 : (size_t)2 << 20;
+#endif
         }();
         pthread_attr_setstacksize(&attr, stack);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
