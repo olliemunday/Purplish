@@ -646,6 +646,35 @@ void probe_va() {
 }
 }  // namespace
 
+// Does the pool run code? Calls a two-instruction stub in its first and last page. A prepare the debugger did not
+// complete leaves the RX view unexecutable: the first JIT block then dies with KERN_CODESIGN_ERROR (16 Pro crash
+// 2026-12-11: footprint stayed 16 MB after prepare, probe control call SIGBUS, guest launchd died at pool+0xb60).
+// reprepare (iOS 26+, a debugger that speaks brk #0xf00d still attached): ask it to prepare the pool again, twice.
+// Call before the emulator allocates code memory: the stubs are written at the pool's two ends.
+extern "C" bool purplish_jit_pool_verify(bool reprepare) {
+    std::lock_guard<std::mutex> g(g_pool.mu);
+    if (!g_pool.on) return false;
+    auto runs = [] {
+        const size_t last = g_pool.size - Pool::kPg;
+        const int a = probe_call(g_pool.rw, g_pool.rx, 7);
+        const int b = probe_call(g_pool.rw + last, g_pool.rx + last, 9);
+        memset(g_pool.rw, 0, 8);
+        memset(g_pool.rw + last, 0, 8);
+        if (a != 7 || b != 9) fprintf(stderr, "[jit] pool check: first page %d, last page %d (negative = signal)\n", a, b);
+        return a == 7 && b == 9;
+    };
+    if (runs()) return true;
+#if TARGET_OS_IPHONE
+    for (int i = 1; reprepare && i <= 2 && jit_traced(); i++) {
+        fprintf(stderr, "[jit] pool does not run code: asking the debugger to prepare it again (try %d)\n", i);
+        purplish_jit_prepare(g_pool.rx, g_pool.size);
+        if (runs()) { fprintf(stderr, "[jit] pool runs code after prepare try %d\n", i); return true; }
+    }
+#endif
+    fprintf(stderr, "[jit] pool cannot run code: no JIT\n");
+    return false;
+}
+
 extern "C" void purplish_jit_pool_probe(const char* docs) {
     if (const char* e = getenv("IOSUSER_JIT_POOL_PROBE"); e && atoi(e) == 0) return;   // A/B: no probe
     const std::string marker = std::string(docs ? docs : ".") + "/jitprobe.marker";

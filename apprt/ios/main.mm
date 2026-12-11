@@ -84,6 +84,7 @@ extern "C" bool oaknut_dual_map_alloc(size_t size, const void* near_hint, void**
 extern "C" void oaknut_dual_map_free(void* rx, void* rw, size_t size);
 extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t* size);
 extern "C" bool purplish_jit_pool_setup_late(void);   // native/cpu/dual_map.cpp
+extern "C" bool purplish_jit_pool_verify(bool reprepare);   // native/cpu/dual_map.cpp
 extern "C" void purplish_jit_pool_probe(const char* docs);   // native/cpu/dual_map.cpp
 namespace perf {   // native/host/perf.h (not on this target's include path)
 extern bool on;
@@ -1213,11 +1214,18 @@ static void* emu_thread(void*) {
         purplish_jit_pool_usage(&live, &hw, &sz);
         LOG("JIT pool late setup: %s (%zu MB)", pool ? "on" : "FAILED", sz >> 20);
     }
+    static const bool txm = [] { char v[32] = {}; size_t vn = sizeof v - 1;
+                                 return sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26; }();
+    // 2b. Check the pool runs code while the debugger is still here to prepare it again: the helper reports no
+    // prepare failure, and booting on an unprepared pool dies at the first JIT block (KERN_CODESIGN_ERROR).
+    if (pool) {
+        const bool runs = purplish_jit_pool_verify(is_traced() && txm);
+        LOG("JIT pool check: %s", runs ? "runs code" : "FAILED, the pool does not run code");
+        if (!runs) pool = false;
+    }
     // 3. Detach the debugger (none when JIT was already granted: the brk would SIGTRAP).
     // Before iOS 26 only jit26.py / StikDebug speak the brk protocol; TrollStore's "Open with JIT" helper does not, and
     // its brk SIGTRAPs us (trollstorehelper "returned 3"). CS_DEBUGGED is all pre-TXM JIT needs: leave the debugger be.
-    static const bool txm = [] { char v[32] = {}; size_t vn = sizeof v - 1;
-                                 return sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26; }();
     if (is_traced() && !txm) LOG("debugger attached, pre-iOS 26: no detach request (CS_DEBUGGED is enough)");
     if (is_traced() && txm) {
         purplish_jit_detach();
