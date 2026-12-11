@@ -150,7 +150,7 @@ endif()
 # (external-sources/StikJIT, MPL-2.0; prebuilt idevice FFI under MIT) is compiled from source straight into it: no
 # xcframework, no xcodegen, and the app itself never links it (deployment APP_MIN_IOS; the helper is 17.4+).
 set(STIKJIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../external-sources/StikJIT" CACHE PATH "StikJIT checkout (github.com/StikDebug/StikJIT)")
-if(EXISTS "${STIKJIT_DIR}/Sources/StikJIT.swift" AND NOT TROLLSTORE AND APP_MIN_IOS VERSION_GREATER_EQUAL 17.4)
+if(EXISTS "${STIKJIT_DIR}/Sources/StikJIT.swift" AND NOT TROLLSTORE AND NOT APP_MIN_IOS VERSION_LESS 17.0)
     get_filename_component(STIKJIT_DIR "${STIKJIT_DIR}" ABSOLUTE)
     file(GLOB STIKJIT_SOURCES "${STIKJIT_DIR}/Sources/*.swift")
     set(STIKJIT_SCRIPTS "${STIKJIT_DIR}/Scripts/universal.js" "${STIKJIT_DIR}/Scripts/legacy.js")
