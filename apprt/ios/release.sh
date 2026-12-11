@@ -10,7 +10,8 @@ HERE=${0:A:h}
 IPHONE_BUILD=${IPHONE_BUILD:-$HOME/Developer/ios-purplish-build-iphone}
 IOS16_BUILD=${IOS16_BUILD:-$HOME/Developer/ios-purplish-build-ios16}
 V=$(plutil -extract CFBundleShortVersionString raw $HERE/Info.plist)
-R=${${1:-$HOME/Developer/purplish-release-$V}:A}
+DEF="$HOME/Developer/purplish-release-$V"
+R=${${1:-$DEF}:A}
 mkdir -p $R
 command -v ldid >/dev/null || { echo "ldid not found (brew install ldid)"; exit 1; }
 
