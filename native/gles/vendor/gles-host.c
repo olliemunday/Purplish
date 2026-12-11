@@ -571,6 +571,14 @@ typedef struct {
      * so GL_DST_ALPHA reads 1.0 and a read gives alpha 255, as on the device. Not saved: a restored drawable texture
      * comes back RGBA, and a later bind of the layer gives it its format again. */
     bool drawable_rgb;
+    /* EAGL2, ES1 (PURPLISH_GL_RGB_IOS): an RGB drawable stored on an RGBA IOSurface, so the present copies rows
+     * straight out of it (an ES1 host context has no glBlitFramebuffer for gles_present_staged). Its alpha is
+     * filled with 1.0 when made, and alpha writes stay off while the guest has the drawable bound
+     * (gles_apply_color_mask), so GL_DST_ALPHA, reads and copies still see 1.0, as from RGB storage. */
+    bool drawable_alpha_lock;
+    /* The guest's own glColorMask, inverted so a zeroed context means all on. The host mask is this, less
+     * alpha under drawable_alpha_lock; glGet(GL_COLOR_WRITEMASK) answers with this. */
+    bool color_mask_off[4];
     /* Set once the guest shim reports its CA layer size. Shims that predate
      * GLES_OP_DRAWABLE_STORAGE keep the legacy panel-sized crop. */
     bool drawable_announced;
@@ -1211,6 +1219,20 @@ static int gles_present_mode_get(void)
     return gles_present_mode;
 }
 
+/* PURPLISH_GL_RGB_IOS (EAGL2, read once): 1 (default) = an ES1 RGB drawable gets RGBA IOSurface storage with
+ * its alpha locked at 1.0 (drawable_alpha_lock), so its present copies rows out of the IOSurface instead of
+ * glFinish + glReadPixels (~18 ms a 640x1136 frame on the A18). 0 = plain RGB storage and the readback. */
+static int gles_rgb_ios_get(void)
+{
+    static int mode = -1;
+
+    if (mode < 0) {
+        const char *e = getenv("PURPLISH_GL_RGB_IOS");
+        mode = e ? atoi(e) : 1;
+    }
+    return mode;
+}
+
 /*
  * A new w x h IOSurface as the storage of texture *tex, bound at GL_TEXTURE_2D and still without any
  * (the A18 refuses texImageIOSurface on a texture that has some). The caller has no GL error pending.
@@ -1449,6 +1471,15 @@ static GLuint gles_host_fbo(uint32_t name)
     return gles_is_drawable(name) ? gh.fbo : name;
 }
 
+/* The host color mask: the guest's, with alpha off while an alpha-locked RGB drawable is bound. */
+static void gles_apply_color_mask(void)
+{
+    bool lock = gh.drawable_alpha_lock && gles_is_drawable(gh.bound_framebuffer);
+
+    glColorMask(!gh.color_mask_off[0], !gh.color_mask_off[1], !gh.color_mask_off[2],
+                !gh.color_mask_off[3] && !lock);
+}
+
 /*
  * Make a framebuffer name mean the drawable, or stop meaning it.
  *
@@ -1475,6 +1506,9 @@ static void gles_set_drawable(uint32_t name, uint32_t renderbuffer)
     if (was_drawable != !!renderbuffer && gh.bound_framebuffer == name) {
         glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, gles_host_fbo(name));
         gles_drawable_depth_stencil();
+        if (gh.drawable_alpha_lock) {
+            gles_apply_color_mask();
+        }
     }
 }
 
@@ -4432,9 +4466,21 @@ static void gles_present_verify(uint32_t w, uint32_t h)
             }
         }
     }
+    /* An alpha-locked RGB drawable must read 1.0 everywhere; a leaked alpha write shows in both copies. */
+    size_t alpha_bad = 0;
+    if (gh.drawable_alpha_lock) {
+        for (r = 0; r < h; r++) {
+            const uint8_t *a = frame + (size_t)r * stride;
+
+            for (uint32_t x = 0; x < w; x++) {
+                alpha_bad += a[(size_t)x * 4 + 3] != 0xFF;
+            }
+        }
+    }
     gles_platform_frame_unlock();
-    fprintf(stderr, "[gles-present] verify %u: %ux%u: %zu bytes differ (first at %zd)\n",
-            gles_present_verified, w, h, bad, bad ? (ssize_t)first : (ssize_t)-1);
+    fprintf(stderr, "[gles-present] verify %u: %ux%u: %zu bytes differ (first at %zd)%s alpha!=1: %zu\n",
+            gles_present_verified, w, h, bad, bad ? (ssize_t)first : (ssize_t)-1,
+            gh.drawable_alpha_lock ? " rgb-locked" : "", alpha_bad);
 }
 #endif
 
@@ -5499,6 +5545,9 @@ static int64_t gles_drawable_storage(uint32_t width, uint32_t height, bool rgb)
     }
     gh.drawable_announced = true;
     if (width == gh.drawable_width && height == gh.drawable_height && rgb == gh.drawable_rgb) return 0;
+#ifdef GLES_HOST_EAGL2
+    bool was_lock = gh.drawable_alpha_lock;
+#endif
     if (!gles_charge_drawable(width, height, &charged)) {
         return gles_reject(GL_OUT_OF_MEMORY);
     }
@@ -5519,6 +5568,9 @@ static int64_t gles_drawable_storage(uint32_t width, uint32_t height, bool rgb)
     /* An IOSurface of the drawable's own size, so the present reads the frame
      * out of it at any size the layer has (PURPLISH_GL_PRESENT). */
     if (!rgb) {
+        ios = gles_eagl2_drawable_ios(&color, width, height, &ios_stride);
+    } else if (gh.api_version == 1 && gles_rgb_ios_get()) {
+        /* ES1: RGBA storage with alpha locked at 1.0 (drawable_alpha_lock) */
         ios = gles_eagl2_drawable_ios(&color, width, height, &ios_stride);
     }
     if (!ios)
@@ -5543,8 +5595,8 @@ static int64_t gles_drawable_storage(uint32_t width, uint32_t height, bool rgb)
         glDeleteTextures(1, &color);
         color = gles_private_name(glIsTexture);
         glBindTexture(GL_TEXTURE_2D, color);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height,
-                     0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexImage2D(GL_TEXTURE_2D, 0, rgb ? GL_RGB : GL_RGBA, width, height,
+                     0, rgb ? GL_RGB : GL_RGBA, GL_UNSIGNED_BYTE, NULL);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
@@ -5560,6 +5612,22 @@ static int64_t gles_drawable_storage(uint32_t width, uint32_t height, bool rgb)
                      (uint64_t)width * height * 4, error);
         gles_refuse("drawable:storage:0x%x", error);
     }
+#ifdef GLES_HOST_EAGL2
+    if (error == GL_NO_ERROR && ios && rgb) {
+        /* The RGB drawable's alpha is 1.0 from the start; alpha writes are kept off after this. */
+        GLfloat clear[4];
+        GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glClearColor(clear[0], clear[1], clear[2], clear[3]);
+        if (scissor) glEnable(GL_SCISSOR_TEST);
+        error = glGetError();
+    }
+#endif
     if (error == GL_NO_ERROR) {
         if ((GLuint)texture == gh.tex) texture = color;
         if ((GLuint)framebuffer == gh.fbo) framebuffer = fbo;
@@ -5585,6 +5653,14 @@ static int64_t gles_drawable_storage(uint32_t width, uint32_t height, bool rgb)
         gh.drawable_ios = ios;
         gh.drawable_ios_stride = ios_stride;
         gh.iosurface = ios != NULL;
+        gh.drawable_alpha_lock = ios != NULL && rgb;
+        if (ios && rgb) {
+            static unsigned said;
+            if (said++ < 16) {
+                fprintf(stderr, "[gles-present] RGB drawable %ux%u on an IOSurface, alpha locked (api %u)\n",
+                        width, height, gh.api_version);
+            }
+        }
 #endif
         gh.fb_dirty = true;
         gh.depth_cleared_this_frame = false;
@@ -5603,6 +5679,11 @@ static int64_t gles_drawable_storage(uint32_t width, uint32_t height, bool rgb)
     if (error == GL_NO_ERROR && (GLuint)framebuffer == gh.fbo) {
         gles_drawable_depth_stencil();      /* the new gh.fbo takes the bound framebuffer's */
     }
+#ifdef GLES_HOST_EAGL2
+    if (rgb || was_lock) {
+        gles_apply_color_mask();            /* after the alpha fill, or the lock coming or going */
+    }
+#endif
     return error == GL_NO_ERROR ? 0 : gles_reject(error);
 }
 
@@ -9740,6 +9821,11 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             break;
 #endif
         case GL_VERTEX_ARRAY: v.i[0] = gh.vertex.enabled; break;
+        case GL_COLOR_WRITEMASK:            /* the guest's, not the alpha-locked host one */
+            for (unsigned i = 0; i < 4; i++) {
+                v.i[i] = !gh.color_mask_off[i];
+            }
+            break;
         case GL_MATRIX_PALETTE_OES: v.i[0] = gh.palette_on; break;
         case GL_CURRENT_PALETTE_MATRIX_OES: v.i[0] = gh.palette_current; break;
         case GL_MAX_PALETTE_MATRICES_OES: v.i[0] = GLES_MAX_PALETTE; break;
@@ -10628,7 +10714,10 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
     case GLES_SLOT_GENERATE_MIPMAP:
         return gles_generate_mipmap(a[0]);
     case GLES_SLOT_COLOR_MASK:
-        glColorMask(a[0] != 0, a[1] != 0, a[2] != 0, a[3] != 0);
+        for (unsigned i = 0; i < 4; i++) {
+            gh.color_mask_off[i] = a[i] == 0;
+        }
+        gles_apply_color_mask();
         return 0;
     case GLES_SLOT_STENCIL_MASK:
         glStencilMask(a[0]);
@@ -10780,6 +10869,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         gh.fb_dirty = true;
         glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, gles_host_fbo(a[1]));
         gles_drawable_depth_stencil();      /* this framebuffer's depth and stencil, if it is the drawable */
+        if (gh.drawable_alpha_lock) {
+            gles_apply_color_mask();
+        }
         return 0;
 
     case GLES_SLOT_RENDERBUFFER_STORAGE: { /* target, internalformat, w, h */
