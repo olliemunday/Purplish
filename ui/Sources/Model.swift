@@ -417,10 +417,12 @@ final class EmuModel: ObservableObject {
     /// The 3D model to show for `d`: its picked colourway, else its one model.
     func model(for d: DeviceDef) -> String { d.colors.isEmpty ? d.model : d.colors[colorIndex(d)].model }
     private func saveProfile() { writeEnv("PURPLISH_PROFILE", profile == defaultProfile ? nil : profile) }
-    /// Picker swipe: next (+1) or previous (-1) device, wrapping.
-    func switchDevice(by d: Int) {
-        guard canSwitchDevice else { return }
+    /// Picker swipe: next (+1) or previous (-1) device, wrapping. false = not switched (refused or not possible now).
+    @discardableResult func switchDevice(by d: Int) -> Bool {
+        guard canSwitchDevice else { return false }
+        let was = deviceIndex
         withAnimation { deviceIndex = (deviceIndex + d + devices.count) % devices.count }
+        return deviceIndex != was
     }
     var canSwitchDevice: Bool { devices.count > 1 && (phase == .ready || phase == .needRootfs || phase == .off) }
     /// Screen upscaling: UI choice, applies at once (UserDefaults).

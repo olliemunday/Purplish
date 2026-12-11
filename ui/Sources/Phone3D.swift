@@ -458,14 +458,14 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     // Input state (main thread).
     private enum Grab { case none, turn, swipe, screen, button(HWButton) }
     /// Picker: a sideways swipe picks the next (+1) or previous (-1) device. nil = switching not possible now.
-    var onSwipe: ((Int) -> Void)?
+    /// Returns false when the switch was refused (the row then rolls back).
+    var onSwipe: ((Int) -> Bool)?
     private var swipeX: CGFloat = 0
     private var slideStart: CGFloat = 0           // slide.x when the finger went down (a grab can catch it mid-move)
     private var swipeV: CGFloat = 0               // finger speed, points/s
     private var lastT: TimeInterval = 0
-    /// A thrown swipe still gliding to device k (switch not sent yet). A new grab sends it at once (fast swiping).
-    private var pendingK = 0
-    /// Switch sent from a grab: when update() swaps the device in, re-base the row by k slots instead of zeroing it.
+    /// Switch sent (on release): when update() swaps the device in, re-base the row by k slots instead of zeroing
+    /// it, so the phones stay where they are on screen; then the glide to the new centre plays (or the finger holds it).
     private var rebaseK = 0
     // Carousel neighbours (picker): slot = base place, fx = tilt/recede set per frame. Read on the render thread.
     private var neighbors: [(slot: SCNNode, fx: SCNNode, baseX: CGFloat)] = []
@@ -824,12 +824,17 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     /// the row under the finger instead: shifted by k slots and converted from the old device's units (oldUPP).
     func recentre(oldUPP: CGFloat) {
         heading = 0
-        if rebaseK != 0, case .swipe = grab {
+        if rebaseK != 0 {
             let r = oldUPP > 0 ? unitsPerPoint / oldUPP : 1
             let shift = CGFloat(rebaseK) * pitchUnits      // pitchUnits is still the old device's here
-            slide.position.x = PlatformFloat((CGFloat(slide.position.x) + shift) * r)
+            let x = (CGFloat(slide.presentation.position.x) + shift) * r
+            slide.removeAllActions()
+            slide.position.x = PlatformFloat(x)
             slideStart = (slideStart + shift) * r
             rebaseK = 0
+            if case .swipe = grab { return }               // caught again: the finger holds the row
+            if mode == .picker { slideTo(0) { [weak self] in self?.startIdle() } }
+            else { slide.position = SCNVector3Zero }
             return
         }
         rebaseK = 0
@@ -1234,12 +1239,6 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
                 slideStart = CGFloat(slide.presentation.position.x)
                 slide.removeAllActions()
                 slide.position.x = PlatformFloat(slideStart)
-                // Caught mid-glide: the glide's switch would be lost with its action. Send it now; recentre() keeps
-                // the row where the finger holds it.
-                if pendingK != 0, let go = onSwipe {
-                    let k = pendingK; pendingK = 0; rebaseK = k
-                    go(k)
-                }
                 stopIdle(0.2)   // neighbours have no sway: the centre phone must be straight before a swap
             }
             else if turnable { grab = .turn; turn.removeAllActions() }
@@ -1284,15 +1283,15 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
             let x = CGFloat(slide.position.x) + (CACurrentMediaTime() - lastT < 0.1 ? swipeV * 0.18 * unitsPerPoint : 0)
             let k = max(-1, min(1, Int((-x / max(pitchUnits, 0.001)).rounded())))
             if k != 0, let go = onSwipe, !neighbors.isEmpty, rebaseK == 0 {
-                let was = deviceID
+                // Pick the device now, on release, not when the glide ends: a tap on Start right after a quick swipe
+                // must already boot the new one. update() swaps the model in and recentre() re-bases the row and
+                // plays the glide from where it is.
                 setHeading(k)
-                pendingK = k
-                slideTo(-CGFloat(k) * pitchUnits) { [weak self] in
-                    guard let self, self.pendingK == k else { return }   // a new grab already sent it
-                    self.pendingK = 0
-                    go(k)   // update() swaps the model in place, no visible change
-                    // Refused: roll back.
-                    DispatchQueue.main.async { if self.deviceID == was { self.setHeading(0); self.slideTo(0) { self.startIdle() } } }
+                rebaseK = k
+                if !go(k) {   // refused: roll back
+                    rebaseK = 0
+                    setHeading(0)
+                    slideTo(0) { [weak self] in self?.startIdle() }
                 }
             } else {
                 if rebaseK == 0 { setHeading(0) }
@@ -1460,7 +1459,7 @@ struct Phone3DScene: NSViewRepresentable {
     var introDone: (() -> Void)? = nil
     var heading: ((Int) -> Void)? = nil
     let restore: Double?
-    let swipe: ((Int) -> Void)?
+    let swipe: ((Int) -> Bool)?
     let neighbors: [Phone3DNeighbor]
     var preload: [String] = []   // every device's model: loaded in the background so a swipe never waits on disk
     var active = true            // false: hidden under Adaptive (Stage3DView.active), rendering paused
@@ -1545,7 +1544,7 @@ struct Phone3DScene: UIViewRepresentable {
     var introDone: (() -> Void)? = nil
     var heading: ((Int) -> Void)? = nil
     let restore: Double?
-    let swipe: ((Int) -> Void)?
+    let swipe: ((Int) -> Bool)?
     let neighbors: [Phone3DNeighbor]
     var preload: [String] = []   // every device's model: loaded in the background so a swipe never waits on disk
     var active = true            // false: hidden under Adaptive (Stage3DView.active), rendering paused
