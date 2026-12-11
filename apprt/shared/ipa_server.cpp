@@ -17,10 +17,13 @@
 #include <unistd.h>
 #include <algorithm>
 #include <mutex>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
 #include "ipsw.h"   // native/ipsw: Zip
+#include "store_server.h"
+#include <dirent.h>
 
 namespace {
 
@@ -212,11 +215,11 @@ std::string manifest(const std::string& name, const IpaInfo& i, const std::strin
 // networks) = no size limit, so a download of any size proceeds. itunesstored accepts it unsigned because the overlay
 // is marked an internal build (ipa_server_seed_internal_build) + UnsignedBags (ipa_server_seed_prefs). The outer
 // {bag:<data>} shape is what -[ISURLBag loadFromDictionary:] reads on the unsigned path.
-std::string url_bag() {
+std::string url_bag(const std::string& base) {
     time_t now = time(nullptr);
     char ts[32];
     strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
-    std::string inner =
+    std::string inner = std::string(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
         "<plist version=\"1.0\"><dict>\n"
@@ -236,7 +239,9 @@ std::string url_bag() {
         "<key>2G</key><dict><key>p2-software-store-available</key><true/><key>software-download-size-limit-in-bytes</key><integer>0</integer></dict>\n"
         "<key>3G</key><dict><key>p2-software-store-available</key><true/><key>software-download-size-limit-in-bytes</key><integer>0</integer></dict>\n"
         "<key>WiFi</key><dict><key>p2-software-store-available</key><true/><key>software-download-size-limit-in-bytes</key><integer>0</integer></dict>\n"
-        "</dict>\n"
+        "</dict>\n") +
+        // The stock iOS 6 App Store's pages, purchases and downloads (store_server.h).
+        store_bag_entries(base) +
         "</dict></plist>\n";
     CFDataRef d = CFDataCreate(nullptr, (const UInt8*)inner.data(), (CFIndex)inner.size());
     CFStringRef k = CFSTR("bag");
@@ -281,6 +286,42 @@ void set_prefs(const std::string& path, const std::vector<std::pair<const char*,
         rename(tmp.c_str(), path.c_str());
     }
     CFRelease(x);
+}
+
+// Removes keys starting with any of `prefixes` from a guest preferences plist (if it exists).
+void drop_prefs(const std::string& path, const std::vector<const char*>& prefixes) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return;
+    std::vector<uint8_t> b;
+    uint8_t buf[65536];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) b.insert(b.end(), buf, buf + n);
+    fclose(f);
+    CFDataRef d = CFDataCreate(nullptr, b.data(), (CFIndex)b.size());
+    CFPropertyListRef p = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListMutableContainersAndLeaves, nullptr, nullptr);
+    CFRelease(d);
+    if (!p || CFGetTypeID(p) != CFDictionaryGetTypeID()) { if (p) CFRelease(p); return; }
+    CFMutableDictionaryRef m = (CFMutableDictionaryRef)p;
+    CFIndex n = CFDictionaryGetCount(m);
+    std::vector<const void*> keys((size_t)n);
+    CFDictionaryGetKeysAndValues(m, keys.data(), nullptr);
+    bool changed = false;
+    for (const void* k : keys) {
+        std::string ks = cfstr((CFTypeRef)k);
+        for (const char* pre : prefixes)
+            if (ks.rfind(pre, 0) == 0) { CFDictionaryRemoveValue(m, k); changed = true; break; }
+    }
+    if (changed)
+        if (CFDataRef x = CFPropertyListCreateData(nullptr, m, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+            std::string tmp = path + ".tmp";
+            if (FILE* o = fopen(tmp.c_str(), "wb")) {
+                fwrite(CFDataGetBytePtr(x), 1, (size_t)CFDataGetLength(x), o);
+                fclose(o);
+                chmod(tmp.c_str(), 0600);
+                rename(tmp.c_str(), path.c_str());
+            }
+            CFRelease(x);
+        }
+    CFRelease(m);
 }
 
 void put_side(const std::string& path, const std::string& body) {
@@ -353,6 +394,79 @@ void serve_file(int fd, const std::string& path, const std::string& range, bool 
     close(f);
 }
 
+// A body produced while it is sent (store_server: an IPA proxied from the Internet Archive). Range "bytes=a-[b]" honoured.
+void serve_stream(int fd, uint64_t size, const std::function<bool(uint64_t, void*, size_t)>& src, const std::string& range, bool head) {
+    uint64_t a = 0, b = size ? size - 1 : 0;
+    bool partial = false;
+    unsigned long long x = 0, y = 0;
+    if (range.rfind("bytes=", 0) == 0 && size) {
+        if (sscanf(range.c_str() + 6, "%llu-%llu", &x, &y) == 2) { a = x; b = std::min<uint64_t>(y, size - 1); partial = true; }
+        else if (sscanf(range.c_str() + 6, "%llu-", &x) == 1) { a = x; partial = true; }
+    }
+    if (partial && a > b) {
+        char h[160];
+        int n = snprintf(h, sizeof h, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%llu\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                         (unsigned long long)size);
+        write_all(fd, h, (size_t)n);
+        return;
+    }
+    uint64_t len = size ? b - a + 1 : 0;
+    char h[400];
+    int n = partial
+        ? snprintf(h, sizeof h, "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\n"
+                   "Content-Range: bytes %llu-%llu/%llu\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                   (unsigned long long)len, (unsigned long long)a, (unsigned long long)b, (unsigned long long)size)
+        : snprintf(h, sizeof h, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\n"
+                   "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n", (unsigned long long)len);
+    bool ok = write_all(fd, h, (size_t)n);
+    std::vector<char> buf(1 << 20);
+    for (uint64_t off = a; ok && !head && off <= b && len;) {
+        size_t k = (size_t)std::min<uint64_t>(buf.size(), b + 1 - off);
+        if (!src(off, buf.data(), k)) { logf("stream: source failed at %llu", (unsigned long long)off); break; }
+        ok = write_all(fd, buf.data(), k);
+        off += k;
+    }
+}
+
+// Store development: PURPLISH_STORE_DEV=host:port forwards /s/ to a separately built store server (store-dev.sh), so
+// store_server.cpp changes need no app restart. Falls back to the built-in store when nothing listens there.
+bool store_proxy(int fd, const std::string& method, const std::string& target, const std::string& query,
+                 const std::string& range, const std::string& body, const std::string& base) {
+    const char* dev = getenv("PURPLISH_STORE_DEV");
+    if (!dev || !*dev || getenv("PURPLISH_STORE_DEV_SERVER")) return false;   // (not in the dev server itself)
+    std::string hp = dev;
+    size_t c = hp.rfind(':');
+    if (c == std::string::npos) return false;
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return false;
+    sockaddr_in a{};
+    a.sin_len = sizeof a;
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)atoi(hp.c_str() + c + 1));
+    inet_pton(AF_INET, hp.substr(0, c).c_str(), &a.sin_addr);
+    if (connect(s, (sockaddr*)&a, sizeof a) != 0) { close(s); return false; }
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    std::string rq = method + " " + target + (query.empty() ? "" : "?" + query) + " HTTP/1.1\r\nHost: " + hp +
+                     "\r\nX-Store-Base: " + base + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n" +
+                     (range.empty() ? "" : "Range: " + range + "\r\n") + "Connection: close\r\n\r\n" + body;
+    if (!write_all(s, rq.data(), rq.size())) { close(s); return false; }
+    std::vector<char> buf(1 << 16);
+    std::string head;   // the start of the reply, for the purchase check
+    bool any = false;
+    for (;;) {
+        ssize_t r = recv(s, buf.data(), buf.size(), 0);
+        if (r <= 0) break;
+        any = true;
+        if (head.size() < 4096) head.append(buf.data(), (size_t)std::min<ssize_t>(r, 4096));
+        if (!write_all(fd, buf.data(), (size_t)r)) break;
+    }
+    close(s);
+    logf("%s %s -> dev %s", method.c_str(), target.c_str(), any ? "ok" : "(empty)");
+    if (target == "/s/buy" && head.find("purchaseSuccess") != std::string::npos) store_purchase_started();
+    return any;
+}
+
 void handle(int fd) {
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
@@ -373,10 +487,42 @@ void handle(int fd) {
         if (lower(line.substr(0, 6)) == "range:") { range = line.substr(6); range.erase(0, range.find_first_not_of(' ')); }
     }
     bool head = method == "HEAD";
-    if (size_t q = target.find('?'); q != std::string::npos) target.resize(q);
+    std::string query;
+    if (size_t q = target.find('?'); q != std::string::npos) { query = target.substr(q + 1); target.resize(q); }
+    std::string base;
+    { std::lock_guard<std::mutex> lk(g_mu); base = g_base; }
     if (target == "/bag.xml") {   // itunesstored's URL bag (ipa_server_seed_prefs points InitiateSessionURL here)
         logf("%s %s", method.c_str(), target.c_str());
-        reply(fd, 200, "OK", "text/xml", url_bag(), head);
+        reply(fd, 200, "OK", "text/xml", url_bag(base), head);
+        close(fd);
+        return;
+    }
+    if (target.rfind("/s/", 0) == 0) {   // the stock App Store's backend (store_server.h)
+        // POST body (purchases): Content-Length bytes, some already read with the headers. Capped: these are small plists.
+        std::string body;
+        size_t hend = req.find("\r\n\r\n") + 4;
+        size_t clen = 0;
+        for (size_t p = req.find("\r\n"); p != std::string::npos && p + 2 < hend; p = req.find("\r\n", p + 2))
+            if (lower(req.substr(p + 2, 15)) == "content-length:") clen = (size_t)strtoul(req.c_str() + p + 17, nullptr, 10);
+        if (clen > (1u << 20)) clen = 0;
+        body = req.substr(hend, clen);
+        while (body.size() < clen) {
+            ssize_t r = recv(fd, buf, std::min(sizeof buf, clen - body.size()), 0);
+            if (r <= 0) break;
+            body.append(buf, (size_t)r);
+        }
+        for (size_t p = req.find("\r\n"); p != std::string::npos && p + 2 < hend; p = req.find("\r\n", p + 2))
+            if (lower(req.substr(p + 2, 13)) == "x-store-base:") {   // forwarded by the app (store dev server)
+                base = req.substr(p + 15, req.find("\r\n", p + 2) - p - 15);
+                base.erase(0, base.find_first_not_of(' '));
+            }
+        if (store_proxy(fd, method, target, query, range, body, base)) { close(fd); return; }
+        StoreReply sr;
+        store_handle(method, target, query, body, base, &sr);
+        logf("%s %s%s%s -> %d", method.c_str(), target.c_str(), query.empty() ? "" : "?", query.c_str(), sr.code);
+        if (!sr.file.empty()) serve_file(fd, sr.file, range, head);
+        else if (sr.stream) serve_stream(fd, sr.stream_size, sr.stream, range, head);
+        else reply(fd, sr.code, sr.code == 200 ? "OK" : "Not Found", sr.type.empty() ? "text/plain" : sr.type, sr.body, head);
         close(fd);
         return;
     }
@@ -401,8 +547,6 @@ void handle(int fd) {
             if (info.icon.empty()) reply(fd, 404, "Not Found", "text/plain", "no icon\n", head);
             else reply(fd, 200, "OK", "image/png", std::string(info.icon.begin(), info.icon.end()), head);
         } else {
-            std::string base;
-            { std::lock_guard<std::mutex> lk(g_mu); base = g_base; }
             put_side(work + "/." + name + ".info", info.bundle_id + "\t" + info.version + "\t" + info.title + "\n");
             reply(fd, 200, "OK", "text/xml", manifest(name, info, base), head);
         }
@@ -424,7 +568,8 @@ std::string ipa_server_start(const std::string& work_dir) {
     a.sin_len = sizeof a;
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = 0;   // any free port: two app instances, or a stale one, never clash
+    a.sin_port = htons((uint16_t)atoi(getenv("PURPLISH_IPA_PORT") ? getenv("PURPLISH_IPA_PORT") : "0"));   // 0: any free port, so two
+                                                                                                         // app instances never clash
     socklen_t al = sizeof a;
     if (bind(s, (sockaddr*)&a, sizeof a) != 0 || listen(s, 16) != 0 || getsockname(s, (sockaddr*)&a, &al) != 0) {
         logf("bind/listen: %s", strerror(errno));
@@ -433,11 +578,34 @@ std::string ipa_server_start(const std::string& work_dir) {
     }
     g_base = "http://127.0.0.1:" + std::to_string(ntohs(a.sin_port));
     logf("listening on %s", g_base.c_str());
-    std::thread([s] {
+    // iOS reclaims a suspended app's sockets: back in the foreground, accept() on the old listener fails for good.
+    // Listen again on the same port (the guest's bag URL and the App Store's tab URLs name it).
+    uint16_t port = ntohs(a.sin_port);
+    std::thread([s, port]() mutable {
+        int fails = 0;
         for (;;) {
             int c = accept(s, nullptr, nullptr);
-            if (c < 0) { if (errno == EINTR) continue; usleep(100000); continue; }
-            std::thread(handle, c).detach();
+            if (c >= 0) { fails = 0; std::thread(handle, c).detach(); continue; }
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            usleep(100000);
+            if (++fails < 3) continue;
+            if (s >= 0) { close(s); s = -1; }   // free the port first; a failed rebind retries next round
+            int n = socket(AF_INET, SOCK_STREAM, 0);
+            int one = 1;
+            setsockopt(n, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            sockaddr_in b{};
+            b.sin_len = sizeof b;
+            b.sin_family = AF_INET;
+            b.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            b.sin_port = htons(port);
+            if (n >= 0 && bind(n, (sockaddr*)&b, sizeof b) == 0 && listen(n, 16) == 0) {
+                s = n;
+                fails = 0;
+                logf("listener reopened on port %u (errno %d)", port, errno);
+            } else {
+                if (n >= 0) close(n);
+                if (fails % 50 == 3) logf("listener on port %u is gone and cannot be reopened: %s", port, strerror(errno));
+            }
         }
     }).detach();
     return g_base;
@@ -461,6 +629,29 @@ void ipa_server_seed_prefs(const std::string& overlay, const std::string& base) 
     for (const char* dom : {"com.apple.itunesstored", "com.apple.iTunesStore"})
         set_prefs(dir + "/" + dom + ".plist", {{"InitiateSessionURL", url}, {"UnsignedBags", kCFBooleanTrue}});
     CFRelease(url);
+    // The server's port changes every launch, and the bag and the App Store's tab list hold absolute URLs: drop what an
+    // earlier run cached (bag files + their ISURLBagExpire_* dates, AppStore's sections and navigation state).
+    std::string caches = overlay + "/private/var/mobile/Library/Caches";
+    for (const char* sub : {"/com.apple.iTunesStore/ISURLBag", "/com.apple.AppStore"}) {
+        std::string d = caches + sub;
+        std::vector<std::string> stack{d};
+        while (!stack.empty()) {   // rm -r below d, keeping d
+            std::string cur = stack.back();
+            stack.pop_back();
+            if (DIR* dp = opendir(cur.c_str())) {
+                while (dirent* e = readdir(dp)) {
+                    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                    std::string p = cur + "/" + e->d_name;
+                    if (e->d_type == DT_DIR) stack.push_back(p);
+                    else unlink(p.c_str());
+                }
+                closedir(dp);
+            }
+        }
+    }
+    drop_prefs(dir + "/com.apple.itunesstored.plist", {"ISURLBagExpire_"});
+    drop_prefs(dir + "/com.apple.AppStore.plist", {"ISURLBagExpire_", "SURootSections", "SULastSectionsVersion", "SULastSectionsStoreFront",
+                                                    "SUSectionNavigationPath", "SUTransientNavigationPath"});
 }
 
 // Marks the overlay an "internal build" so itunesstored's +[ISURLBag _allowUnsignedBags] is true and it accepts our
@@ -512,6 +703,17 @@ static int version_cmp(const std::string& a, const std::string& b) {
         i++; j++;
     }
     return 0;
+}
+
+bool ipa_read_info(const std::string& path, std::string* bundle_id, std::string* version, std::string* title,
+                   std::vector<uint8_t>* icon) {
+    IpaInfo i;
+    if (!read_ipa(path, &i, icon != nullptr)) return false;
+    if (bundle_id) *bundle_id = i.bundle_id;
+    if (version) *version = i.version;
+    if (title) *title = i.title;
+    if (icon) *icon = std::move(i.icon);
+    return true;
 }
 
 std::string ipa_check_min_os(const std::string& path, const std::string& os_version) {

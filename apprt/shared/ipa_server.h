@@ -13,7 +13,9 @@
 // Side files the guest reads, in work/: .<name>.info ("<bundle id>\t<bundle version>\t<title>\n", written when the
 // manifest is served) and .<name>.fetched (written when the IPA download starts).
 #pragma once
+#include <cstdint>
 #include <string>
+#include <vector>
 
 // Starts the server once (later calls only change the work dir). Returns "http://127.0.0.1:<port>", or "" if it
 // could not listen.
@@ -32,3 +34,6 @@ void ipa_server_seed_internal_build(const std::string& overlay, const std::strin
 // read: iOS then decides), else a message for the user ("<App> needs iOS 6.0 or later. This iPhone runs iOS 5.1.1.").
 std::string ipa_check_min_os(const std::string& path, const std::string& os_version);
 
+// Reads an IPA's Payload/*.app/Info.plist (and its biggest icon PNG when `icon` is given). False if it is no app.
+bool ipa_read_info(const std::string& path, std::string* bundle_id, std::string* version, std::string* title,
+                   std::vector<uint8_t>* icon);

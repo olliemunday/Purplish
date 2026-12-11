@@ -24,6 +24,8 @@ DevPtr open_file(const std::string& path, std::string* err);
 // read-ahead window (default 1 MiB), so sequential access costs one request per window.
 // Needs a server that honours Range (Apple's CDN does).
 DevPtr open_http(const std::string& url, std::string* err);
+// Whole-body GET (no Range needed; follows redirects). Returns the HTTP status, 0 on a network error.
+long http_fetch(const std::string& url, std::string* body, const char* user_agent = nullptr);
 
 // ---- zip ----
 struct ZipEntry { std::string name; uint16_t method = 0; uint64_t csize = 0, usize = 0, local_off = 0; };

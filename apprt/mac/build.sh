@@ -28,6 +28,8 @@ xcrun clang++ -std=c++20 -O2 -fobjc-arc -mmacosx-version-min=$MIN -I"$ROOT/nativ
   -c "$HERE/host.mm" -o "$OBJ/host.o"
 xcrun clang++ -std=c++20 -O2 -mmacosx-version-min=$MIN -I"$ROOT/native/ipsw" \
   -c "$ROOT/apprt/shared/ipa_server.cpp" -o "$OBJ/ipa_server.o"
+xcrun clang++ -std=c++20 -O2 -mmacosx-version-min=$MIN -I"$ROOT/native/ipsw" \
+  -c "$ROOT/apprt/shared/store_server.cpp" -o "$OBJ/store_server.o"
 
 # 3. SwiftUI layer + link.
 GLES_LIB=()
@@ -37,7 +39,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target "arm64-apple-macos$MIN" \
   -import-objc-header "$HERE/Bridge.h" \
   "$ROOT"/ui/Sources/*.swift "$HERE/MacApp.swift" \
-  "$OBJ/host.o" "$OBJ/ipa_server.o" "$CORE/libios-user.a" "${GLES_LIB[@]}" "$IPSWB/libpurplish_ipsw.a" \
+  "$OBJ/host.o" "$OBJ/ipa_server.o" "$OBJ/store_server.o" "$CORE/libios-user.a" "${GLES_LIB[@]}" "$IPSWB/libpurplish_ipsw.a" \
   "$CORE/dynarmic/src/dynarmic/libdynarmic.a" "$CORE/dynarmic/externals/fmt/libfmt.a" \
   "$CORE/dynarmic/externals/mcl/src/libmcl.a" \
   -lc++ -lz -lbz2 -lsqlite3 \

@@ -36,6 +36,7 @@
 #include <vector>
 #include "ipsw.h"   // native/ipsw: IPSW -> package
 #include "../shared/ipa_server.h"
+#include "../shared/store_server.h"   // apprt/shared: backend for the stock App Store app
 
 int ios_user_main(int argc, char** argv);   // native/main.cpp (main renamed), C++ linkage
 extern "C" void purplish_button(int b, bool down);          // native/host/display_macapp.mm
@@ -372,6 +373,12 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     // App Store-style installs (placeholder icon + progress): appinstalld reads the server's URL from here.
     fs::create_directories(m + "/work", ec);
     std::string url = ipa_server_start(m + "/work");
+    // The stock App Store (store_server.h): installable apps are the IPAs in this folder (Files > Purplish > Store).
+    std::string store_dir = g_base + "/Store";
+    fs::create_directories(store_dir, ec);
+    store_set_ipa_dir(store_dir);
+    store_set_os(profile_name());
+    store_set_home([] { purplish_button(0, true); usleep(120000); purplish_button(0, false); });
     if (url.empty()) unlink((m + "/server").c_str());
     else if (FILE* f = fopen((m + "/server").c_str(), "w")) { fprintf(f, "%s\n", url.c_str()); fclose(f); }
     ipa_server_seed_prefs(ov, url);

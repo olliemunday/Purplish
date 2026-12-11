@@ -63,6 +63,27 @@ struct HttpDev : BlockDev {
 };
 }
 
+long http_fetch(const std::string& urlstr, std::string* body, const char* user_agent) {
+    @autoreleasepool {
+        NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:urlstr.c_str()]];
+        if (!url) return 0;
+        static NSURLSession* session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
+        NSMutableURLRequest* rq = [NSMutableURLRequest requestWithURL:url];
+        rq.timeoutInterval = 30;
+        if (user_agent) [rq setValue:[NSString stringWithUTF8String:user_agent] forHTTPHeaderField:@"User-Agent"];
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block long code = 0;
+        __block NSData* got = nil;
+        [[session dataTaskWithRequest:rq completionHandler:^(NSData* d, NSURLResponse* r, NSError* e) {
+            if (!e && r) { code = (long)[(NSHTTPURLResponse*)r statusCode]; got = d; }
+            dispatch_semaphore_signal(sem);
+        }] resume];
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        if (body) body->assign(got ? (const char*)got.bytes : "", got ? got.length : 0);
+        return code;
+    }
+}
+
 DevPtr open_http(const std::string& urlstr, std::string* err) {
     @autoreleasepool {
         auto d = std::make_shared<HttpDev>();

@@ -73,7 +73,7 @@ else()
 endif()
 # App icon: Assets.xcassets (AppIcon, one 1024 PNG; actool makes the sizes). Source: art/make-icon.swift.
 set(APP_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/Assets.xcassets")
-add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_server.cpp Bridge.swift BuiltInJIT.swift ${UI_SOURCES} ${UI_BOOT_IMAGE} ${UI_PHONE_MODEL}
+add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_server.cpp ../shared/store_server.cpp Bridge.swift BuiltInJIT.swift ${UI_SOURCES} ${UI_BOOT_IMAGE} ${UI_PHONE_MODEL}
     "${APP_ASSETS}" ${IPSW_SOURCES} ${PKG_RESOURCES})
 set_source_files_properties(${UI_BOOT_IMAGE} ${UI_PHONE_MODEL} "${APP_ASSETS}" ${PKG_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 target_include_directories(Purplish PRIVATE "${IPSW_DIR}")
