@@ -184,7 +184,7 @@ std::vector<App> ipa_apps(std::map<long long, std::vector<uint8_t>>* icons) {
 
 // -- AppArchive catalog (sqlite) --
 const long long kDbBase = 1000000000LL;   // adam id = kDbBase + store_bundles.id (IPA folder ids stay below 900M)
-std::string g_db_path, g_cache_dir;       // under g_mu
+std::string g_db_path, g_cache_dir, g_bundled_db;       // under g_mu
 int g_os = 999999;                        // guest iOS as a version key (6.1.4 -> 60104); set by store_set_os
 
 int vkey(const std::string& s) {
@@ -219,7 +219,13 @@ sqlite3* catalog_db() {
     static sqlite3* db = nullptr;
     static std::string opened;
     std::string path;
-    { std::lock_guard<std::mutex> lk(g_mu); path = g_db_path; }
+    std::string bundled;
+    { std::lock_guard<std::mutex> lk(g_mu); path = g_db_path; bundled = g_bundled_db; }
+    // The catalog the app ships with, unless the Store folder holds a newer one (PURPLISH_STORE_DB always wins).
+    if (!bundled.empty() && !getenv("PURPLISH_STORE_DB")) {
+        struct stat own, b;
+        if (stat(bundled.c_str(), &b) == 0 && (stat(path.c_str(), &own) != 0 || own.st_mtime < b.st_mtime)) path = bundled;
+    }
     std::lock_guard<std::mutex> lk(m);
     if (db && opened == path) return db;
     struct stat st;
@@ -1615,6 +1621,11 @@ std::string buy_refusal(const std::string& title, const std::string& msg) {
 }
 
 }  // namespace
+
+void store_set_bundled_db(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_bundled_db = path;
+}
 
 void store_set_ipa_dir(const std::string& dir) {
     std::lock_guard<std::mutex> lk(g_mu);

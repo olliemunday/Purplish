@@ -163,6 +163,17 @@ Purplish stands on the work of these projects:
 | ["IPhone 1"](https://skfb.ly/pnDSq) by Sketcher, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | iPhone 2G 3D model (adapted) |
 | [Boost](https://www.boost.org) · [GLib](https://gitlab.gnome.org/GNOME/glib) · [zlib](https://zlib.net) · [bzip2](https://sourceware.org/bzip2/) | Support libraries |
 
+The App Store's catalog uses this data:
+
+| Source | Used for |
+| --- | --- |
+| [Internet Archive](https://archive.org) | The app files, from its community collections of iOS apps |
+| [Wayback Machine](https://web.archive.org) | Apple's App Store charts from late 2012, and app pages from the time (descriptions, screenshots, ratings, reviews) |
+| [AppArchiveIcons](https://github.com/olliemunday/AppArchiveIcons) | App icons |
+| [iTunes Search API](https://performance-partners.apple.com/search-api) | Matching apps to their App Store ids |
+
+App names, descriptions, screenshots and reviews belong to their developers and reviewers.
+
 Made by Ollie Munday.
 
 <br>

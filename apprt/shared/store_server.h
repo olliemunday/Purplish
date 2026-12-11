@@ -20,7 +20,8 @@ struct StoreReply {
 };
 
 // Folder with installable IPAs (iPhone app: Documents/Store, Mac app: Application Support/Purplish/Store).
-void store_set_ipa_dir(const std::string& dir);   // also opens <dir>/catalog.db (AppArchive catalog), cache in <dir>/cache
+void store_set_ipa_dir(const std::string& dir);
+void store_set_bundled_db(const std::string& path);   // the app's own catalog (data/store/catalog.db), used unless <dir>/catalog.db is newer   // also opens <dir>/catalog.db (AppArchive catalog), cache in <dir>/cache
 void store_set_home(std::function<void()> press);   // presses Home after a purchase starts (back to SpringBoard)
 void store_purchase_started();                     // runs the Home press (also for purchases served by the dev server)
 void store_set_os(const std::string& profile);     // guest iOS ("ios6.1.4:n41ap"): the catalog offers what it can run

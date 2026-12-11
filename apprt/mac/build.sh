@@ -52,6 +52,7 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -target "arm64-apple-macos$MI
 # 4. Resources: boot logo, iOS 6 GSCapabilities, guest GL override, IPA installer helpers, icon.
 R="$APP/Contents/Resources"
 cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
+cp "$ROOT/data/store/catalog.db" "$R/catalog.db"   # the App Store's catalog (tools/store)
 cp "$ROOT/ui/boot.jpeg" "$R/boot.jpeg"
 cp "$ROOT/ui/boot7.png" "$R/boot7.png"
 cp "$ROOT/3d/iphone4_black/iphone4_black.usdz" "$R/iphone4_black.usdz"   # 3D phones (exported from 3d/<model>/<model>.blend or 3d/iphone4-4s, 3d/iphone5-5s)

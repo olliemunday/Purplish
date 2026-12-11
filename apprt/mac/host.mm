@@ -377,6 +377,7 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     std::string store_dir = g_base + "/Store";
     fs::create_directories(store_dir, ec);
     store_set_ipa_dir(store_dir);
+    if (NSString* cat = [[NSBundle mainBundle] pathForResource:@"catalog" ofType:@"db"]) store_set_bundled_db(cat.UTF8String);
     store_set_os(profile_name());
     store_set_home([] { purplish_button(0, true); usleep(120000); purplish_button(0, false); });
     if (url.empty()) unlink((m + "/server").c_str());
