@@ -103,6 +103,10 @@ static const Os kOses[] = {
     // as 6.1.3: its table and flags.
     {"ios6.1.4", "10B350", "6.1.4", "13.0.0", 199506, "xnu-2107.2.34~4", &kern::ios6_table,
      0, 0, 0, true, true, 0, false, false, 0xffff1000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging},
+    // iOS 6.1.6 (10B500), iPhone 3GS only (Apple's last 3GS update). Same kernel family and userland as 6.1.3: its
+    // table and flags.
+    {"ios6.1.6", "10B500", "6.1.6", "13.0.0", 199506, "xnu-2107.2.34~4", &kern::ios6_table,
+     0, 0, 0, true, true, 0, false, false, 0xffff1000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging},
     // iOS 7.1.2 (xnu-2423), bring-up, incomplete (branch ios-versions). Starts from the iOS 6 table and flags;
     // deltas get added as the boot finds them.
     {"ios7.1.2", "11D257", "7.1.2", "14.0.0", 199506, "xnu-2423.10.71~1", &kern::ios7_table,
@@ -267,6 +271,7 @@ bool select(const std::string& spec, const std::string& root, const std::string&
             d = !strcmp(o->build, "7E18") && d3gs ? d3gs : !strcmp(o->build, "1A543a") && d2g ? d2g
                 : (!strcmp(o->build, "5A347") || !strcmp(o->build, "5H11")) && d3g ? d3g
                 : !strcmp(o->build, "10B350") ? find_dev("n41ap")   // iOS 6.1.4 shipped for the iPhone 5 only
+                : !strcmp(o->build, "10B500") && d3gs ? d3gs        // iOS 6.1.6: iPhone 3GS only
                 : &kDevices[0];
             if (!compat.empty()) fprintf(stderr, "ios-user: DeviceTree \"%s\" has no device profile; using %s\n", compat.c_str(), d->id);
         }

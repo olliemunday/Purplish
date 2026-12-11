@@ -55,6 +55,15 @@ static const Firmware kFirmware[] = {
      "1ab23a9c9e6c04f64cb817f3340e34bfba08f1d600c95cf568c8af0d97e9f8d25dabd066",
      "2654f2831d53b29305f058aa6b10c56d89746f40c9aeb49e5b98d8babd405011",
      "808ad8f82e5c0fa986dc52fd1c0e1b01"},
+    // iOS 6.1.6 on the iPhone 3GS; 6.1.6 shipped for the 3GS only. Keys "BrightonMaps_10B500_(iPhone2,1)" from
+    // api.ipsw.me/v4/keys/ipsw/iPhone2,1/10B500 (RootFS 048-2955-001.dmg); URL, size, SHA-1
+    // (eb7f495760a500bb284b07f11492a4fadf687802) from api.ipsw.me/v4/ipsw/iPhone2,1/10B500.
+    {"ios6.1.6", "iPhone2,1", "6.1.6", "10B500", "n88ap",
+     "https://secure-appldnld.apple.com/iOS6.1/091-3457.20140221.Btt3e/iPhone2,1_6.1.6_10B500_Restore.ipsw",
+     "iPhone2,1_6.1.6_10B500_Restore.ipsw", 822970962ull,
+     "7ab6f9149d78ade9b6900740a8312d6f81bf75be6688e72d9048fdf1ec0f231e1e6c3705",
+     "2da1c0226ba06b05404523810a5c65b0960b0c2a7f08f34f2ec6b41f4ec755ea",
+     "a16a5ccd5caf61d6d6531fcd1cca939c"},
     // iOS 7.1.2 on the iPhone 4, bring-up, incomplete (branch ios-versions). "Keys:Sochi_11D257_(iPhone3,1)"; URL, size, SHA-1
     // (81da17b3e893a61508fe203849b7e1f60e2127b1) from api.ipsw.me.
     {"ios7.1.2", "iPhone3,1", "7.1.2", "11D257", "n90ap",
