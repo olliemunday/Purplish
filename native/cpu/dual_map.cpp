@@ -403,7 +403,7 @@ Pool g_pool;
 //                      (relieve_memory_pressure: suspended guest apps are killed, the rest get the pressure note);
 //   red    (< 600 MB, left only above 800 MB): new code memory only from still-resident pages (Pool::alloc), the
 //                      normal reclaim / wait / kill path in dynarmic handles the rest;
-//   critical (< 300 MB): kill a guest app now (suspended first, else the biggest installed one, frontmost too):
+//   critical (< 300 MB; all four thresholds scale down with app budgets under ~6 GB, see gov_loop): kill a guest app now (suspended first, else the biggest installed one, frontmost too):
 //                      one guest app is cheaper than jetsam of the whole emulator.
 // 0 from os_proc_available_memory means unknown: no limit. macOS (no jetsam): IOSUSER_JIT_BUDGET_MB=<n> fakes a
 // limit of n MB of phys_footprint, for tests. IOSUSER_JIT_GOVERNOR=0: off.
@@ -433,6 +433,10 @@ void gov_loop() {
     int level = 0;
     clk::time_point last_trim{}, last_pressure{}, next_kill{};
     bool said_nothing = false;
+    // Thresholds for an app budget of ~6 GB (8 GB phones). Smaller budgets (iPhone 8 Plus: ~2.1 GB) scale them
+    // down by the same share, so a game using ~1.5 GB there is not held in red with a quarter of the budget free.
+    long t_yellow = 1000, t_press = 800, t_red = 600, t_crit = 300;
+    bool scaled = false;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
         const long a = gov_avail_mb();
@@ -443,10 +447,20 @@ void gov_loop() {
             if (max_drop >= 32) fprintf(stderr, "[jitgov] largest drop so far: %ld MB in 250 ms (available %ld MB)\n", max_drop, a);
         }
         prev = a;
+        if (!scaled) {
+            scaled = true;
+            const double budget = a + gov_footprint_mb();
+            if (budget > 0 && budget < 6000) {
+                const double f = budget / 6000;
+                t_yellow = (long)(1000 * f); t_press = (long)(800 * f); t_red = (long)(600 * f); t_crit = (long)(300 * f);
+                fprintf(stderr, "[jitgov] app budget %.0f MB: yellow < %ld, red < %ld (leave above %ld), critical < %ld MB\n",
+                        budget, t_yellow, t_red, t_press, t_crit);
+            }
+        }
         // Margins: the largest 250 ms drop seen on an iPhone 16 Pro (iOS 6 boot, Epic Citadel) was ~300 MB, so red
         // starts at twice that.
-        int l = a < 300 ? 3 : a < 600 ? 2 : a < 1000 ? 1 : 0;
-        if (level >= 2 && l < 2 && a < 800) l = 2;   // hysteresis: leave red only above 800 MB
+        int l = a < t_crit ? 3 : a < t_red ? 2 : a < t_yellow ? 1 : 0;
+        if (level >= 2 && l < 2 && a < t_press) l = 2;   // hysteresis: leave red only above t_press
         if (l != level) {
             size_t live, given;
             { std::lock_guard<std::mutex> g(g_pool.mu); live = g_pool.live; given = g_pool.given_bytes; }
@@ -461,7 +475,7 @@ void gov_loop() {
             std::lock_guard<std::mutex> g(g_pool.mu);
             g_pool.pressure();
         }
-        if (a < 800 && g_gov_pressure && now - last_pressure > std::chrono::seconds(10)) {
+        if (a < t_press && g_gov_pressure && now - last_pressure > std::chrono::seconds(10)) {
             last_pressure = now;
             g_gov_pressure("JIT memory governor");
         }
