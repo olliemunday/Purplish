@@ -99,14 +99,16 @@ broken apps than on iOS 6.1.3.
 
 ## Requirements
 
-- iPhone or iPad on **iOS 17.4 or later**
+- iPhone or iPad on **iOS 17.4 or later**, or **iOS 16** with the TrollStore release
 - JIT, which Purplish needs to run. Use one of:
   - the built-in JIT helper: choose your pairing file in **Settings > JIT**
     (needs LocalDevVPN on)
   - [StikDebug](https://github.com/StikDebug/StikDebug/)
   - a jailbreak, TrollStore or LiveContainer that already gives JIT
 
-So far Purplish has only been tested on an iPhone 16 Pro. It should run best
+So far Purplish has been tested on an iPhone 16 Pro (iOS 27). The TrollStore
+release is fully tested on an iPhone 8 Plus (iOS 16.7.16, jailbroken with
+palera1n), where performance is reasonable. It should run best
 on an iPhone 15 Pro or newer. Older devices may hit problems. If yours does,
 please [open an issue](https://github.com/olliemunday/Purplish/issues) so it
 can be fixed.
