@@ -44,12 +44,12 @@ own 3D model, in its original colours.
 
 ### Stable
 
-| Device | iOS version |
+| Device | iOS versions |
 | --- | --- |
 | iPhone 3GS | 6.1.3 |
 | iPhone 4 | 6.1.3 |
 | iPhone 4S | 6.1.3 |
-| iPhone 5 | 6.1.3 |
+| iPhone 5 | 6.1.3, 6.1.4 |
 
 ### Beta
 
