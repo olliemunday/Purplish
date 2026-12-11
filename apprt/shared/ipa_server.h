@@ -20,6 +20,8 @@
 // Starts the server once (later calls only change the work dir). Returns "http://127.0.0.1:<port>", or "" if it
 // could not listen.
 std::string ipa_server_start(const std::string& work_dir);
+// Back in the foreground: listen again (iOS may have reclaimed the listener while the app was suspended).
+void ipa_server_resume();
 
 // Points itunesstored's bag URL override (InitiateSessionURL) at GET /bag.xml and sets UnsignedBags, in the overlay's
 // mobile preferences. `base` is this server's "http://127.0.0.1:<port>". Call before iOS boots.

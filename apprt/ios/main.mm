@@ -1464,6 +1464,7 @@ static void* footprint_thread(void*) {
     // guest's sockets (net::network_resume). Off the main thread: it takes the kernel lock.
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:NSOperationQueue.mainQueue
                                                 usingBlock:^(NSNotification*) {
+        ipa_server_resume();   // the App Store's server: its listener may be defunct too
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ ios_user_network_resume(); });
     }];
 #ifdef PURPLISH_HAVE_GLES

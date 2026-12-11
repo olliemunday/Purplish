@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <poll.h>
+#include <atomic>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -556,6 +558,10 @@ void handle(int fd) {
 
 }  // namespace
 
+static std::atomic<bool> g_reopen{false};
+
+void ipa_server_resume() { g_reopen = true; }
+
 std::string ipa_server_start(const std::string& work_dir) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_work = work_dir;
@@ -576,19 +582,35 @@ std::string ipa_server_start(const std::string& work_dir) {
         close(s);
         return "";
     }
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
     g_base = "http://127.0.0.1:" + std::to_string(ntohs(a.sin_port));
     logf("listening on %s", g_base.c_str());
-    // iOS reclaims a suspended app's sockets: back in the foreground, accept() on the old listener fails for good.
-    // Listen again on the same port (the guest's bag URL and the App Store's tab URLs name it).
+    // iOS reclaims a suspended app's sockets. Back in the foreground the old listener may fail every accept, or
+    // (iPhone 8 Plus, iOS 16) just never return one while clients' connects hang. So: wait with poll, and listen
+    // again on the same port (the guest's bag URL and the App Store's tab URLs name it) after an error, or when
+    // ipa_server_resume() says the app was in the background.
     uint16_t port = ntohs(a.sin_port);
     std::thread([s, port]() mutable {
         int fails = 0;
         for (;;) {
-            int c = accept(s, nullptr, nullptr);
-            if (c >= 0) { fails = 0; std::thread(handle, c).detach(); continue; }
-            if (errno == EINTR || errno == ECONNABORTED) continue;
-            usleep(100000);
-            if (++fails < 3) continue;
+            bool reopen = g_reopen.exchange(false);
+            if (!reopen && s >= 0) {
+                pollfd pf{s, POLLIN, 0};
+                int r = poll(&pf, 1, 500);
+                if (r == 0 || (r < 0 && errno == EINTR)) continue;
+                if (r > 0 && !(pf.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    int c = accept(s, nullptr, nullptr);
+                    if (c >= 0) {
+                        fcntl(c, F_SETFL, fcntl(c, F_GETFL) & ~O_NONBLOCK);   // BSD: accepted sockets inherit it
+                        fails = 0;
+                        std::thread(handle, c).detach();
+                        continue;
+                    }
+                    if (errno == EINTR || errno == ECONNABORTED || errno == EWOULDBLOCK) continue;
+                }
+                usleep(100000);
+                if (++fails < 3) continue;
+            }
             if (s >= 0) { close(s); s = -1; }   // free the port first; a failed rebind retries next round
             int n = socket(AF_INET, SOCK_STREAM, 0);
             int one = 1;
@@ -599,12 +621,15 @@ std::string ipa_server_start(const std::string& work_dir) {
             b.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             b.sin_port = htons(port);
             if (n >= 0 && bind(n, (sockaddr*)&b, sizeof b) == 0 && listen(n, 16) == 0) {
+                fcntl(n, F_SETFL, fcntl(n, F_GETFL) | O_NONBLOCK);
                 s = n;
                 fails = 0;
-                logf("listener reopened on port %u (errno %d)", port, errno);
+                logf("listener reopened on port %u (%s)", port, reopen ? "after background" : strerror(errno));
             } else {
                 if (n >= 0) close(n);
                 if (fails % 50 == 3) logf("listener on port %u is gone and cannot be reopened: %s", port, strerror(errno));
+                usleep(100000);
+                ++fails;
             }
         }
     }).detach();
