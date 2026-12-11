@@ -529,6 +529,11 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
                 layers[L].src[i] = (int32_t)get32(sw + srcOff + 16 * L + 4 * i);
                 layers[L].dst[i] = (int32_t)get32(sw + dstOff + 16 * L + 4 * i);
             }
+            // iOS 5/6 216-byte block: +200 + 4L = the layer's turn. IOMobileFramebufferSwapSetLayer (10B329, 9A334,
+            // 9B206) stores 3 for transform 4 (90 degrees), 1 for transform 7 (270), else 0 (the 3GS camera preview
+            // asks for 4). iOS 4.3's block (swap_v6 alone) keeps something else there.
+            layers[L].rot = cfg.v6 && !v7 && n >= 212 ? get32(sw + 200 + 4 * L) : 0;
+            if (layers[L].rot != 1 && layers[L].rot != 3) layers[L].rot = 0;
         }
         if (mask & 0x80000000u) bgColor = get32(sw + bgOff) | 0xff000000u;
         for (int L = 0; L < 3; L++) cur[L] = layers[L];
@@ -705,49 +710,92 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
         conv.resize(sW);
         int lastSrcY = -1;
         uint64_t lnz = 0, lal = 0;
-        for (int y = 0; y < dH; y++) {
-            int oy = dy + y;
-            if (oy < 0 || oy >= (int)cfg.height) continue;
-            int syy = sy + (int)((int64_t)y * sH / dH);
-            if (syy < 0 || syy >= (int)s.height) continue;
-            if (syy != lastSrcY && nv12) {
+        // Source row syy (columns sx..sx+sW) into conv as BGRA; false = unreadable.
+        auto loadRow = [&](int syy) -> bool {
+            if (syy == lastSrcY) return true;
+            if (nv12) {
                 // Bi-planar 4:2:0 (video overlay layer, e.g. a movie): luma row + shared CbCr row -> BGRA.
                 const auto& Y = s.planes[0];
                 const auto& C = s.planes[1];
                 int x0 = sx & ~1, n = std::min<int>(sW + (sx - x0) + 1, (int)Y.width - x0);
-                if (n <= 0) break;
+                if (n <= 0) return false;
                 row.resize((size_t)n * 2);
-                if (!readSrc(Y.offset + (uint32_t)syy * Y.bytesPerRow + (uint32_t)x0, row.data(), (size_t)n)) break;
+                if (!readSrc(Y.offset + (uint32_t)syy * Y.bytesPerRow + (uint32_t)x0, row.data(), (size_t)n)) return false;
                 if (!readSrc(C.offset + (uint32_t)(syy / 2) * C.bytesPerRow + (uint32_t)x0, row.data() + n, (size_t)((n + 1) & ~1)))
-                    break;
+                    return false;
                 nv12Row(fullRange, row.data(), row.data() + n, sx - x0, conv.data(), sW);
-                lastSrcY = syy;
-            }
-            if (syy != lastSrcY && y420) {
+            } else if (y420) {
                 // Planar 4:2:0: luma row + half-width Cb and Cr rows, interleaved into an NV12 row (video range).
                 const auto& Y = s.planes[0];
                 const auto& B = s.planes[1];
                 const auto& R = s.planes[2];
                 int x0 = sx & ~1, n = std::min<int>(sW + (sx - x0) + 1, (int)Y.width - x0);
-                if (n <= 0) break;
+                if (n <= 0) return false;
                 int h = (n + 1) / 2;
                 row.resize((size_t)n + 4 * (size_t)h);
                 uint8_t *cb = row.data() + n + 2 * h, *cr = cb + h;
-                if (!readSrc(Y.offset + (uint32_t)syy * Y.bytesPerRow + (uint32_t)x0, row.data(), (size_t)n)) break;
-                if (!readSrc(B.offset + (uint32_t)(syy / 2) * B.bytesPerRow + (uint32_t)x0 / 2, cb, (size_t)h)) break;
-                if (!readSrc(R.offset + (uint32_t)(syy / 2) * R.bytesPerRow + (uint32_t)x0 / 2, cr, (size_t)h)) break;
+                if (!readSrc(Y.offset + (uint32_t)syy * Y.bytesPerRow + (uint32_t)x0, row.data(), (size_t)n)) return false;
+                if (!readSrc(B.offset + (uint32_t)(syy / 2) * B.bytesPerRow + (uint32_t)x0 / 2, cb, (size_t)h)) return false;
+                if (!readSrc(R.offset + (uint32_t)(syy / 2) * R.bytesPerRow + (uint32_t)x0 / 2, cr, (size_t)h)) return false;
                 uint8_t* il = row.data() + n;
                 for (int i = 0; i < h; i++) { il[2 * i] = cb[i]; il[2 * i + 1] = cr[i]; }
                 nv12Row(false, row.data(), il, sx - x0, conv.data(), sW);
-                lastSrcY = syy;
-            }
-            if (syy != lastSrcY) {
+            } else {
+                row.resize((size_t)sW * bpe);
                 uint32_t a = s.offset + (uint32_t)syy * s.bytesPerRow + (uint32_t)sx * bpe;
-                if (!readSrc(a, row.data(), row.size())) break;
+                if (!readSrc(a, row.data(), row.size())) return false;
                 convertRow(s.pixelFormat, (uint16_t)bpe, row.data(), conv.data(), sW);
                 if (cfg.trace) for (int i = 0; i < sW; i++) { if (conv[i] & 0xffffff) lnz++; if (conv[i] >> 24) lal++; }
-                lastSrcY = syy;
             }
+            lastSrcY = syy;
+            return true;
+        };
+        // Premultiplied "over" for upper layers; the bottom layer is opaque.
+        auto put = [&](uint32_t* o, uint32_t p) {
+            if (L == 0) { *o = p | 0xff000000u; return; }
+            uint32_t a = p >> 24;
+            if (a == 255) { *o = p; return; }
+            uint32_t d = *o, ia = 255 - a;
+            uint32_t r = ((p >> 16) & 255) + ((d >> 16) & 255) * ia / 255;
+            uint32_t g = ((p >> 8) & 255) + ((d >> 8) & 255) * ia / 255;
+            uint32_t b = (p & 255) + (d & 255) * ia / 255;
+            *o = 0xff000000u | std::min(r, 255u) << 16 | std::min(g, 255u) << 8 | std::min(b, 255u);
+        };
+        if (cur[L].rot) {
+            // Turned layer (IOMobileFramebufferSwapSetLayer transform 4 or 7: the 3GS camera preview, a landscape
+            // surface on a portrait rect): dst columns walk source rows, dst rows walk source columns.
+            // rot 3 = 90 degrees clockwise (source top row -> right edge), 1 = counter-clockwise.
+            const bool cw = cur[L].rot == 3;
+            std::vector<uint32_t> img((size_t)sW * sH);
+            bool ok = true;
+            for (int r = 0; r < sH && ok; r++) {
+                int syy = sy + r;
+                if (syy < 0 || syy >= (int)s.height || !loadRow(syy)) { ok = false; break; }
+                memcpy(&img[(size_t)r * sW], conv.data(), (size_t)sW * 4);
+            }
+            if (!ok) continue;
+            for (int y = 0; y < dH; y++) {
+                int oy = dy + y;
+                if (oy < 0 || oy >= (int)cfg.height) continue;
+                int c = (int)((int64_t)y * sW / dH);
+                if (!cw) c = sW - 1 - c;
+                uint32_t* o = &out[(size_t)oy * cfg.width];
+                for (int x = 0; x < dW; x++) {
+                    int ox = dx + x;
+                    if (ox < 0 || ox >= (int)cfg.width) continue;
+                    int r = (int)((int64_t)x * sH / dW);
+                    if (cw) r = sH - 1 - r;
+                    put(&o[ox], img[(size_t)r * sW + c]);
+                }
+            }
+            continue;
+        }
+        for (int y = 0; y < dH; y++) {
+            int oy = dy + y;
+            if (oy < 0 || oy >= (int)cfg.height) continue;
+            int syy = sy + (int)((int64_t)y * sH / dH);
+            if (syy < 0 || syy >= (int)s.height) continue;
+            if (!loadRow(syy)) break;
             uint32_t* o = &out[(size_t)oy * cfg.width];
             const bool unscaled = sW == dW;
             if (unscaled && L == 0 && dx >= 0 && dx + dW <= (int)cfg.width) {   // opaque bottom layer, 1:1
@@ -761,15 +809,7 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
             for (int x = 0; x < dW; x++) {
                 int ox = dx + x;
                 if (ox < 0 || ox >= (int)cfg.width) continue;
-                uint32_t p = conv[unscaled ? x : (int)((int64_t)x * sW / dW)];
-                if (L == 0) { o[ox] = p | 0xff000000u; continue; }  // bottom layer is opaque
-                uint32_t a = p >> 24;                               // upper layers: premultiplied over
-                if (a == 255) { o[ox] = p; continue; }
-                uint32_t d = o[ox], ia = 255 - a;
-                uint32_t r = ((p >> 16) & 255) + ((d >> 16) & 255) * ia / 255;
-                uint32_t g = ((p >> 8) & 255) + ((d >> 8) & 255) * ia / 255;
-                uint32_t b = (p & 255) + (d & 255) * ia / 255;
-                o[ox] = 0xff000000u | std::min(r, 255u) << 16 | std::min(g, 255u) << 8 | std::min(b, 255u);
+                put(&o[ox], conv[unscaled ? x : (int)((int64_t)x * sW / dW)]);
             }
         }
         static std::atomic<unsigned> layerTraceCount{0};   // trace: every 25th layer composite

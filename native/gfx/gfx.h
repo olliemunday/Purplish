@@ -140,7 +140,8 @@ public:
     void transferEnd(uint32_t dst);
 
 private:
-    struct Layer { uint32_t id = 0; int32_t src[4] = {}, dst[4] = {}; };
+    // rot: 0, or the 216-byte swap block's per-layer turn (3 = 90 degrees clockwise, 1 = counter-clockwise).
+    struct Layer { uint32_t id = 0; int32_t src[4] = {}, dst[4] = {}; uint32_t rot = 0; };
     Layer layers[3];                 // scanout state, persists across swaps (guarded by screenMu)
     uint32_t bgColor = 0xff000000u;
     void composeLayers(const Layer* cur, uint32_t bg, bool timed);   // pixels of cur[0..2] -> screen -> present
