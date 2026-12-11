@@ -1592,7 +1592,7 @@ static int auto_pool_mb(bool is64) {
     // hw.memsize is below the marketed size (8 GB iPhone 16 Pro: ~7.4 GiB), so tiers start at marketed - 1.
     // 64-bit guests (A7 profiles, iOS 7/8): ~90 tasks and a 156 MB shared-cache space at Home.
     if (is64) return gb >= 7 ? 1024 : gb >= 6 ? 512 : gb >= 4 ? 384 : 192;
-    return gb >= 7 ? 768 : gb >= 6 ? 512 : gb >= 4 ? 256 : 128;
+    return gb >= 7 ? 768 : gb >= 6 ? 512 : gb >= 3 ? 256 : 128;   // 3 GB (iPhone 8 Plus): 128 filled up in App Store
 }
 
 __attribute__((constructor(101))) static void early_ctor(void) {
