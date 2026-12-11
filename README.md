@@ -58,9 +58,9 @@ broken apps than on iOS 6.1.3.
 
 | Device | iOS versions |
 | --- | --- |
-| iPhone (2007) | 1.0 |
-| iPhone 3G | 2.0, 2.2.1 |
-| iPhone 3GS | 3.1.3, 4.3.5, 5.1.1 |
+| iPhone (2007) | 1.0, 3.0 |
+| iPhone 3G | 2.0, 2.2.1, 3.0 |
+| iPhone 3GS | 3.0, 3.1.3, 4.3.5, 5.1.1 |
 | iPhone 4 | 4.0, 4.2.1, 4.3.5, 5.0, 5.1.1, 7.1.2 |
 | iPhone 4S | 5.0, 5.1.1 |
 | iPhone 5 | 7.1.2 |
