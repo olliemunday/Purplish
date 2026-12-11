@@ -15,7 +15,7 @@ MIN_IOS=${MIN_IOS:-17.0}
 B=$EMU_BUILD/app-tipa
 OUT=${${1:-$B/Purplish.tipa}:A}
 command -v ldid >/dev/null || { echo "ldid not found (brew install ldid)"; exit 1; }
-[[ "$SKIP_EMU" == 1 ]] || { echo "== build emulator ($EMU_BUILD)"; ninja -C $EMU_BUILD ios-user | tail -1; }
+[[ "$SKIP_EMU" == 1 ]] || zsh $HERE/core.sh $EMU_BUILD $MIN_IOS
 echo "== build app (unsigned)"
 cmake -G Xcode -S $HERE -B $B/xcode -DEMU_BUILD=$EMU_BUILD -DBUNDLE_ID=$BUNDLE_ID -DTROLLSTORE=ON -DAPP_MIN_IOS=$MIN_IOS >/dev/null
 xcodebuild -project $B/xcode/PurplishApp.xcodeproj -target Purplish -configuration Release -sdk iphoneos \

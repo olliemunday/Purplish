@@ -217,7 +217,7 @@ static char g_selfjit[96] = "self-jit: not tried";   // try_self_jit result, log
 static char g_pool_why[96];                              // how early_ctor picked the pool size
 static char g_pool_mb[16];   // plain array: set before this file's own C++ global init could run
 
-extern "C" int purplish_pkg_fixup(const char* pkg, FILE* log);          // ios-device-rootfs/tools/rootfs_tool.c
+extern "C" int purplish_pkg_fixup(const char* pkg, FILE* log);          // apprt/ios/pkg_tool.c
 extern "C" int purplish_pkg_check(const char* pkg, int n, FILE* log);
 extern "C" uint64_t purplish_frames_presented(void);                   // native/host/display_ios.mm
 

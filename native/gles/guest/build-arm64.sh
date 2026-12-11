@@ -3,7 +3,7 @@
 # build without touching those slices.
 #
 #   build-arm64.sh [BASE] [OUT]
-#     BASE  the armv6+armv7 OpenGLES (qemu-ios contrib/gles-public/build.sh), default ~/Developer/ios-web-assets/OpenGLES
+#     BASE  the armv6+armv7 OpenGLES (qemu-ios contrib/gles-public/build.sh), default prebuilt/OpenGLES-armv6-armv7
 #     OUT   default ~/Developer/ios-gles-guest/OpenGLES (fat armv6+armv7+arm64)
 #
 # Sources: a copy of qemu-ios contrib/gles-public + contrib/it-gles (qemu-ios 8ffe1bebb3), with the arm64 changes
@@ -13,7 +13,7 @@
 # shim binds, so a new undefined symbol fails here and not in the guest's dyld.
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
-BASE="${1:-$HOME/Developer/ios-web-assets/OpenGLES}"
+BASE="${1:-$HERE/prebuilt/OpenGLES-armv6-armv7}"
 OUT="${2:-$HOME/Developer/ios-gles-guest/OpenGLES}"
 GEN="$(mktemp -d /tmp/gles-arm64.XXXXXX)"
 trap 'rm -rf "$GEN"' EXIT

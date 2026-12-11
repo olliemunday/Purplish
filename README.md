@@ -114,6 +114,15 @@ on an iPhone 15 Pro or newer. Older devices may hit problems. If yours does,
 please [open an issue](https://github.com/olliemunday/Purplish/issues) so it
 can be fixed.
 
+## Building
+
+To build the iPhone app yourself, see [BUILDING.md](BUILDING.md). In short:
+
+```sh
+tools/fetch-external-sources.sh
+apprt/ios/build.sh install
+```
+
 ## App not working?
 
 [Open an issue](https://github.com/olliemunday/Purplish/issues) and tell us

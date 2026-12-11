@@ -14,7 +14,7 @@ set(BUNDLE_ID "com.olliemunday.purplish" CACHE STRING "bundle identifier")
 # TROLLSTORE=ON: unsigned build for tipa.sh (ldid signs it with Purplish-trollstore.entitlements).
 option(TROLLSTORE "unsigned build for a TrollStore .tipa (apprt/ios/tipa.sh)" OFF)
 
-set(ROOTFS_TOOL "$ENV{HOME}/Developer/ios-device-rootfs/tools/rootfs_tool.c" CACHE FILEPATH "package fixup/check (purplish_pkg_fixup)")
+set(ROOTFS_TOOL "${CMAKE_CURRENT_SOURCE_DIR}/pkg_tool.c")   # package fixup/check (purplish_pkg_fixup), pushed packages only
 # SwiftUI layer: the shared ui/Sources views (ui/build.sh previews them in the Simulator) + Bridge.swift.
 # main.mm stays first: early_ctor must be the image's first static initializer (JIT pool wait).
 file(GLOB UI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/Sources/*.swift")
@@ -23,24 +23,14 @@ set(UI_BOOT_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot.jpeg" "${CMAKE_CURR
 # 3d/iphone4{,s}_{black,white}/*.usdz (colourways), 3d/iphone5_{slate,white}/*.usdz, 3d/iphone5s_{spacegray,silver,gold}/*.usdz (colourways), 3d/iphone3gs/iphone3gs.usdz, 3d/iphone3g/iphone3g.usdz, 3d/iphone2g/iphone2g.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
 set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_black/iphone4_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_white/iphone4_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_black/iphone4s_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_white/iphone4s_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_slate/iphone5_slate.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_white/iphone5_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_spacegray/iphone5s_spacegray.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_silver/iphone5s_silver.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_gold/iphone5s_gold.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3gs/iphone3gs.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3g/iphone3g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone2g/iphone2g.usdz")
 # native/ipsw: the app builds its iOS package from Apple's IPSW (main.mm ensure_rootfs). Resources it seeds the
-# overlay with: the guest OpenGLES override (gles-public build, native/gles/README.md; not in git, so a path) and
+# overlay with: the guest OpenGLES override (gles-public build, native/gles/guest/make-guest-gles.sh) and
 # the iOS 6 GSCapabilities plist.
 set(IPSW_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../native/ipsw")
 set(IPSW_SOURCES "${IPSW_DIR}/zip.cpp" "${IPSW_DIR}/crypt.cpp" "${IPSW_DIR}/udif.cpp" "${IPSW_DIR}/hfsplus.cpp"
     "${IPSW_DIR}/build.cpp" "${IPSW_DIR}/http_dev.mm" "${IPSW_DIR}/package.mm" "${IPSW_DIR}/jailbreak.cpp")
-# Default: the armv6+armv7+arm64 build (native/gles/guest/build-arm64.sh, for the iPhone 5S) if there is one, else
-# the armv6+armv7 one. Its 32-bit slices are the same bytes either way.
-if(EXISTS "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES")
-    set(GLES_OVERRIDE_DEFAULT "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES")
-else()
-    set(GLES_OVERRIDE_DEFAULT "$ENV{HOME}/Developer/ios-web-assets/OpenGLES")
-endif()
-set(GLES_OVERRIDE "${GLES_OVERRIDE_DEFAULT}" CACHE FILEPATH "guest OpenGLES override (fat armv6+armv7[+arm64])")
-# A build dir configured before the arm64 build existed cached the armv6+armv7 fallback: move it to the arm64 one
-# (without it the 5S's arm64 SpringBoard gets no guest GL). An explicit other path is kept.
-if(GLES_OVERRIDE STREQUAL "$ENV{HOME}/Developer/ios-web-assets/OpenGLES" AND EXISTS "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES")
-    set(GLES_OVERRIDE "$ENV{HOME}/Developer/ios-gles-guest/OpenGLES" CACHE FILEPATH "guest OpenGLES override (fat armv6+armv7[+arm64])" FORCE)
-endif()
+# Default: the fat armv6+armv7+arm64 build core.sh makes in the core build dir (native/gles/guest/make-guest-gles.sh,
+# from this repo only).
+set(GLES_OVERRIDE "${EMU_BUILD}/gles-guest/OpenGLES" CACHE FILEPATH "guest OpenGLES override (fat armv6+armv7+arm64)")
 set(GSCAP_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities.plist")
 set(GSCAP_N41_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-n41ap.plist")
 set(GSCAP_N94_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-n94ap.plist")

@@ -16,8 +16,8 @@ mkdir -p $R
 command -v ldid >/dev/null || { echo "ldid not found (brew install ldid)"; exit 1; }
 
 echo "== cores"
-ninja -C $IPHONE_BUILD ios-user | tail -1
-ninja -C $IOS16_BUILD ios-user | tail -1
+zsh $HERE/core.sh $IPHONE_BUILD 17.0
+zsh $HERE/core.sh $IOS16_BUILD 16.0
 
 echo "== ipa (iOS 17.0+)"
 B=$IPHONE_BUILD/app-ipa

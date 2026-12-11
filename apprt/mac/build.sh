@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build Purplish.app for macOS (Apple silicon) without an xcodeproj.
 #   apprt/mac/build.sh [run]        Output: ~/Developer/ios-mac-app-build/Purplish.app
-# Env: PURPLISH_MAC_OUT (build dir), GLES_OVERRIDE (guest OpenGLES binary, default ~/Developer/ios-gles-guest/OpenGLES,
-# else ~/Developer/ios-web-assets/OpenGLES).
+# Env: PURPLISH_MAC_OUT (build dir), GLES_OVERRIDE (guest OpenGLES binary, default: built into $OUT/gles-guest by
+# native/gles/guest/make-guest-gles.sh).
 # The core is native/ built with IOS_USER_HOST_APP=ON (static lib, NSView screen) and miniglib (no Homebrew glib in the
 # bundle). gles/ is GPL-2: the app is a GPL-2 combined work unless the core is built with IOS_USER_GLES=OFF.
 set -euo pipefail
@@ -11,9 +11,8 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 OUT="${PURPLISH_MAC_OUT:-$HOME/Developer/ios-mac-app-build}"
 CORE="$OUT/core" IPSWB="$OUT/ipsw" OBJ="$OUT/obj" GUEST="$OUT/guest"
 APP="$OUT/Purplish.app"
-GLES_DEFAULT="$HOME/Developer/ios-gles-guest/OpenGLES"   # armv6+armv7+arm64 (native/gles/guest/build-arm64.sh)
-[ -f "$GLES_DEFAULT" ] || GLES_DEFAULT="$HOME/Developer/ios-web-assets/OpenGLES"   # armv6+armv7, same 32-bit slices
-GLES_OVERRIDE="${GLES_OVERRIDE:-$GLES_DEFAULT}"
+# Guest OpenGLES, fat armv6+armv7+arm64, made from this repo (native/gles/guest/make-guest-gles.sh) unless given.
+[ -n "${GLES_OVERRIDE:-}" ] || GLES_OVERRIDE="$("$ROOT/native/gles/guest/make-guest-gles.sh" "$OUT/gles-guest/OpenGLES")"
 MIN=14.0
 mkdir -p "$OBJ" "$GUEST"
 
