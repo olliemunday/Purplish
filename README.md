@@ -99,7 +99,8 @@ broken apps than on iOS 6.1.3.
 
 ## Requirements
 
-- iPhone or iPad on **iOS 17.4 or later**, or **iOS 16** with the TrollStore release
+- iPhone or iPad on **iOS 17.4 or later**, or **iOS 16** with the TrollStore release or, on a rootless
+  jailbreak (palera1n, Dopamine), the `.deb` installed with Sileo
 - JIT, which Purplish needs to run. Use one of:
   - the built-in JIT helper: choose your pairing file in **Settings > JIT**
     (needs LocalDevVPN on)

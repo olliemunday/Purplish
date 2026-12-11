@@ -1592,6 +1592,21 @@ __attribute__((constructor(101))) static void early_ctor(void) {
         int argc = *_NSGetArgc(); char** argv = *_NSGetArgv();
         if (argc == 3 && strcmp(argv[1], kJitHelperArg) == 0) jit_helper_main((pid_t)atoi(argv[2]));
     }
+    // Jailbreak install (/var/jb/Applications, apprt/ios/deb.sh): no data container, so HOME is the shared
+    // /var/mobile. Give the app a home of its own; Foundation (NSHomeDirectory, the Documents path) follows
+    // CFFIXED_USER_HOME. Not container-required instead: that sandboxes posix_spawn, and the self-JIT helper needs it.
+    if (const char* h0 = getenv("HOME"); h0 && !strcmp(h0, "/var/mobile")) {
+        static const char kJbHome[] = "/var/mobile/Library/Purplish";
+        mkdir(kJbHome, 0755);
+        mkdir("/var/mobile/Library/Purplish/Documents", 0755);
+        mkdir("/var/mobile/Library/Purplish/Library", 0755);
+        mkdir("/var/mobile/Library/Purplish/Library/Caches", 0755);
+        mkdir("/var/mobile/Library/Purplish/Library/Application Support", 0755);
+        mkdir("/var/mobile/Library/Purplish/tmp", 0755);
+        setenv("HOME", kJbHome, 1);
+        setenv("CFFIXED_USER_HOME", kJbHome, 1);
+        setenv("TMPDIR", "/var/mobile/Library/Purplish/tmp/", 1);
+    }
     const char* h = getenv("HOME");
     if (h) unlink((std::string(h) + "/Documents/stage.log").c_str());
     stage("ctor");
