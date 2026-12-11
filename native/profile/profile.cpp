@@ -169,6 +169,13 @@ static const Os kOses[] = {
     {"ios3.1.3", "7E18", "3.1.3", "10.0.0d3", 199506, "xnu-1357.5.30~6", &kern::ios3_table,
      2, 1, 1, true, false, 0, true, true, 0x40000000, false, false,
      true},   // audio_v6: mediaserverd's IOAudio2Device ("Codec"); without it a movie with sound never starts its clock
+    // iPhone OS 3.0 (build 7A341), bring-up on the 3GS, 3G and 2G; all three boot to Home with --gl on. Starts from
+    // the 3.1.3 row (same xnu-1357 family, ios3_table plus the 2.x 295 for split-seg dylibs: ios30_table; libSystem patch sites 2/1/1 on armv6 and armv7). No dyld shared
+    // cache yet (it came with 3.1). Differences from 3.1.3: drags need the 2.x translation event (hid/event.cpp), and
+    // on the 2G/3G the display is published as AppleM2CLCD so QuartzCore skips its MBX-only window server
+    // (kern/iokit/registry.cpp, kern/bsd_file.cpp access). Kernel strings are a guess until read from the kernelcache.
+    {"ios3.0", "7A341", "3.0", "10.0.0d3", 199506, "xnu-1357.2.89~4", &kern::ios30_table,
+     2, 1, 1, true, false, 0, true, true, 0x40000000, false, false, true},
     // iPhone OS 1.0 (build 1A543a, Darwin 9.0.0d1), bring-up on branch ios-versions (iPhone 2G). Boots to Home
     // (no GL needed), stock apps run. Starts from the iOS 3 flags and the iOS 4 syscall numbering (kern/syscalls_ios4.cpp ios1_table). No dyld shared cache (it came with
     // 3.1); armv6 binaries. The xnu string is a guess until a kernel from the IPSW is read.
@@ -268,7 +275,7 @@ bool select(const std::string& spec, const std::string& root, const std::string&
             const Device* d3gs = find_dev("n88ap");   // iOS 3 was brought up on the 3GS
             const Device* d2g = find_dev("m68ap");   // iPhone OS 1.0 was brought up on the iPhone 2G
             const Device* d3g = find_dev("n82ap");   // iPhone OS 2.0 was brought up on the iPhone 3G
-            d = !strcmp(o->build, "7E18") && d3gs ? d3gs : !strcmp(o->build, "1A543a") && d2g ? d2g
+            d = (!strcmp(o->build, "7E18") || !strcmp(o->build, "7A341")) && d3gs ? d3gs : !strcmp(o->build, "1A543a") && d2g ? d2g
                 : (!strcmp(o->build, "5A347") || !strcmp(o->build, "5H11")) && d3g ? d3g
                 : !strcmp(o->build, "10B350") ? find_dev("n41ap")   // iOS 6.1.4 shipped for the iPhone 5 only
                 : !strcmp(o->build, "10B500") && d3gs ? d3gs        // iOS 6.1.6: iPhone 3GS only

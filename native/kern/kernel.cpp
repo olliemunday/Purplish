@@ -1586,7 +1586,25 @@ void Kernel::print_frames(Task& t, uint32_t fp) {
         if (lr < 0x30000000u)   // outside the shared cache: find the image's mach header
             for (uint32_t a = lr & ~0xfffu, n = 0; a && n < 1024; a -= 0x1000, n++)
                 if (t.mem->is_mapped(a) && t.mem->r32(a) == 0xfeedfaceu) { base = a; break; }
-        if (base) fprintf(stderr, " 0x%08x(img 0x%x+0x%x)", lr, base, lr - base);
+        // Image name: last path component of LC_ID_DYLIB (dylibs outside the cache, e.g. iOS 3.0 has none).
+        std::string nm;
+        if (base) {
+            uint32_t ncmds = t.mem->r32(base + 16), p = base + 28;
+            for (uint32_t k = 0; k < ncmds && k < 128 && t.mem->is_mapped(p); k++) {
+                uint32_t cmd = t.mem->r32(p), sz = t.mem->r32(p + 4);
+                if (cmd == 0xd && sz > 24 && sz < 1024) {
+                    for (uint32_t q = p + t.mem->r32(p + 8); q < p + sz; q++) {
+                        char ch = 0; t.mem->read(q, &ch, 1);
+                        if (!ch) break;
+                        nm = ch == '/' ? std::string() : nm + ch;
+                    }
+                    break;
+                }
+                if (!sz) break;
+                p += sz;
+            }
+        }
+        if (base) fprintf(stderr, " 0x%08x(img 0x%x%s%s+0x%x)", lr, base, nm.empty() ? "" : " ", nm.c_str(), lr - base);
         else fprintf(stderr, " 0x%08x", lr);
         if (next <= fp) break;
         fp = next;

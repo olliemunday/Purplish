@@ -59,6 +59,18 @@ const SyscallTable& ios3_table() {
     return t;
 }
 
+// iPhone OS 3.0 (7A341): the 3.x table, but no dyld shared cache yet, so its dyld maps split-seg dylibs through 295
+// with the 2.x 20-byte records (shared_region_map_np 0x30000000 ..., as 5A347). Read as 3.1's 32-byte cache records,
+// the sizes were garbage (0x500000000): EINVAL on the Mac, std::bad_alloc in the phone build.
+const SyscallTable& ios30_table() {
+    static SyscallTable t = [] {
+        SyscallTable s = ios3_table();
+        register_bsd_misc_ios2(s);
+        return s;
+    }();
+    return t;
+}
+
 // iPhone OS 1.0 (1A543a, xnu-933), bring-up on branch ios-versions. From the libSystem.B.dylib syscall stubs
 // (189, `mov r12,#n; svc 0x80`): every number that iOS 4's traced name list also has matches it, including
 // __semwait_signal at 334 (iOS 3 moved it to 370), so this starts from the iOS 4 table, not iOS 3's. Deltas: the old

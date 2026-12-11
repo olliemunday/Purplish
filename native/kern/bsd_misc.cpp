@@ -132,6 +132,8 @@ Ret sys_shared_region_map_np(Kernel& k, const uint32_t* a) {
         uint32_t ip = k.mem().r32(a[2] + i * 32 + 28);
         if (k.trace) fprintf(stderr, "[mm]   map_np %u: addr 0x%llx size 0x%llx off 0x%llx init 0x%x\n", i, (unsigned long long)m[0],
                              (unsigned long long)m[1], (unsigned long long)m[2], ip);
+        // 32-bit guest: a mapping must fit below 4 GB (garbage records must fail, not size a host buffer).
+        if (!k.mem().is64 && (!m[1] || m[0] + m[1] > 0x100000000ull)) return Ret::fail(EINVAL);
         k.mem().map((uint32_t)m[0], (uint32_t)m[1], (uint8_t)(ip & 7));
         mem::GuestSpan buf(k.mem(), (uint32_t)m[0], (size_t)m[1], false, true);
         ssize_t got = hostio::pread(k.hfd(a[0]), buf.data(), (size_t)m[1], (off_t)m[2]);

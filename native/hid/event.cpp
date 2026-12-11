@@ -153,7 +153,8 @@ std::vector<uint8_t> encodeDigitizer(uint64_t ts, uint32_t parentMask, bool pare
     const Layout& L = layout(v6);
     std::vector<uint8_t> out;
     // 2.0 SpringBoard drops drags without it too; 5A347 IOKit has the same translation type (4) and a plain walk.
-    const bool translation = moved && profile::pre3() && !v6;
+    // 3.0 (7A341) still needs it: without it slide to unlock never moves (3.1.3 does not).
+    const bool translation = moved && (profile::pre3() || !strncmp(profile::os().version, "3.0", 3)) && !v6;
     header(L, out, ts, 1 + (uint32_t)fingers.size() + (translation ? 1 : 0));
     uint32_t childMask = 0;
     for (auto& f : fingers) childMask |= f.eventMask;

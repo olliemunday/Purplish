@@ -194,6 +194,25 @@ static const Firmware kFirmware[] = {
      "9b3fd35bad7d5307d85ce4b38b8e56bd680ef5a72a8f3b615f8d4f16c14bdcf3c3b24c6c",
      "2427e2c9330e9fdbc1b48111fe5c0c1e48f3460774079ebe5db8d504463e38db",
      "10ec8038e1464807987c360d3cf84de8"},
+    // iPhone OS 3.0 (build 7A341, "Kirkwood") on the iPhone 3GS, 3G and 2G, bring-up. URL, size, SHA-1 from
+    // api.ipsw.me/v4/ipsw/<device>/7A341; keys from api.ipsw.me/v4/keys/ipsw/<device>/7A341, except the 3GS rootfs key
+    // (018-5302-002.dmg), which api.ipsw.me lacks: from theiphonewiki.com Kirkwood_7A341_(iPhone2,1) (archive.org copy).
+    {"ios3.0", "iPhone2,1", "3.0", "7A341", "n88ap",   // SHA-1 d8534408c8679c830fd0c4e36ef9762c11ef73df
+     "https://secure-appldnld.apple.com/iPhone/061-6582.20090617.LlI87/iPhone2,1_3.0_7A341_Restore.ipsw",
+     "iPhone2,1_3.0_7A341_Restore.ipsw", 312292933ull,
+     "7d779fed28961506ca9443de210224f211790192b2a2308b8bc0e7d4a2ca61a68e26200e",
+     "14370497f039b5caf3583cfa89cfd626147df4c37c63ab3a3fc110765d3d0585",
+     "c6f3b155a71d2a61d14f78f6230bb20e"},
+    {"ios3.0", "iPhone1,2", "3.0", "7A341", "n82ap",   // SHA-1 94f1fb43de12bff0f168ce690b7e794cc6220ae3
+     "https://secure-appldnld.apple.com/iPhone/061-6578.20090617.VfgtU/iPhone1,2_3.0_7A341_Restore.ipsw",
+     "iPhone1,2_3.0_7A341_Restore.ipsw", 241229233ull,
+     "8d5d1fea02d627c9e9b0d994c3cfdeaab9780c86ac908db15461efe44eddd19f8924b6b2",
+     "1852158326954e1379ee3aebe1d5c50c", "5e6bca89f06c8dc4f3868fa4caba9d40"},
+    {"ios3.0", "iPhone1,1", "3.0", "7A341", "m68ap",   // SHA-1 2afd3f8ede17390737f508473ed205506a0bd23f
+     "https://secure-appldnld.apple.com/iPhone/061-6580.20090617.XsP76/iPhone1,1_3.0_7A341_Restore.ipsw",
+     "iPhone1,1_3.0_7A341_Restore.ipsw", 240394111ull,
+     "25cce378de209d8fb6ec45ecbe7525695272b81fe38bbad76e979ac3921c3614ed162c87",
+     "e564420353b18c7e4c380d6528a2ee6b", "6c190b94d74681d8bff4c069054b7057"},
     // iPhone OS 1.0 on the iPhone 2G, bring-up (branch ios-versions). Rootfs key (694-5262-39.dmg, encrcdsa v1) from
     // api.ipsw.me/v4/keys/ipsw/iPhone1,1/1A543a; the DeviceTree is an 8900-wrapped img2 (fixed 0x837 key, no per-build key).
     // URL, size, SHA-1 (fb8bb3ee2e9a997affbb97868599f2995c78209c) from api.ipsw.me/v4/ipsw/iPhone1,1/1A543a.

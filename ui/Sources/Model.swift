@@ -312,14 +312,17 @@ final class EmuModel: ObservableObject {
     }
     /// Release order (picker left to right). The default device is `defaultProfile` (iPhone 4), not devices[0].
     let devices = [
-        // iPhone (2007, a.k.a. iPhone 2G): iOS 1.0 only (bring-up).
-        DeviceDef(id: "m68ap", name: "iPhone", os: "1.0", model: "iphone2g", profile: "ios1.0:m68ap", spec: .iphone2g),
-        // iPhone 3G: iOS 2.0 and 2.2.1 (bring-up). Same shell as the 3GS: own model (3d/iphone3g, grey back print), 3GS sizes.
+        // iPhone (2007, a.k.a. iPhone 2G): iOS 1.0 and 3.0 (bring-up).
+        DeviceDef(id: "m68ap", name: "iPhone", os: "1.0", model: "iphone2g", profile: "ios1.0:m68ap", spec: .iphone2g,
+                  extraFirmwares: [FirmwareDef(os: "3.0", profile: "ios3.0:m68ap", beta: true)]),
+        // iPhone 3G: iOS 2.0, 2.2.1 and 3.0 (bring-up). Same shell as the 3GS: own model (3d/iphone3g, grey back print), 3GS sizes.
         DeviceDef(id: "n82ap", name: "iPhone 3G", os: "2.0", model: "iphone3g", profile: "ios2.0:n82ap", spec: .iphone3gs,
-                  extraFirmwares: [FirmwareDef(os: "2.2.1", profile: "ios2.2.1:n82ap", beta: true)]),
-        // iPhone 3GS: iOS 3.1.3, 4.3.5, 5.1.1, 6.1.3 and 6.1.6 (bring-up).
+                  extraFirmwares: [FirmwareDef(os: "2.2.1", profile: "ios2.2.1:n82ap", beta: true),
+                                   FirmwareDef(os: "3.0", profile: "ios3.0:n82ap", beta: true)]),
+        // iPhone 3GS: iOS 3.0, 3.1.3, 4.3.5, 5.1.1, 6.1.3 and 6.1.6 (bring-up).
         DeviceDef(id: "n88ap", name: "iPhone 3GS", os: "3.1.3", model: "iphone3gs", profile: "ios3.1.3:n88ap", spec: .iphone3gs,
-                  extraFirmwares: [FirmwareDef(os: "4.3.5", profile: "ios4.3.5:n88ap", beta: true),
+                  extraFirmwares: [FirmwareDef(os: "3.0", profile: "ios3.0:n88ap", beta: true),
+                                   FirmwareDef(os: "4.3.5", profile: "ios4.3.5:n88ap", beta: true),
                                    FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n88ap", beta: true),
                                    FirmwareDef(os: "6.1.3", profile: "ios6.1.3:n88ap", beta: true),
                                    FirmwareDef(os: "6.1.6", profile: "ios6.1.6:n88ap", beta: true)]),

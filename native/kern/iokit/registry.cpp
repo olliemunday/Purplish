@@ -1028,6 +1028,10 @@ void Registry::load_device_tree(const std::string& path) {
     auto clcd = std::make_unique<Entry>();
     clcd->parent = pe;
     if (const char* hc = profile::dev().clcd_class) {   // e.g. AppleM2CLCD (iPhone 3GS)
+        // iPhone OS 3.0 on the 2G/3G: QuartzCore's H1Display (AppleH1CLCD) always takes MBXServer, which draws and
+        // swaps through the MBX 2D unit (not emulated). As AppleM2CLCD the display is an M2Display, which probes an
+        // ES 2.0 context first and then runs EAGLServer on the GL override, as on the 3GS (kern/bsd_file.cpp access).
+        if (!strncmp(profile::os().version, "3.0", 3) && !strcmp(hc, "AppleH1CLCD")) hc = "AppleM2CLCD";
         clcd->name = hc;
         clcd->classes = chain({hc, "AppleCLCD", "IOMobileFramebuffer"});
     } else {
