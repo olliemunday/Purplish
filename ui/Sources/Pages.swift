@@ -98,7 +98,7 @@ struct DeviceStatusSection: View {
             LabeledContent {
                 Text("iOS \(m.osVersion)")
             } label: {
-                Label(m.deviceName, systemImage: "iphone")
+                Label(m.deviceName, systemImage: m.device.id == "p105ap" ? "ipad" : "iphone")
             }
             if m.phase == .needRootfs {
                 Button { m.buildRootfs() } label: { Label("Restore iOS \(m.osVersion)", systemImage: "arrow.down.circle") }
@@ -465,7 +465,7 @@ struct StoragePage: View {
                             LabeledContent {
                                 SizeText(bytes: st.total(st.items(of: d)))
                             } label: {
-                                Label(d.name, systemImage: "iphone")
+                                Label(d.name, systemImage: d.id == "p105ap" ? "ipad" : "iphone")
                             }
                         }
                     }

@@ -357,6 +357,11 @@ final class EmuModel: ObservableObject {
                   colors: [DeviceColor(name: "Space Gray", model: "iphone5s_spacegray", swatch: 0x86878b, front: 0x0a0a0a),
                            DeviceColor(name: "Silver", model: "iphone5s_silver", swatch: 0xd8d9d8, front: 0xf4f4f5),
                            DeviceColor(name: "Gold", model: "iphone5s_gold", swatch: 0xdcc6aa, front: 0xf4f4f5)]),
+        // iPad mini (1st gen, Wi-Fi): iOS 6.1.3 (bring-up). Two colourways (3d/3d-gather/ipad-mini-1-wifi/model/ipadmini1_*.usdz).
+        DeviceDef(id: "p105ap", name: "iPad mini", os: "6.1.3", model: "ipadmini1_slate", profile: "ios6.1.3:p105ap", spec: .ipadmini,
+                  beta: true,
+                  colors: [DeviceColor(name: "Black & Slate", model: "ipadmini1_slate", swatch: 0x3a3f45, front: 0x0a0a0a),
+                           DeviceColor(name: "White & Silver", model: "ipadmini1_white", swatch: 0xd6d8d9, front: 0xf4f4f5)]),
     ]
     let defaultProfile = "ios6.1.3"
     /// The picked device. Switching works while iOS is not running (canSwitchDevice: before the first boot or powered

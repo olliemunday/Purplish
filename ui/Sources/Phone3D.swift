@@ -521,8 +521,11 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     private func muteSwitch(_ name: String, _ phone: SCNNode) -> (node: SCNNode, rest: SCNVector3, silent: SCNVector3)? {
         if let k = mutes[name] { return k }
         guard let n = geometryNode(phone, "mute_switch"), let parent = n.parent else { return nil }
-        let mm: CGFloat = name.hasPrefix("iphone5s") ? 0.82 : 0.97
-        let off = parent.convertVector(SCNVector3(0, PlatformFloat(mm / 23.71), 0), from: phone)
+        // iPad mini: the side switch slides down the edge (model -Z), 2.2 mm (3.3 mm knob in a 5.5 mm slot).
+        let ipad = name.hasPrefix("ipadmini")
+        let mm: CGFloat = ipad ? 2.2 : name.hasPrefix("iphone5s") ? 0.82 : 0.97
+        let v = PlatformFloat(mm / 23.71)
+        let off = parent.convertVector(ipad ? SCNVector3(0, 0, -v) : SCNVector3(0, v, 0), from: phone)
         let r = n.position
         let k = (n, r, SCNVector3(r.x + off.x, r.y + off.y, r.z + off.z))
         mutes[name] = k
@@ -563,8 +566,10 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
             (.volDown, "volume_down", SCNVector3(0.015, 0, 0)),
         ]
         var keys: [HWButton: (node: SCNNode, rest: SCNVector3, down: SCNVector3)] = [:]
-        for (b, name, d) in travel {
+        for (b, name, d0) in travel {
             guard let n = geometryNode(phone, name), let parent = n.parent else { continue }
+            // Volume on the right edge (iPad mini: +X) goes in toward -X.
+            let d = d0.x != 0 && phone.convertPosition(SCNVector3Zero, from: n).x > 0 ? SCNVector3(-d0.x, d0.y, d0.z) : d0
             let off = parent.convertVector(d, from: phone)
             let r = n.position
             keys[b] = (n, r, SCNVector3(r.x + off.x, r.y + off.y, r.z + off.z))
@@ -1147,18 +1152,22 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
     private static let bootFlatCG: CGImage? = PhoneView.bootImage(flat: true).flatMap(cg)
     static func restoreImage(_ p: Double?) -> CGImage? {
         let flat = PhoneSpec.flatBoot
-        // Drawn at 640 wide (a 320x480 screen, iPhone 3GS, gets the same 640x960 picture, scaled down when shown).
+        // Drawn at 2 px per point, the 640x960 picture (320x480 pt) in the middle: a 320x480 screen (iPhone 3GS) gets
+        // it at 640x960, scaled down when shown; the iPad mini (768x1024 at scale 1) gets 1536x2048 with the logo and bar
+        // at the same point size as on a phone, as iOS draws them there.
         let px = PhoneSpec.current.screenPx
-        let w = 640, h = max(960, Int(px.height * 640 / px.width)), dy = CGFloat(h - 960) / 2
+        let k: CGFloat = px.width == 640 ? 1 : 2
+        let w = Int(px.width * k), h = Int(px.height * k)
+        let dx = CGFloat(w - 640) / 2, dy = CGFloat(h - 960) / 2
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         ctx.setFillColor(CGColor(gray: 0, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        if let b = flat ? bootFlatCG ?? bootCG : bootCG { ctx.draw(b, in: CGRect(x: 0, y: dy, width: CGFloat(w), height: 960)) }
+        if let b = flat ? bootFlatCG ?? bootCG : bootCG { ctx.draw(b, in: CGRect(x: dx, y: dy, width: 640, height: 960)) }
         guard let p else { return ctx.makeImage() }
         if flat {
             // CG is y-up: top 592 from the top is 960 - 592 - 6 from the bottom.
-            let bar = CGRect(x: 131, y: CGFloat(h) - dy - 592 - 6, width: 378, height: 6)
+            let bar = CGRect(x: dx + 131, y: CGFloat(h) - dy - 592 - 6, width: 378, height: 6)
             let round = CGPath(roundedRect: bar, cornerWidth: 3, cornerHeight: 3, transform: nil)
             ctx.addPath(round)
             // Device RGB values, as iOS writes them (a gray CGColor is colour-matched: 77 came out 96).
@@ -1176,7 +1185,9 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
             return ctx.makeImage()
         }
         // CG is y-up: the bar's top at 580 from the top is 960 - 580 - 26 from the bottom.
-        let bar = CGRect(x: 144, y: CGFloat(h) - dy - 580 - 26, width: 352, height: 26)
+        // iPad mini: the same bar, 72 pt in from each side (measured on its restore screen: x 72-695 of 768).
+        let pad = px.width == 768
+        let bar = CGRect(x: pad ? 144 : dx + 144, y: CGFloat(h) - dy - 580 - 26, width: pad ? CGFloat(w) - 288 : 352, height: 26)
         let grey = CGColor(gray: 0.71, alpha: 1)
         let lw: CGFloat = 3.5
         let outline = bar.insetBy(dx: lw / 2, dy: lw / 2)

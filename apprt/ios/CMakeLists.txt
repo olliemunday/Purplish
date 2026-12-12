@@ -21,7 +21,7 @@ file(GLOB UI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/Sou
 # ui/boot.jpeg, ui/boot7.png: the Apple logo the phone screen shows while iOS boots (PhoneView.bootImage; boot7 = iOS 7 flat).
 set(UI_BOOT_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot.jpeg" "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot7.png")
 # 3d/iphone4{,s}_{black,white}/*.usdz (colourways), 3d/iphone5_{slate,white}/*.usdz, 3d/iphone5s_{spacegray,silver,gold}/*.usdz (colourways), 3d/iphone3gs/iphone3gs.usdz, 3d/iphone3g/iphone3g.usdz, 3d/iphone2g/iphone2g.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
-set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_black/iphone4_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_white/iphone4_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_black/iphone4s_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_white/iphone4s_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_slate/iphone5_slate.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_white/iphone5_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_spacegray/iphone5s_spacegray.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_silver/iphone5s_silver.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_gold/iphone5s_gold.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3gs/iphone3gs.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3g/iphone3g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone2g/iphone2g.usdz")
+set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_black/iphone4_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_white/iphone4_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_black/iphone4s_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_white/iphone4s_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_slate/iphone5_slate.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_white/iphone5_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_spacegray/iphone5s_spacegray.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_silver/iphone5s_silver.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_gold/iphone5s_gold.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3gs/iphone3gs.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3g/iphone3g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone2g/iphone2g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipadmini1_slate/ipadmini1_slate.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipadmini1_white/ipadmini1_white.usdz")
 # native/ipsw: the app builds its iOS package from Apple's IPSW (main.mm ensure_rootfs). Resources it seeds the
 # overlay with: the guest OpenGLES override (gles-public build, native/gles/guest/make-guest-gles.sh) and
 # the iOS 6 GSCapabilities plist.
@@ -34,10 +34,11 @@ set(GLES_OVERRIDE "${EMU_BUILD}/gles-guest/OpenGLES" CACHE FILEPATH "guest OpenG
 set(GSCAP_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities.plist")
 set(GSCAP_N41_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-n41ap.plist")
 set(GSCAP_N94_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-n94ap.plist")
+set(GSCAP_P105_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-p105ap.plist")
 set(GSCAP_N88_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../../native/tools/ios6/GSCapabilities-n88ap.plist")
 # The App Store's catalog (data/store/catalog.db: tools/store/prepdb.py, charts2012.py, meta2012.py).
 set(STORE_CATALOG "${CMAKE_CURRENT_SOURCE_DIR}/../../data/store/catalog.db")
-set(PKG_RESOURCES "${STORE_CATALOG}" "${GSCAP_PLIST}" "${GSCAP_N41_PLIST}" "${GSCAP_N94_PLIST}" "${GSCAP_N88_PLIST}")
+set(PKG_RESOURCES "${STORE_CATALOG}" "${GSCAP_PLIST}" "${GSCAP_N41_PLIST}" "${GSCAP_N94_PLIST}" "${GSCAP_N88_PLIST}" "${GSCAP_P105_PLIST}")
 if(EXISTS "${GLES_OVERRIDE}")
     # Renamed to OpenGLES.guest (a Resources file named like a framework binary confuses tools); main.mm looks it up.
     # Wrapped (guest/wrap.sh): not a Mach-O at rest, so sideload re-signers leave it alone.

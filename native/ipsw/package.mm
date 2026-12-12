@@ -38,6 +38,14 @@ static const Firmware kFirmware[] = {
      "d4685a3c01a0b6f762350191d98b8964d4c7af349aa84bacef828be9683514ccf44a8426",
      "bd500bdc2a66aba636311037b9bd2b6ab3bd7374542352225d5be0c23998dd84",
      "fabb698a3b2e845d7ad6849fbc067870"},
+    // iPad mini (Wi-Fi), bring-up. "Keys:BrightonMaps_10B329_(iPad2,5)" from api.ipsw.me/v4/keys/ipsw/iPad2,5/10B329 (RootFS
+    // 048-2615-005.dmg); URL, size, SHA-1 (02a679b092037c2086fb27646c1ca2698307c7f4) from api.ipsw.me/v4/ipsw/iPad2,5/10B329.
+    {"ios6.1.3", "iPad2,5", "6.1.3", "10B329", "p105ap",
+     "https://secure-appldnld.apple.com/iOS6.1/091-2417.20130319.Nh23w/iPad2,5_6.1.3_10B329_Restore.ipsw",
+     "iPad2,5_6.1.3_10B329_Restore.ipsw", 859761674ull,
+     "b5fae2d8574262151e3f26ef61fa7527df9e8958455b90b4ef76d2a7e21a53944576926a",
+     "5203eb92667cfe7fe1aa312f39d1d6607817043ec45377c9f722232c4189a078",
+     "551f456d1ac01141dd5592f6c3d98119"},
     // iPhone 3GS, bring-up. "Keys:BrightonMaps_10B329_(iPhone2,1)" from api.ipsw.me/v4/keys/ipsw/iPhone2,1/10B329 (RootFS
     // 048-2484-005.dmg); URL, size, SHA-1 (15e92a89ff3caf51523962fdb125e918d78c1807) from api.ipsw.me/v4/ipsw/iPhone2,1/10B329.
     {"ios6.1.3", "iPhone2,1", "6.1.3", "10B329", "n88ap",

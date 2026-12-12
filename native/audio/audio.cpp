@@ -342,6 +342,7 @@ struct CodecClient : UserClient {
         }
     }
     void start_io(bool with_mic = false) {
+        if (g_trace) fprintf(stderr, "[audio] %p start io%s\n", (void*)this, with_mic ? " with host mic" : "");
         stop_io();
         uint64_t* st = (uint64_t*)block(0);
         int16_t* ring = (int16_t*)block(0x10000000 | kOutStream);

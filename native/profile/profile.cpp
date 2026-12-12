@@ -71,6 +71,18 @@ static const Device kDevices[] = {
      "arm64", 0, 0x37a09642, 1300000000, "AppleCS42L65Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
      "AppleCS42L65Audio:Reference:glob=ap2x", 2, "Codec", true, nullptr, true, false, true},
+    // iPad mini (Wi-Fi, iPad2,5), 16 GB black (iOS 6.1.3 bring-up). 768x1024 at scale 1, 512 MB, A5 (S5L8942X: 32 nm
+    // dual Cortex-A9, armv7, 1 GHz, 1 MB L2). From the 10B329 p105ap DeviceTree (pmu,d1946, spi2/audio-codec
+    // audio-control,cs42l81 with dmic1a-intmic 'imic', two cs35l19 speaker amps, vxd,s5l8940x) and kernelcache
+    // (RELEASE_ARM_S5L8942X, AppleD1946PMUPowerSource, AppleCS42L81Audio, AppleCS35L19Amp, AppleVXD390). No baseband.
+    {"p105ap", "P105AP", "iPad2,5", "P105AP", "P105DEV", "MD528", "B", "s5l8942x", "RELEASE_ARM_S5L8942X",
+     768, 1024, 512, 1048576, "AppleD1946PMUPowerSource", 4490, nullptr,
+     // Audio as on the iPhone 5: output through the CS35L19 Speaker amp (VirtualAudio's speaker-protection routing
+     // throws "error getting the speaker device" without it, and mediaserverd hangs), Voice with the
+     // mca1/audio-codec-voice data source (ap2v), no Reference.
+     "armv7", 9, 0x96077ef1, 1000000000, "AppleCS42L81Audio", "AppleVXD390",
+     "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L81Audio:Voice:glob=ap2v", 2, "Codec",
+     false, "inpt=imic", false, true, false, 1, 163},
 };
 
 // iOS 6.1.3 status bar % per CurrentCapacity (UIKit _UIDeviceBatteryDisplayLevel). Unplugged it is

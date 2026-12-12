@@ -16,6 +16,7 @@
 #include "host/perf.h"
 #include "kern/qos.h"
 #include "kern/timerq.h"
+#include "profile/profile.h"
 
 namespace gfx {
 namespace {
@@ -308,8 +309,9 @@ struct ClcdClient : UserClient {
                 return ret({1});
             case 25:  // GetDigitalOutState
                 return ret({0});
-            case 28:  // GetDotPitch (326 ppi)
-                return ret({326});
+            case 28:  // GetDotPitch: the panel's ppi (MobileGestalt main-screen-pitch). 326 unless the device sets it
+                      // (iPad mini 163: UIKit then uses its 163r keyboard sizes; at 326 the keys' labels drew 2x).
+                return ret({profile::dev().dot_pitch ? (uint64_t)profile::dev().dot_pitch : 326u});
             case 10: case 11: case 12: case 13: case 14: case 16: case 19: case 21: case 22: case 23:
             case 26: case 30: case 31: case 32: case 33: case 34: case 35:
                 // power, TV out, flags, white-on-black, hot plug, display device, dithering, CRC ...: accepted

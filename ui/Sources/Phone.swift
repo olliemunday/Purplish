@@ -95,6 +95,13 @@ struct PhoneSpec: Hashable {
                                     screenW: 49.87, screenH: 74.79, screenTop: 19.69, homeD: 10.5, homeY: 104.2,
                                     earY: 11.0, earW: 11.0, earH: 1.7, camDX: 0, camDY: 0, camD: 0, band: 0.75,
                                     screenPx: CGSize(width: 320, height: 480), bodyUnits: 4.8523, bodyMidY: 0)
+    /// iPad mini (1st gen, Wi-Fi): Apple dimensional drawing, as built in 3d/3d-gather/ipad-mini-1-wifi/model (NOTES.md;
+    /// 1 unit = 23.71 mm): body 134.7 x 200.1, display window 121.3 x 161.2 at 19.5 from the top (the display quad),
+    /// Home 10.0 at 190.5, no earpiece, front camera 2.4 at 10.7 from the top. band: 0.85 front chamfer.
+    static let ipadmini = PhoneSpec(bodyW: 134.7, bodyH: 200.1, corner: 10.0,
+                                    screenW: 121.3, screenH: 161.2, screenTop: 19.5, homeD: 10.0, homeY: 190.5,
+                                    earY: 10.7, earW: 0, earH: 0, camDX: 0, camDY: 0, camD: 2.4, band: 0.85,
+                                    screenPx: CGSize(width: 768, height: 1024), bodyUnits: 8.4395, bodyMidY: 0)
     static var current = PhoneSpec.iphone4
     /// iOS 7+ firmware picked: the flat Apple logo (ui/boot7.png) and the thin iOS 7 restore bar. Set with the profile.
     static var flatBoot = false
@@ -260,10 +267,10 @@ struct PhoneView: View {
         Group {
             switch m.phase {
             case .booting:
-                if let img = PhoneView.bootImage(flat: PhoneSpec.flatBoot) {
-                    // 640x960 logo; on a taller screen (iPhone 5) it sits in the middle, as on the device
-                    // (iOS 7 draws its logo 88 px lower on 1136 than on 960: the same picture, centred).
-                    ZStack { Color.black; Image(platformImage: img).resizable().interpolation(.high).scaledToFit() }
+                if let img = PhoneView.bootLogo() {
+                    // The 3D stage's boot screen (Phone3DController.restoreImage): the 640x960 logo picture in the
+                    // middle of the screen at its point size (iPhone 5: 88 px lower; iPad mini: much smaller).
+                    ZStack { Color.black; Image(decorative: img, scale: 1).resizable().interpolation(.high).scaledToFit() }
                 } else { Color.black }
             case .failed:
                 ZStack {
@@ -282,6 +289,15 @@ struct PhoneView: View {
     private static let bootOld: PlatformImage? = Bundle.main.path(forResource: "boot", ofType: "jpeg").flatMap(PlatformImage.init(contentsOfFile:))
     private static let bootFlat: PlatformImage? = Bundle.main.path(forResource: "boot7", ofType: "png").flatMap(PlatformImage.init(contentsOfFile:))
     static func bootImage(flat: Bool) -> PlatformImage? { flat ? bootFlat ?? bootOld : bootOld }
+    /// The boot screen at the current device's size (cached per screen and logo).
+    private static var logoCache: (key: String, img: CGImage)?
+    static func bootLogo() -> CGImage? {
+        let key = "\(PhoneSpec.current.screenPx) \(PhoneSpec.flatBoot)"
+        if let c = logoCache, c.key == key { return c.img }
+        guard let img = Phone3DController.restoreImage(nil) else { return nil }
+        logoCache = (key, img)
+        return img
+    }
 }
 
 /// Black glass front inside the steel band.

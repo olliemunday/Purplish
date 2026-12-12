@@ -26,6 +26,8 @@ cp "$HERE/../3d/iphone5s_gold/iphone5s_gold.usdz" "$APP/iphone5s_gold.usdz"
 cp "$HERE/../3d/iphone3gs/iphone3gs.usdz" "$APP/iphone3gs.usdz"
 cp "$HERE/../3d/iphone3g/iphone3g.usdz" "$APP/iphone3g.usdz"
 cp "$HERE/../3d/iphone2g/iphone2g.usdz" "$APP/iphone2g.usdz"
+cp "$HERE/../3d/ipadmini1_slate/ipadmini1_slate.usdz" "$APP/ipadmini1_slate.usdz"
+cp "$HERE/../3d/ipadmini1_white/ipadmini1_white.usdz" "$APP/ipadmini1_white.usdz"
 codesign --force --sign - "$APP"
 echo "built $APP"
 if [ "${1:-}" = run ]; then

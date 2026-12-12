@@ -63,6 +63,10 @@ struct Device {
                                                // N41, where output goes through the Speaker amp. Elsewhere the codec
                                                // also plays, so its mics are only published (audio_codec_dsrc).
     bool touch_id = false;                     // Touch ID home button (iPhone 5s): Mesa sensor + SEP stand-in (bio/mesa.cpp)
+    uint32_t display_scale = 0;                // DT chosen/display-scale iBoot fills (0 = 2 for 640+ wide screens, else 1;
+                                               // the iPad mini is 768 wide at scale 1)
+    uint32_t dot_pitch = 0;                    // DT arm-io/clcd/dot-pitch (ppi) iBoot fills; 0 = leave the image's value
+                                               // (iPad mini 163: MobileGestalt main-screen-pitch picks UIKit's 163r keyboard sizes)
 };
 
 struct Os {
