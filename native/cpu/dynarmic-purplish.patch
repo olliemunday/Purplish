@@ -1311,7 +1311,7 @@ index 215e698..8c349e6 100644
          const u64 fpcr_u64 = static_cast<u64>(fpcr & A64::LocationDescriptor::fpcr_mask) << A64::LocationDescriptor::fpcr_shift;
          const u64 pc_u64 = pc & A64::LocationDescriptor::pc_mask;
 diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
-index 2c7ae77..d636b21 100644
+index 2c7ae77..1097ae9 100644
 --- a/src/dynarmic/backend/arm64/address_space.cpp
 +++ b/src/dynarmic/backend/arm64/address_space.cpp
 @@ -4,10 +4,20 @@
@@ -1335,7 +1335,7 @@ index 2c7ae77..d636b21 100644
  #include "dynarmic/backend/arm64/a64_jitstate.h"
  #include "dynarmic/backend/arm64/abi.h"
  #include "dynarmic/backend/arm64/devirtualize.h"
-@@ -16,25 +26,188 @@
+@@ -16,25 +26,192 @@
  #include "dynarmic/common/cast_util.h"
  #include "dynarmic/common/fp/fpcr.h"
  #include "dynarmic/common/llvm_disassemble.h"
@@ -1360,6 +1360,10 @@ index 2c7ae77..d636b21 100644
          , fastmem_manager(exception_handler) {
      ASSERT_MSG(code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
  
+-    exception_handler.Register(mem, code_cache_size);
+-    exception_handler.SetFastmemCallback([this](u64 host_pc) {
+-        return FastmemCallback(host_pc);
+-    });
 +    cur_ref = ChunkRef{mcl::bit_cast<u64>(mem.ptr()), mem.wptr(), code_cache_size, &prelude_info, mcl::bit_cast<u64>(mem.ptr()), mcl::bit_cast<u64>(mem.ptr()) + code_cache_size};
 +    chunk_index.emplace(cur_ref.rx, cur_ref);
 +
@@ -1367,10 +1371,14 @@ index 2c7ae77..d636b21 100644
 +    block_entries.max_load_factor(0.85f);
 +    block_references.max_load_factor(0.85f);
 +
-     exception_handler.Register(mem, code_cache_size);
-     exception_handler.SetFastmemCallback([this](u64 host_pc) {
-         return FastmemCallback(host_pc);
-     });
++    // Purplish: IOSUSER_JIT_NO_EH=1 (macOS tests of the flip code-write mode, native/cpu/dual_map.cpp): no Mach
++    // exception handler, so the host's SIGBUS handler sees faults in JIT code (iOS builds have none anyway).
++    if (!std::getenv("IOSUSER_JIT_NO_EH")) {
++        exception_handler.Register(mem, code_cache_size);
++        exception_handler.SetFastmemCallback([this](u64 host_pc) {
++            return FastmemCallback(host_pc);
++        });
++    }
 +    reserved_bytes = code_cache_size;
  }
  
@@ -1525,7 +1533,7 @@ index 2c7ae77..d636b21 100644
  CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
      if (const auto iter = block_entries.find(descriptor); iter != block_entries.end()) {
          return iter->second;
-@@ -42,35 +215,262 @@ CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
+@@ -42,35 +219,267 @@ CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
      return nullptr;
  }
  
@@ -1598,16 +1606,10 @@ index 2c7ae77..d636b21 100644
 +    }
 +    if (auto* const hook = dynarmic_perf_hook) {
 +        hook(6, 0, c.n, c.hits);
-     }
--    return std::nullopt;
++    }
 +    c = {0, 0};
- }
- 
--CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
--    if (auto iter = reverse_block_entries.upper_bound(host_pc); iter != reverse_block_entries.begin()) {
--        // upper_bound locates the first value greater than host_pc, so we need to decrement
--        --iter;
--        return iter->first;
++}
++
 +void AddressSpace::BumpLookupGen() {
 +    lookup_gen.store(++g_lookup_gen_source, std::memory_order_seq_cst);
 +}
@@ -1645,8 +1647,7 @@ index 2c7ae77..d636b21 100644
 +            }
 +            return slot->ptr;
 +        }
-     }
--    return nullptr;
++    }
 +    if (counting) {
 +        if (++tls_lookups.n >= 1024) FlushLookupCounts(1024);
 +    }
@@ -1666,10 +1667,16 @@ index 2c7ae77..d636b21 100644
 +    } else {
 +        std::fprintf(stderr, "[jit] code pool exhausted outside Run()\n");
 +        std::abort();
-+    }
+     }
+-    return std::nullopt;
 +    return mcl::bit_cast<CodePtr>(priv->prelude_info.return_to_dispatcher);
-+}
-+
+ }
+ 
+-CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
+-    if (auto iter = reverse_block_entries.upper_bound(host_pc); iter != reverse_block_entries.begin()) {
+-        // upper_bound locates the first value greater than host_pc, so we need to decrement
+-        --iter;
+-        return iter->first;
 +unsigned long long AddressSpace::PerfLock(std::unique_lock<std::recursive_mutex>& lk, unsigned long long& wait_ns, u8 doing) {
 +    unsigned long long cause = 0;
 +    wait_ns = 0;
@@ -1678,7 +1685,8 @@ index 2c7ae77..d636b21 100644
 +        const auto w0 = PerfNow();
 +        lk.lock();
 +        wait_ns = PerfNow() - w0;
-+    }
+     }
+-    return nullptr;
 +    perf_holder.store(doing, std::memory_order_relaxed);
 +    return (reclaimable ? 0ull : 1ull) | (cause << 1);
  }
@@ -1742,6 +1750,9 @@ index 2c7ae77..d636b21 100644
 +        }
          return block_entry;
      }
++    // Purplish MAP_JIT mode: this thread writes code from here (translation, linking, new chunks) and is back to
++    // RX before it returns to JIT code.
++    const oaknut::JitWriteScope write_scope;
  
 +    if (dynarmic_pcache_find && PcacheRole()) {
 +        if (CodePtr p = InstallCached(descriptor)) {
@@ -1799,10 +1810,12 @@ index 2c7ae77..d636b21 100644
 +    if (descriptors.empty()) {
 +        return;  // nothing in the range (still reported as one invalidation)
 +    }
++    // MAP_JIT mode: also called from callbacks (fastmem, guest stores to code), which return straight to JIT code.
++    const oaknut::JitWriteScope write_scope;
      UnprotectCodeMemory();
  
      for (const auto& descriptor : descriptors) {
-@@ -78,23 +478,68 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
+@@ -78,23 +487,68 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
          if (iter == block_entries.end()) {
              continue;
          }
@@ -1876,7 +1889,7 @@ index 2c7ae77..d636b21 100644
  }
  
  void AddressSpace::DumpDisassembly() const {
-@@ -104,40 +549,392 @@ void AddressSpace::DumpDisassembly() const {
+@@ -104,40 +558,395 @@ void AddressSpace::DumpDisassembly() const {
  }
  
  size_t AddressSpace::GetRemainingSize() {
@@ -1885,6 +1898,7 @@ index 2c7ae77..d636b21 100644
 +}
 +
 +bool AddressSpace::AddChunk(size_t min_size) {
++    const oaknut::JitWriteScope write_scope;  // MAP_JIT mode: helpers are emitted into the new chunk
 +    // Prefer a slice right after the current chunk (keeps a space's code within B range, so links stay direct).
 +    const void* hint = reinterpret_cast<const void*>(cur_ref.rx + cur_ref.size);
 +    const auto round64k = [](size_t x) { return (x + 0xffff) & ~size_t(0xffff); };
@@ -1930,10 +1944,12 @@ index 2c7ae77..d636b21 100644
 +    }
 +    tail_bytes += GetRemainingSize();
 +    reserved_bytes += n;
-+    chunk->eh.Register(chunk->mem, n);
-+    chunk->eh.SetFastmemCallback([this](u64 host_pc) {
-+        return FastmemCallback(host_pc);
-+    });
++    if (!std::getenv("IOSUSER_JIT_NO_EH")) {
++        chunk->eh.Register(chunk->mem, n);
++        chunk->eh.SetFastmemCallback([this](u64 host_pc) {
++            return FastmemCallback(host_pc);
++        });
++    }
 +    code.~CodeGenerator();
 +    new (&code) oaknut::CodeGenerator(chunk->mem.wptr(), chunk->mem.ptr());
 +    cur_chunk_size = n;
@@ -2280,7 +2296,7 @@ index 2c7ae77..d636b21 100644
  
          switch (target) {
          case LinkTarget::ReturnToDispatcher:
-@@ -265,35 +1062,61 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+@@ -265,35 +1074,61 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
          }
      }
  
@@ -2356,7 +2372,7 @@ index 2c7ae77..d636b21 100644
          default:
              ASSERT_FALSE("Invalid BlockRelocationType");
          }
-@@ -301,40 +1124,36 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
+@@ -301,40 +1136,36 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
  }
  
  void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
@@ -3544,6 +3560,58 @@ index ccf807e..c8d170e 100644
  }
  
  }  // namespace Dynarmic
+diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp
+index d444e02..f9b2c3e 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp
+@@ -98,6 +98,14 @@ bool TranslatorVisitor::v8_VST_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
+     const bool register_index = m != Reg::R15 && m != Reg::R13;
+ 
+     IR::U32 address = ir.GetRegister(n);
++    if (nelem == 1 && !ir.current_location.EFlag()) {
++        // Purplish: VST1 stores whole D registers in order (little-endian, E clear), so one 64-bit store per register
++        // writes the same bytes as the per-element loop. A store that crosses a page still goes to the callbacks.
++        for (size_t r = 0; r < regs; r++) {
++            ir.WriteMemory64(address, ir.GetExtendedRegister(d + r), IR::AccType::NORMAL);
++            address = ir.Add(address, ir.Imm32(8));
++        }
++    } else
+     for (size_t r = 0; r < regs; r++) {
+         for (size_t e = 0; e < elements; e++) {
+             for (size_t i = 0; i < nelem; i++) {
+@@ -146,6 +154,15 @@ bool TranslatorVisitor::v8_VLD_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
+     const bool wback = m != Reg::R15;
+     const bool register_index = m != Reg::R15 && m != Reg::R13;
+ 
++    IR::U32 address = ir.GetRegister(n);
++    if (nelem == 1 && !ir.current_location.EFlag()) {
++        // Purplish: VLD1 fills whole D registers in order (little-endian, E clear), so one 64-bit load per register
++        // reads the same bytes as the per-element loop. A load that crosses a page still goes to the callbacks.
++        for (size_t r = 0; r < regs; r++) {
++            ir.SetExtendedRegister(d + r, ir.ReadMemory64(address, IR::AccType::NORMAL));
++            address = ir.Add(address, ir.Imm32(8));
++        }
++    } else {
+     for (size_t r = 0; r < regs; r++) {
+         for (size_t i = 0; i < nelem; i++) {
+             const ExtReg ext_reg = d + i * inc + r;
+@@ -153,7 +170,6 @@ bool TranslatorVisitor::v8_VLD_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
+         }
+     }
+ 
+-    IR::U32 address = ir.GetRegister(n);
+     for (size_t r = 0; r < regs; r++) {
+         for (size_t e = 0; e < elements; e++) {
+             for (size_t i = 0; i < nelem; i++) {
+@@ -168,6 +184,8 @@ bool TranslatorVisitor::v8_VLD_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
+         }
+     }
+ 
++    }
++
+     if (wback) {
+         if (register_index) {
+             ir.SetRegister(n, ir.Add(ir.GetRegister(n), ir.GetRegister(m)));
 diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
 index 62b9af5..90d719b 100644
 --- a/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
@@ -3947,96 +4015,3 @@ index 121a845..825db44 100644
      UserDefined1 = 0x01000000,
      UserDefined2 = 0x02000000,
      UserDefined3 = 0x04000000,
-diff --git a/src/dynarmic/backend/arm64/pcache.h b/src/dynarmic/backend/arm64/pcache.h
-new file mode 100644
-index 0000000..f07d26c
---- /dev/null
-+++ b/src/dynarmic/backend/arm64/pcache.h
-@@ -0,0 +1,35 @@
-+/* Purplish: persistent JIT block cache hooks (host side: native/cpu/jit_pcache.cpp). */
-+#pragma once
-+
-+#include <cstdint>
-+
-+extern "C" {
-+struct DynarmicPcacheReloc {
-+    uint32_t offset;
-+    uint32_t target;  // LinkTarget
-+};
-+struct DynarmicPcacheLink {
-+    uint64_t target;  // IR::LocationDescriptor value
-+    uint32_t offset;
-+    uint32_t type;  // BlockRelocationType
-+};
-+// One emitted block, position-independent apart from its relocations and link sites (which Link() rewrites).
-+struct DynarmicPcacheBlock {
-+    uint64_t desc;        // IR::LocationDescriptor value
-+    uint64_t end_desc;    // block.EndLocation() value
-+    uint64_t guest_hash;  // hash of the guest code it was translated from (A64AddressSpace::GuestHash)
-+    const uint8_t* code;
-+    uint32_t code_size;
-+    uint32_t align;  // entry address mod 16 (emission is alignment-dependent, e.g. MoveToScratch1 literals)
-+    const DynarmicPcacheReloc* relocs;
-+    uint32_t n_relocs;
-+    const DynarmicPcacheLink* links;
-+    uint32_t n_links;
-+};
-+typedef uint64_t (*dynarmic_pcache_hash_fn)(void* ctx, uint64_t desc, uint64_t end_desc);
-+// Both null = off. record: a block of an A64 shared (role 1) or task (role 2) space, or of an A32 space (role 3), was just emitted and linked.
-+// find: a cached block for desc whose guest_hash equals hash(ctx, desc, its end_desc), or null; the result
-+// is only used until the hook is called again on this thread. Both are called under the space mutex.
-+extern void (*dynarmic_pcache_record)(int role, const DynarmicPcacheBlock* b);
-+extern const DynarmicPcacheBlock* (*dynarmic_pcache_find)(int role, uint64_t desc, dynarmic_pcache_hash_fn hash, void* ctx);
-+}
-diff --git a/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp b/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp
-index d444e02..f9b2c3e 100644
---- a/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp
-+++ b/src/dynarmic/frontend/A32/translate/impl/asimd_load_store_structures.cpp
-@@ -98,6 +98,14 @@ bool TranslatorVisitor::v8_VST_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
-     const bool register_index = m != Reg::R15 && m != Reg::R13;
- 
-     IR::U32 address = ir.GetRegister(n);
-+    if (nelem == 1 && !ir.current_location.EFlag()) {
-+        // Purplish: VST1 stores whole D registers in order (little-endian, E clear), so one 64-bit store per register
-+        // writes the same bytes as the per-element loop. A store that crosses a page still goes to the callbacks.
-+        for (size_t r = 0; r < regs; r++) {
-+            ir.WriteMemory64(address, ir.GetExtendedRegister(d + r), IR::AccType::NORMAL);
-+            address = ir.Add(address, ir.Imm32(8));
-+        }
-+    } else
-     for (size_t r = 0; r < regs; r++) {
-         for (size_t e = 0; e < elements; e++) {
-             for (size_t i = 0; i < nelem; i++) {
-@@ -146,6 +154,15 @@ bool TranslatorVisitor::v8_VLD_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
-     const bool wback = m != Reg::R15;
-     const bool register_index = m != Reg::R15 && m != Reg::R13;
- 
-+    IR::U32 address = ir.GetRegister(n);
-+    if (nelem == 1 && !ir.current_location.EFlag()) {
-+        // Purplish: VLD1 fills whole D registers in order (little-endian, E clear), so one 64-bit load per register
-+        // reads the same bytes as the per-element loop. A load that crosses a page still goes to the callbacks.
-+        for (size_t r = 0; r < regs; r++) {
-+            ir.SetExtendedRegister(d + r, ir.ReadMemory64(address, IR::AccType::NORMAL));
-+            address = ir.Add(address, ir.Imm32(8));
-+        }
-+    } else {
-     for (size_t r = 0; r < regs; r++) {
-         for (size_t i = 0; i < nelem; i++) {
-             const ExtReg ext_reg = d + i * inc + r;
-@@ -153,7 +170,6 @@ bool TranslatorVisitor::v8_VLD_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
-         }
-     }
- 
--    IR::U32 address = ir.GetRegister(n);
-     for (size_t r = 0; r < regs; r++) {
-         for (size_t e = 0; e < elements; e++) {
-             for (size_t i = 0; i < nelem; i++) {
-@@ -168,6 +184,8 @@ bool TranslatorVisitor::v8_VLD_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
-         }
-     }
- 
-+    }
-+
-     if (wback) {
-         if (register_index) {
-             ir.SetRegister(n, ir.Add(ir.GetRegister(n), ir.GetRegister(m)));

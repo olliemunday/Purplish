@@ -11,16 +11,200 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <string>
 #include <vector>
+#include <cerrno>
+#include <cstdarg>
+#include <fcntl.h>
 #include <mach/mach.h>
+#include <mach/machine.h>
 #include <atomic>
 #include <os/proc.h>
 #include <sys/mman.h>
 #include <TargetConditionals.h>
 
-#if TARGET_OS_IPHONE
+#include <pthread.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+// ---- Code-write modes ----
+// dual (default): RX view + RW alias, always writable. Chips before A15, and iOS 26+ (the debugger prepares the RX view).
+// flip (A15+ chips, TXM/SPTM, before iOS 26; TrollStore core): DolphiniOS's way on iOS. One plain mapping (rw == rx);
+//   every page is RX except while a thread writes it. There the RX + RW-alias dual map dies at the first call into the
+//   pool (iPhone 15 Pro Max, iOS 17.0, 2026-12-12): a page writable through one mapping and executable through another.
+//   A code write inside oaknut::JitWriteScope (oaknut_jit_write_begin/end) faults; flip_fault makes that page RW and
+//   records it; when the thread's outermost scope ends its pages go back to RX (mprotect, allowed with CS_DEBUGGED).
+//   A thread that runs into a page while it is RW faults too and waits until it is RX again.
+// mapjit (PURPLISH_JIT_MODE=mapjit only): one MAP_JIT region, per-thread RW/RX switch like JavaScriptCore.
+// PURPLISH_JIT_MODE=dual|flip|mapjit overrides the choice (macOS: flip and mapjit are test modes for those paths).
+#include <sched.h>
+#include <signal.h>
+#include <sys/ucontext.h>
+namespace {
+enum : int { kWxDual = 0, kWxMapJit = 1, kWxFlip = 2 };
+int g_wx = kWxDual;
+thread_local int t_jit_depth = 0;
+#if TARGET_OS_IPHONE
+// The per-thread switch libpthread uses (pthread_jit_write_with_callback_np): commpage byte 0x10c says which
+// register (1 APRR, 2/3 SPRR; anything else: not supported here), 0x110 / 0x118 hold its RW / RX values.
+constexpr uint64_t kCommJitKind = 0xFFFFFC10CULL, kCommJitRW = 0xFFFFFC110ULL, kCommJitRX = 0xFFFFFC118ULL;
+uint8_t g_jit_kind = 0;
+uint8_t comm_jit_kind() { return *reinterpret_cast<volatile uint8_t*>(kCommJitKind); }
+inline void jit_thread_rw(bool rw) {
+    const uint64_t v = *reinterpret_cast<volatile uint64_t*>(rw ? kCommJitRW : kCommJitRX);
+    if (g_jit_kind == 1) __asm__ volatile("dmb ishst\n msr S3_4_C15_C2_7, %0\n isb" ::"r"(v) : "memory");
+    else __asm__ volatile("dmb ishst\n msr S3_6_C15_C1_5, %0\n isb" ::"r"(v) : "memory");
+}
+#else
+inline void jit_thread_rw(bool rw) { pthread_jit_write_protect_np(rw ? 0 : 1); }
+#endif
+
+// ---- flip mode state ----
+constexpr size_t kFlipPg = 0x4000;
+char* g_flip_base = nullptr;
+size_t g_flip_size = 0;
+std::atomic<uint16_t>* g_flip_writers = nullptr;   // per page: threads that made it RW and are still in their scope
+std::atomic<int> g_flip_lock{0};                   // page state changes (writers count + mprotect) are one step
+constexpr uint32_t kFlipList = 256;
+struct FlipList { uint32_t n; uint32_t pg[kFlipList]; };
+thread_local FlipList t_flip;                       // pages this thread made RW in its current scope
+thread_local uint32_t t_flip_spins = 0;             // instruction faults in a row on a page nobody writes
+struct sigaction g_flip_old_bus, g_flip_old_segv;
+std::atomic<unsigned long long> g_flip_rw{0}, g_flip_waits{0};
+void flip_lock() { while (g_flip_lock.exchange(1, std::memory_order_acquire)) {} }
+void flip_unlock() { g_flip_lock.store(0, std::memory_order_release); }
+// Under flip_lock: this thread's pages back to RX where it was the last writer.
+void flip_release_locked() {
+    for (uint32_t i = 0; i < t_flip.n; i++) {
+        const uint32_t p = t_flip.pg[i];
+        if (g_flip_writers[p].fetch_sub(1, std::memory_order_acq_rel) == 1)
+            mprotect(g_flip_base + (size_t)p * kFlipPg, kFlipPg, PROT_READ | PROT_EXEC);
+    }
+    t_flip.n = 0;
+}
+void flip_release() {
+    if (!t_flip.n) return;
+    flip_lock();
+    flip_release_locked();
+    flip_unlock();
+}
+void flip_chain(int sig, siginfo_t* si, void* ctx) {
+    const struct sigaction& o = sig == SIGBUS ? g_flip_old_bus : g_flip_old_segv;
+    if ((o.sa_flags & SA_SIGINFO) && o.sa_sigaction) { o.sa_sigaction(sig, si, ctx); return; }
+    if (o.sa_handler != SIG_DFL && o.sa_handler != SIG_IGN && o.sa_handler) { o.sa_handler(sig); return; }
+    struct sigaction d = {};
+    d.sa_handler = SIG_DFL;
+    sigaction(sig, &d, nullptr);   // returning re-runs the faulting instruction: the default crash
+}
+// A fault flip mode handles (page made RW for a writer, or waited for): true. Else the caller's crash path.
+bool flip_handle(siginfo_t* si, void* ctx) {
+    const uint64_t far = (uint64_t)si->si_addr, base = (uint64_t)g_flip_base;
+    if (g_wx == kWxFlip && far >= base && far < base + g_flip_size) {
+        const uint32_t p = (uint32_t)((far - base) / kFlipPg);
+        const uint32_t esr = ((ucontext_t*)ctx)->uc_mcontext->__es.__esr, ec = esr >> 26;
+        const bool data = ec == 0x24 || ec == 0x25, write = data && (esr & (1u << 6)), fetch = ec == 0x20 || ec == 0x21;
+        if (write && t_jit_depth > 0) {
+            // A store that crosses into the next page (an 8-byte literal at a 4-byte-aligned end of page) reports the
+            // first page's address every time: that page and the next one turn RW together.
+            const uint32_t last = (far & (kFlipPg - 1)) >= kFlipPg - 64 && (size_t)(p + 1) * kFlipPg < g_flip_size ? p + 1 : p;
+            flip_lock();
+            if (t_flip.n + 2 > kFlipList) flip_release_locked();   // full: earlier pages back to RX (re-fault if written again)
+            int r = 0;
+            for (uint32_t q = p; q <= last; q++) {
+                bool mine = false;
+                for (uint32_t i = 0; i < t_flip.n && !mine; i++) mine = t_flip.pg[i] == q;
+                if (!mine) {
+                    t_flip.pg[t_flip.n++] = q;
+                    g_flip_writers[q].fetch_add(1, std::memory_order_acq_rel);
+                }
+                r |= mprotect(g_flip_base + (size_t)q * kFlipPg, kFlipPg, PROT_READ | PROT_WRITE);
+            }
+            flip_unlock();
+            g_flip_rw.fetch_add(1, std::memory_order_relaxed);
+            if (r == 0) return true;
+        } else if (fetch || (data && !write)) {
+            // Ran into a page another thread is writing: wait until it is RX again, then run it. A page that keeps
+            // faulting with no writer does not run code at all: crash (bounded spin).
+            if (g_flip_writers[p].load(std::memory_order_acquire)) {
+                g_flip_waits.fetch_add(1, std::memory_order_relaxed);
+                while (g_flip_writers[p].load(std::memory_order_acquire)) sched_yield();
+                t_flip_spins = 0;
+                return true;
+            }
+            if (++t_flip_spins < 2000) { sched_yield(); return true; }   // lost a race with the flip back to RX
+            t_flip_spins = 0;
+        }
+    }
+    return false;
+}
+void flip_fault(int sig, siginfo_t* si, void* ctx) {
+    if (!flip_handle(si, ctx)) flip_chain(sig, si, ctx);
+}
+void flip_install() {
+    struct sigaction sa = {};
+    sa.sa_sigaction = flip_fault;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS, &sa, &g_flip_old_bus);
+    sigaction(SIGSEGV, &sa, &g_flip_old_segv);
+}
+}  // namespace
+
+extern "C" void oaknut_jit_write_begin(void) {
+    if (g_wx == kWxDual) return;
+    if (t_jit_depth++ == 0) {
+        if (g_wx == kWxMapJit) jit_thread_rw(true);
+        else t_flip.n = 0;   // also makes the thread's TLS exist before the fault handler touches it
+    }
+}
+extern "C" void oaknut_jit_write_end(void) {
+    if (g_wx == kWxDual || t_jit_depth <= 0 || --t_jit_depth) return;
+    if (g_wx == kWxMapJit) jit_thread_rw(false);
+    else flip_release();
+}
+extern "C" int oaknut_jit_write_depth(void) { return t_jit_depth; }
+extern "C" void oaknut_jit_write_restore(int depth) {
+    if (g_wx == kWxDual || t_jit_depth == depth) return;
+    const bool was = t_jit_depth > 0, now = depth > 0;
+    t_jit_depth = depth;
+    if (was == now) return;
+    if (g_wx == kWxMapJit) jit_thread_rw(now);
+    else if (!now) flip_release();
+}
+extern "C" const char* purplish_jit_mode(void) {
+    return g_wx == kWxMapJit ? "MAP_JIT (per-thread RW/RX)" : g_wx == kWxFlip ? "flip (one mapping, pages RW only while written)"
+                                                                             : "dual map (RX + RW alias)";
+}
+// Why that mode (chip, OS, switch kind, mmap result): set at pool setup, which runs at image init before run.log exists.
+static char g_mode_why[200] = "pool not set up";
+extern "C" const char* purplish_jit_mode_reason(void) { return g_mode_why; }
+// Start-up step trail: one line appended to <home>/Documents/stage.log (apprt/ios/main.mm stage()) before each risky
+// JIT step, written straight to the file so a launch iOS kills outright still shows how far it got (next launch logs it).
+static void jit_step(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void jit_step(const char* fmt, ...) {
+    // macOS (tests): only with PURPLISH_STAGE_LOG=<file>.
+    const char* sp = getenv("PURPLISH_STAGE_LOG");
+    const char* h = getenv("HOME");
+#if !TARGET_OS_IPHONE
+    if (!sp) return;
+#endif
+    if (!sp && !h) return;
+    char line[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n > (int)sizeof line - 2) n = sizeof line - 2;
+    line[n++] = '\n';
+    char path[1024];
+    if (sp) strlcpy(path, sp, sizeof path);
+    else snprintf(path, sizeof path, "%s/Documents/stage.log", h);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) { write(fd, line, (size_t)n); close(fd); }
+}
+
+#if TARGET_OS_IPHONE
 extern "C" __attribute__((noinline, naked)) void* purplish_jit_prepare(void* addr, size_t len) {
     __asm__ volatile("mov x16, #1\n brk #0xf00d\n ret\n");
 }
@@ -48,11 +232,8 @@ extern "C" bool purplish_jit_granted(void) {
     if (csops(getpid(), 0 /* CS_OPS_STATUS */, &f, sizeof f) != 0 || !(f & 0x10000000u /* CS_DEBUGGED */)) return false;
     char v[32] = {}; size_t vn = sizeof v - 1;
     if (sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26) return false;
-    // Pre-TXM, CS_DEBUGGED alone lets the RX + RW-alias pool run code. The MAP_JIT probe is only a hint: TrollStore
-    // ldid-signed builds (iOS 16, self-JIT helper) have CS_DEBUGGED but MAP_JIT RWX still fails there.
-    void* p = mmap(nullptr, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-    if (p == MAP_FAILED) fprintf(stderr, "[jit] MAP_JIT probe failed (%s); CS_DEBUGGED is enough before iOS 26\n", strerror(errno));
-    else munmap(p, 0x4000);
+    // Pre-iOS 26, CS_DEBUGGED alone lets the pool run code: the RX + RW-alias dual map before TXM, a single-mapping pool
+    // (flip / MAP_JIT) on TXM chips (Pool::setup). No MAP_JIT probe here: iOS allows one MAP_JIT region per process, the pool needs it.
     cached = true;
     fprintf(stderr, "[jit] JIT already granted (CS_DEBUGGED, iOS %s): no debugger needed\n", v);
     return true;
@@ -121,6 +302,99 @@ bool map_region(size_t size, void** rx, void** rw) {
 #endif
 }
 
+// Crash safety for the single-mapping modes: <home>/Documents/jitmode.trying names the mode whose pool check is
+// running (purplish_jit_pool_verify); a launch killed there leaves it, and the next launch moves it to jitmode.died.
+// A mode listed in jitmode.died is not picked again (delete the file to retry it).
+std::string jitmode_file(const char* name) {
+    const char* h = getenv("HOME");
+    return std::string(h ? h : ".") + "/Documents/" + name;
+}
+std::string read_file(const std::string& path) {
+    std::string r;
+    if (FILE* f = fopen(path.c_str(), "r")) { char b[256]; size_t n; while ((n = fread(b, 1, sizeof b, f))) r.append(b, n); fclose(f); }
+    return r;
+}
+void mode_died(const char* m) {
+    if (FILE* f = fopen(jitmode_file("jitmode.died").c_str(), "a")) { fprintf(f, "%s\n", m); fclose(f); }
+}
+const char* mode_name(int m) { return m == kWxFlip ? "flip" : m == kWxMapJit ? "mapjit" : "dual"; }
+
+// Pick the pool's code-write mode (see "Code-write modes" above). Automatic choice only in builds configured with
+// IOS_USER_MAPJIT_AUTO (the TrollStore / jailbreak core); elsewhere only PURPLISH_JIT_MODE turns flip / mapjit on.
+int pick_mode() {
+    const char* e = getenv("PURPLISH_JIT_MODE");
+    auto why = [](int r, const char* fmt, auto... a) { snprintf(g_mode_why, sizeof g_mode_why, fmt, a...); return r; };
+    if (e && !strcmp(e, "dual")) return why(kWxDual, "PURPLISH_JIT_MODE=dual");
+    const std::string trying = read_file(jitmode_file("jitmode.trying"));
+    if (!trying.empty()) {
+        std::string m = trying.substr(0, trying.find('\n'));
+        mode_died(m.c_str());
+        remove(jitmode_file("jitmode.trying").c_str());
+        fprintf(stderr, "[jit] %s mode died in its pool check on an earlier launch\n", m.c_str());
+    }
+    const std::string died = read_file(jitmode_file("jitmode.died"));
+    auto dead = [&](int m) { return died.find(std::string(mode_name(m)) + "\n") != std::string::npos; };
+    char v[32] = {}; size_t vn = sizeof v - 1;
+    sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0);
+    uint32_t fam = 0; size_t fn = sizeof fam;
+    sysctlbyname("hw.cpufamily", &fam, &fn, nullptr, 0);
+    if (e && !strcmp(e, "flip")) return why(kWxFlip, "PURPLISH_JIT_MODE=flip (iOS %s, cpufamily %#x)", v, fam);
+    bool switch_ok = false;
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    jit_step("jit: reading the per-thread JIT switch (commpage)");
+    g_jit_kind = comm_jit_kind();
+    const uint64_t vrw = *reinterpret_cast<volatile uint64_t*>(kCommJitRW), vrx = *reinterpret_cast<volatile uint64_t*>(kCommJitRX);
+    switch_ok = g_jit_kind >= 1 && g_jit_kind <= 3 && vrw && vrx && vrw != vrx;
+#else
+    switch_ok = !TARGET_OS_IPHONE;   // macOS: pthread_jit_write_protect_np
+#endif
+    if (e && !strcmp(e, "mapjit"))
+        return switch_ok ? why(kWxMapJit, "PURPLISH_JIT_MODE=mapjit (iOS %s, cpufamily %#x)", v, fam)
+                         : why(kWxDual, "PURPLISH_JIT_MODE=mapjit, but no known per-thread JIT switch");
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+#ifndef PURPLISH_MAPJIT_AUTO
+    return why(kWxDual, "not a TrollStore build (iOS %s, cpufamily %#x)", v, fam);
+#endif
+    if (atoi(v) >= 26) return why(kWxDual, "iOS %s: TXM debugger path", v);
+    switch (fam) {   // chips before A15 have no TXM/SPTM: the dual map runs code there
+    case CPUFAMILY_ARM_SWIFT: case CPUFAMILY_ARM_CYCLONE: case CPUFAMILY_ARM_TYPHOON: case CPUFAMILY_ARM_TWISTER:
+    case CPUFAMILY_ARM_HURRICANE: case CPUFAMILY_ARM_MONSOON_MISTRAL: case CPUFAMILY_ARM_VORTEX_TEMPEST:
+    case CPUFAMILY_ARM_LIGHTNING_THUNDER: case CPUFAMILY_ARM_FIRESTORM_ICESTORM:
+        return why(kWxDual, "iOS %s, cpufamily %#x: chip before TXM", v, fam);
+    default: break;
+    }
+    // TXM chip before iOS 26: flip (DolphiniOS's way), then MAP_JIT, then the dual map, skipping modes that died here.
+    if (!dead(kWxFlip)) return why(kWxFlip, "iOS %s, cpufamily %#x: TXM chip", v, fam);
+    if (!dead(kWxMapJit) && switch_ok) return why(kWxMapJit, "iOS %s, cpufamily %#x: TXM chip, flip died here before", v, fam);
+    return why(kWxDual, "iOS %s, cpufamily %#x: TXM chip, flip and MAP_JIT died here before", v, fam);
+#else
+    (void)dead;
+    return why(kWxDual, "default");
+#endif
+}
+
+// One plain mapping for flip mode: RX, pages turn RW only while written (flip_fault).
+bool map_flip_region(size_t size, void** rx, void** rw) {
+#if TARGET_OS_IPHONE
+    if (!jit_traced() && !purplish_jit_granted()) return false;
+#endif
+    void* p = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) { fprintf(stderr, "[jit] flip pool of %zu MB: %s\n", size >> 20, strerror(errno)); return false; }
+    *rx = *rw = p;
+    return true;
+}
+
+// One MAP_JIT region, readable, writable and executable; each thread sees it RW or RX (jit_thread_rw).
+bool map_jit_region(size_t size, void** rx, void** rw) {
+#if TARGET_OS_IPHONE
+    if (!jit_traced() && !purplish_jit_granted()) return false;
+#endif
+    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    if (p == MAP_FAILED) { fprintf(stderr, "[jit] MAP_JIT pool of %zu MB: %s\n", size >> 20, strerror(errno)); return false; }
+    *rx = *rw = p;
+    return true;
+}
+
 void gov_start();   // JIT memory governor (below), started once the pool is up
 
 // Shared pool: prepared once (iOS: before the debugger detaches), handed out in slices.
@@ -171,8 +445,31 @@ struct Pool {
         size = mb << 20;
         top = size;
         void *x, *w;
+        // Single-mapping modes (flip, MAP_JIT): no alias. Only the first MAP_JIT mmap of the process may work: if it
+        // fails, the dual map is all that is left.
+        if (g_wx == kWxDual) {
+            const int want = pick_mode();
+            if (want != kWxDual) {
+                jit_step("jit: %s; mapping a %zu MB %s pool", g_mode_why, size >> 20, mode_name(want));
+                const bool ok = want == kWxFlip ? map_flip_region(size, &x, &w) : map_jit_region(size, &x, &w);
+                if (!ok) {
+                    const size_t n = strlen(g_mode_why);
+                    snprintf(g_mode_why + n, sizeof g_mode_why - n, "; %s mmap failed (%s)", mode_name(want), strerror(errno));
+                    fprintf(stderr, "[jit] %s pool failed: dual map\n", mode_name(want));
+                } else {
+                    if (want == kWxFlip) {
+                        g_flip_base = (char*)x;
+                        g_flip_size = size;
+                        g_flip_writers = new std::atomic<uint16_t>[size / kFlipPg]();
+                        flip_install();
+                    }
+                    g_wx = want;
+                    give_back = false;   // REUSABLE / refault on these pages under SPTM: untested, keep the pages
+                }
+            }
+        }
         // The reservation must fit the address space (RX + RW alias): retry at 3/4 and 1/2.
-        bool mapped = map_region(size, &x, &w);
+        bool mapped = g_wx != kWxDual || map_region(size, &x, &w);
         for (int i = 0; !mapped && i < 2; i++) {
             fprintf(stderr, "[jit] pool of %zu MB failed, trying %zu MB\n", size >> 20, (size * 3 / 4) >> 20);
             size = (size * 3 / 4) & ~(size_t)0x3fff;
@@ -184,7 +481,8 @@ struct Pool {
         rx = (char*)x; rw = (char*)w; on = true;
         if (give_back) { given.assign(size / kPg, 0); freed_at.assign(size / kPg, 0); }
         next_report = 8u << 20;
-        fprintf(stderr, "[jit] pool %zu MB ready\n", mb);
+        fprintf(stderr, "[jit] pool %zu MB ready, %s\n", mb, purplish_jit_mode());
+        jit_step("jit: pool %zu MB ready, %s (%s)", mb, purplish_jit_mode(), g_mode_why);
         gov_start();
         if (stats) {
             // IOSUSER_JIT_STATS_SECS: report interval (default 10 s).
@@ -595,24 +893,41 @@ double probe_fp() {
 }
 sigjmp_buf g_probe_jb;
 volatile sig_atomic_t g_probe_sig = 0;
-void probe_handler(int s) { g_probe_sig = s; siglongjmp(g_probe_jb, 1); }
+void probe_handler(int s, siginfo_t* si, void* ctx) {
+    if ((s == SIGBUS || s == SIGSEGV) && flip_handle(si, ctx)) return;   // flip mode: a write fault is normal
+    g_probe_sig = s;
+    siglongjmp(g_probe_jb, 1);
+}
 bool resident(const void* p) {
     char v = 0;
     return mincore(p, 1, &v) == 0 && (v & MINCORE_INCORE);
 }
 // Write `mov w0, #k; ret` at page p through RW, call it through RX. Returns k, or -signal.
+// Single-mapping modes: the write runs under the handler too (flip: write faults go to flip_handle).
 int probe_call(char* rw, char* rx, int k) {
     uint32_t code[2] = {0x52800000u | ((uint32_t)k << 5), 0xd65f03c0u};
-    memcpy(rw, code, sizeof code);
-    sys_icache_invalidate(rx, sizeof code);
     struct sigaction sa = {}, o1, o2, o3, o4;
-    sa.sa_handler = probe_handler;
+    sa.sa_sigaction = probe_handler;
+    sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGBUS, &sa, &o1); sigaction(SIGSEGV, &sa, &o2); sigaction(SIGILL, &sa, &o3); sigaction(SIGTRAP, &sa, &o4);
     int r;
     g_probe_sig = 0;
-    if (sigsetjmp(g_probe_jb, 1) == 0) r = reinterpret_cast<int (*)()>(rx)();
-    else r = -(int)g_probe_sig;
+    const int depth = oaknut_jit_write_depth();
+    if (sigsetjmp(g_probe_jb, 1) == 0) {
+        jit_step("jit check: switch to write, write stub at %p", (void*)rw);
+        oaknut_jit_write_begin();
+        memcpy(rw, code, sizeof code);
+        jit_step("jit check: stub written, switch to run");
+        oaknut_jit_write_end();
+        sys_icache_invalidate(rx, sizeof code);
+        jit_step("jit check: calling stub at %p", (void*)rx);
+        r = reinterpret_cast<int (*)()>(rx)();
+    } else {
+        r = -(int)g_probe_sig;
+        oaknut_jit_write_restore(depth);
+    }
+    jit_step("jit check: stub returned %d (%d expected; negative = signal)", r, k);
     sigaction(SIGBUS, &o1, nullptr); sigaction(SIGSEGV, &o2, nullptr); sigaction(SIGILL, &o3, nullptr); sigaction(SIGTRAP, &o4, nullptr);
     return r;
 }
@@ -662,11 +977,36 @@ extern "C" bool purplish_jit_pool_verify(bool reprepare) {
         const size_t last = g_pool.size - Pool::kPg;
         const int a = probe_call(g_pool.rw, g_pool.rx, 7);
         const int b = probe_call(g_pool.rw + last, g_pool.rx + last, 9);
-        memset(g_pool.rw, 0, 8);
-        memset(g_pool.rw + last, 0, 8);
+        if (a == 7 && b == 9) {
+            oaknut_jit_write_begin();
+            memset(g_pool.rw, 0, 8);
+            memset(g_pool.rw + last, 0, 8);
+            oaknut_jit_write_end();
+        }
         if (a != 7 || b != 9) fprintf(stderr, "[jit] pool check: first page %d, last page %d (negative = signal)\n", a, b);
         return a == 7 && b == 9;
     };
+    while (g_wx != kWxDual) {
+        // A launch killed here (not a signal) leaves jitmode.trying: the next launch skips this mode (pick_mode).
+        const char* m = mode_name(g_wx);
+        if (FILE* f = fopen(jitmode_file("jitmode.trying").c_str(), "w")) { fputs(m, f); fclose(f); }
+        const bool ok = runs() && !getenv("IOSUSER_JIT_MODE_FAIL");   // _FAIL: test the fallback
+        remove(jitmode_file("jitmode.trying").c_str());
+        if (ok) return true;
+        // Nothing is in the pool yet (verify runs before the emulator allocates code memory): map it again in the
+        // next mode pick_mode allows (a forced mode falls back to the dual map).
+        fprintf(stderr, "[jit] %s pool does not run code: trying the next mode\n", m);
+        jit_step("jit: %s pool does not run code: next mode", m);
+        mode_died(m);
+        munmap(g_pool.rx, g_pool.size);
+        g_wx = kWxDual;
+        g_pool.init = false; g_pool.on = false; g_pool.rx = g_pool.rw = nullptr;
+        g_pool.given.clear(); g_pool.freed_at.clear(); g_pool.freed.clear();
+        g_pool.bump = g_pool.live = g_pool.nalloc = g_pool.nfree = 0;
+        if (getenv("PURPLISH_JIT_MODE")) setenv("PURPLISH_JIT_MODE", "dual", 1);
+        g_pool.setup();
+        if (!g_pool.on) return false;
+    }
     if (runs()) return true;
 #if TARGET_OS_IPHONE
     for (int i = 1; reprepare && i <= 2 && jit_traced(); i++) {
@@ -681,6 +1021,10 @@ extern "C" bool purplish_jit_pool_verify(bool reprepare) {
 
 extern "C" void purplish_jit_pool_probe(const char* docs) {
     if (const char* e = getenv("IOSUSER_JIT_POOL_PROBE"); e && atoi(e) == 0) return;   // A/B: no probe
+    if (g_wx != kWxDual) {   // the probe writes the pool without the write scopes; it is a dual-map test
+        fprintf(stderr, "[jitprobe] off: %s pool\n", mode_name(g_wx));
+        return;
+    }
     const std::string marker = std::string(docs ? docs : ".") + "/jitprobe.marker";
     auto mark = [&](const char* step) { if (FILE* f = fopen(marker.c_str(), "w")) { fputs(step, f); fclose(f); } };
     if (FILE* f = fopen(marker.c_str(), "r")) {

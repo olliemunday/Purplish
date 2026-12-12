@@ -86,6 +86,8 @@ extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t
 extern "C" bool purplish_jit_pool_setup_late(void);   // native/cpu/dual_map.cpp
 extern "C" bool purplish_jit_pool_verify(bool reprepare);   // native/cpu/dual_map.cpp
 extern "C" void purplish_jit_pool_probe(const char* docs);   // native/cpu/dual_map.cpp
+extern "C" const char* purplish_jit_mode(void);   // native/cpu/dual_map.cpp
+extern "C" const char* purplish_jit_mode_reason(void);   // native/cpu/dual_map.cpp
 namespace perf {   // native/host/perf.h (not on this target's include path)
 extern bool on;
 void init();
@@ -225,6 +227,9 @@ static std::string env_or(const char* k, const char* d) { const char* v = getenv
 // image init, before main(): the debugger must already be attached then.
 static double g_ctor_t, g_ctor_fp, g_ctor_av, g_main_t, g_main_fp, g_main_av;
 static bool g_ctor_traced;
+static void stage(const char* s);                       // Documents/stage.log step trail (below)
+static const char kLaunchOk[] = "launch ok";            // stage.log: start-up done (see stage_start)
+static bool g_safe_start = false;                        // the previous launch died while starting
 static char g_selfjit[96] = "self-jit: not tried";   // try_self_jit result, logged to run.log from didFinishLaunching
 static char g_pool_why[96];                              // how early_ctor picked the pool size
 static char g_pool_mb[16];   // plain array: set before this file's own C++ global init could run
@@ -1210,6 +1215,7 @@ static void* emu_thread(void*) {
             : how == 1 ? "Waiting for JIT debugger: opening StikDebug (or run apprt/ios/run.sh)..."
                        : "Waiting for JIT: no debugger yet (StikDebug, a pairing file, or apprt/ios/run.sh)");
         if (how == 1) purplish_open_jit_helper();
+        stage(kLaunchOk);   // the app is up and only waits; a debugger that kills it later is a new start-up
         double w0 = now_s();
         // Pre-iOS 26: a debugger that attaches and detaches at once (TrollStore "Open with JIT") leaves only CS_DEBUGGED.
         while ((!is_traced() || !cs_debugged()) && !purplish_jit_granted()) usleep(100000);
@@ -1228,9 +1234,15 @@ static void* emu_thread(void*) {
                                  return sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26; }();
     // 2b. Check the pool runs code while the debugger is still here to prepare it again: the helper reports no
     // prepare failure, and booting on an unprepared pool dies at the first JIT block (KERN_CODESIGN_ERROR).
-    if (pool) {
+    // Logged before the check: a launch killed inside it still says which mode it tried and why (previous run).
+    LOG("JIT mode: %s (%s)", purplish_jit_mode(), purplish_jit_mode_reason());
+    if (pool && g_safe_start) {
+        LOG("Safe start: JIT pool check skipped, the emulator will not start this time.");
+        pool = false;
+    } else if (pool) {
+        stage("jit verify: start");
         const bool runs = purplish_jit_pool_verify(is_traced() && txm);
-        LOG("JIT pool check: %s", runs ? "runs code" : "FAILED, the pool does not run code");
+        LOG("JIT pool check: %s, %s", runs ? "runs code" : "FAILED, the pool does not run code", purplish_jit_mode());
         if (!runs) pool = false;
     }
     // 3. Detach the debugger (none when JIT was already granted: the brk would SIGTRAP).
@@ -1245,11 +1257,13 @@ static void* emu_thread(void*) {
     if (!pool) {
         g_ui_phase = UI_FAILED;
         LOG("JIT memory setup failed. Quit Purplish, then open it again from StikDebug.");
+        stage(kLaunchOk);
         return nullptr;
     }
     footprint_line("after-detach");
     purplish_jit_pool_probe(g_docs.c_str());   // give-back / TXM device probe, then initial give-back (run.log [jitprobe])
     footprint_line("after-probe");
+    stage(kLaunchOk);
     return boot_thread(nullptr);
 }
 
@@ -1439,6 +1453,14 @@ static void* footprint_thread(void*) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     LOG("launched, pid %d, docs %s", getpid(), g_docs.c_str());
+    if (g_safe_start) {
+        LOG("The last launch closed while starting. Safe start: JIT stays off this time. Share the log, then open Purplish again.");
+        if (FILE* f = fopen((g_docs + "/stage.prev.log").c_str(), "r")) {
+            char ln[512];
+            while (fgets(ln, sizeof ln, f)) { ln[strcspn(ln, "\n")] = 0; LOG_QUIET("  last launch: %s", ln); }
+            fclose(f);
+        }
+    }
     LOG("%s", g_selfjit);
     LOG("%s", g_pool_why);
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil
@@ -1518,6 +1540,59 @@ static void stage(const char* s) {
     std::string p = std::string(h) + "/Documents/stage.log";
     int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) { write(fd, s, strlen(s)); write(fd, "\n", 1); close(fd); }
+}
+
+// ---- Start-up step trail and safe start ----
+// Documents/stage.log holds this launch's steps (stage() here, jit_step() in native/cpu/dual_map.cpp), each written
+// straight to the file, so a launch that iOS kills outright (no crash handler runs) still shows how far it got.
+// "launch ok" marks start-up as done (JIT set up, or waiting for a debugger). A trail that starts with kStageTag and
+// does not end with "launch ok" belongs to a launch that died while starting: it is kept as stage.prev.log, copied
+// into run.log, and this launch is a safe start (dual-map pool, no JIT pool check, so no emulator start), which opens
+// the app so the log can be shared. The launch after a safe start is a normal one again.
+static const char kStageTag[] = "stage v2";
+static char g_stage_path[1024];   // for the crash handler (no allocation there)
+static struct sigaction g_old_crash[32];
+static void crash_note(int sig, siginfo_t* si, void* ctx) {
+    // Async-signal-safe: hex by hand, one write.
+    char b[128]; size_t n = 0;
+    auto put = [&](const char* t) { while (*t && n < sizeof b - 1) b[n++] = *t++; };
+    auto hex = [&](uint64_t v) { put("0x"); char t[17]; int i = 16; t[i] = 0; do { t[--i] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v && i); put(t + i); };
+    put("crash: signal "); char d[4] = {(char)('0' + sig / 10), (char)('0' + sig % 10), 0}; put(sig < 10 ? d + 1 : d);
+    put(" pc "); hex(ctx ? ((ucontext_t*)ctx)->uc_mcontext->__ss.__pc : 0);
+    put(" addr "); hex((uint64_t)(si ? si->si_addr : nullptr));
+    b[n++] = '\n';
+    if (g_stage_path[0]) { int fd = open(g_stage_path, O_WRONLY | O_CREAT | O_APPEND, 0644); if (fd >= 0) { write(fd, b, n); close(fd); } }
+    // Then whatever handled it before (default: the crash iOS reports).
+    if (sig > 0 && sig < 32) sigaction(sig, &g_old_crash[sig], nullptr);
+    if (sig == SIGABRT) raise(sig);
+}
+static void stage_start(const char* home) {
+    if (!home) return;
+    const std::string dir = std::string(home) + "/Documents/";
+    snprintf(g_stage_path, sizeof g_stage_path, "%sstage.log", dir.c_str());
+    std::string prev;
+    if (FILE* f = fopen(g_stage_path, "r")) {
+        char ln[512];
+        while (fgets(ln, sizeof ln, f)) prev += ln;
+        fclose(f);
+    }
+    std::string last = prev;
+    while (!last.empty() && last.back() == '\n') last.pop_back();
+    if (size_t nl = last.rfind('\n'); nl != std::string::npos) last = last.substr(nl + 1);
+    g_safe_start = prev.compare(0, sizeof kStageTag - 1, kStageTag) == 0 && last != kLaunchOk;
+    if (g_safe_start) {
+        rename(g_stage_path, (dir + "stage.prev.log").c_str());
+        if (!getenv("PURPLISH_JIT_MODE")) setenv("PURPLISH_JIT_MODE", "dual", 1);   // no commpage read, no MAP_JIT
+    } else {
+        unlink(g_stage_path);
+    }
+    stage(kStageTag);
+    if (g_safe_start) stage("safe start: the previous launch died while starting (stage.prev.log)");
+    struct sigaction sa = {};
+    sa.sa_sigaction = crash_note;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &sa, &g_old_crash[sig]);
 }
 static void skip_jit_brk(int sig, siginfo_t*, void* ctx) {
     ucontext_t* uc = (ucontext_t*)ctx;
@@ -1636,7 +1711,7 @@ __attribute__((constructor(101))) static void early_ctor(void) {
         setenv("TMPDIR", "/var/mobile/Library/Purplish/tmp/", 1);
     }
     const char* h = getenv("HOME");
-    if (h) unlink((std::string(h) + "/Documents/stage.log").c_str());
+    stage_start(h);
     stage("ctor");
     // PURPLISH_PERF=1 -> the emulator's IOSUSER_PERF (read by perf.cpp's static initializer, after this one).
     // Off: drop a previous run's perf.log so run.sh does not fetch a stale one.

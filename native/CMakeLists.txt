@@ -23,6 +23,12 @@ add_subdirectory("${DYNARMIC_SRC}" dynarmic EXCLUDE_FROM_ALL)
 if (IOS_USER_DUAL_MAP)
     target_compile_definitions(dynarmic PUBLIC OAKNUT_DUAL_MAP)
 endif()
+# TrollStore / jailbreak core: on TXM chips (A15+) before iOS 26 the JIT pool is one mapping whose pages flip RW/RX
+# (then MAP_JIT, then the dual map; cpu/dual_map.cpp "Code-write modes"). apprt/ios/core.sh sets it for MIN_IOS 16.0.
+option(IOS_USER_MAPJIT_AUTO "single-mapping JIT pool (flip / MAP_JIT) on TXM chips before iOS 26" OFF)
+if (IOS_USER_MAPJIT_AUTO)
+    set_property(SOURCE cpu/dual_map.cpp APPEND PROPERTY COMPILE_DEFINITIONS PURPLISH_MAPJIT_AUTO)
+endif()
 
 # iOS: the emulator is a static library linked into the app in ios/ (entry point ios_user_main).
 # IOS_USER_HOST_APP (macOS): the same for the Mac app (apprt/mac): static library, main renamed, the screen is an

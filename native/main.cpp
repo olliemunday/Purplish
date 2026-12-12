@@ -115,6 +115,9 @@ extern "C" bool ios_user_request_reboot(int howto) {
 static std::function<int(const char*)> g_host_pressure;
 extern "C" void purplish_jit_pool_trim(void);   // cpu/dual_map.cpp (no-op without the pool)
 extern "C" void purplish_jit_pool_probe(const char* docs);   // cpu/dual_map.cpp
+extern "C" bool purplish_jit_pool_verify(bool reprepare);   // cpu/dual_map.cpp
+extern "C" bool purplish_jit_pool_setup_late(void);   // cpu/dual_map.cpp
+extern "C" const char* purplish_jit_mode(void);   // cpu/dual_map.cpp
 extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), bool (*kill)(bool));   // cpu/dual_map.cpp
 extern "C" int ios_user_memory_pressure(const char* why) {
 #ifdef OAKNUT_DUAL_MAP
@@ -718,6 +721,13 @@ int main(int argc, char** argv) {
 #ifdef OAKNUT_DUAL_MAP
     // IOSUSER_JIT_PROBE=<dir>: the device give-back probe (the iPhone app runs it after the debugger detaches).
     if (const char* pd = getenv("IOSUSER_JIT_PROBE")) purplish_jit_pool_probe(pd);
+    // Mac test of the app's pool check (apprt/ios/main.mm), e.g. with PURPLISH_JIT_MODE=flip or mapjit; IOSUSER_JIT_MODE_FAIL=1
+    // also runs the MAP_JIT -> dual map fallback.
+    if (getenv("IOSUSER_JIT_VERIFY")) {
+        purplish_jit_pool_setup_late();   // macOS sets the pool up lazily; the app has it from image init
+        const bool ok = purplish_jit_pool_verify(false);
+        fprintf(stderr, "[jit] pool check: %s, %s\n", ok ? "runs code" : "FAILED", purplish_jit_mode());
+    }
 #endif
     cpu::set_pool_victim([](bool suspended_only) { return s_pool_k->kill_for_code_pool(suspended_only); });
 #ifdef OAKNUT_DUAL_MAP

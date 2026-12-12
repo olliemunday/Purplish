@@ -19,6 +19,8 @@ if [[ ! -f $DIR/build.ninja ]]; then
         -DIOS_USER_SOFTMEM=ON -DIOS_USER_DUAL_MAP=ON -DIOS_USER_GLES=ON -DIOS_USER_GLES_MINIGLIB=ON \
         -DBoost_INCLUDE_DIR=$(brew --prefix boost)/include >/dev/null
 fi
+# Single-mapping JIT pool (flip, then MAP_JIT) on TXM chips (A15+) before iOS 26: TrollStore / jailbreak core only.
+cmake -S $REPO/native -B $DIR -DIOS_USER_MAPJIT_AUTO=$([[ $MIN == 16.0 ]] && echo ON || echo OFF) >/dev/null
 echo "== build core $DIR"
 ninja -C $DIR ios-user | tail -1
 # The guest OpenGLES (apprt/ios/CMakeLists.txt GLES_OVERRIDE defaults to this path).

@@ -1,0 +1,68 @@
+Purplish: single-mapping code-write modes (native/cpu/dual_map.cpp, TXM/SPTM hosts before iOS 26: flip, MAP_JIT):
+code writes outside the Unprotect/ProtectCodeMemory pairs run under oaknut::JitWriteScope. IOSUSER_JIT_NO_EH=1: no
+Mach exception handler (macOS flip tests). Needs the oaknut-purplish.patch hooks. Apply last: git -C <dynarmic> apply <file>
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -53,10 +53,14 @@
+     block_entries.max_load_factor(0.85f);
+     block_references.max_load_factor(0.85f);
+ 
+-    exception_handler.Register(mem, code_cache_size);
+-    exception_handler.SetFastmemCallback([this](u64 host_pc) {
+-        return FastmemCallback(host_pc);
+-    });
++    // Purplish: IOSUSER_JIT_NO_EH=1 (macOS tests of the flip code-write mode, native/cpu/dual_map.cpp): no Mach
++    // exception handler, so the host's SIGBUS handler sees faults in JIT code (iOS builds have none anyway).
++    if (!std::getenv("IOSUSER_JIT_NO_EH")) {
++        exception_handler.Register(mem, code_cache_size);
++        exception_handler.SetFastmemCallback([this](u64 host_pc) {
++            return FastmemCallback(host_pc);
++        });
++    }
+     reserved_bytes = code_cache_size;
+ }
+ 
+@@ -415,6 +419,9 @@
+         }
+         return block_entry;
+     }
++    // Purplish MAP_JIT mode: this thread writes code from here (translation, linking, new chunks) and is back to
++    // RX before it returns to JIT code.
++    const oaknut::JitWriteScope write_scope;
+ 
+     if (dynarmic_pcache_find && PcacheRole()) {
+         if (CodePtr p = InstallCached(descriptor)) {
+@@ -471,6 +478,8 @@
+     if (descriptors.empty()) {
+         return;  // nothing in the range (still reported as one invalidation)
+     }
++    // MAP_JIT mode: also called from callbacks (fastmem, guest stores to code), which return straight to JIT code.
++    const oaknut::JitWriteScope write_scope;
+     UnprotectCodeMemory();
+ 
+     for (const auto& descriptor : descriptors) {
+@@ -553,6 +562,7 @@
+ }
+ 
+ bool AddressSpace::AddChunk(size_t min_size) {
++    const oaknut::JitWriteScope write_scope;  // MAP_JIT mode: helpers are emitted into the new chunk
+     // Prefer a slice right after the current chunk (keeps a space's code within B range, so links stay direct).
+     const void* hint = reinterpret_cast<const void*>(cur_ref.rx + cur_ref.size);
+     const auto round64k = [](size_t x) { return (x + 0xffff) & ~size_t(0xffff); };
+@@ -598,10 +608,12 @@
+     }
+     tail_bytes += GetRemainingSize();
+     reserved_bytes += n;
+-    chunk->eh.Register(chunk->mem, n);
+-    chunk->eh.SetFastmemCallback([this](u64 host_pc) {
+-        return FastmemCallback(host_pc);
+-    });
++    if (!std::getenv("IOSUSER_JIT_NO_EH")) {
++        chunk->eh.Register(chunk->mem, n);
++        chunk->eh.SetFastmemCallback([this](u64 host_pc) {
++            return FastmemCallback(host_pc);
++        });
++    }
+     code.~CodeGenerator();
+     new (&code) oaknut::CodeGenerator(chunk->mem.wptr(), chunk->mem.ptr());
+     cur_chunk_size = n;
