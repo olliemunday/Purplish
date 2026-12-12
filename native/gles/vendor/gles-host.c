@@ -7587,6 +7587,29 @@ static char *gles_es2_glsl(const char *src)
  * (gles_es2_fetch_refresh), which is what it holds when the draw starts.
  * shortcut: the declarations stand where the #extension stood, so an #extension after it fails the compile; none
  * seen, move them below the last one if one comes. */
+#ifdef GLES_HOST_ANGLE
+/* An ES host compiles the guest's GLSL as it is, and a modern Apple GPU runs mediump and lowp as real fp16,
+ * in the vertex stage too. The SGX these apps were made for ran vertex shaders at fp32, and its texture reads
+ * from an unchanged varying at full precision. At fp16 positions and atlas UVs round (Minecraft PE 0.14:
+ * gaps between blocks and flickering objects, gone at highp). So every precision
+ * qualifier becomes highp, in both stages alike (a uniform both use must match). PURPLISH_GL_HIGHP=0 keeps
+ * the source as the guest gave it. */
+static char *gles_es2_highp(const char *src)
+{
+    static int on = -1;
+    static GRegex *re;
+
+    if (on < 0) {
+        const char *e = getenv("PURPLISH_GL_HIGHP");
+        on = !e || atoi(e) != 0;
+        if (on) re = g_regex_new("\\b(?:mediump|lowp)\\b", G_REGEX_OPTIMIZE, 0, NULL);
+    }
+    if (!on || !re) return g_strdup(src);
+    char *out = g_regex_replace_literal(re, src, -1, 0, "highp", 0, NULL);
+    return out ? out : g_strdup(src);
+}
+#endif
+
 static char *gles_es2_fetch_glsl(const char *src)
 {
     static const char ext[] = "#extension GL_APPLE_shader_framebuffer_fetch";
@@ -8488,7 +8511,7 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         }
         g_autofree char *fetched = gles_es2_fetch_glsl(src->str);
 #ifdef GLES_HOST_ANGLE
-        glsl = g_strdup(fetched);               /* an ES host compiles ES GLSL as it is */
+        glsl = gles_es2_highp(fetched);         /* an ES host compiles ES GLSL as it is, at highp */
 #else
         glsl = gles_es2_glsl(fetched);
 #if !defined(GLES_HOST_EAGL)
