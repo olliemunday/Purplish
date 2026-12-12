@@ -53,8 +53,8 @@ struct SettingsPage: View {
                     Text("Start In")
                 } footer: {
                     Text(m.startView == .real
-                         ? "iOS opens on the 3D iPhone at its real size. Switch views any time from the menu."
-                         : "iOS opens with its screen filling the width, without the 3D iPhone. Switch views any time from the menu.")
+                         ? "iOS opens on the 3D \(m.device.kind) at its real size. Switch views any time from the menu."
+                         : "iOS opens with its screen filling the width, without the 3D \(m.device.kind). Switch views any time from the menu.")
                 }
             }
 
@@ -190,7 +190,7 @@ extension EmuModel {
         case .needRootfs:
             return "Purplish builds iOS \(osVersion) from Apple's restore file. It downloads about \(osVersion.hasPrefix("7") ? "1.2 GB" : "940 MB") and needs 3 GB free. " + PlatformInfo.ipswHint
         case .installing: return "Getting iOS \(osVersion). Keep Purplish open."
-        case .priming: return "iOS is setting itself up, like a new iPhone. This takes about two minutes, once."
+        case .priming: return "iOS is setting itself up, like a new \(device.kind). This takes about two minutes, once."
         case .ready: return "Tap \(deviceName) to turn it on or change its options."
         case .off: return "\(deviceName) is turned off. Tap it to turn it on again."
         default: return nil
@@ -263,7 +263,7 @@ struct DeviceOptionsSection: View {
             }
             Button { confirmJB = true } label: {
                 HStack {
-                    Label(m.jailbreak == .failed ? "Try Jailbreak Again" : "Jailbreak iPhone", systemImage: "lock.open")
+                    Label(m.jailbreak == .failed ? "Try Jailbreak Again" : "Jailbreak \(m.device.kind)", systemImage: "lock.open")
                     Spacer()
                     if jbBusy { ProgressView().controlSize(.small) }
                     if m.jailbreak == .done { Image(systemName: "checkmark").foregroundStyle(.tint) }
@@ -308,7 +308,7 @@ struct DeviceOptionsSection: View {
         .alert("Reset Device", isPresented: $infoReset) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("Deletes your settings, apps and data and starts iOS \(m.osVersion) fresh, like a new iPhone. iOS stays on this device.")
+            Text("Deletes your settings, apps and data and starts iOS \(m.osVersion) fresh, like a new \(m.device.kind). iOS stays on this device.")
         }
         .alert("Erase Device", isPresented: $infoErase) {
             Button("OK", role: .cancel) {}
@@ -329,7 +329,7 @@ struct DeviceOptionsSection: View {
             Text(up ? "iOS \(m.osVersion) turns off and all its settings and data are deleted."
                     : "All settings and data in iOS \(m.osVersion) are deleted.")
         }
-        .alert("Jailbreak iPhone?", isPresented: $confirmJB) {
+        .alert("Jailbreak \(m.device.kind)?", isPresented: $confirmJB) {
             Button("Jailbreak") { m.startJailbreak() }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -553,7 +553,7 @@ struct StorageVersionPage: View {
                     }
                 }
             } footer: {
-                Text("Reset starts this iOS fresh, like a new iPhone. Delete removes it; you can restore it again.")
+                Text("Reset starts this iOS fresh, like new. Delete removes it; you can restore it again.")
             }
             .disabled(busy)
         }

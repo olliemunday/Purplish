@@ -63,8 +63,9 @@ struct PhoneSpec: Hashable {
     let screenPx: CGSize                                // guest framebuffer
     let bodyUnits: CGFloat, bodyMidY: CGFloat           // 3D model: body height (units), body centre above the origin
     // top bezel cut allowed on short hosts, then chin cut (Home-button hosts). Mac: never cut, the window can grow.
-    var maxTrim: CGFloat { PlatformInfo.isMac ? 0 : 5.0 }
-    var maxTrimChin: CGFloat { PlatformInfo.isMac ? 0 : 3.0 }
+    // iPad: never cut either (the 3D model can't be cut, and centred it would run off the top): it shrinks.
+    var maxTrim: CGFloat { PlatformInfo.isMac || PlatformInfo.isPad ? 0 : 5.0 }
+    var maxTrimChin: CGFloat { PlatformInfo.isMac || PlatformInfo.isPad ? 0 : 3.0 }
 
     /// iPhone 4 and 4S (same shell): Apple MFi drawing, as built in the 3d/iphone4_* / iphone4s_* models
     /// (3d/iphone4-4s/NOTES.md; 1 unit = 23.71 mm): body 58.55 x 115.15, corner R8.3, display 49.92 x 74.88 at 20.13 from
@@ -126,6 +127,8 @@ enum HostDisplay {
         case "iPhone13,1", "iPhone14,4": ppi = 476                                           // 12 mini, 13 mini
         case "iPhone10,3", "iPhone10,6", "iPhone11,2", "iPhone11,4", "iPhone11,6",
              "iPhone12,3", "iPhone12,5": ppi = 458                                           // X, XS, 11 Pro
+        case "iPad4,4", "iPad4,5", "iPad4,6", "iPad4,7", "iPad4,8", "iPad4,9", "iPad5,1", "iPad5,2",
+             "iPad11,1", "iPad11,2", "iPad14,1", "iPad14,2", "iPad16,1", "iPad16,2": ppi = 326   // iPad mini 2 and up
         default:
             if UIDevice.current.userInterfaceIdiom == .pad { ppi = 264 }
             else if native < 2.2 { ppi = 326 }                                               // 2x phones
@@ -217,7 +220,8 @@ struct PhoneView: View {
         // Bottom-aligned: Home button just above the host's home indicator, screen just above it with a small gap.
         // below the top bar (volume, menu, Sleep/Wake: glass buttons ~36 pt tall), so it never covers the status bar
         let topGap = PlatformInfo.isMac ? 46 : PhoneView.barTop(ins, adaptive: true) + 44
-        let bottomGap = PlatformInfo.isMac ? 10 : ins.bottom > 0 ? max(ins.bottom - 12, 8) : 8   // indicator is ~13 pt tall from the edge
+        // iPhone: the indicator is ~13 pt tall from the edge. iPad: the inset (20 pt) is the indicator itself.
+        let bottomGap = PlatformInfo.isMac ? 10 : PlatformInfo.isPad ? max(ins.bottom, 8) + 2 : ins.bottom > 0 ? max(ins.bottom - 12, 8) : 8
         let gap: CGFloat = 12
         let home = min(64, max(44, W * 0.15))
         let hy = H - bottomGap - home / 2
@@ -237,10 +241,13 @@ struct PhoneView: View {
         // Width sets the size. If the phone (Sleep/Wake button included) then runs off a short host
         // (SE: 667 pt), the top bezel is trimmed up to maxTrim mm, then the chin up to maxTrimChin mm;
         // only past that does it shrink.
-        let whole = ins.bottom == 0
+        // iPad: room for the whole body (home indicator or not), centred in the window, like the Mac.
+        let pad = PlatformInfo.isPad
+        let whole = ins.bottom == 0 || pad
         // Mac: room for the window buttons and the menu button above the phone, a margin below and at the sides.
-        let bottomGap: CGFloat = PlatformInfo.isMac ? 18 : whole ? 6 : max(ins.bottom, 8) + 4
-        let topGap = PlatformInfo.isMac ? 46 : ins.top + 6
+        let bottomGap: CGFloat = PlatformInfo.isMac ? 18 : pad ? max(ins.bottom, 8) + 8 : whole ? 6 : max(ins.bottom, 8) + 4
+        // iPad: below the corner menu (glass button, ~40 pt from the top).
+        let topGap = PlatformInfo.isMac ? 46 : pad ? max(ins.top, 8) + 48 : ins.top + 6
         let avail = H - bottomGap - topGap
         let k0 = min(HostDisplay.ptPerMM, (gw - (PlatformInfo.isMac ? 40 : 8)) / (PhoneSpec.current.bodyW + 2))
         let shown = 0.7 + (whole ? PhoneSpec.current.bodyH : PhoneSpec.current.homeY + PhoneSpec.current.homeD / 2)   // 0.7: Sleep/Wake bump
@@ -252,7 +259,8 @@ struct PhoneView: View {
         let chin = PhoneSpec.current.bodyH - PhoneSpec.current.screenTop - PhoneSpec.current.screenH // screen bottom to body bottom, mm
         let homeOff = (PhoneSpec.current.homeY - PhoneSpec.current.screenTop - PhoneSpec.current.screenH) * (chin - trimChin) / chin
         let bw = PhoneSpec.current.bodyW * k, bh = (PhoneSpec.current.bodyH - trim - trimChin) * k
-        let by = whole ? H - bottomGap - bh
+        let by = pad ? topGap + max(0, avail - bh) / 2
+               : whole ? H - bottomGap - bh
                        : H - bottomGap - PhoneSpec.current.homeD * k / 2 - (top + PhoneSpec.current.screenH + homeOff) * k
         let sh = PhoneSpec.current.screenH * k
         return Layout(k: k, trim: trim, top: top, f: top / PhoneSpec.current.screenTop,   // f: squeeze for parts in the top bezel

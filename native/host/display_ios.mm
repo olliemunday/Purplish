@@ -222,12 +222,37 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
             [l addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
         });
     // Device motion -> guest accelerometer + gyro HID services (iOS 6 profile). Raw CoreMotion samples at
-    // 100 Hz in the device frame (the app is portrait-only, so no axis remap); the guest's locationd does
-    // its own fusion and calibration as it would with the real sensors. PURPLISH_MOTION=0 turns it off.
+    // 100 Hz, turned from the host's device frame into its window's frame: the guest screen is always drawn
+    // upright in the window, so the guest must feel the window's "up". The host UI is portrait-only (iPhone and
+    // iPad), so this is normally no turn; it covers an iPadOS that turns the window anyway. The guest's locationd does its own fusion and calibration as it would with the
+    // real sensors. PURPLISH_MOTION=0 turns it off.
     const char* mv = getenv("PURPLISH_MOTION");
     if (first && d->cb.motion && (!mv || atoi(mv) != 0)) {
-        auto motion = [](const MotionSample& m) { if (g_display && g_display->cb.motion) g_display->cb.motion(m); };
+        static std::atomic<int> uiOrient{(int)UIInterfaceOrientationPortrait};
+        auto motion = [](MotionSample m) {
+            // Device x right, y up (portrait). Landscape Right (Home on the right): device up is window left.
+            auto turn = [](float& x, float& y) {
+                float dx = x, dy = y;
+                switch ((UIInterfaceOrientation)uiOrient.load(std::memory_order_relaxed)) {
+                case UIInterfaceOrientationPortraitUpsideDown: x = -dx; y = -dy; break;
+                case UIInterfaceOrientationLandscapeRight: x = -dy; y = dx; break;
+                case UIInterfaceOrientationLandscapeLeft: x = dy; y = -dx; break;
+                default: break;
+                }
+            };
+            turn(m.ax, m.ay); turn(m.gx, m.gy); turn(m.mx, m.my);
+            if (g_display && g_display->cb.motion) g_display->cb.motion(m);
+        };
         dispatch_async(dispatch_get_main_queue(), ^{
+            // The window's orientation, read on the main thread (UIKit) for the motion queue.
+            static NSTimer* orientTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer*) {
+                for (UIScene* sc in UIApplication.sharedApplication.connectedScenes)
+                    if ([sc isKindOfClass:UIWindowScene.class] && sc.activationState != UISceneActivationStateUnattached) {
+                        uiOrient.store((int)((UIWindowScene*)sc).effectiveGeometry.interfaceOrientation, std::memory_order_relaxed);
+                        break;
+                    }
+            }];
+            (void)orientTimer;
             static CMMotionManager* mm = [CMMotionManager new];
             static NSOperationQueue* q = [NSOperationQueue new];
             q.maxConcurrentOperationCount = 1;

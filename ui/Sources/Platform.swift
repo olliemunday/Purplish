@@ -26,6 +26,7 @@ enum Haptic {
 
 enum PlatformInfo {
     static let isMac = true
+    static let isPad = false
     /// Where an IPSW can be dropped in to skip the download (apprt/mac/host.mm ipsw_source).
     static let ipswHint = "An .ipsw in Downloads or in Purplish's Application Support folder is used instead, if there is one."
     static let hostName = "this Mac"
@@ -72,8 +73,11 @@ enum Haptic {
 
 enum PlatformInfo {
     static let isMac = false
+    /// iPad host: the window can be any size (Split View, Stage Manager) and turn to landscape; there is room for the
+    /// whole phone at real size.
+    static let isPad = UIDevice.current.userInterfaceIdiom == .pad
     static let ipswHint = "An .ipsw in Purplish's Documents folder (Files app) is used instead, if there is one."
-    static let hostName = "this iPhone"
+    static let hostName = isPad ? "this iPad" : "this iPhone"
     static let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     static var isActive: Bool { UIApplication.shared.applicationState == .active }
     static let didBecomeActive = UIApplication.didBecomeActiveNotification

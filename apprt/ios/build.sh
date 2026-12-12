@@ -24,7 +24,7 @@ xcodebuild -project $BUILD/app/xcode/PurplishApp.xcodeproj -target Purplish -con
 APP=$BUILD/app/xcode/Release-iphoneos/Purplish.app
 echo "built $APP"
 if [[ "$1" == install ]]; then
-    DEV=${DEVICE:-$(xcrun devicectl list devices 2>/dev/null | awk '/physical/ && /iPhone/ && /available/ {for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-/) print $i}' | head -1)}
+    DEV=${DEVICE:-$(xcrun devicectl list devices 2>/dev/null | awk '/physical/ && /iPhone|iPad/ && /available/ {for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-/) print $i}' | head -1)}
     [[ -n "$DEV" ]] || { echo "no available iPhone (set DEVICE)"; exit 1; }
     echo "== install on $DEV"
     xcrun devicectl device install app --device $DEV $APP | grep -i "installed" || true

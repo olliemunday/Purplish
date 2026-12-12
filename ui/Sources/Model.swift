@@ -23,6 +23,8 @@ struct DeviceDef: Identifiable, Hashable {
     let model: String       // Resources/<model>.usdz (3d/<model>/<model>.usdz)
     let profile: String     // native/profile: ios-user --profile (default firmware)
     let spec: PhoneSpec     // sizes (ui/Sources/Phone.swift)
+    /// "iPhone" or "iPad", for text about the emulated device.
+    var kind: String { name.hasPrefix("iPad") ? "iPad" : "iPhone" }
     var extraFirmwares: [FirmwareDef] = []
     var beta = false        // the default firmware is in bring-up too (shown as beta)
     /// Colourways (3D model per colour; the first is the default). Empty: one look, `model`. Picked per device

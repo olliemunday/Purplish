@@ -97,6 +97,16 @@ extern "C" __attribute__((noinline, naked)) void purplish_jit_detach(void) {
     __asm__ volatile("mov x16, #0\n brk #0xf00d\n ret\n");
 }
 
+/// "this iPhone" / "this iPad", for messages about the host.
+static const char *host_name() {
+    // Not UIDevice: LOG runs off the main thread. hw.machine is "iPad14,1", "iPhone12,1", ...
+    static const bool pad = [] {
+        char m[64] = {0}; size_t n = sizeof(m) - 1;
+        return sysctlbyname("hw.machine", m, &n, nullptr, 0) == 0 && strncmp(m, "iPad", 4) == 0;
+    }();
+    return pad ? "this iPad" : "this iPhone";
+}
+
 static std::string g_docs;
 static double g_t0;
 // Startup state for the SwiftUI layer (Bridge.swift polls it 4x a second, not per log line).
@@ -359,7 +369,7 @@ static bool build_ipsw_package(void) {
     [[NSURL fileURLWithPath:parent] getResourceValue:&freeb forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil];
     const double need = 3.0e9;
     if (freeb && freeb.doubleValue < need) {
-        LOG("Not enough free space: iOS %s needs about %.1f GB, this iPhone has %.1f GB free.", fw->version, need / 1e9, freeb.doubleValue / 1e9);
+        LOG("Not enough free space: iOS %s needs about %.1f GB, %s has %.1f GB free.", fw->version, need / 1e9, host_name(), freeb.doubleValue / 1e9);
         return false;
     }
     ipsw::PackageOptions po;
@@ -424,7 +434,7 @@ static bool g_just_restored = false;
 static bool ensure_rootfs(void) {   // false: the device changed while waiting (check again)
     if (!env_or("PURPLISH_ARGS", "").empty() || rootfs_pushed()) return true;
     if (ipsw::package_ready(ipsw_pkg_dir())) return true;
-    LOG("iOS %s is not on this iPhone yet.", profile_name().c_str() + 3);
+    LOG("iOS %s is not on %s yet.", profile_name().c_str() + 3, host_name());
     for (;;) {
         g_ui_phase = UI_NEED_ROOTFS;
         g_build_requested = false;
@@ -1060,7 +1070,7 @@ static void wipe_rootfs_now(void) {
     std::lock_guard<std::mutex> elk(g_erase_mu);
     { std::lock_guard<std::mutex> lk(g_ipa_mu); g_overlay.clear(); }
     remove_tree(ipsw_pkg_dir());
-    LOG("Erase Device: iOS %s deleted from this iPhone", profile_name().c_str());
+    LOG("Erase Device: iOS %s deleted from %s", profile_name().c_str(), host_name());
     g_profile_changed = true;
 }
 

@@ -85,11 +85,20 @@ final class DeviceBackend: EmulatorBackend {
     }
 }
 
+/// The host UI stays portrait on iPad too (Info.plist does the same): turning the host would turn the phone and its
+/// screen with it. The guest still turns its own UI from the motion sensors.
+final class PortraitHostingController: UIHostingController<AnyView> {
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .portrait }
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .portrait }
+    @available(iOS 26.0, *)
+    override var prefersInterfaceOrientationLocked: Bool { true }   // iPadOS 26+: lock while full screen
+}
+
 @_cdecl("purplish_make_root_vc")
 func purplish_make_root_vc() -> UnsafeMutableRawPointer {
     MainActor.assumeIsolated {
         let m = EmuModel(backend: DeviceBackend())
-        let vc = UIHostingController(rootView: RootView().environmentObject(m))
+        let vc = PortraitHostingController(rootView: AnyView(RootView().environmentObject(m)))
         vc.view.backgroundColor = .black
         return Unmanaged.passRetained(vc as UIViewController).toOpaque()
     }
