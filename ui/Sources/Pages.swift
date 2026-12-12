@@ -45,14 +45,16 @@ struct SettingsPage: View {
             if Phone3DController.available {
                 Section {
                     Picker("Start In", selection: $m.startView) {
-                        ForEach([DisplayMode.real, .adaptive], id: \.self) { Label($0.title, systemImage: $0.symbol).tag($0) }
+                        ForEach([DisplayMode.fit, .real, .adaptive], id: \.self) { Label($0.title, systemImage: $0.symbol).tag($0) }
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
                 } header: {
                     Text("Start In")
                 } footer: {
-                    Text(m.startView == .real
+                    Text(m.startView == .fit
+                         ? "iOS opens on the whole 3D \(m.device.kind), at its real size if it fits on \(PlatformInfo.hostName), else scaled down to fit. Switch views any time from the menu."
+                         : m.startView == .real
                          ? "iOS opens on the 3D \(m.device.kind) at its real size. Switch views any time from the menu."
                          : "iOS opens with its screen filling the width, without the 3D \(m.device.kind). Switch views any time from the menu.")
                 }

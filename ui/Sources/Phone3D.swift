@@ -60,7 +60,7 @@ struct Stage3DView: View {
             let ins = g.safeAreaInsets
             let W = g.size.width + ins.leading + ins.trailing
             let H = g.size.height + ins.top + ins.bottom
-            let target = Stage3DView.target(mode, safeWidth: g.size.width, W: W, H: H, ins: ins)
+            let target = Stage3DView.target(mode, safeWidth: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit)
             ZStack(alignment: .topLeading) {
                 Phone3DScene(phase: m.phase, backend: m.backend, mode: mode, target: target,
                              size: CGSize(width: W, height: H), model: m.model(for: m.device), device: m.device.id, dropToken: dropToken,
@@ -94,7 +94,7 @@ struct Stage3DView: View {
                     HStack(spacing: 10) {
                         CornerMenu(open: $menuOpen)
                         // Short host (iPhone SE): Real Size runs the top edge, and its Sleep/Wake button, off the screen.
-                        if mode == .real && PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins).trim > 0 {
+                        if mode == .real && PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit).trim > 0 {
                             HoldGlassButton(symbol: "power", width: 46, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
                         }
                     }
@@ -146,7 +146,7 @@ struct Stage3DView: View {
 
     /// The model's body rect in full-screen points for each mode.
     static func target(_ mode: StageMode, safeWidth: CGFloat, W: CGFloat, H: CGFloat, ins: EdgeInsets,
-                       spec: PhoneSpec = .current) -> CGRect {
+                       fit: Bool = false, spec: PhoneSpec = .current) -> CGRect {
         let aspect = spec.bodyH / spec.bodyW
         switch mode {
         case .picker:
@@ -157,7 +157,7 @@ struct Stage3DView: View {
         case .real:
             // Same place and size as the drawn phone: screen where PhoneView puts it, the body around it. The top
             // bezel is never trimmed here (a model can't be cut); on a short host it just runs off the top.
-            let L = PhoneView.realLayout(width: safeWidth, W: W, H: H, ins: ins)
+            let L = PhoneView.realLayout(width: safeWidth, W: W, H: H, ins: ins, fit: fit)
             let bodyTop = L.sy - L.sh / 2 - PhoneSpec.current.screenTop * L.k
             let bw = PhoneSpec.current.bodyW * L.k, bh = PhoneSpec.current.bodyH * L.k
             return CGRect(x: (W - bw) / 2, y: bodyTop, width: bw, height: bh)

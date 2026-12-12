@@ -6,12 +6,13 @@ import os
 
 enum Route: Hashable { case graphics, jit, storage }
 
-/// How the running phone is shown. real: the 3D model at real size, resting at the bottom (as the drawn phone was);
+/// How the running phone is shown. fit (default): real size when the whole body fits, else scaled down to fit, centred;
+/// real: the 3D model at real size, resting at the bottom (as the drawn phone was), bezels trimmed on a short host;
 /// free: the 3D model centred, turned and zoomed by hand; adaptive: the screen fills the width (2D, no model).
 enum DisplayMode: String, CaseIterable {
-    case real, free, adaptive
-    var title: String { ["Real Size", "Free", "Adaptive"][Self.allCases.firstIndex(of: self)!] }
-    var symbol: String { ["iphone", "rotate.3d", "arrow.up.left.and.arrow.down.right"][Self.allCases.firstIndex(of: self)!] }
+    case fit, real, free, adaptive
+    var title: String { ["Best Fit", "Real Size", "Free", "Adaptive"][Self.allCases.firstIndex(of: self)!] }
+    var symbol: String { ["arrow.down.right.and.arrow.up.left", "iphone", "rotate.3d", "arrow.up.left.and.arrow.down.right"][Self.allCases.firstIndex(of: self)!] }
 }
 
 /// A device the startup picker shows (as its 3D model). The host boots the selected one (its --profile), each with
@@ -188,13 +189,17 @@ final class EmuModel: ObservableObject {
 
     @Published var phase: Phase = .starting
     @Published var status = ""
-    /// Phone screen vs startup page. Showing the phone always lands in Real Size (the 3D model glides down from the
-    /// picker); Free and Adaptive are picked afterwards from the corner menu.
+    /// Phone screen vs startup page. Showing the phone lands in the Start In view (the 3D model glides down from the
+    /// picker); the others are picked afterwards from the corner menu.
     @Published var showPhone = false {
         didSet { if showPhone && !oldValue && Phone3DController.available { displayMode = startView } }
     }
-    /// The view a booted phone opens in (Settings > Graphics > Start In), for every device: Real Size or Adaptive.
-    @Published var startView: DisplayMode = DisplayMode(rawValue: UserDefaults.standard.string(forKey: "startView") ?? "") == .adaptive ? .adaptive : .real {
+    /// The view a booted phone opens in (Settings > Graphics > Start In), for every device: Best Fit (default), Real
+    /// Size or Adaptive.
+    @Published var startView: DisplayMode = {
+        let v = DisplayMode(rawValue: UserDefaults.standard.string(forKey: "startView") ?? "") ?? .fit
+        return v == .free ? .fit : v
+    }() {
         didSet { UserDefaults.standard.set(startView.rawValue, forKey: "startView") }
     }
     @Published var showSettings = false    // startup page as a sheet over the phone
@@ -305,12 +310,12 @@ final class EmuModel: ObservableObject {
     /// the phone for Real Size and Free too.
     var adaptive: Bool {
         get { displayMode == .adaptive }
-        set { displayMode = newValue ? .adaptive : .real }
+        set { displayMode = newValue ? .adaptive : .fit }
     }
     private static func savedDisplayMode() -> DisplayMode {
         let d = UserDefaults.standard
         if let s = d.string(forKey: "displayMode"), let m = DisplayMode(rawValue: s) { return m }
-        return d.bool(forKey: "adaptiveScreen") ? .adaptive : d.bool(forKey: "phone3D") ? .free : .real   // older settings
+        return d.bool(forKey: "adaptiveScreen") ? .adaptive : d.bool(forKey: "phone3D") ? .free : .fit   // older settings
     }
     /// Release order (picker left to right). The default device is `defaultProfile` (iPhone 4), not devices[0].
     let devices = [

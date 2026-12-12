@@ -162,7 +162,7 @@ struct PhoneView: View {
             let ins = g.safeAreaInsets
             let W = g.size.width + ins.leading + ins.trailing
             let H = g.size.height + ins.top + ins.bottom
-            let L = m.adaptive ? adaptiveLayout(W: W, H: H, ins: ins) : PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins)
+            let L = m.adaptive ? adaptiveLayout(W: W, H: H, ins: ins) : PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit)
             let cx = W / 2
             ZStack(alignment: .topLeading) {
                 Color.black
@@ -234,7 +234,8 @@ struct PhoneView: View {
 
     /// iPhone 4 at real size.
     /// Also places the 3D phone in Real Size (Phone3D.swift). width: the safe-area width.
-    static func realLayout(width gw: CGFloat, W: CGFloat, H: CGFloat, ins: EdgeInsets) -> Layout {
+    /// fit (Best Fit): the whole body, centred, never trimmed: real size when it fits, else scaled down to fit.
+    static func realLayout(width gw: CGFloat, W: CGFloat, H: CGFloat, ins: EdgeInsets, fit: Bool = false) -> Layout {
         // Host with a home indicator: the phone sits low, the Home button rests just above the
         // indicator and the chin runs off the bottom edge, so fit only needs body top to Home button
         // bottom. Host with a Home button (iPhone SE, no indicator): the whole body shows.
@@ -242,18 +243,20 @@ struct PhoneView: View {
         // (SE: 667 pt), the top bezel is trimmed up to maxTrim mm, then the chin up to maxTrimChin mm;
         // only past that does it shrink.
         // iPad: room for the whole body (home indicator or not), centred in the window, like the Mac.
-        let pad = PlatformInfo.isPad
+        // Best Fit: the same on any host.
+        let pad = PlatformInfo.isPad || (!PlatformInfo.isMac && fit)
         let whole = ins.bottom == 0 || pad
         // Mac: room for the window buttons and the menu button above the phone, a margin below and at the sides.
-        let bottomGap: CGFloat = PlatformInfo.isMac ? 18 : pad ? max(ins.bottom, 8) + 8 : whole ? 6 : max(ins.bottom, 8) + 4
+        // Best Fit: as big as it can be, the body may run under the corner menu; just clear of the home bar.
+        let bottomGap: CGFloat = PlatformInfo.isMac ? 18 : fit ? max(ins.bottom - 12, 8) : pad ? max(ins.bottom, 8) + 8 : whole ? 6 : max(ins.bottom, 8) + 4
         // iPad: below the corner menu (glass button, ~40 pt from the top).
-        let topGap = PlatformInfo.isMac ? 46 : pad ? max(ins.top, 8) + 48 : ins.top + 6
+        let topGap = PlatformInfo.isMac ? 46 : fit ? max(ins.top, 8) + 8 : pad ? max(ins.top, 8) + 48 : ins.top + 6
         let avail = H - bottomGap - topGap
         let k0 = min(HostDisplay.ptPerMM, (gw - (PlatformInfo.isMac ? 40 : 8)) / (PhoneSpec.current.bodyW + 2))
         let shown = 0.7 + (whole ? PhoneSpec.current.bodyH : PhoneSpec.current.homeY + PhoneSpec.current.homeD / 2)   // 0.7: Sleep/Wake bump
         let over = max(0, shown - avail / k0)
-        let trim = min(over, PhoneSpec.current.maxTrim)
-        let trimChin = whole ? min(over - trim, PhoneSpec.current.maxTrimChin) : 0
+        let trim = pad ? 0 : min(over, PhoneSpec.current.maxTrim)
+        let trimChin = whole && !pad ? min(over - trim, PhoneSpec.current.maxTrimChin) : 0
         let k = min(k0, avail / (shown - trim - trimChin))
         let top = PhoneSpec.current.screenTop - trim                             // body top to screen top, mm
         let chin = PhoneSpec.current.bodyH - PhoneSpec.current.screenTop - PhoneSpec.current.screenH // screen bottom to body bottom, mm
