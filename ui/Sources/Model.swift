@@ -366,6 +366,9 @@ final class EmuModel: ObservableObject {
             headingOffset = 0
             guard deviceIndex != oldValue else { return }
             let fw = firmwareIndex
+            // Keep the version the old device ran: one picked at launch from purplish.env was never saved, so
+            // swiping away and back fell to its first version (another iOS, another overlay).
+            UserDefaults.standard.set(fw, forKey: "firmware." + devices[oldValue].id)
             firmwareIndex = min(EmuModel.savedFirmware(device.id), device.firmwares.count - 1)
             if !backend.setProfile(profile) { deviceIndex = oldValue; firmwareIndex = fw; return }
             PhoneSpec.current = device.spec
