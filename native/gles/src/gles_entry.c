@@ -108,6 +108,8 @@ void gles_ios_mark_written(const void *host, size_t len)
 static uint64_t gles_slot_calls[GLES_MAX_SLOTS];
 static uint64_t gles_total_calls, gles_bad_slots;
 
+static void gles_trace_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t argc, const uint32_t *args, int64_t r);
+
 static int64_t gles_run_batch(CPUState *cpu, qc_gles_args_t *a)
 {
     static uint32_t buf[GLES_BATCH_MAX_WORDS];
@@ -130,7 +132,7 @@ static int64_t gles_run_batch(CPUState *cpu, qc_gles_args_t *a)
         memcpy(args, &buf[i + 1], argc * sizeof(uint32_t));
         gles_slot_calls[slot]++;
         gles_total_calls++;
-        gles_host_call(cpu, slot, a->ctx, argc, args);
+        gles_trace_call(cpu, slot, a->ctx, argc, args, gles_host_call(cpu, slot, a->ctx, argc, args));
         i += 1 + argc;
     }
     return 0;
@@ -221,8 +223,76 @@ void gles_ios_drop_owner(void *owner)
     pthread_mutex_unlock(&gles_dead_mu);
 }
 
+/* Diagnostic, off unless PURPLISH_GL_TRACE=1 (read once). Then, on demand: while $HOME/Documents/gltrace exists (checked every 4096 calls; devicectl can put it
+ * there), the next 8000 calls of every context go to Documents/gltrace.log (id, name, ctx, args, result),
+ * then the trigger file is removed. Under gles_mu. */
+static FILE *gles_tr_f;
+static unsigned gles_tr_left;
+static uint64_t gles_tr_tick;
+static bool gles_tr_tex;
+static int gles_tr_on = -1;
+/* PURPLISH_GL_TRACE=1: the on-demand call trace here and gles-host.c's extra refusal logging. */
+bool gles_trace_enabled(void)
+{
+    if (gles_tr_on < 0) {
+        const char *e = getenv("PURPLISH_GL_TRACE");
+        gles_tr_on = e && atoi(e) != 0;
+    }
+    return gles_tr_on;
+}
+/* Set by the integrator (native/main.cpp): the calling guest thread's pc, lr and r7 frame chain, for a trace line. */
+void (*gles_trace_where)(FILE *f);
+static void gles_trace_poll(void)
+{
+    if (gles_tr_left || (++gles_tr_tick & 4095) || !gles_trace_enabled()) return;
+    const char *home = getenv("HOME");
+    char trig[1024], out[1024];
+    if (!home) return;
+    snprintf(trig, sizeof trig, "%s/Documents/gltrace", home);
+    if (access(trig, F_OK) != 0) return;
+    snprintf(out, sizeof out, "%s/Documents/gltrace.log", home);
+    if (!gles_tr_f) gles_tr_f = fopen(out, "a");
+    if (!gles_tr_f) return;
+    /* A trigger file holding "tex": only texture, pixel-store, framebuffer and object create/delete calls,
+     * flushed per line, up to 200000 of them (a whole game round). */
+    char mode[16] = { 0 };
+    FILE *t = fopen(trig, "r");
+    if (t) { if (!fgets(mode, sizeof mode, t)) mode[0] = 0; fclose(t); }
+    gles_tr_tex = strncmp(mode, "tex", 3) == 0;
+    unlink(trig);
+    fprintf(gles_tr_f, "==== trace start (%llu calls in)%s\n", (unsigned long long)gles_tr_tick, gles_tr_tex ? " tex" : "");
+    gles_tr_left = gles_tr_tex ? 200000 : 8000;
+}
+static bool gles_trace_tex_slot(const char *n)
+{
+    return strstr(n, "Tex") || strstr(n, "Framebuffer") || strstr(n, "Renderbuffer") || strstr(n, "Pixel") ||
+           strstr(n, "Delete") || strstr(n, "Gen") || strstr(n, "Copy") || strstr(n, "Mipmap") || !strcmp(n, "?") ||
+           strstr(n, "Finish");
+}
+static void gles_trace_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t argc, const uint32_t *args, int64_t r)
+{
+    if (!gles_tr_left || !gles_tr_f) return;
+    if (gles_tr_tex && !gles_trace_tex_slot(gles_id_name(slot))) return;
+    fprintf(gles_tr_f, "%08x %4u %-28s", ctx, slot, gles_id_name(slot));
+    for (uint32_t i = 0; i < argc && i < 10; i++) fprintf(gles_tr_f, " %x", args[i]);
+    fprintf(gles_tr_f, " -> %lld", (long long)r);
+    const char *nm = gles_id_name(slot);
+    if (argc >= 2 && args[1] && args[0] && (strstr(nm, "glGen") || strstr(nm, "glDelete"))) {
+        uint32_t ids[8] = { 0 }, n = args[0] < 8 ? args[0] : 8;
+        if (gles_guest_rw(cpu, args[1], ids, n * 4, false) == 0) {
+            fprintf(gles_tr_f, " names");
+            for (uint32_t i = 0; i < n; i++) fprintf(gles_tr_f, " %u", ids[i]);
+        }
+    }
+    if (gles_tr_tex && gles_trace_where && strstr(nm, "glDelete")) gles_trace_where(gles_tr_f);
+    fputc('\n', gles_tr_f);
+    if (gles_tr_tex) fflush(gles_tr_f);
+    if (!--gles_tr_left) { fprintf(gles_tr_f, "==== trace end\n"); fflush(gles_tr_f); }
+}
+
 static int64_t gles_handle_call(CPUState *cpu, qc_gles_args_t *a)
 {
+    gles_trace_poll();
     gles_drop_dead();
     if (a->slot == GLES_OP_BATCH) return gles_run_batch(cpu, a);
     if (a->slot >= GLES_MAX_SLOTS) {
@@ -257,6 +327,7 @@ static int64_t gles_handle_call(CPUState *cpu, qc_gles_args_t *a)
         }
     }
     int64_t r = gles_host_call(cpu, a->slot, a->ctx, argc, args);
+    gles_trace_call(cpu, a->slot, a->ctx, argc, args, r);
     if (a->slot >= GLES_OP_NEW_SHAREGROUP && a->slot <= GLES_OP_DELETE_CONTEXT) gles_owned_note(cpu, a->slot, a->ctx, args, argc, r);
     return r;
 }

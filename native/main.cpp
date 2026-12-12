@@ -191,7 +191,23 @@ static void* gles_translate(void* o, uint32_t va, bool write) {
     return m->is_mapped(va) ? m->host_pages(va) : nullptr;   // native-only zero-copy
 #endif
 }
+// Trace aid (gles_entry.c, tex trace): where the guest thread making this GL call came from.
+extern "C" void (*gles_trace_where)(FILE* f);
+static void gles_where(FILE* f) {
+    kern::Thread* th = kern::Kernel::current();
+    if (!th || !th->task || !th->task->mem) return;
+    mem::GuestMem& m = *th->task->mem;
+    fprintf(f, " at pc %08x lr %08x", th->sys_pc, th->sys_lr);
+    uint32_t fp = th->sys_r7;
+    for (int i = 0; i < 12 && fp && !(fp & 3) && m.is_mapped(fp) && m.is_mapped(fp + 4); i++) {
+        fprintf(f, " %08x", m.r32(fp + 4));
+        uint32_t next = m.r32(fp);
+        if (next <= fp) break;
+        fp = next;
+    }
+}
 static void gles_service(mem::GuestMem& m, uint32_t rt) {
+    if (!gles_trace_where) gles_trace_where = gles_where;
     gles::GuestMemory gm;
     gm.opaque = &m;
     gm.rw = gles_rw;

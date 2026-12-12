@@ -373,6 +373,7 @@ static inline bool gles_array_range(uint64_t ptr, uint64_t stride, uint64_t esz,
 static float gles_f(uint32_t bits);
 static float gles_x(uint32_t value);
 static bool gles_refuse(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
+bool gles_trace_enabled(void);   /* src/gles_entry.c: PURPLISH_GL_TRACE */
 static void gles_debug_mark(void);
 static void gles_debug_texture(GLenum target);
 static void gles_draw_diagnostic(void);
@@ -2572,11 +2573,15 @@ static bool gles_reject_note(const char *name, uint64_t n, bool at_least)
     r = g_hash_table_lookup(gles_rejects, name);
     if (r) {
         count = at_least ? MAX(r->count, n) : r->count + n;
+        bool say = false;
         if (count != r->count) {
+            /* Say again at each power of two, so a refusal that starts late (or in another app) shows. */
+            say = (count & (count - 1)) == 0 || 64 - __builtin_clzll(count) != 64 - __builtin_clzll(r->count);
             r->count = count;
             r->serial = ++gles_rejects_serial;
         }
         g_mutex_unlock(&gles_rejects_lock);
+        if (say && gles_trace_enabled()) fprintf(stderr, "[gles] REFUSED %s x%" PRIu64 "\n", name, count);
         return false;
     }
     r = g_new(GLESReject, 1);
@@ -7712,6 +7717,13 @@ static bool gles_es2_bind_attr(CPUState *cpu, unsigned i, uint32_t first,
     stride = a->stride ? a->stride : esz;
     if (a->vbo) {
         if (!gles_array_range(a->ptr, stride, esz, first, count, a->vbo->size, &off, &need)) {
+            static unsigned said;
+            if (gles_trace_enabled() && said++ < 20) {
+                fprintf(stderr, "[gles] vbo-overrun attrib%u: buffer %u size %" PRIu64 " ptr 0x%" PRIx64 " stride %u esz %u "
+                        "first %u count %u (needs %" PRIu64 ") ctx %u\n", i, a->vbo->name, (uint64_t)a->vbo->size,
+                        (uint64_t)a->ptr, stride, esz, first, count, (uint64_t)a->ptr + (uint64_t)stride * first +
+                        (uint64_t)stride * (count - 1) + esz, gles_cur_ctx);
+            }
             gles_refuse("vbo-overrun:attrib%u", i);
             gles_debug_mark();
             return false;
