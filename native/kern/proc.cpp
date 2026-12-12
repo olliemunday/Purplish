@@ -124,8 +124,26 @@ void inherit_state(Task& c, const Task& p) {
 }
 
 // --- fork ---
+// An App Store app runs in the container sandbox profile, which denies process-fork: fork and vfork fail
+// with EPERM there (the Sandbox kext's MAC hook, not xnu's fork1 itself). Apps rely on it -- fork()
+// succeeding is a common jailbreak check -- and a child that does run goes on through the app's own code.
+// Fruit Ninja's child re-ran its game setup with the parent's GL context handle and broke the parent's
+// textures about a minute into every round. PURPLISH_APP_FORK=1 lets apps fork (a jailbroken device's).
+static bool app_fork_denied(const Task& p) {
+    static const bool allow = [] { const char* e = getenv("PURPLISH_APP_FORK"); return e && atoi(e) != 0; }();
+    if (allow) return false;
+    const std::string& e = p.exe;
+    return e.find("/var/mobile/Applications/") != std::string::npos ||
+           e.find("/Containers/Bundle/Application/") != std::string::npos;
+}
+
 Ret do_fork(Kernel& k, bool vfork) {
     Task& p = k.task();
+    if (app_fork_denied(p)) {
+        static unsigned said;
+        if (said++ < 8) fprintf(stderr, "[proc] %d %s: %s denied (app sandbox): EPERM\n", p.pid, p.exe.c_str(), vfork ? "vfork" : "fork");
+        return Ret::fail(EPERM);
+    }
     auto t0 = now_ns();
     auto m = std::make_unique<mem::GuestMem>();
 #ifdef IOSUSER_SOFTMEM
