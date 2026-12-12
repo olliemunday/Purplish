@@ -40,6 +40,10 @@ extern "C" bool purplish_jit_granted(void) {
     // Only a grant is cached: CS_DEBUGGED can appear later (self-JIT helper, TrollStore "Open with JIT").
     static bool cached = false;
     if (cached) return true;
+#if TARGET_OS_SIMULATOR
+    // iOS Simulator (UI testing): a macOS process, RX + RW-alias JIT memory needs no grant.
+    return cached = true;
+#endif
     uint32_t f = 0;
     if (csops(getpid(), 0 /* CS_OPS_STATUS */, &f, sizeof f) != 0 || !(f & 0x10000000u /* CS_DEBUGGED */)) return false;
     char v[32] = {}; size_t vn = sizeof v - 1;

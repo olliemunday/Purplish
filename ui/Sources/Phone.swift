@@ -163,7 +163,7 @@ struct PhoneView: View {
             let W = g.size.width + ins.leading + ins.trailing
             let H = g.size.height + ins.top + ins.bottom
             let L = m.adaptive ? adaptiveLayout(W: W, H: H, ins: ins) : PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit)
-            let cx = W / 2
+            let cx = ins.leading + g.size.width / 2   // the safe area's middle: closed iPhone Duo, left of its sensor column
             ZStack(alignment: .topLeading) {
                 Color.black
                 if !m.adaptive {
@@ -185,21 +185,27 @@ struct PhoneView: View {
                 .position(x: cx, y: L.sy)
                 HomeButton(size: L.home) { down, bare in m.backend.button(bare ? .homePress : .home, down: down) }
                     .position(x: cx, y: L.hy)
-                HStack(spacing: 10) {
-                    if m.adaptive {
+                let column = PhoneView.sideColumn(ins)
+                (column ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
+                    if m.adaptive && !column {
                         // no drawn side buttons in adaptive mode: volume on the left, Sleep/Wake on the right
                         HoldGlassButton(symbol: "minus", width: 22, label: "Volume Down") { m.backend.button(.volDown, down: $0) }
                         HoldGlassButton(symbol: "plus", width: 22, label: "Volume Up") { m.backend.button(.volUp, down: $0) }
                     }
-                    Spacer(minLength: 0)
+                    if !column { Spacer(minLength: 0) }
                     CornerMenu(open: $menuOpen)
                     if m.adaptive {
                         HoldGlassButton(symbol: "power", width: 46, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
                     }
+                    if m.adaptive && column {
+                        HoldGlassButton(symbol: "plus", width: 22, label: "Volume Up") { m.backend.button(.volUp, down: $0) }
+                        HoldGlassButton(symbol: "minus", width: 22, label: "Volume Down") { m.backend.button(.volDown, down: $0) }
+                    }
                 }
-                .padding(.horizontal, 22)
-                .padding(.top, PhoneView.barTop(ins, adaptive: m.adaptive))
-                .frame(width: W, height: H, alignment: .top)
+                .padding(.horizontal, column ? 0 : 22)
+                .padding(.top, column ? PhoneView.columnTop : PhoneView.barTop(ins, adaptive: m.adaptive))
+                .frame(width: column ? ins.trailing : W, height: H, alignment: .top)
+                .position(x: column ? W - ins.trailing / 2 : W / 2, y: H / 2)
             }
             .frame(width: W, height: H)
             .ignoresSafeArea()
@@ -210,6 +216,11 @@ struct PhoneView: View {
 
     /// Top of the top-bar buttons. Real Size: the corner menu alone, at the right, beside the notch. Adaptive: the
     /// row spans the width (volume, menu, Sleep/Wake), so on a notch or Dynamic Island phone it starts below it.
+    /// A host with a sensor column down one side (closed iPhone Duo: camera hole top right, trailing inset 84 pt): the
+    /// top-bar buttons stack in that column, below the camera hole (columnTop), and the phone sits left of it.
+    static func sideColumn(_ ins: EdgeInsets) -> Bool { !PlatformInfo.isMac && ins.trailing > 40 && ins.leading < 1 }
+    static let columnTop: CGFloat = 76
+
     static func barTop(_ ins: EdgeInsets, adaptive: Bool) -> CGFloat {
         PlatformInfo.isMac ? 8 : ins.top > 40 ? (adaptive ? ins.top : 16) : ins.top + 8
     }
@@ -219,7 +230,8 @@ struct PhoneView: View {
     private func adaptiveLayout(W: CGFloat, H: CGFloat, ins: EdgeInsets) -> Layout {
         // Bottom-aligned: Home button just above the host's home indicator, screen just above it with a small gap.
         // below the top bar (volume, menu, Sleep/Wake: glass buttons ~36 pt tall), so it never covers the status bar
-        let topGap = PlatformInfo.isMac ? 46 : PhoneView.barTop(ins, adaptive: true) + 44
+        // (side column host: the buttons are beside the screen, not above it)
+        let topGap = PlatformInfo.isMac ? 46 : PhoneView.sideColumn(ins) ? max(ins.top, 8) + 8 : PhoneView.barTop(ins, adaptive: true) + 44
         // iPhone: the indicator is ~13 pt tall from the edge. iPad: the inset (20 pt) is the indicator itself.
         let bottomGap = PlatformInfo.isMac ? 10 : PlatformInfo.isPad ? max(ins.bottom, 8) + 2 : ins.bottom > 0 ? max(ins.bottom - 12, 8) : 8
         let gap: CGFloat = 12
@@ -227,7 +239,7 @@ struct PhoneView: View {
         let hy = H - bottomGap - home / 2
         let px = PhoneSpec.current.screenPx
         let r = px.height / px.width                    // 1.5 iPhone 4, 1.775 iPhone 5
-        let sw = min(W, (hy - home / 2 - gap - topGap) / r)
+        let sw = min(W - ins.leading - ins.trailing, (hy - home / 2 - gap - topGap) / r)
         let sh = sw * r
         return Layout(sw: sw, sh: sh, sy: hy - home / 2 - gap - sh / 2, home: home, hy: hy)
     }
@@ -242,17 +254,19 @@ struct PhoneView: View {
         // Width sets the size. If the phone (Sleep/Wake button included) then runs off a short host
         // (SE: 667 pt), the top bezel is trimmed up to maxTrim mm, then the chin up to maxTrimChin mm;
         // only past that does it shrink.
-        // iPad: room for the whole body (home indicator or not), centred in the window, like the Mac.
-        // Best Fit: the same on any host.
-        let pad = PlatformInfo.isPad || (!PlatformInfo.isMac && fit)
+        // iPad, or a wide host with room for the whole body at full size (open iPhone Duo, 669 pt): the whole body,
+        // centred in the window, like the Mac.
+        let k0 = min(HostDisplay.ptPerMM, (gw - (PlatformInfo.isMac ? 40 : 8)) / (PhoneSpec.current.bodyW + 2))
+        let padGaps = max(ins.bottom, 8) + 8 + max(ins.top, 8) + 48
+        let pad = PlatformInfo.isPad || (!PlatformInfo.isMac && (fit || W >= 600 && (0.7 + PhoneSpec.current.bodyH) * k0 <= H - padGaps))
         let whole = ins.bottom == 0 || pad
         // Mac: room for the window buttons and the menu button above the phone, a margin below and at the sides.
         // Best Fit: as big as it can be, the body may run under the corner menu; just clear of the home bar.
         let bottomGap: CGFloat = PlatformInfo.isMac ? 18 : fit ? max(ins.bottom - 12, 8) : pad ? max(ins.bottom, 8) + 8 : whole ? 6 : max(ins.bottom, 8) + 4
         // iPad: below the corner menu (glass button, ~40 pt from the top).
-        let topGap = PlatformInfo.isMac ? 46 : fit ? max(ins.top, 8) + 8 : pad ? max(ins.top, 8) + 48 : ins.top + 6
+        // Side column host (closed iPhone Duo): the menu is beside the phone, not above it.
+        let topGap = PlatformInfo.isMac ? 46 : fit ? max(ins.top, 8) + 8 : pad ? max(ins.top, 8) + (sideColumn(ins) ? 8 : 48) : ins.top + 6
         let avail = H - bottomGap - topGap
-        let k0 = min(HostDisplay.ptPerMM, (gw - (PlatformInfo.isMac ? 40 : 8)) / (PhoneSpec.current.bodyW + 2))
         let shown = 0.7 + (whole ? PhoneSpec.current.bodyH : PhoneSpec.current.homeY + PhoneSpec.current.homeD / 2)   // 0.7: Sleep/Wake bump
         let over = max(0, shown - avail / k0)
         let trim = pad ? 0 : min(over, PhoneSpec.current.maxTrim)
@@ -267,7 +281,7 @@ struct PhoneView: View {
                        : H - bottomGap - PhoneSpec.current.homeD * k / 2 - (top + PhoneSpec.current.screenH + homeOff) * k
         let sh = PhoneSpec.current.screenH * k
         return Layout(k: k, trim: trim, top: top, f: top / PhoneSpec.current.screenTop,   // f: squeeze for parts in the top bezel
-                      bw: bw, bh: bh, bx: (W - bw) / 2, by: by,
+                      bw: bw, bh: bh, bx: ins.leading + (gw - bw) / 2, by: by,
                       sw: PhoneSpec.current.screenW * k, sh: sh, sy: by + top * k + sh / 2,
                       home: PhoneSpec.current.homeD * k, hy: by + (top + PhoneSpec.current.screenH + homeOff) * k)
     }

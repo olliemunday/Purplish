@@ -87,11 +87,60 @@ final class DeviceBackend: EmulatorBackend {
 
 /// The host UI stays portrait on iPad too (Info.plist does the same): turning the host would turn the phone and its
 /// screen with it. The guest still turns its own UI from the motion sensors.
+/// Foldable host (iPhone Duo): portrait only when full screen. A portrait-only app opened while held landscape gets a
+/// phone-sized letterbox that reports itself as portrait, so on a foldable landscape stays allowed: the scene gets the
+/// whole screen, the app asks for portrait, and only once it is portrait does it lock (iOS 26 locks whatever orientation
+/// is current, so locking any earlier, e.g. right after split view, would hold landscape). Opening the hinge or split
+/// view unlocks again. In split view the pane follows the system: it is phone-shaped either way and lays out like the closed
+/// screen.
 final class PortraitHostingController: UIHostingController<AnyView> {
-    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .portrait }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { foldable ? .allButUpsideDown : .portrait }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .portrait }
     @available(iOS 26.0, *)
-    override var prefersInterfaceOrientationLocked: Bool { true }   // iPadOS 26+: lock while full screen
+    override var prefersInterfaceOrientationLocked: Bool { !foldable || pinned }   // iPadOS 26+: lock while full screen
+
+    private var foldable = false
+    private var hingeOpen = false
+    private var pinned = false   // foldable, full screen and portrait: locked
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        if #available(iOS 27.1, *) {
+            view.addInteraction(UIHingeInteraction { [weak self] _, update in
+                guard let self, let hinge = update.hinge else { return }
+                let open = hinge.status != .closed
+                guard !self.foldable || open != self.hingeOpen else { return }
+                let first = !self.foldable
+                self.foldable = true
+                self.hingeOpen = open
+                if first { self.setNeedsUpdateOfSupportedInterfaceOrientations() }
+                if open { self.setPinned(false) }   // opening: let the scene take the whole inner screen first
+                self.view.setNeedsLayout()
+            })
+        }
+    }
+    private func setPinned(_ on: Bool) {
+        guard on != pinned else { return }
+        pinned = on
+        if #available(iOS 26.0, *) { setNeedsUpdateOfPrefersInterfaceOrientationLocked() }
+    }
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard foldable, let scene = view.window?.windowScene else { return }
+        // Split view: open, but the window is not the whole inner screen (669x951 pt on the Duo). UIScreen can't tell:
+        // in a pane it reports the pane's size.
+        let w = view.window!.bounds.size
+        let split = hingeOpen && max(w.width, w.height) < 900
+        let io = scene.effectiveGeometry.interfaceOrientation
+        if split {
+            setPinned(false)
+        } else if io == .portrait {
+            if !pinned { DispatchQueue.main.async { [weak self] in self?.setPinned(true) } }
+        } else {
+            setPinned(false)
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { NSLog("[ui] portrait request failed: \($0)") }
+        }
+    }
 }
 
 @_cdecl("purplish_make_root_vc")

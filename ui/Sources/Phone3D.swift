@@ -91,16 +91,18 @@ struct Stage3DView: View {
                             .frame(width: W, height: H - max(ins.bottom, 10), alignment: .bottom)
                             .allowsHitTesting(false)
                     }
-                    HStack(spacing: 10) {
+                    let column = PhoneView.sideColumn(ins)
+                    (column ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
                         CornerMenu(open: $menuOpen)
                         // Short host (iPhone SE): Real Size runs the top edge, and its Sleep/Wake button, off the screen.
                         if mode == .real && PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit).trim > 0 {
                             HoldGlassButton(symbol: "power", width: 46, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
                         }
                     }
-                        .padding(.trailing, 22)
-                        .padding(.top, PlatformInfo.isMac ? 8 : ins.top > 40 ? 16 : ins.top + 8)
-                        .frame(width: W, height: H, alignment: .topTrailing)
+                        .padding(.trailing, column ? 0 : 22)
+                        .padding(.top, column ? PhoneView.columnTop : PlatformInfo.isMac ? 8 : ins.top > 40 ? 16 : ins.top + 8)
+                        .frame(width: column ? ins.trailing : W, height: H, alignment: column ? .top : .topTrailing)
+                        .position(x: column ? W - ins.trailing / 2 : W / 2, y: H / 2)
                 }
             }
             .frame(width: W, height: H)
@@ -152,19 +154,19 @@ struct Stage3DView: View {
         case .picker:
             let top = PlatformInfo.isMac ? 44 : ins.top + 12
             let bottom = H - bottomGap(ins) - panelHeight
-            let bh = max(120, min((bottom - top) * 0.92, (W - 72) * aspect))
-            return CGRect(x: (W - bh / aspect) / 2, y: (top + bottom - bh) / 2, width: bh / aspect, height: bh)
+            let bh = max(120, min((bottom - top) * 0.92, (safeWidth - 72) * aspect))
+            return CGRect(x: ins.leading + (safeWidth - bh / aspect) / 2, y: (top + bottom - bh) / 2, width: bh / aspect, height: bh)
         case .real:
             // Same place and size as the drawn phone: screen where PhoneView puts it, the body around it. The top
             // bezel is never trimmed here (a model can't be cut); on a short host it just runs off the top.
             let L = PhoneView.realLayout(width: safeWidth, W: W, H: H, ins: ins, fit: fit)
             let bodyTop = L.sy - L.sh / 2 - PhoneSpec.current.screenTop * L.k
             let bw = PhoneSpec.current.bodyW * L.k, bh = PhoneSpec.current.bodyH * L.k
-            return CGRect(x: (W - bw) / 2, y: bodyTop, width: bw, height: bh)
+            return CGRect(x: L.bx, y: bodyTop, width: bw, height: bh)
         case .free, .restore:
             let top = PlatformInfo.isMac ? 50 : ins.top + 50, bottom = H - max(ins.bottom, 10) - 30
-            let bh = max(120, min((bottom - top) * 0.88, (W - 80) * aspect))
-            return CGRect(x: (W - bh / aspect) / 2, y: (top + bottom - bh) / 2, width: bh / aspect, height: bh)
+            let bh = max(120, min((bottom - top) * 0.88, (safeWidth - 80) * aspect))
+            return CGRect(x: ins.leading + (safeWidth - bh / aspect) / 2, y: (top + bottom - bh) / 2, width: bh / aspect, height: bh)
         }
     }
 }
