@@ -1374,6 +1374,53 @@ void Kernel::rearm_breakpoints(Task& t, uint32_t lo, uint32_t hi) {
     for (uint32_t x : todo) arm_one(t, x & 0x7fffffffu, x & 0x80000000u);
 }
 
+// Diagnostic, off by default. PURPLISH_SYSCALL_LR (Mac: IOSUSER_SYSCALL_LR) = comma list of BSD syscall
+// numbers: count each call by its guest caller chain (lr, then two r7 frame links), per process; optional
+// PURPLISH_SYSCALL_LR_EXE = exe substring. Every 5 s the top 12 chains go to stderr as [sys-lr].
+static std::vector<int> g_slr_nums;
+static const char* g_slr_exe = nullptr;
+static bool syscall_lr_on() {
+    static const bool on = [] {
+        const char* e = getenv("PURPLISH_SYSCALL_LR");
+        if (!e) e = getenv("IOSUSER_SYSCALL_LR");
+        if (!e || !*e) return false;
+        for (char* q = const_cast<char*>(e); *q;) { g_slr_nums.push_back((int)strtol(q, &q, 10)); while (*q == ',') q++; }
+        g_slr_exe = getenv("PURPLISH_SYSCALL_LR_EXE");
+        if (!g_slr_exe) g_slr_exe = getenv("IOSUSER_SYSCALL_LR_EXE");
+        return !g_slr_nums.empty();
+    }();
+    return on;
+}
+static void syscall_lr_note(Kernel& k, cpu::Cpu& c, int num) {
+    if (std::find(g_slr_nums.begin(), g_slr_nums.end(), num) == g_slr_nums.end()) return;
+    Task& t = k.task();
+    if (g_slr_exe && *g_slr_exe && t.exe.find(g_slr_exe) == std::string::npos) return;
+    struct Key { int pid, num; uint32_t a, b, d; bool operator<(const Key& o) const {
+        return std::tie(pid, num, a, b, d) < std::tie(o.pid, o.num, o.a, o.b, o.d); } };
+    static std::mutex mu;
+    static std::map<Key, uint64_t> counts;
+    static uint64_t last_ns;
+    mem::GuestMem& m = *t.mem;
+    uint32_t fp = c.reg(7), b = 0, d = 0;
+    if (!(fp & 3) && fp && m.is_mapped(fp) && m.is_mapped(fp + 4)) {
+        b = m.r32(fp + 4);
+        uint32_t fp2 = m.r32(fp);
+        if (!(fp2 & 3) && fp2 && m.is_mapped(fp2) && m.is_mapped(fp2 + 4)) d = m.r32(fp2 + 4);
+    }
+    std::lock_guard<std::mutex> g(mu);
+    counts[{t.pid, num, c.reg(14), b, d}]++;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - last_ns < 5000000000ull) return;
+    last_ns = now;
+    std::vector<std::pair<uint64_t, Key>> v;
+    for (auto& [key, n] : counts) v.push_back({n, key});
+    std::sort(v.begin(), v.end(), [](auto& x, auto& y) { return x.first > y.first; });
+    for (size_t i = 0; i < v.size() && i < 12; i++)
+        fprintf(stderr, "[sys-lr] t=%.1f pid %d sys %d n=%llu lr=0x%08x 0x%08x 0x%08x\n", now / 1e9, v[i].second.pid,
+                v[i].second.num, (unsigned long long)v[i].first, v[i].second.a, v[i].second.b, v[i].second.d);
+    counts.clear();
+}
+
 void Kernel::on_svc(uint32_t imm) {
     cpu::Cpu& c = cpu();
     if (imm == kSvcBkpt) {
@@ -1546,6 +1593,7 @@ void Kernel::on_svc(uint32_t imm) {
     cur.sys_pc = c.reg(15); cur.sys_lr = c.reg(14); cur.sys_r7 = c.reg(7);
     if (c.is64()) { cur.sys_fp64 = c.xreg(29); cur.sys_lr64 = c.xreg(30); }
     cur.in_sys = r12 ? r12 : 0x10000 + (int32_t)c.reg(0);
+    if (__builtin_expect(syscall_lr_on(), 0) && r12 > 0 && !c.is64()) syscall_lr_note(*this, c, r12);
     // in_sys = 0 BEFORE reading fork_gate (both seq_cst): fork_quiesce bumps fork_gate, then reads in_sys.
     // Either it sees 0 (and waits for this thread to gate at the block end), or this thread sees the gate.
     struct Clear { Kernel& k; Thread& t; ~Clear() { t.in_sys.store(0); if (t.task->fork_gate.load()) k.fork_gate_wait(t); } } clear{*this, cur};
