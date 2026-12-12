@@ -28,7 +28,10 @@ static pthread_mutex_t gles_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 int gles_mu_prof = -1;
 uint64_t gles_mu_wait_ns, gles_mu_wait_n;
 
-static void gles_mu_lock(void)
+/* How deep this thread holds gles_mu (it is recursive): gles_mu_drop_for_wait only lets go of an outermost hold. */
+static __thread int gles_mu_depth;
+
+static void gles_mu_take(void)
 {
     if (gles_mu_prof < 0) {
         const char *e = getenv("PURPLISH_GL_PROF");
@@ -45,6 +48,44 @@ static void gles_mu_lock(void)
     clock_gettime(CLOCK_MONOTONIC, &b);
     gles_mu_wait_ns += (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ull + (uint64_t)b.tv_nsec - (uint64_t)a.tv_nsec;
     gles_mu_wait_n++;
+}
+
+static void gles_mu_lock(void)
+{
+    gles_mu_take();
+    gles_mu_depth++;
+}
+
+static void gles_mu_unlock(void)
+{
+    gles_mu_depth--;
+    pthread_mutex_unlock(&gles_mu);
+}
+
+/* A present waits for its own GPU work (glFinish) holding gles_mu, so every other process's GL call --
+ * backboardd compositing the screen among them -- waited behind it: 3-6 ms a frame with Cut the Rope,
+ * enough to make backboardd miss vsync. On the device each process has its own GL driver connection and
+ * nothing is shared. The wait is on this thread's own context and touches no shared renderer state, so
+ * the lock is let go for it; the caller puts its context back after gles_mu_retake. Only an outermost
+ * hold is let go (a nested call keeps it), and PURPLISH_GL_PRESENT_UNLOCK=0 keeps the old behaviour. */
+bool gles_mu_drop_for_wait(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PURPLISH_GL_PRESENT_UNLOCK");
+        on = !e || atoi(e) != 0;
+    }
+    if (!on || gles_mu_depth != 1) return false;
+    gles_mu_depth = 0;
+    pthread_mutex_unlock(&gles_mu);
+    return true;
+}
+
+void gles_mu_retake(bool dropped)
+{
+    if (!dropped) return;
+    gles_mu_take();
+    gles_mu_depth = 1;
 }
 
 bool gles_native_begin(void) { return false; } /* no BQL to drop */
@@ -87,7 +128,7 @@ void gles_ios_set_assume_dirty(bool on)
 {
     gles_mu_lock();
     gles_assume_dirty = on;
-    pthread_mutex_unlock(&gles_mu);
+    gles_mu_unlock();
 }
 
 void gles_ios_mark_written(const void *host, size_t len)
@@ -99,7 +140,7 @@ void gles_ios_mark_written(const void *host, size_t len)
     for (uintptr_t p = a >> TARGET_PAGE_BITS; p <= (a + len - 1) >> TARGET_PAGE_BITS; p++) {
         g_hash_table_add(gles_dirty_pages, GSIZE_TO_POINTER(p));
     }
-    pthread_mutex_unlock(&gles_mu);
+    gles_mu_unlock();
 }
 
 /* ---- the call, as guest-gles.c runs it ---- */
@@ -346,7 +387,7 @@ int gles_ios_writeback(struct CPUState *cpu, uint32_t base)
         int r = gles_host_writeback_ctx(cpu, gles_owned[i].handle, base);
         if (r > 0) n++;
     }
-    pthread_mutex_unlock(&gles_mu);
+    gles_mu_unlock();
     return n;
 }
 void gles_ios_set_lazy_flush(bool on) { gles_host_set_lazy_flush(on); }
@@ -356,7 +397,7 @@ int64_t qc_handle_gles(CPUState *cpu, qc_gles_args_t *a)
 {
     gles_mu_lock();
     int64_t r = gles_handle_call(cpu, a);
-    pthread_mutex_unlock(&gles_mu);
+    gles_mu_unlock();
     return r;
 }
 
@@ -388,7 +429,7 @@ void gles_ios_reset(void)
     gles_mu_lock();
     gles_host_reset();
     gles_owned_n = 0;   /* every native context is gone */
-    pthread_mutex_unlock(&gles_mu);
+    gles_mu_unlock();
 }
 
 void gles_ios_dump_stats(void)
@@ -400,7 +441,7 @@ void gles_ios_dump_stats(void)
             fprintf(stderr, "[gles]   slot %4u %-32s %" PRIu64 "\n", i, gles_id_name(i), gles_slot_calls[i]);
         }
     }
-    pthread_mutex_unlock(&gles_mu);
+    gles_mu_unlock();
 }
 
 void gles_ios_set_trace(bool on) { gles_compat_trace = on; }

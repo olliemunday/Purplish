@@ -3895,6 +3895,10 @@ static int64_t gles_write_xparams(CPUState *cpu, uint32_t ptr, uint32_t pname, u
  * run, so the wait is made explicit, as the writeback staging does. It is
  * still one wait: there is no glReadPixels after it.
  */
+bool gles_mu_drop_for_wait(void);
+void gles_mu_retake(bool dropped);
+static uint32_t gles_cur_ctx;
+
 static const uint8_t *gles_frame_lock(size_t *stride)
 {
     const uint8_t *frame;
@@ -3905,7 +3909,24 @@ static const uint8_t *gles_frame_lock(size_t *stride)
     }
     t0 = GP_T0();
 #ifdef GLES_HOST_EAGL2
-    glFinish();
+    {
+        /* The wait is for this context's own GPU work: other processes' GL calls go on meanwhile
+         * (gles_mu_drop_for_wait). Their calls switch gh_current, so this call's renderer comes back
+         * after it. glFlush first, so the wait is only for work already handed to the GPU. */
+        GLESHost *self = gh_current;
+        uint32_t self_ctx = gles_cur_ctx;
+        bool dropped;
+
+        glFlush();
+        dropped = gles_mu_drop_for_wait();
+        glFinish();
+        gles_mu_retake(dropped);
+        if (dropped) {
+            gh_current = self;
+            gles_cur_ctx = self_ctx;
+            gles_platform_make_current();
+        }
+    }
 #else
     glFlush();
 #endif
@@ -4128,7 +4149,7 @@ static struct {
     uint64_t tris, linestrips, tristrips, other;
     uint64_t present_surface, present_panel;
 } gles_ctx_stats[GLES_MAX_CTX];
-static uint32_t gles_cur_ctx;
+
 
 static unsigned gles_ctx_slot(uint32_t ctx)
 {
