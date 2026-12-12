@@ -15,6 +15,8 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #ifdef IOS_USER_ROOTCA
+#include <CommonCrypto/CommonCryptor.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <sqlite3.h>
 #endif
 
@@ -660,6 +662,158 @@ static void seed_truststore(const std::string& overlay) {
 #endif
 }
 
+#ifdef IOS_USER_ROOTCA
+#include "kern/activation_identity.inc"
+// AES-GCM from libcommonCrypto (CommonCryptorSPI.h, not in the public SDK headers; exported on macOS and iOS).
+extern "C" CCCryptorStatus CCCryptorGCM(CCOperation op, CCAlgorithm alg, const void* key, size_t keyLength,
+                                        const void* iv, size_t ivLen, const void* aData, size_t aDataLen,
+                                        const void* dataIn, size_t dataInLength, void* dataOut, void* tag,
+                                        size_t* tagLength);
+
+// One keychain row in securityd's iOS 6 format (keychain-2(-debug).db, tversion 5). Blob columns hold the SHA-1
+// of the attribute value; the full attribute dictionary is a binary plist in `data`, sealed as ks_encrypt_data
+// does: u32 version 2, u32 class (6 = "ak"), u32 wrapped-key length, the wrapped key (our AppleKeyStore's wrap,
+// kern/iokit/registry.cpp: 8 bytes 0xA6 + the 32-byte key), then AES-256-GCM (no IV) ciphertext and 16-byte tag.
+struct KcCol { const char* name; CFTypeRef v; };
+static bool kc_insert(sqlite3* db, const char* table, const std::vector<KcCol>& cols) {
+    CFMutableDictionaryRef d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    for (const KcCol& c : cols) {
+        CFStringRef k = CFStringCreateWithCString(nullptr, c.name, kCFStringEncodingUTF8);
+        CFDictionarySetValue(d, k, c.v);
+        CFRelease(k);
+    }
+    CFDataRef pl = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr);
+    CFRelease(d);
+    if (!pl) return false;
+    uint8_t key[32];
+    arc4random_buf(key, sizeof key);
+    const size_t n = (size_t)CFDataGetLength(pl);
+    std::vector<uint8_t> blob(12 + 40 + n + 16);
+    const uint32_t hdr[3] = {2, 6, 40};
+    memcpy(blob.data(), hdr, 12);
+    memset(blob.data() + 12, 0xA6, 8);
+    memcpy(blob.data() + 20, key, 32);
+    size_t tl = 16;
+    CCCryptorStatus st = CCCryptorGCM(kCCEncrypt, kCCAlgorithmAES, key, 32, nullptr, 0, nullptr, 0, CFDataGetBytePtr(pl), n,
+                                      blob.data() + 52, blob.data() + 52 + n, &tl);
+    CFRelease(pl);
+    if (st != kCCSuccess || tl != 16) return false;
+
+    std::string names, qs;
+    for (const KcCol& c : cols) {
+        if (!strcmp(c.name, "v_Data")) continue;
+        names += c.name, names += ',', qs += "?,";
+    }
+    std::string sql = std::string("INSERT INTO ") + table + "(" + names + "data) VALUES(" + qs + "?)";
+    sqlite3_stmt* s = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &s, nullptr) != SQLITE_OK) return false;
+    int i = 1;
+    for (const KcCol& c : cols) {
+        if (!strcmp(c.name, "v_Data")) continue;
+        CFTypeID t = CFGetTypeID(c.v);
+        if (t == CFNumberGetTypeID()) {
+            long long v = 0;
+            CFNumberGetValue((CFNumberRef)c.v, kCFNumberLongLongType, &v);
+            sqlite3_bind_int64(s, i++, v);
+        } else if (t == CFBooleanGetTypeID()) {
+            sqlite3_bind_int(s, i++, CFBooleanGetValue((CFBooleanRef)c.v) ? 1 : 0);
+        } else if (t == CFDateGetTypeID()) {
+            sqlite3_bind_double(s, i++, CFDateGetAbsoluteTime((CFDateRef)c.v));
+        } else if (!strcmp(c.name, "agrp") || !strcmp(c.name, "pdmn")) {   // the two TEXT columns, stored as is
+            char buf[256] = "";
+            CFStringGetCString((CFStringRef)c.v, buf, sizeof buf, kCFStringEncodingUTF8);
+            sqlite3_bind_text(s, i++, buf, -1, SQLITE_TRANSIENT);
+        } else {   // blob attribute (CFData or CFString as UTF-8): its SHA-1
+            std::string bytes;
+            if (t == CFDataGetTypeID()) bytes.assign((const char*)CFDataGetBytePtr((CFDataRef)c.v), (size_t)CFDataGetLength((CFDataRef)c.v));
+            else {
+                char buf[256] = "";
+                CFStringGetCString((CFStringRef)c.v, buf, sizeof buf, kCFStringEncodingUTF8);
+                bytes = buf;
+            }
+            uint8_t h[CC_SHA1_DIGEST_LENGTH];
+            CC_SHA1(bytes.data(), (CC_LONG)bytes.size(), h);
+            sqlite3_bind_blob(s, i++, h, sizeof h, SQLITE_TRANSIENT);
+        }
+    }
+    sqlite3_bind_blob(s, i, blob.data(), (int)blob.size(), SQLITE_TRANSIENT);
+    bool ok = sqlite3_step(s) == SQLITE_DONE;
+    sqlite3_finalize(s);
+    return ok;
+}
+#endif
+
+// iOS 6: an activation identity in the keychain. lockdownd only gets one from an Apple-signed activation record
+// (handle_activate -> store_identity); hacktivated (dev board N90DEV, see sysctl.cpp) it finds none, so
+// _load_activation_keypair makes a bare key pair and DeviceCertificate stays unset. apsd's lockdown_copy_identity
+// (DeviceCertificate + ActivationPrivateKey from lockdownd) then returns NULL, apsd has no identity, and SpringBoard
+// shows "Connect to iTunes to Use Push Notifications" (SBRemoteNotificationNeedIdentityAlert) when an app registers
+// for push. lockdownd reads the identity at start up with SecItemCopyMatching (class identity, access group
+// lockdown-identities, label com.apple.lockdown.identity.activation): a cert row and a private key row joined by
+// public key hash (cert pkhh = key klbl). Seeded here with a fixed self-signed identity (activation_identity.inc)
+// when absent. The keychain is securityd's to create: on a brand-new overlay this runs from the next boot on.
+// Push itself still does not work (Apple's courier rejects the certificate); only the alert goes.
+// IOSUSER_NO_ACTIVATION_IDENTITY=1 skips it (an identity added before stays).
+static void seed_activation_identity(const std::string& overlay) {
+#ifdef IOS_USER_ROOTCA
+    if (profile::os().version[0] != '6') return;
+    if (const char* v = getenv("IOSUSER_NO_ACTIVATION_IDENTITY"); v && !strcmp(v, "1")) return;
+    const std::string path = overlay + "/private/var/Keychains/keychain-2-debug.db";
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) return;
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) { sqlite3_close(db); return; }
+    static const char kLabel[] = "com.apple.lockdown.identity.activation", kGroup[] = "lockdown-identities";
+    uint8_t lh[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(kLabel, (CC_LONG)strlen(kLabel), lh);
+    // Present (ours or a real one) when a cert with the label exists in the group.
+    sqlite3_stmt* q = nullptr;
+    bool have = true;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM cert WHERE labl=? AND agrp=?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_blob(q, 1, lh, sizeof lh, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, kGroup, -1, SQLITE_STATIC);
+        have = sqlite3_step(q) == SQLITE_ROW;
+        sqlite3_finalize(q);
+    }
+    if (have) { sqlite3_close(db); return; }
+
+    const uint8_t* c = kActIdentityCert;
+    // Offsets into the certificate (openssl asn1parse): serial content 15..35, issuer Name content 52..82, subject
+    // Name content 116..146, subject key id = SHA-1 of the RSAPublicKey (the public key hash) at 323..343.
+    auto data = [](const uint8_t* p, size_t n) { return CFDataCreate(nullptr, p, (CFIndex)n); };
+    auto num = [](int v) { return CFNumberCreate(nullptr, kCFNumberIntType, &v); };
+    CFDataRef cert = data(c, kActIdentityCert_len), keyd = data(kActIdentityKey, kActIdentityKey_len);
+    CFDataRef slnr = data(c + 15, 20), issr = data(c + 52, 30), subj = data(c + 116, 30), pkh = data(c + 323, 20);
+    CFDataRef empty = data(nullptr, 0);
+    CFStringRef labl = CFStringCreateWithCString(nullptr, kLabel, kCFStringEncodingUTF8);
+    CFStringRef agrp = CFStringCreateWithCString(nullptr, kGroup, kCFStringEncodingUTF8);
+    CFDateRef now = CFDateCreate(nullptr, CFAbsoluteTimeGetCurrent()), zero = CFDateCreate(nullptr, 0);
+    std::vector<CFTypeRef> own;
+    auto n = [&](int v) { CFNumberRef r = num(v); own.push_back(r); return (CFTypeRef)r; };
+    const CFTypeRef T = kCFBooleanTrue, F = kCFBooleanFalse;
+    std::vector<KcCol> crow = {
+        {"cdat", now}, {"mdat", now}, {"ctyp", n(3)}, {"cenc", n(3)}, {"labl", labl}, {"subj", subj}, {"issr", issr},
+        {"slnr", slnr}, {"skid", pkh}, {"pkhh", pkh}, {"agrp", agrp}, {"pdmn", CFSTR("ak")}, {"v_Data", cert}};
+    std::vector<KcCol> krow = {
+        {"cdat", now}, {"mdat", now}, {"kcls", n(1)}, {"labl", labl}, {"perm", T}, {"priv", T}, {"modi", T},
+        {"klbl", pkh}, {"atag", empty}, {"crtr", n(0)}, {"type", n(42)}, {"bsiz", n(1024)}, {"esiz", n(1024)},
+        {"sdat", zero}, {"edat", zero}, {"sens", F}, {"asen", F}, {"extr", T}, {"next", F}, {"encr", F}, {"decr", T},
+        {"drve", T}, {"sign", T}, {"vrfy", F}, {"snrc", F}, {"vyrc", F}, {"wrap", F}, {"unwp", T},
+        {"agrp", agrp}, {"pdmn", CFSTR("ak")}, {"v_Data", keyd}};
+    sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr);
+    bool ok = kc_insert(db, "cert", crow) && kc_insert(db, "keys", krow);
+    sqlite3_exec(db, ok ? "COMMIT" : "ROLLBACK", nullptr, nullptr, nullptr);
+    fprintf(stderr, "[seed] keychain: activation identity %s\n", ok ? "added" : "NOT added");
+    for (CFTypeRef r : own) CFRelease(r);
+    for (CFTypeRef r : {(CFTypeRef)cert, (CFTypeRef)keyd, (CFTypeRef)slnr, (CFTypeRef)issr, (CFTypeRef)subj, (CFTypeRef)pkh,
+                        (CFTypeRef)empty, (CFTypeRef)labl, (CFTypeRef)agrp, (CFTypeRef)now, (CFTypeRef)zero})
+        CFRelease(r);
+    sqlite3_close(db);
+#else
+    (void)overlay;
+#endif
+}
+
 void seed_overlay(const std::string& root, const std::string& overlay) {
     if (overlay.empty()) return;
     seed_disks(overlay);
@@ -695,6 +849,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_geo_urls(overlay);
     seed_assistant(overlay);
     seed_truststore(overlay);
+    seed_activation_identity(overlay);
 }
 
 }  // namespace kern
