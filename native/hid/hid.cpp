@@ -248,8 +248,25 @@ private:
         return x < m || y < m || x > 1 - m || y > 1 - m;
     }
 
-    void frame(const std::vector<Contact>& changes) {
+    // Path id (identity = index) of a new contact: the next of 2, 3, 4, 5, 1 after the last one given out, skipping
+    // ids still held by fingers down. The real touch firmware gives each new contact a new path id; WebKit before
+    // iOS 4 takes Touch.identifier from the GSEvent path index, and FastClick (Cydia's home page) cancels every
+    // touchstart whose identifier equals the last one's: with one fixed id per slot, the page never scrolled again
+    // after the first touch on iOS 3.
+    uint32_t nextIdentity() {
         static constexpr uint32_t kIdentity[kMaxFingers] = {2, 3, 4, 5, 1};
+        for (int k = 0; k < kMaxFingers; k++) {
+            int j = (nextIdent_ + k) % kMaxFingers;
+            bool used = false;
+            for (auto& t : slots_) used |= t.active && t.identity == kIdentity[j];
+            if (used) continue;
+            nextIdent_ = (j + 1) % kMaxFingers;
+            return kIdentity[j];
+        }
+        return kIdentity[0];   // unreachable: a free slot means a free id
+    }
+
+    void frame(const std::vector<Contact>& changes) {
         for (auto& s : slots_) s.mask = 0;
         bool changed = false, moved = false;
         float mdx = 0, mdy = 0;   // first moved finger's step (iPhone OS 1 translation child)
@@ -261,7 +278,7 @@ private:
                 for (auto& t : slots_)
                     if (!t.active) { s = &t; break; }
                 if (!s) continue;  // more fingers than slots: ignore this one
-                *s = Slot{true, false, c.id, c.x, c.y, 3, ios7_ && atEdge(c.x, c.y)};
+                *s = Slot{true, false, c.id, c.x, c.y, 3, ios7_ && atEdge(c.x, c.y), nextIdentity()};
                 changed = true;
                 continue;
             }
@@ -285,7 +302,7 @@ private:
             Finger f;
             f.x = s.x;
             f.y = s.y;
-            f.identity = f.index = kIdentity[i];
+            f.identity = f.index = s.identity;
             f.touching = !s.lifting;
             f.eventMask = s.mask;
             fingers.push_back(f);
@@ -307,7 +324,9 @@ private:
         float x = 0, y = 0;
         uint32_t mask = 0;
         bool edge = false;  // began at the bezel (iOS 7 FromEdgeFlat)
+        uint32_t identity = 0;   // path id for this contact's life (nextIdentity)
     };
+    int nextIdent_ = 0;   // nextIdentity's place in its id list
 
     Config cfg_;
     std::shared_ptr<State> st_;

@@ -20,7 +20,7 @@ constexpr const char* kCompassClass = "CMHIDCompass";       // PrimaryUsage 0xFF
 constexpr const char* kMesaClass = "CMHIDMesa";             // PrimaryUsage 0x20/0x10 (Touch ID sensor; MobileGestalt asks for it)
 
 enum class Phase { Began, Moved, Ended };
-constexpr int kMaxFingers = 5;   // contact slots; finger identities/indices 2, 3, 4, 5, 1 (SpringBoard 4 drops > 5)
+constexpr int kMaxFingers = 5;   // contact slots; each new contact takes the next of path ids 2, 3, 4, 5, 1 (SpringBoard 4 drops > 5)
 
 // One finger's change in a touch frame. `id` is the host's stable id for that finger (any value; a UITouch
 // pointer, 0/1 for mouse fingers); a new id on Began takes a free slot, Ended frees it after this frame.
