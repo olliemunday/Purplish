@@ -752,6 +752,8 @@ static void jailbreak_overlay_now(void) {
     std::lock_guard<std::mutex> elk(g_erase_mu);
     const bool inst = installer_profile();
     if (!g_boot_ov.empty() && !inst) ipsw::repair_setuid_marks(bootstrap_path(), g_boot_ov);
+    // Overlays jailbroken before the toolchain links existed get them too.
+    if (!g_boot_ov.empty() && inst && ipsw::overlay_jailbroken(g_boot_ov)) ipsw::install_toolchain_links(g_boot_ov);
     if (g_boot_ov.empty() || access(jailbreak_flag().c_str(), F_OK) != 0) return;
     g_jb_state = JB_INSTALLING;
     double t = now_s();

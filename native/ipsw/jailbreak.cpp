@@ -267,6 +267,23 @@ const Bootstrap& installer_ios1() {
 
 bool installer_ios(const std::string& v) { return v.size() >= 2 && v[0] == '1' && v[1] == '.'; }
 
+// 2007 apps built with the open toolchain link libgcc_s / libz by the toolchain's own paths; the phones that ran
+// them had links there (BSD Subsystem era). Point them at the system copies.
+void install_toolchain_links(const std::string& overlay) {
+    static const char* const links[][2] = {
+        {"/usr/local/arm-apple-darwin/lib/libgcc_s.1.dylib", "/usr/lib/libgcc_s.1.dylib"},
+        {"/usr/local/arm-apple-darwin/lib/libz.1.dylib", "/usr/lib/libz.1.dylib"},
+        {"/usr/local/arm-apple-darwin/arm-apple-darwin/lib/libgcc_s.1.dylib", "/usr/lib/libgcc_s.1.dylib"},
+    };
+    for (auto& l : links) {
+        std::string p = overlay + l[0];
+        for (size_t i = overlay.size() + 1; i < p.size(); i++)
+            if (p[i] == '/') mkdir(p.substr(0, i).c_str(), 0755);
+        struct stat st;
+        if (lstat(p.c_str(), &st) != 0) symlink(l[1], p.c_str());
+    }
+}
+
 JailbreakResult install_installer(const std::string& zip, const std::string& overlay) {
     JailbreakResult r;
     struct stat st;
@@ -298,6 +315,7 @@ JailbreakResult install_installer(const std::string& zip, const std::string& ove
         r.bytes += e.usize;
     }
     if (!overlay_jailbroken(overlay)) { r.error = "Installer: no Installer.app in " + zip; return r; }
+    install_toolchain_links(overlay);
     r.ok = true;
     return r;
 }

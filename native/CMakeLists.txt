@@ -89,7 +89,7 @@ ios_user_target(ios-user
     net/net.cpp
     net/wifi.cpp
     net/prefs.cpp
-    net/apptapp.cpp
+    net/apptapp.mm
     net/weather.mm net/stocks.mm net/maps.mm net/places.mm net/knowledge.mm net/siri.mm
     # display (gfx/, host/) and input (hid/)
     gfx/surface.cpp
@@ -175,7 +175,7 @@ if (EXISTS "${SPEEX_SRC}/libspeex/speex.c")
     target_compile_definitions(ios-user PRIVATE IOS_USER_SPEEX=1)
 endif()
 target_compile_options(ios-user PRIVATE -Wall -Wno-unused-parameter -Wno-unused-function)
-set_source_files_properties(host/display.mm host/display_ios.mm host/display_macapp.mm audio/host_in.mm media/camera_host.mm net/weather.mm net/stocks.mm net/maps.mm net/places.mm net/knowledge.mm net/siri.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+set_source_files_properties(host/display.mm host/display_ios.mm host/display_macapp.mm audio/host_in.mm media/camera_host.mm net/weather.mm net/stocks.mm net/maps.mm net/places.mm net/knowledge.mm net/siri.mm net/apptapp.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS_USER_HOST_APP)
     set_source_files_properties(main.cpp PROPERTIES COMPILE_DEFINITIONS "main=ios_user_main")
 endif()

@@ -1,0 +1,62 @@
+{
+ "_comment": "Hand-written packages for zips no archived repo lists byte for byte. Each zip comes from the Internet Archive (Wayback id_ URL) or the Google Code Archive; mkcatalog.py pins its size and SHA-256.",
+ "packages": [
+  {
+   "source_url": "https://storage.googleapis.com/google-code-archive-downloads/v2/code.google.com/mobilefinder/MobileFinder_1_3_1.zip",
+   "dict": {
+    "bundleIdentifier": "com.google.code.mobilefinder",
+    "name": "MobileFinder",
+    "version": "1.3.1",
+    "category": "Utilities",
+    "maintainer": "MobileFinder project (code.google.com/p/mobilefinder)",
+    "description": "Browse the iPhone's file system.",
+    "scripts": {
+     "install": [
+      [
+       "CopyPath",
+       "Finder.app",
+       "/Applications/Finder.app"
+      ],
+      [
+       "RemovePath",
+       "/Applications/Finder.app/.svn"
+      ]
+     ],
+     "uninstall": [
+      [
+       "RemovePath",
+       "/Applications/Finder.app"
+      ]
+     ]
+    }
+   }
+  },
+  {
+   "source_url": "https://storage.googleapis.com/google-code-archive-downloads/v2/code.google.com/iphone-chess/Chess-r23.zip",
+   "dict": {
+    "bundleIdentifier": "com.google.code.iphone-chess",
+    "name": "Chess",
+    "version": "r23",
+    "category": "Games",
+    "maintainer": "iphone-chess project (code.google.com/p/iphone-chess)",
+    "description": "Chess against GNU Chess.",
+    "scripts": {
+     "install": [
+      [
+       "CopyPath",
+       "Chess.app",
+       "/Applications/Chess.app"
+      ]
+     ],
+     "uninstall": [
+      [
+       "RemovePath",
+       "/Applications/Chess.app"
+      ]
+     ]
+    }
+   }
+  }
+ ],
+ "_comment_summerboard": "SummerBoard 3.0a11 (Wayback, nullriver.com/~zigzag/SummerBoard.zip) is left out: it uses SBPlatformController, which 1.0's SpringBoard lacks, and crashes SpringBoard. Its themes go with it."
+}

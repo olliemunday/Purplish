@@ -4,7 +4,11 @@
 // -[NSDictionary dictionaryWithContentsOfURL:] (GET http://iphone.nullriver.com/, a plist) and the trust list with
 // -[NSArray arrayWithContentsOfURL:] (GET /trusted.plist), then downloads package zips. The host has been dead
 // since 2008, so the guest's DNS answer for it is rewritten to kAddr (net.cpp dns_reply) and connects to kAddr:80
-// go to a small HTTP server on 127.0.0.1 that serves a repository built from a host folder (apptapp.cpp):
+// go to a small HTTP server on 127.0.0.1 (apptapp.mm). Its repository lists:
+//   the catalog                  2007 packages that run on 1.0, built into the binary (apptapp_catalog.inc, made by
+//                                tools/apptapp from the Internet Archive): each zip is fetched on first download from
+//                                the Wayback Machine or the Google Code Archive, checked by size and SHA-256 and kept in
+//                                <dir>/cache (PURPLISH_APPTAPP_CATALOG=0: leave the catalog out)
 //   <dir>/Installer-2.63.zip     Installer itself (the jailbreak's download), listed as package "Installer"
 //   <dir>/<name>.zip + <name>.plist   any other package: the plist is the package's dict as Nullriver's 2007
 //                                     package doc gives it (bundleIdentifier, name, version, scripts, ...);

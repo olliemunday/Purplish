@@ -144,6 +144,8 @@ const Bootstrap& installer_ios1();
 bool installer_ios(const std::string& product_version);   // product version 1.x
 // Unzip Installer.app (zip: a fetched, verified installer_ios1()) into <overlay>/Applications. iOS must be down.
 JailbreakResult install_installer(const std::string& zip, const std::string& overlay);
+// /usr/local/arm-apple-darwin libgcc_s / libz links in the overlay (2007 toolchain apps). install_installer makes them.
+void install_toolchain_links(const std::string& overlay);
 // Overlays unpacked before the set-user-ID marks existed: mark the bootstrap's setuid files (login, su, cydo)
 // that the host stripped. Once per overlay (<overlay>/.ios-user-suid-bootstrap); iOS must be down.
 void repair_setuid_marks(const std::string& tarball, const std::string& overlay);
