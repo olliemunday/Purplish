@@ -1392,7 +1392,7 @@ void Kernel::rearm_breakpoints(Task& t, uint32_t lo, uint32_t hi) {
 }
 
 // Diagnostic, off by default. PURPLISH_SYSCALL_LR (Mac: IOSUSER_SYSCALL_LR) = comma list of BSD syscall
-// numbers: count each call by its guest caller chain (lr, then two r7 frame links), per process; optional
+// numbers (Mach traps as negative numbers, e.g. -91): count each call by its guest caller chain (lr, then two r7 frame links), per process; optional
 // PURPLISH_SYSCALL_LR_EXE = exe substring. Every 5 s the top 12 chains go to stderr as [sys-lr].
 static std::vector<int> g_slr_nums;
 static const char* g_slr_exe = nullptr;
@@ -1412,6 +1412,23 @@ static void syscall_lr_note(Kernel& k, cpu::Cpu& c, int num) {
     if (std::find(g_slr_nums.begin(), g_slr_nums.end(), num) == g_slr_nums.end()) return;
     Task& t = k.task();
     if (g_slr_exe && *g_slr_exe && t.exe.find(g_slr_exe) == std::string::npos) return;
+    // IOSUSER_SYSCALL_LR_BT=1: no counting; every matching call prints at once with its thread and 10 r7 frames.
+    static const bool each = getenv("IOSUSER_SYSCALL_LR_BT") != nullptr;
+    if (each) {
+        mem::GuestMem& m = *t.mem;
+        char buf[256];
+        int n = snprintf(buf, sizeof buf, "[sys-bt] pid %d t%llu sys %d lr=0x%08x", t.pid, (unsigned long long)k.thread().tid, num, c.reg(14));
+        uint32_t fp = c.reg(7);
+        for (int i = 0; i < 10 && n < (int)sizeof buf - 12; i++) {
+            if ((fp & 3) || !fp || !m.is_mapped(fp) || !m.is_mapped(fp + 4)) break;
+            n += snprintf(buf + n, sizeof buf - n, " %08x", m.r32(fp + 4));
+            uint32_t nx = m.r32(fp);
+            if (nx <= fp) break;
+            fp = nx;
+        }
+        fprintf(stderr, "%s\n", buf);
+        return;
+    }
     struct Key { int pid, num; uint32_t a, b, d; bool operator<(const Key& o) const {
         return std::tie(pid, num, a, b, d) < std::tie(o.pid, o.num, o.a, o.b, o.d); } };
     static std::mutex mu;
@@ -1610,7 +1627,7 @@ void Kernel::on_svc(uint32_t imm) {
     cur.sys_pc = c.reg(15); cur.sys_lr = c.reg(14); cur.sys_r7 = c.reg(7);
     if (c.is64()) { cur.sys_fp64 = c.xreg(29); cur.sys_lr64 = c.xreg(30); }
     cur.in_sys = r12 ? r12 : 0x10000 + (int32_t)c.reg(0);
-    if (__builtin_expect(syscall_lr_on(), 0) && r12 > 0 && !c.is64()) syscall_lr_note(*this, c, r12);
+    if (__builtin_expect(syscall_lr_on(), 0) && r12 && !c.is64()) syscall_lr_note(*this, c, r12);
     // in_sys = 0 BEFORE reading fork_gate (both seq_cst): fork_quiesce bumps fork_gate, then reads in_sys.
     // Either it sees 0 (and waits for this thread to gate at the block end), or this thread sees the gate.
     struct Clear { Kernel& k; Thread& t; ~Clear() { t.in_sys.store(0); if (t.task->fork_gate.load()) k.fork_gate_wait(t); } } clear{*this, cur};
