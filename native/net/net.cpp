@@ -1,6 +1,7 @@
 // Guest networking glue (see net.h). Guest layouts are xnu-1504 armv7 (ILP32), little endian.
 #include <filesystem>
 #include "net/net.h"
+#include "profile/profile.h"
 #include "net/weather.h"
 #include "net/siri.h"
 #include "net/apptapp.h"
@@ -402,6 +403,9 @@ void register_iokit(const std::string& root) {
     ctl += "<key>IO80211Locale</key><string>FCC</string><key>IO80211CountryCode</key><string>US</string>";
     ctl += "<key>IOBuiltin</key><true/>";
     ctl += requested_files(root);
+    // iOS 9's loader picks files by RequestedFilesOverride/FileExtensions and, with neither, opens "" and exits 1
+    // (respawned every 10 s). The real driver publishes FirmwareLoaded once the chip runs; the loader then bails.
+    if (profile::ios9plus()) ctl += "<key>FirmwareLoaded</key><true/>";
     ctl += "</dict>";
     register_service("AppleBCMWLANCore", {"AppleBCMWLANCore", "AppleBCMWLAN", "IO80211Controller", "IOEthernetController", "IONetworkController"}, ctl);
     std::string ifx = "<dict>";
