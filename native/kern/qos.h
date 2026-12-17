@@ -16,7 +16,8 @@
 //
 // R5c, heat: once the gate is open, the threads of system daemons (executables outside /Applications and
 // /var, except launchd, SpringBoard and the raised tasks) go to QOS_CLASS_UTILITY, so on the phone they run
-// on the efficiency cores and leave the performance cores to the frame chain. Still one class per task; a
+// on the efficiency cores and leave the performance cores to the frame chain. Only once the boot work has
+// settled (qos.cpp lower_watch: process CPU under 60% of a core for 5 s, or 300 s after SpringBoard). Still one class per task; a
 // lowered task that gets picked later is raised (check()). PURPLISH_QOS_LOWER=0 turns it off (default =
 // PURPLISH_QOS_RAISE).
 #include <atomic>

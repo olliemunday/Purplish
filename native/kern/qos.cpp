@@ -1,11 +1,15 @@
 // R5b: raise-only host QoS for render-critical guest tasks. See kern/qos.h.
 #include "kern/qos.h"
 
+#include <sys/resource.h>
+
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #include "host/perf.h"
 #include "kern/kernel.h"
@@ -31,6 +35,7 @@ std::atomic<uint32_t> g_epoch{0};
 namespace {
 
 std::atomic<bool> g_open{false};          // boot gate
+std::atomic<bool> g_lower_open{false};    // R5c gate: the boot work has settled (lower_watch)
 std::atomic<uint64_t> g_sb_ns{0};         // SpringBoard's exec (steady ns), 0 = not yet
 std::atomic<uint32_t> g_lines{0};         // [qos-raise] / [qos-pick] lines printed (capped)
 
@@ -64,6 +69,41 @@ bool pick(Task& t, const char* why) {
     fprintf(stderr, "[qos-pick] t=%.3f pid=%d exe=%s why=%s\n", perf::t_s(), t.pid, base(t.exe), why);
     g_epoch.fetch_add(1, std::memory_order_release);
     return true;
+}
+
+// R5c gate. Lowering daemons at the boot gate put iOS 9's boot work on the efficiency cores: data migration,
+// installd, CommCenter and searchd run in daemons for minutes after SpringBoard starts (first boot of an erased
+// iPhone 5 on a 16 Pro: Home after ~150 s, the phone cool). So daemons are lowered only once the whole process
+// has used under PURPLISH_QOS_LOWER_IDLE_PCT of one core (default 60) for 5 s in a row after the boot gate, or
+// PURPLISH_QOS_LOWER_MAX_S (default 300) after SpringBoard's exec at the latest.
+double cpu_s() {
+    struct rusage ru {};
+    getrusage(RUSAGE_SELF, &ru);
+    return ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6;
+}
+void lower_watch() {
+    std::thread([] {
+        pthread_setname_np("qos lower gate");
+        const double idle = env_int("PURPLISH_QOS_LOWER_IDLE_PCT", "IOSUSER_QOS_LOWER_IDLE_PCT", 60) / 100.0;
+        const uint64_t max_ns = (uint64_t)env_int("PURPLISH_QOS_LOWER_MAX_S", "IOSUSER_QOS_LOWER_MAX_S", 300) * 1000000000ull;
+        int quiet = 0;
+        double last = cpu_s();
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            const double c = cpu_s(), used = c - last;
+            last = c;
+            if (!g_open.load(std::memory_order_acquire)) { quiet = 0; continue; }
+            quiet = used < idle ? quiet + 1 : 0;
+            const uint64_t sb = g_sb_ns.load(std::memory_order_relaxed);
+            const bool late = sb && now_ns() - sb >= max_ns;
+            if (quiet >= 5 || late) {
+                g_lower_open.store(true, std::memory_order_release);
+                fprintf(stderr, "[qos-gate] t=%.3f daemons lowered (%s)\n", perf::t_s(), late ? "time limit" : "boot work settled");
+                g_epoch.fetch_add(1, std::memory_order_release);
+                return;
+            }
+        }
+    }).detach();
 }
 
 void maybe_open() {
@@ -144,6 +184,7 @@ void init(Kernel&) {
     fprintf(stderr, "[qos] raise=%d switch=%d lower=%d gate_s=%llu\n", raise_on() ? 1 : 0, switch_on() ? 1 : 0, lower_on() ? 1 : 0,
             (unsigned long long)(gate_ns() / 1000000000ull));
     if (raise_on()) gles_present_hook = on_gl_present;
+    if (lower_on()) lower_watch();
 }
 
 void note_exe(Task& t) {
@@ -169,7 +210,7 @@ void check(Thread& th) {
     if (!g_open.load(std::memory_order_acquire) || th.qos_raised || !th.task) return;
     if (!th.task->qos_ui.load(std::memory_order_relaxed)) {
 #ifdef __APPLE__
-        if (!th.qos_lowered && lower_on() && is_daemon(*th.task)) {
+        if (!th.qos_lowered && lower_on() && g_lower_open.load(std::memory_order_acquire) && is_daemon(*th.task)) {
             th.qos_lowered = true;
             int rc = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
             if (g_lines.fetch_add(1, std::memory_order_relaxed) < 400 || rc)
@@ -193,7 +234,7 @@ void birth(Thread& th) {
     if (!raise_on()) return;
     th.qos_epoch = 0;   // check() at the first svc
     if (qos_class_self() == QOS_CLASS_UTILITY) {   // made by a lowered daemon's thread: own task decides (check())
-        if (!(th.task && lower_on() && is_daemon(*th.task))) pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+        if (!(th.task && lower_on() && g_lower_open.load(std::memory_order_acquire) && is_daemon(*th.task))) pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
         return;
     }
     if (qos_class_self() != QOS_CLASS_USER_INTERACTIVE) return;
