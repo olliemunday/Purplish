@@ -109,6 +109,18 @@ static const Device kDevices[] = {
      768, 1024, 256, 524288, "AppleD1815PMUPowerSource", 6613, nullptr,
      "armv7", 9, 0x0f8fbc06, 1000000000, "AppleCS42L61Audio", "AppleVXD375", nullptr, 1, "Codec",
      false, "inpt=imic", false, false, false, 1, 132},
+    // iPhone 6 (iPhone7,2, GSM/CDMA), 16 GB space grey (iOS 8.0 bring-up, 12A365 from iPhone7,2_8.0_12A365_Restore.ipsw).
+    // 750x1334 at scale 2 (326 ppi), 1 GB, A8 (T7000 "Typhoon", arm64, 2 cores, 1.4 GHz, 1 MB L2), 1810 mAh. DT
+    // compatible N61AP, pmu,d2186, audio-control,cs42l67 + audio-control,cs35l19 (speaker amp), arm-io,t7000, mesa
+    // (Touch ID, as the 5s), ave,t7000. Class names follow those nodes (AppleD2186PMUPowerSource, AppleCS42L67Audio
+    // are guesses by naming pattern, not read from the kernelcache); AppleVXD390 is the n51 PLACEHOLDER (A8 decode is
+    // not VXD; the DT has no vxd node). Speaker/Voice/Reference audio_extra is the n51 PLACEHOLDER with the CS42L67 codec.
+    // hw.cpufamily CPUFAMILY_ARM_TYPHOON 0x2c91a47e. dev_model N61DEV for the mobactivationd shim, as n51.
+    {"n61ap", "N61AP", "iPhone7,2", "N61AP", "N61DEV", "MG472", "B", "t7000", "RELEASE_ARM64_T7000",
+     750, 1334, 1024, 1048576, "AppleD2186PMUPowerSource", 1810, nullptr,
+     "arm64", 0, 0x2c91a47e, 1400000000, "AppleCS42L67Audio", "AppleVXD390",
+     "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L67Audio:Voice:glob=ap2v/ap2d "
+     "AppleCS42L67Audio:Reference:glob=ap2x", 2, "Codec", true, nullptr, true, false, true},
 };
 
 // iOS 6.1.3 status bar % per CurrentCapacity (UIKit _UIDeviceBatteryDisplayLevel). Unplugged it is

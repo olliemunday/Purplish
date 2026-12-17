@@ -130,6 +130,16 @@ static const Firmware kFirmware[] = {
      "f258775d5eddff4adf0e6999bc202f2fb291d7a65770d600befbe46d7640bbc318d8e238",
      "980d2fe4899695ca16028736ad816f2517259c1dcec6f7215e4de68932777f50",
      "b2820454786950e9ff0e348f88a1b113"},
+    // iOS 8.0 on the iPhone 6 (iPhone7,2, n61ap, A8 t7000; same build string 12A365 as the 5s, other IPSW), bring-up.
+    // Keys "Okemo_12A365_(iPhone7,2)" from api.ipsw.me/v4/keys/ipsw/iPhone7,2/12A365 (RootFS 058-04862-035.dmg;
+    // DeviceTree IMG4 DeviceTree.n61ap.im4p); URL, size, SHA-1 (b7851e068a6187cd0b85c4137d1a8844776b6e2c) from
+    // api.ipsw.me/v4/ipsw/iPhone7,2/12A365.
+    {"ios8.0", "iPhone7,2", "8.0", "12A365", "n61ap",
+     "https://secure-appldnld.apple.com/iOS8/031-05647.20140917.b0n9s/iPhone7,2_8.0_12A365_Restore.ipsw",
+     "iPhone7,2_8.0_12A365_Restore.ipsw", 2052694037ull,
+     "9319fe5171b21f038a1797d93f39954b40ad3681974e2144e46edb02d7c63cf4be1d0da4",
+     "d3c6f3861442541acca0a91e4c29ad99a8cdb94e0d017cca64a20dceeea7f894",
+     "7f113e63f2871ef58081cbbeaffc98d9"},
     // iOS 5.0 on the iPhone 4, bring-up (branch ios-versions; untested: only the 4S IPSW was booted). Keys
     // "Telluride_9A334_(iPhone3,1)" from api.ipsw.me/v4/keys/ipsw/iPhone3,1/9A334 (RootFS 018-7879-364.dmg); URL, size,
     // SHA-1 (8f070dc74f5dae469d655d8795fbc7cd13466f01) from api.ipsw.me/v4/ipsw/iPhone3,1/9A334.

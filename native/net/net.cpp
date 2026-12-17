@@ -405,7 +405,9 @@ void register_iokit(const std::string& root) {
     ctl += requested_files(root);
     // iOS 9's loader picks files by RequestedFilesOverride/FileExtensions and, with neither, opens "" and exits 1
     // (respawned every 10 s). The real driver publishes FirmwareLoaded once the chip runs; the loader then bails.
-    if (profile::ios9plus()) ctl += "<key>FirmwareLoaded</key><true/>";
+    // iOS 8.0 on the iPhone 6 (PCIe BCM4345, AppleBCMWLANV2) has the same loader: without it PrepareMapping wants fw/NVRAM/
+    // regulatory/TxCap buffers (0x58-byte reply) and the 36-byte one below crashed it; no file is chosen either.
+    if (profile::ios9plus() || !strcmp(profile::dev().id, "n61ap")) ctl += "<key>FirmwareLoaded</key><true/>";
     ctl += "</dict>";
     register_service("AppleBCMWLANCore", {"AppleBCMWLANCore", "AppleBCMWLAN", "IO80211Controller", "IOEthernetController", "IONetworkController"}, ctl);
     std::string ifx = "<dict>";
