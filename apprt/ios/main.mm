@@ -179,6 +179,8 @@ static void footprint_line(const char* tag) {
 // to the host (MADV_FREE_REUSABLE, out of phys_footprint at once). Off the main thread: it takes the kernel lock.
 extern "C" int ios_user_memory_pressure(const char* why);   // native/main.cpp
 extern "C" void ios_user_pool_line(char* buf, size_t n);
+extern "C" void ios_user_mem_line(char* buf, size_t n);   // native/host/memstat.cpp
+extern "C" void ios_user_mem_tags(char* buf, size_t n);
 extern "C" void ios_user_network_resume(void);   // native/main.cpp
 static void relieve_memory(const char* why) {
     static std::atomic<bool> busy{false};
@@ -1016,9 +1018,12 @@ static const char* thermal_name(NSProcessInfoThermalState s) {
 static uint64_t g_main_tid;   // the process main thread (constructors run on it): labels the unnamed top thread in perf lines
 __attribute__((constructor)) static void perf_note_main_tid() { pthread_threadid_np(nullptr, &g_main_tid); }
 
-static void perf_line_extra(char* buf, size_t n) {
-    static std::unordered_map<uint64_t, uint64_t> prev;   // thread id -> cpu ns
-    static double prev_t = 0;
+// Process CPU since the caller's last sample: "cpu=N% threads=N thermal=S top=a:N,b:N". Each caller keeps its own
+// CpuSample (the perf writer once a second, the footprint line every 5 s).
+struct CpuSample { std::unordered_map<uint64_t, uint64_t> prev; double prev_t = 0; };   // thread id -> cpu ns
+static void cpu_line(CpuSample& s, size_t top, char* buf, size_t n) {
+    auto& prev = s.prev;
+    auto& prev_t = s.prev_t;
     double t = now_s();
     thread_act_array_t th = nullptr;
     mach_msg_type_number_t cnt = 0;
@@ -1051,12 +1056,17 @@ static void perf_line_extra(char* buf, size_t n) {
     double dt = prev_t > 0 ? t - prev_t : 0;
     prev.swap(cur);
     prev_t = t;
-    size_t k = std::min<size_t>(5, rows.size());
+    size_t k = std::min<size_t>(top, rows.size());
     std::partial_sort(rows.begin(), rows.begin() + k, rows.end(), [](const Row& a, const Row& b) { return a.d > b.d; });
-    int o = snprintf(buf, n, "cpu=%.0f%% threads=%u thermal=%s top=", dt > 0 ? total / 1e7 / dt : 0.0, cnt,
-                     thermal_name(NSProcessInfo.processInfo.thermalState));
+    int o = snprintf(buf, n, "cpu=%.0f%% threads=%u thermal=%s%s top=", dt > 0 ? total / 1e7 / dt : 0.0, cnt,
+                     thermal_name(NSProcessInfo.processInfo.thermalState),
+                     NSProcessInfo.processInfo.lowPowerModeEnabled ? " lowpower" : "");
     for (size_t i = 0; i < k && o > 0 && (size_t)o < n; i++)
         o += snprintf(buf + o, n - o, "%s%s:%.0f", i ? "," : "", rows[i].name, dt > 0 ? rows[i].d / 1e7 / dt : 0.0);
+}
+static void perf_line_extra(char* buf, size_t n) {
+    static CpuSample s;
+    cpu_line(s, 5, buf, n);
 }
 
 static void perf_note_qos(const char* who) {
@@ -1540,12 +1550,30 @@ extern "C" void purplish_on_first_frame(void) { footprint_line("FIRST-FRAME (exa
 static void* footprint_thread(void*) {
     pthread_setname_np("footprint");
     uint64_t seen = 0;
+    unsigned ticks = 0;
+    CpuSample cs;
+    double prev_t = 0;
     for (;;) {
         uint64_t f = purplish_frames_presented();
         char tag[64];
         snprintf(tag, sizeof tag, "frames=%llu%s", (unsigned long long)f, f && !seen ? " FIRST-FRAME" : "");
+        // Host CPU and heat next to each footprint line, so a user's Share Log shows throttling and CPU-bound slowdowns.
+        const double t = now_s();
+        char cpu[384];
+        cpu_line(cs, 6, cpu, sizeof cpu);
+        if (prev_t > 0)
+            fprintf(stderr, "[app %7.2f] fps=%.1f %s\n", t - g_t0, (f - seen) / (t - prev_t), cpu);
+        prev_t = t;
         seen = f;
         footprint_line(tag);
+        // What the footprint is made of (guest frames, JIT, malloc, graphics, rest), and once a minute per VM tag.
+        char mem[512];
+        ios_user_mem_line(mem, sizeof mem);
+        fprintf(stderr, "[app %7.2f] %s\n", t - g_t0, mem);
+        if (++ticks % 12 == 1) {
+            ios_user_mem_tags(mem, sizeof mem);
+            fprintf(stderr, "[app %7.2f] %s\n", t - g_t0, mem);
+        }
         sleep(5);
     }
     return nullptr;
@@ -1648,6 +1676,17 @@ static void* footprint_thread(void*) {
         }];
         LOG("perf logger on: %s/perf.log", g_docs.c_str());
     }
+    // Heat and Low Power Mode: both slow the host CPU; logged always so a user's Share Log shows them.
+    LOG_QUIET("host thermal=%s%s cpus=%ld", thermal_name(NSProcessInfo.processInfo.thermalState),
+        NSProcessInfo.processInfo.lowPowerModeEnabled ? " lowpower" : "", (long)NSProcessInfo.processInfo.activeProcessorCount);
+    [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil
+                                                usingBlock:^(NSNotification*) {
+        LOG_QUIET("host thermal -> %s", thermal_name(NSProcessInfo.processInfo.thermalState));
+    }];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:nil
+                                                usingBlock:^(NSNotification*) {
+        LOG_QUIET("host Low Power Mode %s", NSProcessInfo.processInfo.lowPowerModeEnabled ? "on" : "off");
+    }];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue
                                                 usingBlock:^(NSNotification*) { pcache_checkpoint_background(); relieve_memory("background"); }];
     // Back in the foreground after a suspension: the host network may have changed and iOS may have defuncted the
@@ -1869,12 +1908,24 @@ __attribute__((constructor(101))) static void early_ctor(void) {
     stage("ctor");
     // PURPLISH_PERF=1 -> the emulator's IOSUSER_PERF (read by perf.cpp's static initializer, after this one).
     // Off: drop a previous run's perf.log so run.sh does not fetch a stale one.
+    // Launch env, else Documents/purplish.env (Settings > JIT > Performance Log): read here, before the JIT pool's
+    // static setup, so its stats thread (IOSUSER_JIT_STATS) starts too.
     if (h) {
         std::string pl = std::string(h) + "/Documents/perf.log";
         const char* pe = getenv("PURPLISH_PERF");
-        if (pe && atoi(pe) != 0) {
+        bool perf_on = pe && atoi(pe) != 0;
+        if (!pe)
+            if (FILE* ef = fopen((std::string(h) + "/Documents/purplish.env").c_str(), "r")) {
+                char ln[256];
+                while (fgets(ln, sizeof ln, ef))
+                    if (strncmp(ln, "PURPLISH_PERF=", 14) == 0) perf_on = atoi(ln + 14) != 0;
+                fclose(ef);
+            }
+        if (perf_on) {
             setenv("IOSUSER_PERF", "1", 1);
             setenv("IOSUSER_PERF_LOG", pl.c_str(), 1);
+            setenv("IOSUSER_JIT_STATS", "1", 0);
+            setenv("IOSUSER_JIT_STATS_SECS", "5", 0);
         } else {
             unlink(pl.c_str());
         }

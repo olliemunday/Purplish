@@ -183,6 +183,9 @@ public:
     static inline std::atomic<uint32_t> dl_text_lo{0}, dl_text_hi{0};
     // armv7 dyld's text, the same for 32-bit tasks (kern/kernel.cpp load_image): shared like dl_text_*.
     static inline std::atomic<uint32_t> dl32_text_lo{0}, dl32_text_hi{0};
+    // Pool frames this task's page table holds (soft build; shared frames count for each holder). Kept at frame
+    // install/release only, never per access: jetsam ranks victims by it (kern/proc.cpp).
+    std::atomic<int64_t> pool_frames{0};
     std::atomic<bool> sc_private{false};
     // Per-page instead (32-bit tasks, shared-cache text; IOSUSER_SC_PERPAGE=0: off, whole task as before): a store
     // into a page of [sc_text_lo, sc_text_hi) sets the page's bit here, bumps sc_pages_gen and marks the page
@@ -279,5 +282,11 @@ struct PoolStats {
     size_t frames_in_use = 0, frames_free = 0, frames_free_stuck = 0, chunks = 0, host_page = 0, released_host_pages = 0;
 };
 void pool_stats(PoolStats& out);
+
+// VM tags on our own anonymous host mappings (mmap fd = VM_MAKE_TAG(t)), so a region walk (host/memstat.cpp) tells
+// guest memory apart from the rest of the footprint. 240+ = VM_MEMORY_APPLICATION_SPECIFIC_1...
+constexpr unsigned kTagGuestPool = 240;     // soft-table frame pool chunks
+constexpr unsigned kTagGuestTables = 241;   // per-task page and prot tables
+constexpr unsigned kTagGuestShared = 242;   // shared anonymous regions, fork copies
 
 }  // namespace mem

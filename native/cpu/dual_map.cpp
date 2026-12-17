@@ -809,8 +809,12 @@ Pool g_pool;
 //                      one guest app is cheaper than jetsam of the whole emulator.
 // 0 from os_proc_available_memory means unknown: no limit. macOS (no jetsam): IOSUSER_JIT_BUDGET_MB=<n> fakes a
 // limit of n MB of phys_footprint, for tests. IOSUSER_JIT_GOVERNOR=0: off.
+extern "C" void ios_user_mem_line(char* buf, size_t n);   // host/memstat.cpp
 int (*g_gov_pressure)(const char*) = nullptr;   // host pressure path (native/main.cpp)
-bool (*g_gov_kill)(bool) = nullptr;             // Kernel::kill_for_code_pool(suspended_only)
+// Kill hook (native/main.cpp), mode: 0 = JIT pool full, a suspended app (Kernel::kill_for_code_pool); memory
+// (Kernel::kill_for_memory): 1 = a suspended app, 2 = any app (a young one gets 3 s of critical from
+// max(its start, crit_since_ns)). crit_since_ns: steady-clock start of this critical spell.
+bool (*g_gov_kill)(int mode, uint64_t crit_since_ns) = nullptr;
 
 double gov_footprint_mb() {
     task_vm_info_data_t i; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
@@ -831,9 +835,11 @@ long gov_avail_mb() {
 void gov_loop() {
     using clk = std::chrono::steady_clock;
     const char* names[] = {"green", "yellow", "red", "critical"};
-    long prev = 0, max_drop = 0;
+    long prev = 0, max_drop = 0, prev_crit = 0;
     int level = 0;
-    clk::time_point last_trim{}, last_pressure{}, next_kill{};
+    clk::time_point last_trim{}, next_pressure{}, next_kill{};
+    int crit_ticks = 0;   // consecutive ticks in critical
+    uint64_t crit_since = 0;   // steady-clock ns when this critical spell began
     bool said_nothing = false;
     // Thresholds for an app budget of ~6 GB (8 GB phones). Smaller budgets (iPhone 8 Plus: ~2.1 GB) scale them
     // down by the same share, so a game using ~1.5 GB there is not held in red with a quarter of the budget free.
@@ -866,7 +872,7 @@ void gov_loop() {
             const auto t = clk::now();
             if (af > seen_fail && t - last_pool_kill > std::chrono::seconds(3)) {
                 seen_fail = af;
-                if (g_gov_kill(true)) {
+                if (g_gov_kill(0, 0)) {
                     last_pool_kill = t;
                     fprintf(stderr, "[jitgov] JIT pool full: closed a suspended app (%llu failed allocations so far)\n", af);
                 }
@@ -886,6 +892,11 @@ void gov_loop() {
             if (budget > 0 && budget < 6000) {
                 const double f = budget / 6000;
                 t_yellow = (long)(1000 * f); t_press = (long)(800 * f); t_red = (long)(600 * f); t_crit = (long)(300 * f);
+                // Floors: a 250 ms footprint jump of ~300 MB has been seen (below), so on 2-4 GB budgets the scaled
+                // critical line (~100 MB) sat under a single tick's drop: iOS could jetsam the whole app before the
+                // governor acted. Red's floor stays low: red holds code memory back, which costs speed.
+                t_crit = std::max(t_crit, 200L); t_red = std::max(t_red, 260L);
+                t_press = std::max(t_press, 360L); t_yellow = std::max(t_yellow, 420L);
                 fprintf(stderr, "[jitgov] app budget %.0f MB: yellow < %ld, red < %ld (leave above %ld), critical < %ld MB\n",
                         budget, t_yellow, t_red, t_press, t_crit);
             }
@@ -899,6 +910,9 @@ void gov_loop() {
             { std::lock_guard<std::mutex> g(g_pool.mu); live = g_pool.live; given = g_pool.given_bytes; }
             fprintf(stderr, "[jitgov] %s -> %s: available %ld MB, footprint %.0f MB, JIT live %.1f MB, given back %.1f MB\n",
                     names[level], names[l], a, gov_footprint_mb(), live / 1048576.0, given / 1048576.0);
+            char mem[512];
+            ios_user_mem_line(mem, sizeof mem);
+            fprintf(stderr, "[jitgov] %s\n", mem);
             level = l;
             g_pool.gov_level.store(l, std::memory_order_relaxed);
             if (l < 2) g_pool.tight_off.store(false, std::memory_order_relaxed);
@@ -914,17 +928,36 @@ void gov_loop() {
             std::lock_guard<std::mutex> g(g_pool.mu);
             g_pool.pressure();
         }
-        if (a < t_press && g_gov_pressure && now - last_pressure > std::chrono::seconds(10)) {
-            last_pressure = now;
-            g_gov_pressure("JIT memory governor");
+        // Pressure: warn the running apps and close one suspended app (the largest), then look again in 2 s once the
+        // footprint had time to fall; nothing closed: every 10 s (the warnings are rate-limited per app too).
+        if (a < t_press && g_gov_pressure && now >= next_pressure) {
+            const int killed = g_gov_pressure("JIT memory governor");
+            next_pressure = now + std::chrono::seconds(killed > 0 ? 2 : 10);
         }
+        crit_ticks = l == 3 ? crit_ticks + 1 : 0;
+        if (crit_ticks == 1)
+            crit_since = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
         if (l == 3 && g_gov_kill && now >= next_kill) {
-            const bool killed = g_gov_kill(true) || g_gov_kill(false);
-            // Nothing to kill: try again in 10 s (and say so once per critical spell).
-            next_kill = now + std::chrono::seconds(killed ? 1 : 10);
-            if (killed || !said_nothing) fprintf(stderr, "[jitgov] critical (available %ld MB): %s\n", a, killed ? "killed a guest app" : "no guest app left to kill");
-            said_nothing = !killed;
+            // One victim per decision, then 1 s for its memory to come back. Suspended apps first. The app on
+            // screen only when critical held two ticks and available is not already rising (a kill or a purge in
+            // flight); one launched under 20 s ago gets 3 s of critical of its own first (Kernel::kill_for_memory).
+            bool killed = g_gov_kill(1, crit_since);
+            const bool rising = prev_crit && a > prev_crit;
+            const bool fg = !killed && crit_ticks >= 2 && !rising;
+            if (fg) killed = g_gov_kill(2, crit_since);
+            if (killed) {
+                next_kill = now + std::chrono::seconds(1);
+                fprintf(stderr, "[jitgov] critical (available %ld MB, %d ticks): killed a guest app\n", a, crit_ticks);
+                said_nothing = false;
+            } else if (fg) {
+                // Nothing, or only a young app inside its grace: look again in 500 ms (a new app's 3 s can end at
+                // any time). Said once per spell.
+                next_kill = now + std::chrono::milliseconds(500);
+                if (!said_nothing && crit_ticks >= 12) fprintf(stderr, "[jitgov] critical (available %ld MB): no guest app to kill now\n", a);
+                if (crit_ticks >= 12) said_nothing = true;
+            }
         }
+        prev_crit = l == 3 ? a : 0;
         if (l < 3) said_nothing = false;
     }
 }
@@ -1005,6 +1038,22 @@ extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t
     std::lock_guard<std::mutex> g(g_pool.mu);
     if (!g_pool.on) return false;
     *live = g_pool.live; *high_water = g_pool.hw(); *size = g_pool.size;
+    return true;
+}
+
+// Host memory breakdown (host/memstat.cpp): live code, resident pool bytes (pages not given back), pool size.
+extern "C" bool purplish_jit_pool_mem(size_t* live, size_t* resident, size_t* size) {
+    std::lock_guard<std::mutex> g(g_pool.mu);
+    if (!g_pool.on) return false;
+    *live = g_pool.live; *size = g_pool.size;
+    // iPhone: the launch prepare dirtied every page, so all but the given-back ones are resident. macOS: pages past
+    // the high-water mark were never touched.
+#if TARGET_OS_IPHONE
+    const size_t touched = g_pool.size;
+#else
+    const size_t touched = g_pool.hw();
+#endif
+    *resident = g_pool.given_bytes < touched ? touched - g_pool.given_bytes : 0;
     return true;
 }
 
@@ -1333,7 +1382,7 @@ extern "C" void purplish_jit_pool_probe(const char* docs) {
 }
 
 // The governor's hooks into the guest kernel (native/main.cpp, once the kernel is up).
-extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), bool (*kill)(bool suspended_only)) {
+extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), bool (*kill)(int mode, uint64_t crit_since_ns)) {
     g_gov_pressure = pressure;
     g_gov_kill = kill;
 }

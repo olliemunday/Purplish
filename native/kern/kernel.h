@@ -106,9 +106,15 @@ public:
     // JIT code pool full (cpu::set_pool_victim): SIGKILL the app (installed or stock /Applications) with the most
     // translated code, suspended ones first, as jetsam would. Never system processes or SpringBoard. False: nothing to kill.
     bool kill_for_code_pool(bool suspended_only);
-    // Host memory pressure (app backgrounded / memory warning): SIGKILL guest-suspended apps as jetsam would, then
-    // post EVFILT_VM pressure to the rest. Returns apps killed. Takes Ipc::mu.
-    int relieve_memory_pressure(const char* why);
+    // Host memory pressure (app backgrounded / memory warning): SIGKILL guest-suspended apps as jetsam would, largest
+    // guest memory first, at most max_kills (-1: all), then post EVFILT_VM pressure to the running apps (each at most
+    // once per 10 s). Returns apps killed. Takes Ipc::mu.
+    int relieve_memory_pressure(const char* why, int max_kills = -1);
+    // Memory governor critical (cpu/dual_map.cpp): SIGKILL one app, the one holding the most guest memory + code,
+    // suspended ones first. A running app started under 20 s ago (an app launch is the usual footprint spike) gets
+    // 3 s of critical of its own first: counted from crit_since_ns (steady clock, start of this critical spell) or
+    // its start, whichever is later. False: nothing to kill. Takes Ipc::mu.
+    bool kill_for_memory(bool suspended_only, uint64_t crit_since_ns);
     // Job control and pid_suspend (Ipc::mu held). stop_task: default action of SIGSTOP/TSTP/TTIN/TTOU, parks every
     // thread at its next safe point and tells the parent (SIGCHLD CLD_STOPPED). continue_task: SIGCONT.
     // hold_task: pid_suspend / pid_resume / POSIX_SPAWN_START_SUSPENDED, invisible to wait4. Native only

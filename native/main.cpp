@@ -152,7 +152,7 @@ extern "C" void purplish_jit_pool_probe(const char* docs);   // cpu/dual_map.cpp
 extern "C" bool purplish_jit_pool_verify(bool reprepare);   // cpu/dual_map.cpp
 extern "C" bool purplish_jit_pool_setup_late(void);   // cpu/dual_map.cpp
 extern "C" const char* purplish_jit_mode(void);   // cpu/dual_map.cpp
-extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), bool (*kill)(bool));   // cpu/dual_map.cpp
+extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), bool (*kill)(int mode, uint64_t crit_since_ns));   // cpu/dual_map.cpp
 extern "C" int ios_user_memory_pressure(const char* why) {
 #ifdef OAKNUT_DUAL_MAP
     purplish_jit_pool_trim();
@@ -180,6 +180,8 @@ extern "C" bool ios_user_guest_image(int pid, uint32_t pc, char* name, size_t n,
     return g_guest_image && g_guest_image(pid, pc, name, n, base);
 }
 
+extern "C" void ios_user_mem_line(char* buf, size_t n);   // host/memstat.cpp
+extern "C" void ios_user_mem_tags(char* buf, size_t n);
 static void poolstat_glue(const char* tag) {   // script poolstat / pressure: pool use + this process's footprint
     char b[256];
     ios_user_pool_line(b, sizeof b);
@@ -187,6 +189,11 @@ static void poolstat_glue(const char* tag) {   // script poolstat / pressure: po
     mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
     double fp = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS ? vi.phys_footprint / 1048576.0 : -1;
     fprintf(stderr, "[glue] %s: phys_footprint %.1f MB, %s\n", tag, fp, b);
+    char m[512];
+    ios_user_mem_line(m, sizeof m);
+    fprintf(stderr, "[glue] %s: %s\n", tag, m);
+    ios_user_mem_tags(m, sizeof m);
+    fprintf(stderr, "[glue] %s: %s\n", tag, m);
 }
 
 using Clock = std::chrono::steady_clock;
@@ -884,8 +891,12 @@ int main(int argc, char** argv) {
 #endif
     cpu::set_pool_victim([](bool suspended_only) { return s_pool_k->kill_for_code_pool(suspended_only); });
 #ifdef OAKNUT_DUAL_MAP
-    purplish_jit_governor_hooks([](const char* why) { return s_pool_k->relieve_memory_pressure(why); },
-                                [](bool suspended_only) { return s_pool_k->kill_for_code_pool(suspended_only); });
+    // The governor closes one suspended app per decision and waits for the footprint to fall (xnu memorystatus).
+    purplish_jit_governor_hooks([](const char* why) { return s_pool_k->relieve_memory_pressure(why, 1); },
+                                [](int mode, uint64_t crit_since_ns) {
+                                    return mode == 0 ? s_pool_k->kill_for_code_pool(true)
+                                                     : s_pool_k->kill_for_memory(mode == 1, crit_since_ns);
+                                });
 #endif
     g_host_pressure = [](const char* why) { return s_pool_k->relieve_memory_pressure(why); };
     mem::g_host_va_relief = [] { return s_pool_k->relieve_memory_pressure("host address space low"); };

@@ -14,6 +14,8 @@
 // in a frame that fork()/cow_copy_from() is just sharing (the copy then sees or misses that store).
 #ifdef IOSUSER_SOFTMEM
 #include "mem/guest_mem.h"
+
+#include <mach/vm_statistics.h>
 #include "host/perf.h"
 
 #include <mach/mach.h>
@@ -69,7 +71,7 @@ struct Pool {
     static size_t idx(const uint8_t* p) { return ((uintptr_t)p & (kChunk - 1)) >> 12; }
 
     void new_chunk() {   // under mu
-        uint8_t* m = (uint8_t*)mmap(nullptr, 2 * kChunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t* m = (uint8_t*)mmap(nullptr, 2 * kChunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(kTagGuestPool), 0);
         if (m == MAP_FAILED) { perror("[mem] frame pool mmap"); dump_host_vm("frame pool"); abort(); }
         va_add(VA_POOL, (int64_t)kChunk);
         uint8_t* b = (uint8_t*)(((uintptr_t)m + kChunk - 1) & ~(uintptr_t)(kChunk - 1));
@@ -186,7 +188,7 @@ size_t GuestMem::frames_in_use() { return pool().in_use.load(); }
 std::function<uint64_t()> GuestMem::tag_hook;
 
 ProtTable::ProtTable(size_t n) : n_(n) {
-    void* t = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    void* t = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(kTagGuestTables), 0);
     if (t == MAP_FAILED) { perror("mmap prot table"); abort(); }
     p_ = (uint8_t*)t;
 }
@@ -220,7 +222,7 @@ GuestMem::GuestMem() : prot_(kPages) {
     }();
     (void)tripwire;
     const size_t pt_bytes = (size_t)kPages * sizeof(uintptr_t);
-    void* t = mmap(nullptr, pt_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    void* t = mmap(nullptr, pt_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(kTagGuestTables), 0);
     if (t == MAP_FAILED) {
         perror("mmap page table");
         dump_host_vm("page table");
@@ -228,7 +230,7 @@ GuestMem::GuestMem() : prot_(kPages) {
         const int killed = g_host_va_relief ? g_host_va_relief() : 0;
         for (int i = 0; killed > 0 && i < 40 && t == MAP_FAILED; i++) {
             usleep(50000);
-            t = mmap(nullptr, pt_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            t = mmap(nullptr, pt_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(kTagGuestTables), 0);
         }
         if (t == MAP_FAILED) {
             fprintf(stderr, "[mem] page table: host address space exhausted (%d app(s) killed): new task refused\n", killed);
@@ -253,7 +255,7 @@ void GuestMem::release_pages(uint32_t addr, uint32_t len) {
         uintptr_t e = ld(&pt_[i]);
         if (!e) continue;
         st(&pt_[i], 0);
-        if (e & F_POOL) pool().unref(hp_of(e));
+        if (e & F_POOL) { pool().unref(hp_of(e)); pool_frames.fetch_sub(1, std::memory_order_relaxed); }
     }
 }
 
@@ -379,9 +381,11 @@ void GuestMem::cow_copy_from(const GuestMem& src, uint32_t addr, uint32_t len) {
             uint8_t* f = pool().alloc();
             memcpy(f, hp_of(e), kPageSize);
             st(&pt_[i], (uintptr_t)f | F_POOL);
+            pool_frames.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
         st(&pt_[i], share_entry(&src.pt_[i], e, true));
+        if (e & F_POOL) pool_frames.fetch_add(1, std::memory_order_relaxed);
     }
     copy_maps_from(src, addr, n);
 }
@@ -409,6 +413,7 @@ void GuestMem::fork_from(const GuestMem& parent) {
         uintptr_t e = ld(&parent.pt_[i]);
         if (!e) continue;
         st(&pt_[i], share_entry(&parent.pt_[i], e, false));   // MAP_SHARED pages stay shared
+        if (e & F_POOL) pool_frames.fetch_add(1, std::memory_order_relaxed);
     }
     maps_ = parent.maps_;
     // share_range regions are the parent's private memory (inherit copy) that another task maps
@@ -423,6 +428,7 @@ void GuestMem::fork_from(const GuestMem& parent) {
             uint8_t* f = pool().alloc();
             memcpy(f, hp_of(e), kPageSize);
             st(&pt_[i], (uintptr_t)f | F_POOL);
+            pool_frames.fetch_add(1, std::memory_order_relaxed);
         }
         if (getenv("IOSUSER_THR_LOG")) fprintf(stderr, "[mem] fork: child copies share_range region [0x%x, +0x%x)\n", m.addr, m.len);
         trim_maps(m.addr, m.len);
@@ -435,7 +441,7 @@ void GuestMem::clear() {
         if (!(prot_[i] & Mapped)) continue;
         uintptr_t e = ld(&pt_[i]);
         st(&pt_[i], 0);
-        if (e & F_POOL) pool().unref(hp_of(e));
+        if (e & F_POOL) { pool().unref(hp_of(e)); pool_frames.fetch_sub(1, std::memory_order_relaxed); }
         prot_[i] = 0;
     }
     maps_.clear();
@@ -495,6 +501,7 @@ bool GuestMem::write_fault(uint32_t a) {
     memcpy(f, src, kPageSize);
     st(slot, (uintptr_t)f | F_POOL);
     if (e & F_POOL) pool().unref(src);
+    else pool_frames.fetch_add(1, std::memory_order_relaxed);   // was the zero page or a file page
     return true;
 }
 
@@ -617,7 +624,7 @@ bool GuestMem::map_shared_anon(uint32_t addr, uint32_t len, uint8_t prot) {
     uint64_t hp = host_page_;
     if (addr & (hp - 1)) return false;
     uint64_t hlen = ((uint64_t)len + hp - 1) & ~(hp - 1);
-    void* p = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    void* p = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, VM_MAKE_TAG(kTagGuestShared), 0);
     if (p == MAP_FAILED) { if (errno == ENOMEM) dump_host_vm("MAP_SHARED|MAP_ANON"); return false; }
     auto r = std::make_shared<Region>();
     r->base = (uint8_t*)p; r->len = hlen; r->shared = true; r->kind = VA_ANON_SH; va_add(VA_ANON_SH, (int64_t)hlen);
@@ -662,7 +669,7 @@ uint8_t* GuestMem::share_range(uint32_t addr, uint32_t len) {
     for (auto& m : maps_)
         if (m.reg->shared && m.addr <= addr && (uint64_t)m.addr + m.len >= (uint64_t)addr + len)
             return m.reg->base + (addr - m.reg->gaddr);
-    void* p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);   // zero-filled
+    void* p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(kTagGuestShared), 0);   // zero-filled
     if (p == MAP_FAILED) return nullptr;
     auto r = std::make_shared<Region>();
     r->base = (uint8_t*)p; r->len = len; r->shared = true; r->gaddr = addr; r->fork_copy = true;

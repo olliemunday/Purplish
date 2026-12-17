@@ -150,6 +150,11 @@ struct RunLog: Transferable {
             data.append(Data("\n\n===== previous run =====\n".utf8))
             data.append(prev)
         }
+        // Performance Log (PURPLISH_PERF): this run's perf.log, last 4 MB.
+        if let perf = try? Data(contentsOf: url.deletingLastPathComponent().appendingPathComponent("perf.log")), !perf.isEmpty {
+            data.append(Data("\n\n===== perf.log =====\n".utf8))
+            data.append(perf.suffix(4 << 20))
+        }
         try data.write(to: out)
         return out
     }
@@ -989,6 +994,14 @@ struct JITPage: View {
             } footer: {
                 Text("Keeps translated system code after the first start, so later starts use less CPU. Each device can override this.")
             }
+        }
+        Section {
+            Toggle("Performance Log", isOn: $m.perfLog)
+        } header: {
+            Text("Diagnostics")
+        } footer: {
+            Text(m.settingsChanged ? "Saved. Quit Purplish and open it again to use it."
+                 : "Records frame times, CPU, heat and JIT work. Share Log includes it. Turn off when done: it costs some speed.")
         }
         #endif
         }

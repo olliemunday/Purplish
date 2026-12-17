@@ -175,6 +175,7 @@ struct Task {
     // itimer (ITIMER_REAL)
     uint64_t itimer_deadline_ns = 0, itimer_interval_ns = 0;
     uint64_t start_ns = 0;
+    uint64_t vm_note_ns = 0;   // last EVFILT_VM pressure note (relieve_memory_pressure rate limit), steady clock
 };
 
 // Mach thread_create (iOS 3): the thread exists suspended until thread_resume; thread_set_state

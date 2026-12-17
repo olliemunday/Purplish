@@ -2171,27 +2171,74 @@ bool Kernel::kill_for_code_pool(bool suspended_only) {
     return true;
 }
 
-int Kernel::relieve_memory_pressure(const char* why) {
+namespace {
+bool is_app(const Task& t) {
+    const std::string& e = t.exe;
+    // kbd.app is the system keyboard helper (a launchd daemon in an app bundle): killing it frees ~2 MB and launchd
+    // starts it again.
+    if (e.rfind("/Applications/kbd.app/", 0) == 0) return false;
+    return e.rfind("/Applications/", 0) == 0 || e.find("/var/mobile/Applications/") != std::string::npos ||
+           e.find("/Containers/Bundle/Application/") != std::string::npos;
+}
+// Host bytes a kill would give back: guest pool frames the task holds + its translated code.
+uint64_t mem_weight(const Task& t) {
+    const int64_t f = t.mem ? t.mem->pool_frames.load(std::memory_order_relaxed) : 0;
+    return ((uint64_t)std::max<int64_t>(f, 0) + t.code_pages.count()) * 4096;
+}
+uint64_t steady_ns() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+bool Kernel::kill_for_memory(bool suspended_only, uint64_t crit_since_ns) {
+    std::lock_guard<std::mutex> lk(ipc.mu);
+    // As xnu memorystatus: one victim per decision (the governor waits for the footprint to fall before the next),
+    // suspended apps before running ones, the largest first. Never daemons, SpringBoard or launchd.
+    const uint64_t now = steady_ns();
+    Task* best = nullptr;
+    uint64_t best_w = 0;
+    bool best_susp = false;
+    for (auto& tp : tasks) {
+        Task& t = *tp;
+        if (t.zombie || t.exiting || t.pid <= 1 || !is_app(t)) continue;
+        const bool susp = t.pid_suspended;
+        if (suspended_only && !susp) continue;
+        if (!susp && t.start_ns && now - t.start_ns < 20000000000ull &&
+            now - std::max<uint64_t>(t.start_ns, crit_since_ns) < 3000000000ull)
+            continue;   // young: its own 3 s of critical first
+        const uint64_t w = mem_weight(t);
+        if (!best || (susp && !best_susp) || (susp == best_susp && w > best_w)) { best = &t; best_w = w; best_susp = susp; }
+    }
+    if (!best) return false;
+    fprintf(stderr, "[jetsam] memory critical: killing pid %d (%s, %s, ~%.0f MB guest memory + code)\n", best->pid,
+            best->exe.c_str(), best_susp ? "suspended" : "running", best_w / 1048576.0);
+    if (best_susp) { best->pid_suspended = false; hold_task(*best, 2, false); }   // let parked threads run to exit
+    terminate_by_signal(*this, *best, kSIGKILL);
+    return true;
+}
+
+int Kernel::relieve_memory_pressure(const char* why, int max_kills) {
     std::lock_guard<std::mutex> lk(ipc.mu);
     // Host memory pressure (the app went to the background, or iOS sent it a memory warning): iOS jetsams a
     // suspended app largest footprint first, and all of iOS here is one app. Do what jetsam would do in the
     // guest (xnu kern_memorystatus.c: suspended apps go before anything that is running): SIGKILL the apps the
-    // guest has suspended (pid_suspend: SpringBoard's background apps), never the frontmost one, daemons or
-    // SpringBoard. Their pool frames go back to the host as the tasks end. Then every task still running gets
-    // the pressure note (UIKit: didReceiveMemoryWarning, caches dropped).
-    std::vector<Task*> victims;
+    // guest has suspended (pid_suspend: SpringBoard's background apps), largest first, never the frontmost one,
+    // daemons or SpringBoard. Their pool frames go back to the host as the tasks end. max_kills: the memory
+    // governor takes one at a time and waits for the footprint to fall (xnu kills one, then checks again); the
+    // host's own warning / background takes all. Then the running apps get the pressure note (UIKit:
+    // didReceiveMemoryWarning, caches dropped).
+    std::vector<std::pair<uint64_t, Task*>> victims;
     for (auto& tp : tasks) {
         Task& t = *tp;
-        if (t.zombie || t.exiting || t.pid <= 1 || !t.pid_suspended) continue;
-        const std::string& e = t.exe;
-        const bool app = e.rfind("/Applications/", 0) == 0 || e.find("/var/mobile/Applications/") != std::string::npos ||
-                         e.find("/Containers/Bundle/Application/") != std::string::npos;
-        if (app) victims.push_back(&t);
+        if (t.zombie || t.exiting || t.pid <= 1 || !t.pid_suspended || !is_app(t)) continue;
+        victims.push_back({mem_weight(t), &t});
     }
+    std::sort(victims.begin(), victims.end(), [](auto& x, auto& y) { return x.first > y.first; });
     int killed = 0;
-    for (Task* t : victims) {   // collected first: exit may change `tasks`
+    for (auto& [w, t] : victims) {   // collected first: exit may change `tasks`
+        if (max_kills >= 0 && killed >= max_kills) break;
         if (t->zombie || t->exiting) continue;
-        fprintf(stderr, "[jetsam] %s: killing suspended pid %d (%s)\n", why, t->pid, t->exe.c_str());
+        fprintf(stderr, "[jetsam] %s: killing suspended pid %d (%s, ~%.0f MB)\n", why, t->pid, t->exe.c_str(), w / 1048576.0);
         // Release the pid_suspend hold first so the parked threads can run to their exit.
         t->pid_suspended = false;
         hold_task(*t, 2, false);
@@ -2201,15 +2248,16 @@ int Kernel::relieve_memory_pressure(const char* why) {
     // Pressure note to the running apps only. xnu-2050 vm_pressure_notify wakes one candidate at a time, and on a
     // device memory warnings go to apps (UIKit); a broadcast to every daemon's libdispatch kqueue at once is
     // nothing a real system does (the first background on the iPhone host, 53 kqueues, came just before guest
-    // networking stopped; cause not proven).
+    // networking stopped; cause not proven). At most once per 10 s per app: a warning storm makes apps purge and
+    // reload, costing more than it frees.
+    const uint64_t now = steady_ns();
     int noted = 0;
     for (auto& tp : tasks) {
         Task& t = *tp;
-        if (t.zombie || t.exiting || t.pid <= 1 || t.pid_suspended) continue;
-        const std::string& e = t.exe;
-        if (e.rfind("/Applications/", 0) == 0 || e.find("/var/mobile/Applications/") != std::string::npos ||
-            e.find("/Containers/Bundle/Application/") != std::string::npos)
-            noted += kq_post_vm_pressure(&t);
+        if (t.zombie || t.exiting || t.pid <= 1 || t.pid_suspended || !is_app(t)) continue;
+        if (t.vm_note_ns && now - t.vm_note_ns < 10000000000ull) continue;
+        t.vm_note_ns = now;
+        noted += kq_post_vm_pressure(&t);
     }
     fprintf(stderr, "[jetsam] %s: %d suspended app(s) killed, pressure note to %d kqueue(s)\n", why, killed, noted);
     return killed;
