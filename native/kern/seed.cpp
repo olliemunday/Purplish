@@ -888,6 +888,36 @@ static void seed_ios9_hactivate(const std::string& overlay) {
     CFRelease(pl);
 }
 
+// iOS 8+ lock screen: SpringBoard shows its internal-install legal notice (strings from a SpringBoard-Internal table
+// customer builds lack, so the raw INTERNAL_INSTALL_LEGAL_* keys scroll under "slide to unlock") when MobileGestalt
+// says apple-internal-install and the lock screen default SBShowLegalTextOnLockScreen is on (13G36 SpringBoard
+// 0x41c29e..0x41c436). The iPhone and Mac apps mark the overlay internal (ReleaseType Internal, for unsigned store
+// bags: apprt/shared/ipa_server.cpp), so 8.0 and 9.3.5 showed it there; the default goes off here (only when the key
+// is absent, so a set value stays).
+static void seed_no_legal_text(const std::string& overlay) {
+    if (!profile::ios8plus()) return;
+    const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.springboard.plist";
+    CFMutableDictionaryRef d = nullptr;
+    if (CFPropertyListRef cur = read_plist(path)) {
+        if (CFGetTypeID(cur) == CFDictionaryGetTypeID()) {
+            if (CFDictionaryContainsKey((CFDictionaryRef)cur, CFSTR("SBShowLegalTextOnLockScreen"))) { CFRelease(cur); return; }
+            d = CFDictionaryCreateMutableCopy(nullptr, 0, (CFDictionaryRef)cur);
+        }
+        CFRelease(cur);
+        if (!d) return;   // not a dictionary: leave it to cfprefsd
+    } else {
+        d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+    CFDictionarySetValue(d, CFSTR("SBShowLegalTextOnLockScreen"), kCFBooleanFalse);
+    if (CFDataRef out = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+        for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
+        mkdir(dir.c_str(), 0755);
+        if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+        CFRelease(out);
+    }
+    CFRelease(d);
+}
+
 void seed_overlay(const std::string& root, const std::string& overlay) {
     if (overlay.empty()) return;
     seed_disks(overlay);
@@ -916,6 +946,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_itdbprep(root, overlay);
     seed_fairplayd(root, overlay);
     seed_no_telephony(root, overlay);
+    seed_no_legal_text(overlay);
     seed_ios40_gscap(overlay);
     seed_ios2_carrier_label(root, overlay);
     seed_video_decoders(overlay);
