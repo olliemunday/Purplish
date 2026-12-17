@@ -278,8 +278,12 @@ static void seed_no_telephony(const std::string& root, const std::string& overla
 // slot read like a Wi-Fi-only device (as iOS 6 does here). An empty string would not do: SpringBoard then drops the
 // no-service view and shows the empty-carrier and no-signal ("-----") views instead.
 // Written when absent; IOSUSER_TELEPHONY=1 leaves the stock strings.
+// iOS 9 too: its SpringBoard takes the telephony capability from MobileGestalt (no per-model SpringBoard plist for
+// seed_no_telephony, and a cached MobileGestalt answer does not override it), so the status bar said "Searching…";
+// same keys, same fix. CommCenter itself idles (n41ap 13G36: ~4M guest instructions in 44 s after boot).
 static void seed_ios2_carrier_label(const std::string& root, const std::string& overlay) {
-    if (getenv("IOSUSER_TELEPHONY") || profile::os().version[0] != '2' || profile::os().version[1] != '.') return;
+    const bool ios2 = profile::os().version[0] == '2' && profile::os().version[1] == '.';
+    if (getenv("IOSUSER_TELEPHONY") || !(ios2 || profile::ios9plus())) return;
     const std::string app = "/System/Library/CoreServices/SpringBoard.app";
     DIR* d = opendir((root + app).c_str());
     if (!d) return;
