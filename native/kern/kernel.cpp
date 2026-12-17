@@ -137,7 +137,7 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
     if (const char* wl = getenv("IOSUSER_WAITLONG")) ipc::g_wait_long_ms = atof(wl);   // ms: log each wait this long
     if (getenv("IOSUSER_WAITDUMP") || ipc::g_wait_long_ms > 0) ipc::g_wait_describe = [](char* b, size_t n) {
         Thread* t = g_cur;
-        if (!t) { snprintf(b, n, "host"); return; }
+        if (!t || !t->cpu || !t->task || !t->task->mem) { snprintf(b, n, "host"); return; }   // spawn waits run before the CPU exists
         int o = snprintf(b, n, "pid %d tid %llu pc=%08x lr=%08x bt:", t->task->pid, (unsigned long long)t->tid, t->cpu->reg(15), t->cpu->reg(14));
         uint32_t fp = t->cpu->reg(7);   // r7 frame chain (iOS ARM/Thumb convention): [fp] = caller fp, [fp+4] = return address
         for (int i = 0; i < 16 && fp && o > 0 && (size_t)o + 12 < n; i++) {
