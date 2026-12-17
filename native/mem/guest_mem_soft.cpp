@@ -219,8 +219,23 @@ GuestMem::GuestMem() : prot_(kPages) {
         return true;
     }();
     (void)tripwire;
-    void* t = mmap(nullptr, (size_t)kPages * sizeof(uintptr_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (t == MAP_FAILED) { perror("mmap page table"); dump_host_vm("page table"); abort(); }
+    const size_t pt_bytes = (size_t)kPages * sizeof(uintptr_t);
+    void* t = mmap(nullptr, pt_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (t == MAP_FAILED) {
+        perror("mmap page table");
+        dump_host_vm("page table");
+        // Jetsam the suspended apps, then wait for their tasks to end and give the space back (up to 2 s).
+        const int killed = g_host_va_relief ? g_host_va_relief() : 0;
+        for (int i = 0; killed > 0 && i < 40 && t == MAP_FAILED; i++) {
+            usleep(50000);
+            t = mmap(nullptr, pt_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        }
+        if (t == MAP_FAILED) {
+            fprintf(stderr, "[mem] page table: host address space exhausted (%d app(s) killed): new task refused\n", killed);
+            throw HostVaExhausted();
+        }
+        fprintf(stderr, "[mem] page table: mapped after %d app(s) killed\n", killed);
+    }
     pt_ = (uintptr_t*)t;
     va_add(VA_PT, (int64_t)kPages * (int64_t)(sizeof(uintptr_t) + 1));   // page table + prot table
 }
@@ -546,15 +561,23 @@ bool GuestMem::map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int ho
     struct stat sb;
     const int acc = fcntl(hostfd, F_GETFL) & O_ACCMODE;   // a read-only fd asking for write keeps the old path
     const bool keyed = fstat(hostfd, &sb) == 0 && (acc == O_RDWR || !(prot & W));
-    const std::tuple<uint64_t, uint64_t, int64_t, uint64_t> key{(uint64_t)sb.st_dev, (uint64_t)sb.st_ino, off, hlen};
+    // Read-only host maps (a read-only fd) are shared too, under their own key: every task gets them F_NOWRITE (a
+    // store copies the page), as when each had its own. iOS 9: 123 daemons each mapped the same 25 MB file (ICU
+    // data) and ran the iPhone's ~8 GB of host VA out right after Setup.
+    using Key = std::tuple<uint64_t, uint64_t, int64_t, uint64_t, bool>;
+    const Key key{(uint64_t)sb.st_dev, (uint64_t)sb.st_ino, off, hlen, false};
+    const Key key_ro{(uint64_t)sb.st_dev, (uint64_t)sb.st_ino, off, hlen, true};
     static std::mutex cmu;
-    static std::map<std::tuple<uint64_t, uint64_t, int64_t, uint64_t>, std::weak_ptr<Region>> cache;
+    static std::map<Key, std::weak_ptr<Region>> cache;
     if (keyed) {
         std::lock_guard<std::mutex> cg(cmu);
-        auto it = cache.find(key);
-        if (it != cache.end()) {
+        for (const Key* k : {&key, &key_ro}) {
+            const bool ro = k == &key_ro;
+            if (ro && (prot & W)) break;   // a writable map needs a RW host mapping
+            auto it = cache.find(*k);
+            if (it == cache.end()) continue;
             if (auto r = it->second.lock()) {
-                install(addr, r, r->base, (uint32_t)hlen, prot, 0);
+                install(addr, r, r->base, (uint32_t)hlen, prot, ro ? F_NOWRITE : 0);
                 return true;
             }
             cache.erase(it);
@@ -568,8 +591,8 @@ bool GuestMem::map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int ho
     if (p == MAP_FAILED) { fprintf(stderr, "[mem] mmap MAP_SHARED %llu KB off 0x%llx: %s\n", (unsigned long long)(hlen >> 10), (unsigned long long)off, strerror(errno)); if (errno == ENOMEM) dump_host_vm("MAP_SHARED"); return false; }
     auto r = std::make_shared<Region>();
     r->base = (uint8_t*)p; r->len = hlen; r->shared = !flags; r->kind = VA_FILE_SH; va_add(VA_FILE_SH, (int64_t)hlen);
-    if (keyed && !flags) { std::lock_guard<std::mutex> cg(cmu); cache[key] = r; }   // read-only maps: not shared (a later
-    install(addr, r, r->base, (uint32_t)hlen, prot, flags);                       // writable fd needs its own RW map)
+    if (keyed) { std::lock_guard<std::mutex> cg(cmu); cache[flags ? key_ro : key] = r; }
+    install(addr, r, r->base, (uint32_t)hlen, prot, flags);
     return true;
 }
 

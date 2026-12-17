@@ -888,6 +888,7 @@ int main(int argc, char** argv) {
                                 [](bool suspended_only) { return s_pool_k->kill_for_code_pool(suspended_only); });
 #endif
     g_host_pressure = [](const char* why) { return s_pool_k->relieve_memory_pressure(why); };
+    mem::g_host_va_relief = [] { return s_pool_k->relieve_memory_pressure("host address space low"); };
     g_net_resume = [] { net::network_resume(*s_pool_k); };
     g_guest_image = [](int pid, uint32_t pc, char* name, size_t n, uint32_t* base) -> bool {
         kern::Kernel& kk = *s_pool_k;

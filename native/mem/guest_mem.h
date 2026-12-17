@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,15 @@ private:
 #else
 using ProtTable = std::vector<uint8_t>;
 #endif
+
+// Host address space exhausted when a new task's tables are made (iPhone: ~8 GB of VA without the extended
+// entitlement; iOS 9 starts many apps at once after Setup). The kernel sets the relief hook: kill what jetsam
+// would kill (guest-suspended apps), returns how many. The constructor retries, then throws HostVaExhausted,
+// which posix_spawn / fork turn into ENOMEM instead of aborting the whole emulator.
+inline int (*g_host_va_relief)() = nullptr;
+struct HostVaExhausted : std::bad_alloc {
+    const char* what() const noexcept override { return "host address space exhausted"; }
+};
 
 class GuestMem {
 public:

@@ -145,7 +145,9 @@ Ret do_fork(Kernel& k, bool vfork) {
         return Ret::fail(EPERM);
     }
     auto t0 = now_ns();
-    auto m = std::make_unique<mem::GuestMem>();
+    std::unique_ptr<mem::GuestMem> m;
+    try { m = std::make_unique<mem::GuestMem>(); }
+    catch (const mem::HostVaExhausted&) { return Ret::fail(EAGAIN); }   // xnu: fork EAGAIN, spawn ENOMEM on no memory
 #ifdef IOSUSER_SOFTMEM
     k.fork_quiesce(p, true);
     m->fork_from(*p.mem);
@@ -575,7 +577,9 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
         }
         return exec_in_place(k, path, argv, envp, "posix_spawn(SETEXEC)");
     }
-    auto m = std::make_unique<mem::GuestMem>();
+    std::unique_ptr<mem::GuestMem> m;
+    try { m = std::make_unique<mem::GuestMem>(); }
+    catch (const mem::HostVaExhausted&) { return Ret::fail(ENOMEM); }   // xnu: fork EAGAIN, spawn ENOMEM on no memory
     cpu::Context ctx;
     std::string err, exe;
     {
