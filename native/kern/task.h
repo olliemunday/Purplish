@@ -106,6 +106,8 @@ struct Task {
     bool stop_unreported = false;            // WUNTRACED has not seen this stop yet
     bool cont_unreported = false;            // WCONTINUED has not seen this continue yet
     bool pid_suspended = false;              // pid_suspend / POSIX_SPAWN_START_SUSPENDED
+    bool spawn_stopped = false;
+    int user_stop_count = 0;                 // task_suspend / task_resume (hold bit 4), under Ipc::mu              // POSIX_SPAWN_START_SUSPENDED on iOS 7+: SSTOP, so SIGCONT starts it
     // resource limits (RLIMIT_CPU..RLIMIT_NOFILE, RLIM_NLIMITS = 9), priority, accounting
     static constexpr uint64_t kRlimInf = 0x7fffffffffffffffull;
     uint64_t rlim_cur[9] = {kRlimInf, kRlimInf, kRlimInf, 1u << 20, 0, kRlimInf, kRlimInf, 266, 256};
@@ -201,7 +203,7 @@ struct Thread {
     uint32_t sigpend_thr = 0;                // signals aimed at this thread only (pthread_kill, faults)
     uint32_t alt_sp = 0, alt_size = 0, alt_flags = 4;   // sigaltstack (flags 4 = SS_DISABLE)
     int suspend_count = 0;                   // thread_suspend / thread_resume (under Ipc::mu)
-    uint8_t holds = 0;                       // task-level holds counted in suspend_count: 1 job-control stop, 2 pid_suspend
+    uint8_t holds = 0;                       // task-level holds counted in suspend_count: 1 job-control stop, 2 pid_suspend, 4 task_suspend
     int fault_sig = 0;                       // fault recorded by on_fault, delivered after the Jit halts
     SigInfoRec fault;
     bool has_restore = false;                // sigsuspend: the frame saves this mask instead
@@ -209,6 +211,8 @@ struct Thread {
     bool main = false;
     bool wq = false;                         // workqueue thread
     uint32_t wq_self = 0, wq_stack = 0, wq_kport = 0;
+    struct ExcHandler { ipc::PortRef port; uint32_t behavior = 0, flavor = 0; };
+    ExcHandler exc[14];                      // thread_set_exception_ports (xnu: zeroed exc_actions until set)
     bool port_dies = false;                  // thread_terminate (Mach): destroy the thread port at exit (holders get dead names)
     uint32_t stk_lo = 0, stk_hi = 0;         // kernel-allocated stack block [lo, hi) (bsdthread_create / workq)
     bool terminate = false;                  // leave the run loop for good (bsdthread_terminate, exec, wq retire)

@@ -17,6 +17,9 @@
 #include <set>
 #include <algorithm>
 #include <sys/ioctl.h>
+#if __has_include(<sys/fsgetpath.h>)
+#include <sys/fsgetpath.h>
+#endif
 #include <sys/file.h>
 #include <termios.h>
 #include "profile/profile.h"
@@ -37,6 +40,7 @@
 #include "kern/pty.h"
 #include "kern/guest_abi.h"
 #include "kern/vfsops.h"
+#include <atomic>
 #include "kern/gattr.h"
 
 namespace kern {
@@ -225,6 +229,12 @@ Ret sys_writev(Kernel& k, const uint32_t* a) {
         return r;
     }
     ssize_t n = hostio::writev(k.hfd(a[0]), iov.data(), (int)a[2]);
+    static const bool echo = getenv("IOSUSER_ECHO_STDERR") != nullptr;   // as sys_write (CFLog writes with writev)
+    if (echo && a[0] == 2 && n > 0) {
+        std::string all;
+        for (auto& v : iov) all.append((const char*)v.iov_base, v.iov_len);
+        fprintf(stderr, "[stderr %d] %.*s\n", k.task().pid, (int)std::min<size_t>(all.size(), 2048), all.data());
+    }
     return n < 0 ? Ret::fail(errno) : Ret::ok(n);
 }
 Ret sys_readv(Kernel& k, const uint32_t* a) {
@@ -623,6 +633,31 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
         int64_t ms = (int64_t)ts[0] * 1000 + ts[1] / 1000000;
         return do_setlk(k, *f, a[2], ms > 0 ? ms : 0);
     }
+    // Open-file-description locks (xnu-3248, iOS 9 SQLite): F_OFD_SETLK 90, F_OFD_SETLKW 91, F_OFD_GETLK 92,
+    // F_OFD_SETLKWTIMEOUT 93, F_OFD_GETLKPID 94. Kept in the same record-lock table as F_SETLK, owned by the
+    // process rather than the open file description: two descriptions of one file in one process do not conflict
+    // here (SQLite still serialises its own connections per inode). F_SETCONFINED / F_GETCONFINED (95 / 96):
+    // fd confinement is not modeled: accepted, never confined.
+    case 90: return do_setlk(k, *f, a[2], 0);
+    case 91: return do_setlk(k, *f, a[2], -1);
+    case 92: case 94: return do_getlk(k, *f, a[2]);
+    case 93: {
+        int32_t ts[2] = {};
+        if (!k.mem().read(a[2] + sizeof(gflock), ts, sizeof ts)) return Ret::fail(EFAULT);
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return Ret::fail(EINVAL);
+        int64_t ms = (int64_t)ts[0] * 1000 + ts[1] / 1000000;
+        return do_setlk(k, *f, a[2], ms > 0 ? ms : 0);
+    }
+    case 95: case 96: return Ret::ok(0);
+    case 85:   // F_BARRIERFSYNC: a flush, as F_FULLFSYNC (accepted; the host file cache is the disk)
+        return Ret::ok(0);
+    case 97: {  // F_ADDFILESIGS_RETURN (dyld, iOS 9): fsignatures_t {off_t fs_file_start; blob ptr; size}; xnu copies
+        // back the end offset the signature covers in fs_file_start. Nothing is verified here: the whole file.
+        struct stat st;
+        if (!is_vnode(*f, &st)) return Ret::fail(EBADF);
+        int64_t end = st.st_size;
+        return k.mem().write(a[2], &end, 8) ? Ret::ok(0) : Ret::fail(EFAULT);
+    }
     case 73: /* F_SETNOSIGPIPE */ case 74: /* F_GETNOSIGPIPE */ {
         struct stat st;
         bool sock = f->fd >= 0 && hostio::fstat(f->fd, &st) == 0 && S_ISSOCK(st.st_mode);
@@ -694,9 +729,9 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
     case 64: {
         struct stat st;
         if (!is_vnode(*f, &st)) return Ret::fail(EBADF);
-        // xnu checks write permission on the vnode (vnode_authorize WRITE_DATA), not the fd's open mode. A directory
-        // fd is always O_RDONLY: iOS 8 installd / containermanagerd set class 4 on new dirs (else no app containers).
-        if (!S_ISDIR(st.st_mode) && (hostio::fcntl(f->fd, F_GETFL) & O_ACCMODE) == O_RDONLY) return Ret::fail(EBADF);
+        // xnu checks write permission on the vnode (vnode_authorize WRITE_DATA), not the fd's open mode: a directory
+        // fd is always O_RDONLY (iOS 8 installd / containermanagerd set class 4 on new dirs), and iOS 9 assetsd sets
+        // the class of its PhotoData files through O_RDONLY fds ("failed (Bad file descriptor) to update class").
         uint32_t cls = a[2];
         // PROTECTION_CLASS_A..D; directories may also be DIR_NONE (0) (xnu cp_is_valid_class)
         if (cls < (S_ISDIR(st.st_mode) ? 0u : 1u) || cls > 4) return Ret::fail(EINVAL);
@@ -1408,6 +1443,8 @@ Ret sys_fpathconf(Kernel& k, const uint32_t* a) {
 // Home screen icon fell back to the blank default.
 // attrlist: {u16 bitmapcount, u16 reserved, u32 common, vol, dir, file, fork}.
 void fake_root_statfs(Kernel& k, struct statfs& f);
+void fake_data_statfs(Kernel& k, struct statfs& f);
+bool is_data_path(const std::string& g);
 // stat of a guest path (parent ids): host stat natively, vfsops in the web build.
 void stat_guest(Kernel& k, const std::string& g, struct stat* s) {
 #ifdef IOS_USER_VFS_EXTERN
@@ -1456,11 +1493,17 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
         has_ga = h.rfind(k.vfs.overlay + "/", 0) == 0 && attr_read(h, -1, ga);
     }
     std::string name = gpath == "/" || gpath.empty() ? "/" : gpath.substr(gpath.find_last_of('/') + 1);
-    if (cmn & 0x80000000) { uint32_t r[5] = {cmn & 0x7fffffff, vol, dir, file, 0}; p.put(r, 20); }   // ATTR_CMN_RETURNED_ATTRS
+    // ATTR_CMN_RETURNED_ATTRS: as vfs_attrlist.c, commonattr keeps RETURNED_ATTRS itself and volattr has only the
+    // attributes packed, not ATTR_VOL_INFO (iOS 9 CoreServicesInternal checks the set it asked for came back).
+    if (cmn & 0x80000000) { uint32_t r[5] = {cmn, vol & 0x7fffffff, dir, file, 0}; p.put(r, 20); }
     if (cmn & 0x20000000) p.u32(0);                                  // ERROR (right after RETURNED_ATTRS)
     if (cmn & 0x1) p.ref(name);                                      // NAME
-    if (cmn & 0x2) p.u32((uint32_t)s.st_dev);                        // DEVID
-    if (cmn & 0x4) { p.u32((uint32_t)s.st_dev); p.u32(0x11); }       // FSID
+    // DEVID / FSID: the mount's device as stat() reports it (guest_stat), and HFS's vfs type (17), as statfs f_fsid.
+    // iOS 9 LaunchServices matches a bundle's volume this way; the host st_dev of a lower-layer /private/var file is
+    // the rootfs volume's, not the data mount's.
+    const uint32_t gdev = gpath.empty() ? (uint32_t)s.st_dev : k.vfs.guest_dev(k.vfs.canonical(gpath, "/"));
+    if (cmn & 0x2) p.u32(gdev);                                      // DEVID
+    if (cmn & 0x4) { p.u32(gdev); p.u32(0x11); }                     // FSID
     if (cmn & 0x8) {                                                  // OBJTYPE
         uint32_t t = S_ISREG(s.st_mode) ? 1 : S_ISDIR(s.st_mode) ? 2 : S_ISBLK(s.st_mode) ? 3 : S_ISCHR(s.st_mode) ? 4
                    : S_ISLNK(s.st_mode) ? 5 : S_ISSOCK(s.st_mode) ? 6 : S_ISFIFO(s.st_mode) ? 7 : 0;
@@ -1486,6 +1529,11 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
     if (cmn & 0x10000) p.u32(has_ga ? ga.gid : s.st_uid == getuid() ? 0 : s.st_gid);   // GRPID
     if (cmn & 0x20000) p.u32(has_ga ? (s.st_mode & ~07777u) | (ga.mode & 07777) : s.st_mode);   // ACCESSMASK
     if (cmn & 0x40000) p.u32(0);                                     // FLAGS
+    // GEN_COUNT / DOCUMENT_ID (xnu-2422+): iOS 9 CFURL asks for both with RETURNED_ATTRS. They were reported as
+    // returned but not packed, so every later field shifted; MOUNTSTATUS then read as a mount point (NSURLIsVolumeKey)
+    // and LaunchServices refused every .app (-10811), leaving SpringBoard no LSApplicationProxy.
+    if (cmn & 0x80000) p.u32(0);                                     // GEN_COUNT (0: not tracked)
+    if (cmn & 0x100000) p.u32(0);                                    // DOCUMENT_ID (0: none)
     if (cmn & 0x200000) p.u32(7);                                    // USERACCESS (rwx)
     if (cmn & 0x400000) p.ref("");                                   // EXTENDED_SECURITY
     if (cmn & 0x800000) p.zero(16);                                  // UUID
@@ -1501,9 +1549,12 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
     // reader took garbage and mobileassetd/passd faulted in strlen).
     if (cmn & 0x8000000) p.ref(k.vfs.normalize(gpath, k.task().cwd));
     if (cmn & 0x10000000) p.ts(s.st_birthtimespec);                  // ADDEDTIME
+    if (cmn & 0x40000000) p.u32(0);                                  // DATA_PROTECT_FLAGS (class set by fcntl not kept here)
     if (vol) {
+        // The volume the path is on: root (disk0s1) or data (disk0s2, /private/var).
         struct statfs f{};
-        fake_root_statfs(k, f);
+        const bool dvol = !gpath.empty() && is_data_path(k.vfs.canonical(gpath, "/"));
+        if (dvol) fake_data_statfs(k, f); else fake_root_statfs(k, f);
         if (vol & 0x1) p.u32(0x11);                                  // FSTYPE
         if (vol & 0x2) p.u32(0x482b);                                // SIGNATURE ('H+')
         if (vol & 0x4) p.u64((uint64_t)f.f_blocks * f.f_bsize);      // SIZE
@@ -1516,13 +1567,31 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
         if (vol & 0x200) p.u32((uint32_t)f.f_files);                 // FILECOUNT
         if (vol & 0x400) p.u32(0);                                   // DIRCOUNT
         if (vol & 0x800) p.u32(0xffffffff);                          // MAXOBJCOUNT
-        if (vol & 0x1000) p.ref("/");                                // MOUNTPOINT
-        if (vol & 0x2000) p.ref("System");                           // NAME
+        if (vol & 0x1000) p.ref(dvol ? "/private/var" : "/");        // MOUNTPOINT
+        if (vol & 0x2000) p.ref(dvol ? "Data" : "System");           // NAME
         if (vol & 0x4000) p.u32(f.f_flags);                          // MOUNTFLAGS
-        if (vol & 0x8000) p.ref("/dev/disk0s1");                     // MOUNTEDDEVICE
+        if (vol & 0x8000) p.ref(dvol ? "/dev/disk0s2" : "/dev/disk0s1");   // MOUNTEDDEVICE
         if (vol & 0x10000) p.u64(0);                                 // ENCODINGSUSED
-        if (vol & 0x20000) p.zero(32);                               // CAPABILITIES
-        if (vol & 0x40000000) p.zero(40);                            // ATTRIBUTES
+        if (vol & 0x20000) {                                         // CAPABILITIES: {caps[4], valid[4]}, an HFS+ volume's
+            // (all zero said "no persistent object ids, no hard links, ..."; iOS 9 LaunchServices then failed every
+            // bundle registration with -10810). Not claimed: CASE_SENSITIVE (host lookups may fold case),
+            // PATH_FROM_ID (no fsgetpath), SEARCHFS / EXCHANGEDATA / COPYFILE / NAMEDSTREAMS.
+            const uint32_t cap[8] = {0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 | 0x10000,
+                                     0x2 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x4000, 0, 0,
+                                     0x3ffff, 0x7fff, 0, 0};
+            // iOS 9 only for now (fsgetpath, which PATH_FROM_ID promises, is in ios9_table); older profiles keep the
+            // all-zero answer they were tested with.
+            if (profile::ios9plus()) p.put(cap, 32); else p.zero(32);
+        }
+        if (vol & 0x40000) {                                         // UUID: fixed per volume (was missing: the
+            static const uint8_t ru[16] = {0x8d, 0x3a, 0x51, 0x0e, 0x2c, 0x47, 0x4b, 0x9e, 0xa1, 0x06, 0x5f, 0x21, 0xc4, 0x7b, 0x90, 0x11};
+            static const uint8_t du[16] = {0x8d, 0x3a, 0x51, 0x0e, 0x2c, 0x47, 0x4b, 0x9e, 0xa1, 0x06, 0x5f, 0x21, 0xc4, 0x7b, 0x90, 0x22};
+            p.put(dvol ? du : ru, 16);                               // attributes after it were read shifted)
+        }
+        if (vol & 0x40000000) {                                      // ATTRIBUTES: {validattr, nativeattr} x {cmn, vol, dir, file, fork}
+            const uint32_t at[10] = {0x5fffffff, 0xc007ffff, 0x7, 0x7fff, 0, 0x5fffffff, 0xc007ffff, 0x7, 0x7fff, 0};
+            if (profile::ios9plus()) p.put(at, 40); else p.zero(40);   // what build_attrs packs (iOS 9; older: zero)
+        }
     }
     if (dir) {
         if (dir & 0x1) p.u32((uint32_t)s.st_nlink);                  // LINKCOUNT
@@ -1675,6 +1744,7 @@ Ret sys_fgetattrlist(Kernel& k, const uint32_t* a) {
 static_assert(sizeof(struct statfs) == 2168);
 void fake_root_statfs(Kernel& k, struct statfs& f) {
     statfs(k.vfs.root.c_str(), &f);
+    f.f_fsid.val[0] = (int32_t)k.vfs.guest_dev("/"); f.f_fsid.val[1] = 0x11;   // as getattrlist FSID (mount dev, HFS)
     strlcpy(f.f_mntonname, "/", sizeof f.f_mntonname);
     strlcpy(f.f_mntfromname, "/dev/disk0s1", sizeof f.f_mntfromname);
     strlcpy(f.f_fstypename, "hfs", sizeof f.f_fstypename);
@@ -1702,18 +1772,29 @@ void fake_data_statfs(Kernel& k, struct statfs& f) {
         f.f_blocks = data;
         f.f_bfree = f.f_bavail = free;
     }
+    f.f_fsid.val[0] = (int32_t)k.vfs.guest_dev("/private/var"); f.f_fsid.val[1] = 0x11;
     strlcpy(f.f_mntonname, "/private/var", sizeof f.f_mntonname);
     strlcpy(f.f_mntfromname, "/dev/disk0s2", sizeof f.f_mntfromname);
     strlcpy(f.f_fstypename, "hfs", sizeof f.f_fstypename);
     f.f_flags = MNT_LOCAL | MNT_NOSUID | MNT_NODEV;
 }
+// The data partition counts as mounted from the start, except on iOS 9: there, as on a device, only the root is
+// mounted until launchd's boot mount of /private/var (sys_mount), which comes after `fsck -q`. iOS 9 fsck_hfs -q
+// refuses a volume mounted with write access ("Re-run with (-l)"), and launchd halts when that fsck fails.
+static std::atomic<bool> g_data_mounted{false};
+static bool data_mounted() {
+    static const bool early = !(profile::os().version[0] == '9' && profile::os().version[1] == '.');
+    return early || g_data_mounted.load(std::memory_order_relaxed);
+}
+void mark_data_mounted() { g_data_mounted = true; }
 bool is_data_path(const std::string& g) {
-    return g == "/var" || g.rfind("/var/", 0) == 0 || g == "/private/var" || g.rfind("/private/var/", 0) == 0;
+    return data_mounted() && (g == "/var" || g.rfind("/var/", 0) == 0 || g == "/private/var" || g.rfind("/private/var/", 0) == 0);
 }
 Ret sys_getfsstat64(Kernel& k, const uint32_t* a) {
-    // Root (the rootfs) and the data partition (the overlay). (buf, bufsize, flags)
-    if (!a[0]) return Ret::ok(2);
-    uint32_t n = std::min<uint32_t>(2, a[1] / sizeof(struct statfs));
+    // Root (the rootfs) and the data partition (the overlay) once mounted. (buf, bufsize, flags)
+    const uint32_t mounts = data_mounted() ? 2 : 1;
+    if (!a[0]) return Ret::ok(mounts);
+    uint32_t n = std::min<uint32_t>(mounts, a[1] / sizeof(struct statfs));
     for (uint32_t i = 0; i < n; i++) {
         struct statfs f;
         if (i == 0) fake_root_statfs(k, f); else fake_data_statfs(k, f);
@@ -1727,7 +1808,7 @@ Ret sys_fstatfs64(Kernel& k, const uint32_t* a) {
     char path[MAXPATHLEN] = {};
     auto file = k.task().fds.get((int)a[0]);
     bool data = file && !file->gpath.empty() ? is_data_path(file->gpath)
-              : !k.vfs.overlay.empty() && hostio::fcntl(h, gabi::F_GETPATH_, path) == 0 && std::string(path).rfind(k.vfs.overlay + "/", 0) == 0;
+              : data_mounted() && !k.vfs.overlay.empty() && hostio::fcntl(h, gabi::F_GETPATH_, path) == 0 && std::string(path).rfind(k.vfs.overlay + "/", 0) == 0;
     struct statfs f;
     if (data) fake_data_statfs(k, f); else fake_root_statfs(k, f);
     k.mem().write(a[1], &f, sizeof f);
@@ -1993,6 +2074,40 @@ void register_bsd_file(SyscallTable& t) {
     t.bsd[415] = sys_pwrite;  // pwrite_nocancel
     t.bsd[411] = sys_readv;  // readv_nocancel
     t.bsd[412] = sys_writev; // writev_nocancel
+}
+
+void set_data_mounted() { mark_data_mounted(); }
+
+// fsgetpath(buf, bufsize, fsid_t*, u64 objid): the path of a file by volume and file id (vfs_syscalls.c; returns the
+// length with the NUL). The ids are the ones getattrlist / stat hand out: the fake mount's guest_dev and the host inode,
+// so the host's own fsgetpath on the matching host volume finds the file. iOS 9 CoreFoundation resolves file reference
+// URLs this way (LaunchServices registers every bundle through one; ENOSYS failed them with -2110).
+Ret sys_fsgetpath(Kernel& k, const uint32_t* a) {
+    int32_t fsid[2];
+    if (!k.mem().read(a[2], fsid, sizeof fsid)) return Ret::fail(EFAULT);
+    const uint64_t objid = (uint64_t)a[3] | ((uint64_t)a[4] << 32);
+    std::string hostdir;
+    if ((uint32_t)fsid[0] == k.vfs.guest_dev("/")) hostdir = k.vfs.root;
+    else if (data_mounted() && (uint32_t)fsid[0] == k.vfs.guest_dev("/private/var")) hostdir = k.vfs.overlay.empty() ? k.vfs.root : k.vfs.overlay;
+    else return Ret::fail(EINVAL);
+#ifdef IOS_USER_VFS_EXTERN
+    (void)objid; (void)hostdir;
+    return Ret::fail(ENOTSUP);
+#else
+    struct statfs hf{};
+    if (statfs(hostdir.c_str(), &hf) < 0) return Ret::fail(errno);
+    char hp[MAXPATHLEN];
+    ssize_t n = fsgetpath(hp, sizeof hp, &hf.f_fsid, objid);
+    if (n < 0) return Ret::fail(errno);
+    std::string h(hp), g;
+    // Only files inside the guest's tree: the rootfs or the overlay.
+    auto under = [&](const std::string& d) { return !d.empty() && (h == d || h.rfind(d + "/", 0) == 0); };
+    if (!under(k.vfs.root) && !under(k.vfs.overlay)) return Ret::fail(ENOENT);
+    g = k.vfs.to_guest(h);
+    if (g.size() + 1 > a[1]) return Ret::fail(ENOSPC);
+    if (!k.mem().write(a[0], g.c_str(), g.size() + 1)) return Ret::fail(EFAULT);
+    return Ret::ok((uint32_t)g.size() + 1);
+#endif
 }
 
 }  // namespace kern

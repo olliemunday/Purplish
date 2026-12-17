@@ -578,6 +578,45 @@ int main(int argc, char** argv) {
             int fd = open(sw.c_str(), O_CREAT | O_WRONLY, 0644);
             if (fd >= 0) close(fd);
             else fprintf(stderr, "ios-user: cannot create %s: %s (GL override not loaded)\n", sw.c_str(), strerror(errno));
+            // iOS 9 dyld (360) ignores the switch file: a cache dylib is overridden only by a copy in a
+            // DYLD_VERSIONED_FRAMEWORK_PATH directory whose current_version is newer than the one at the dylib's own
+            // path (read from disk when a file is there: the override above, version 1.0.0). So: a copy of the
+            // override with current_version 9999 in /System/Library/PurplishGL, and every exec gets the variable.
+            if (profile::ios9plus()) {
+                std::string vd = overlay;
+                for (const char* part : {"/System", "/Library", "/PurplishGL", "/OpenGLES.framework"}) { vd += part; mkdir(vd.c_str(), 0755); }
+                std::string vbin = vd + "/OpenGLES", data;
+                struct stat vs;
+                if (stat(vbin.c_str(), &vs) != 0 || vs.st_mtime < st.st_mtime || vs.st_size != st.st_size) {
+                    if (FILE* f = fopen(bin.c_str(), "rb")) {
+                        char buf[65536];
+                        size_t n;
+                        while ((n = fread(buf, 1, sizeof buf, f)) > 0) data.append(buf, n);
+                        fclose(f);
+                    }
+                    auto rd = [&](size_t o) { uint32_t v = 0; if (o + 4 <= data.size()) memcpy(&v, &data[o], 4); return v; };
+                    auto bump = [&](size_t base) {   // LC_ID_DYLIB (0xd): dylib.current_version at +16
+                        uint32_t magic = rd(base);
+                        if (magic != 0xfeedface && magic != 0xfeedfacf) return;
+                        uint32_t ncmds = rd(base + 16);
+                        size_t off = base + (magic == 0xfeedface ? 28 : 32);
+                        for (uint32_t i = 0; i < ncmds && off + 8 <= data.size(); i++) {
+                            uint32_t cmd = rd(off), sz = rd(off + 4);
+                            if (cmd == 0xd && off + 20 <= data.size()) { uint32_t v = 9999u << 16; memcpy(&data[off + 16], &v, 4); }
+                            if (sz < 8) break;
+                            off += sz;
+                        }
+                    };
+                    if (data.size() >= 8 && __builtin_bswap32(rd(0)) == 0xcafebabe) {   // fat: big-endian headers
+                        uint32_t nfat = __builtin_bswap32(rd(4));
+                        for (uint32_t i = 0; i < nfat && 8 + 20 * (i + 1) <= data.size(); i++) bump(__builtin_bswap32(rd(8 + 20 * i + 8)));
+                    } else bump(0);
+                    FILE* o = data.empty() ? nullptr : fopen(vbin.c_str(), "wb");
+                    if (o) { fwrite(data.data(), 1, data.size(), o); fclose(o); }
+                    else fprintf(stderr, "ios-user: cannot write %s (iOS 9 GL override not loaded)\n", vbin.c_str());
+                }
+                kern::g_dyld_versioned_framework_path = "/System/Library/PurplishGL";
+            }
         }
         else unlink(sw.c_str());
     }
@@ -724,6 +763,7 @@ int main(int argc, char** argv) {
         gc.v6 = profile::os().gfx_v6;
         gc.info_v5 = profile::os().surface_info_v5;
         gc.swap_v6 = profile::os().mfb_swap_v6;
+        gc.swap_v9 = profile::ios9plus();
         gc.v1 = profile::pre3();   // 2.0 CoreSurface keeps the 1.x selectors (sel 6 create, 4-byte id out)
 #ifdef IOS_USER_GLES
         if (gl && atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_LAZY") ?: "1", "0") != 0)

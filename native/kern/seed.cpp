@@ -127,6 +127,40 @@ static void seed_itdbprep(const std::string& root, const std::string& overlay) {
     if (FILE* f = fopen(path.c_str(), "w")) { fwrite(kPlist, 1, sizeof kPlist - 1, f); fclose(f); }
 }
 
+// iOS 9 fairplayd.H2 needs the FairPlay kernel driver (com_apple_driver_FairPlayIOKit) and its real answers: with none it
+// exits(0) at every start, before it reads a message. launchd keeps the job's ports and relaunches it, so a request queued
+// there is never answered, and lockdownd sends one at start-up (MIG 1203 to com.apple.fairplayd.versioned, no timeout):
+// lockdownd then never answers SpringBoard, and the screen stays black. The job is turned off in launchd's overrides
+// (iOS 9 launchd has its jobs built in and reads no LaunchDaemons plists; it does read disabled.plist): the lookup
+// fails, the call fails at once, and lockdownd goes on without FairPlay, as it must here anyway.
+// IOSUSER_FAIRPLAYD=1 leaves the job on.
+static void seed_fairplayd(const std::string& root, const std::string& overlay) {
+    if (getenv("IOSUSER_FAIRPLAYD") || !profile::ios9plus()) return;
+    struct stat st;
+    if (stat((root + "/usr/sbin/fairplayd.H2").c_str(), &st) != 0) return;
+    std::string dir = overlay + "/private/var/db/com.apple.xpc.launchd", path = dir + "/disabled.plist";
+    static const char kKey[] = "<key>com.apple.fairplayd.H2</key>";
+    std::string cur;
+    if (FILE* f = fopen(path.c_str(), "r")) {
+        char b[4096]; size_t n;
+        while ((n = fread(b, 1, sizeof b, f)) > 0) cur.append(b, n);
+        fclose(f);
+    }
+    if (cur.find(kKey) != std::string::npos) return;
+    size_t at = cur.rfind("</dict>");
+    if (at == std::string::npos) {
+        if (!cur.empty()) return;   // not an XML plist we can edit: leave it
+        cur = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+              "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+              "<plist version=\"1.0\">\n<dict>\n</dict>\n</plist>\n";
+        at = cur.rfind("</dict>");
+    }
+    cur.insert(at, std::string("\t") + kKey + "\n\t<true/>\n");
+    for (const char* d : {"/private", "/private/var", "/private/var/db"}) mkdir((overlay + d).c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    if (FILE* f = fopen(path.c_str(), "w")) { fwrite(cur.data(), 1, cur.size(), f); fclose(f); }
+}
+
 // iOS 6 SpringBoard takes the device capabilities from SpringBoard.app/<hw.model>.plist
 // (N90AP.plist) and writes them to the GSCapabilities shm file on every boot. N90AP says
 // telephony = true, so with no baseband the status bar sits at "Searching…". An overlay copy
@@ -814,6 +848,42 @@ static void seed_activation_identity(const std::string& overlay) {
 #endif
 }
 
+// iOS 9: activation without Apple's server, by Apple's own path for development devices. mobileactivationd asks
+// MobileGestalt "ShouldHactivate" and, when true, short-circuits the activation state to Activated ("Hactivation is
+// enabled"). The answer comes from MobileGestalt's per-board table (false for every shipping board), but a cached
+// answer wins: the guest-written cache plist's CacheExtra dictionary, keyed by the obfuscated question name
+// (base64 of MD5("MGCopyAnswer" + name), first 22 characters). The cache is MobileGestalt's to build and validate
+// (version, UUID, data checksum), so the answer is added once it exists: the priming boot writes it, every later boot
+// starts activated. IOSUSER_NO_HACTIVATE=1 skips it (an answer added before stays).
+static void seed_ios9_hactivate(const std::string& overlay) {
+    if (!profile::ios9plus()) return;
+    if (const char* v = getenv("IOSUSER_NO_HACTIVATE"); v && !strcmp(v, "1")) return;
+    const std::string path = overlay + "/private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist";
+    std::string buf;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char tmp[16384];
+        for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
+        fclose(f);
+    }
+    if (buf.empty()) return;
+    CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
+    CFPropertyListFormat fmt = kCFPropertyListBinaryFormat_v1_0;
+    CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, &fmt, nullptr);
+    CFRelease(in);
+    if (!pl) return;
+    const CFStringRef kKey = CFSTR("a6vjPkzcRjrsXmniFsm0dg");   // ShouldHactivate
+    CFTypeRef extra = CFGetTypeID(pl) == CFDictionaryGetTypeID() ? CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("CacheExtra")) : nullptr;
+    if (extra && CFGetTypeID(extra) == CFDictionaryGetTypeID() && CFDictionaryGetValue((CFDictionaryRef)extra, kKey) != kCFBooleanTrue) {
+        CFDictionarySetValue((CFMutableDictionaryRef)extra, kKey, kCFBooleanTrue);
+        if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, fmt, 0, nullptr)) {
+            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+            CFRelease(out);
+            fprintf(stderr, "[seed] MobileGestalt: ShouldHactivate cached\n");
+        }
+    }
+    CFRelease(pl);
+}
+
 void seed_overlay(const std::string& root, const std::string& overlay) {
     if (overlay.empty()) return;
     seed_disks(overlay);
@@ -840,6 +910,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     }
     seed_ios1_lockdown(overlay);
     seed_itdbprep(root, overlay);
+    seed_fairplayd(root, overlay);
     seed_no_telephony(root, overlay);
     seed_ios40_gscap(overlay);
     seed_ios2_carrier_label(root, overlay);
@@ -850,6 +921,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_assistant(overlay);
     seed_truststore(overlay);
     seed_activation_identity(overlay);
+    seed_ios9_hactivate(overlay);
 }
 
 }  // namespace kern

@@ -169,7 +169,10 @@ Entry* translate_receive(Task& t, uint32_t name, int32_t& kr) {
 }
 
 // host_get/set_special_port storage (realhost.special[]): ids 8..20 hold send rights.
-Right* host_special() { static Right* a = new Right[21]; return a; }
+Right* host_special() { static Right* a = new Right[26]; return a; }
+// HOST_MAX_SPECIAL_PORT: 20 (HOST_TELEMETRY_PORT) before iOS 9; xnu-3248 adds ATM notification, coalition,
+// sysdiagnose, XPC exception and containerd (21..25). iOS 9 launchd asserts unless it can set the coalition port (22).
+static uint32_t host_max_special() { return profile::os().version[0] == '9' && profile::os().version[1] == '.' ? 25 : 20; }
 
 // Fake host statistics, scaled from the profile's memory (4 KB pages).
 struct VmStats { uint32_t free, active, inactive, wire; };
@@ -532,7 +535,11 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         // xnu-2050 vm_user.c mach_vm_allocate: size 0 succeeds with address 0; ANYWHERE ignores the
         // passed address (callers leave junk there, e.g. 1); a fixed address is page-truncated.
         if (flags & 1) addr = 0; else addr &= ~0xfffu;
-        if (size == 0) {}
+        // A size whose page round-up passes 4 GB (or whose high word is set) fits no 32-bit map: KERN_NO_SPACE
+        // (vm_map_enter). Truncating it let mach_vm_allocate(0xffffff7e) "succeed" with a 0-page mapping.
+        const uint64_t size64 = ((uint64_t)q.arg(3) << 32 | size);
+        if (size64 > 0xfffff000ull) err = 1;
+        else if (size == 0) {}
         else if (!(flags & 1) && addr == 0) err = 1;
         else if (!(flags & 1) && !(flags & 0x4000)) where = map_fixed_if_free(*this, tt, addr, size, err);
         else where = do_mmap(tt, addr, size, 3, (flags & 1) ? 0x1002 : 0x1012, -1, 0, err);
@@ -666,8 +673,11 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         Entry* e = tt.space.find(q.arg(0));
         uint32_t setn = q.arg(1);
         Entry* se = setn ? tt.space.find(setn) : nullptr;
-        if (!e || !(e->type & TYPE_RECEIVE)) { simple(KERN_INVALID_RIGHT); break; }
-        if (setn && (!se || !(se->type & TYPE_PORT_SET))) { simple(KERN_INVALID_RIGHT); break; }
+        if (!e || !(e->type & TYPE_RECEIVE) || (setn && (!se || !(se->type & TYPE_PORT_SET)))) {
+            if (trace) fprintf(stderr, "[mig]   member 0x%x (type 0x%x) pset 0x%x (type 0x%x): KERN_INVALID_RIGHT\n", q.arg(0), e ? e->type : 0, setn, se ? se->type : 0);
+            simple(KERN_INVALID_RIGHT);
+            break;
+        }
         Port* p = e->port.get();
         // xnu: a port may be in several sets. insert/extract add or drop one membership;
         // move_member leaves every set and joins `after` (0 = none).
@@ -942,6 +952,25 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         for (auto& p : tt.registered) v.push_back(send_right(p));
         Reply r(m); r.ool_ports(std::move(v), PORT_SEND); r.ndr(); r.u32(3);
         rep = r.build();
+        break;
+    }
+    case 3407:    // task_suspend: xnu task_hold on the first user stop; every thread parks at its next safe point
+        if (tt.user_stop_count++ == 0) hold_task(tt, 4, true);
+        simple(KERN_SUCCESS);
+        break;
+    case 3408:    // task_resume: KERN_FAILURE when the task holds no user stop (xnu task_resume)
+        if (tt.user_stop_count == 0) { simple(KERN_FAILURE); break; }
+        if (--tt.user_stop_count == 0) hold_task(tt, 4, false);
+        simple(KERN_SUCCESS);
+        break;
+    case 3406: {  // task_set_info(flavor, count, info[])
+        // xnu-3248 task.c: TASK_TRACE_MEMORY_INFO (24) registers libtrace's activity buffer with ATM. No ATM here,
+        // as a kernel built without CONFIG_ATM: KERN_NOT_SUPPORTED, which iOS 9 libdispatch takes as "activity
+        // tracing off" (success made it create ATM vouchers and crash without an ATM id; MIG_BAD_ID logged a bug).
+        // Security and audit tokens can only be set by the kernel (KERN_PROTECTION_FAILURE); other flavors are invalid.
+        uint32_t flavor = q.arg(0);
+        simple(flavor == 24 ? KERN_NOT_SUPPORTED : (flavor == 13 || flavor == 15) ? 2 /* KERN_PROTECTION_FAILURE */ : KERN_INVALID_ARGUMENT);
+        if (trace) fprintf(stderr, "[mig]   task_set_info(flavor %u)\n", flavor);
         break;
     }
     case 3405: {  // task_info(flavor, count) -> count, info[]
@@ -1224,6 +1253,62 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         rep = r.build();
         break;
     }
+    case 3613:    // thread_set_exception_ports(mask, port, behavior, flavor)
+    case 3615: {  // thread_swap_exception_ports(mask, port, behavior, flavor) -> the old entries, then sets
+        // xnu-2050 ipc_tt.c. Kept per thread; nothing raises exceptions. MobileSpotlightIndex (iOS 9 searchd)
+        // asserts KERN_SUCCESS on these around its index exception handler.
+        Thread* th = target_thread;
+        uint32_t mask = q.arg(0), behavior = q.arg(1), flavor = q.arg(2);
+        Desc* d = q.desc(0);
+        auto done = [&](uint32_t kr) { if (d) ipc.release(d->right); simple(kr); };
+        if (!th) { done(KERN_INVALID_ARGUMENT); break; }
+        if (mask & ~0x3ffeu) { done(KERN_INVALID_ARGUMENT); break; }   // EXC_MASK_VALID
+        if (d && d->right.port && (behavior & ~0x80000000u) - 1 > 2) { done(KERN_INVALID_ARGUMENT); break; }   // DEFAULT/STATE/STATE_IDENTITY
+        std::vector<uint32_t> masks, behs, flavs;
+        std::vector<PortRef> ports;
+        for (uint32_t i = 1; i < 14; i++) {
+            if (!(mask & (1u << i))) continue;
+            if (m.id == 3615) {
+                size_t j = 0;
+                while (j < ports.size() && !(ports[j] == th->exc[i].port && behs[j] == th->exc[i].behavior && flavs[j] == th->exc[i].flavor)) j++;
+                if (j == ports.size()) { ports.push_back(th->exc[i].port); masks.push_back(0); behs.push_back(th->exc[i].behavior); flavs.push_back(th->exc[i].flavor); }
+                masks[j] |= 1u << i;
+            }
+            th->exc[i].port = d ? d->right.port : nullptr; th->exc[i].behavior = behavior; th->exc[i].flavor = flavor;
+        }
+        if (d) ipc.release(d->right);
+        if (m.id == 3613) { simple(0); break; }
+        Reply r(m);
+        for (int i = 0; i < 32; i++) r.port((size_t)i < ports.size() && ports[i] ? send_right(ports[i]) : Right{});
+        r.ndr(); r.u32((uint32_t)ports.size());
+        for (uint32_t v : masks) r.u32(v);
+        for (uint32_t v : behs) r.u32(v);
+        for (uint32_t v : flavs) r.u32(v);
+        rep = r.build();
+        break;
+    }
+    case 3614: {  // thread_get_exception_ports(mask) -> masks, ports, behaviors, flavors (xnu-2050 ipc_tt.c)
+        Thread* th = target_thread;
+        uint32_t want = q.arg(0);
+        if (!th || (want & ~0x3ffeu)) { simple(KERN_INVALID_ARGUMENT); break; }
+        std::vector<uint32_t> masks, behs, flavs;
+        std::vector<PortRef> ports;
+        for (uint32_t i = 1; i < 14; i++) {
+            if (!(want & (1u << i))) continue;
+            size_t j = 0;
+            while (j < ports.size() && !(ports[j] == th->exc[i].port && behs[j] == th->exc[i].behavior && flavs[j] == th->exc[i].flavor)) j++;
+            if (j == ports.size()) { ports.push_back(th->exc[i].port); masks.push_back(0); behs.push_back(th->exc[i].behavior); flavs.push_back(th->exc[i].flavor); }
+            masks[j] |= 1u << i;
+        }
+        Reply r(m);
+        for (int i = 0; i < 32; i++) r.port((size_t)i < ports.size() && ports[i] ? send_right(ports[i]) : Right{});
+        r.ndr(); r.u32((uint32_t)ports.size());
+        for (uint32_t v : masks) r.u32(v);
+        for (uint32_t v : behs) r.u32(v);
+        for (uint32_t v : flavs) r.u32(v);
+        rep = r.build();
+        break;
+    }
     case 3616: {  // thread_policy(policy, base[], set_limit): accept
         qos::log_req("pid=%d exe=%s tid=%llu thread_policy target=%llu policy=%u base0=%u", sender.pid, sender.exe.c_str(), (unsigned long long)thread().tid,
                      (unsigned long long)(target_thread ? target_thread->tid : 0), q.arg(0), q.arg(2));   // R5b: log only
@@ -1388,6 +1473,15 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             e->hlen = (size_t)((size + hp - 1) & ~(hp - 1));
             e->host = host_alloc(e->hlen);
             e->delta = 0;
+        } else if (perm & 0x200000) {
+            // MAP_MEM_VM_COPY (vm_user.c: vm_map_copyin): the entry holds a copy of the range as it is now. XPC sends
+            // large data this way and frees or reuses its buffer at once (iOS 9 installd's app list to lsd: an alias
+            // showed lsd the next message's bytes, and the LaunchServices database stayed empty).
+            uint64_t hs = off & ~(hp - 1), he = (off + size + hp - 1) & ~(hp - 1);
+            e->hlen = (size_t)(he - hs);
+            e->host = host_alloc(e->hlen);
+            e->delta = (uint32_t)(off - hs);
+            if (e->host && !tt.mem->read((uint32_t)off, (uint8_t*)e->host + e->delta, (size_t)size)) { host_unalias(e->host, e->hlen); e->host = nullptr; }
         } else {
             uint64_t hs = off & ~(hp - 1), he = (off + size + hp - 1) & ~(hp - 1);
             e->hlen = (size_t)(he - hs);
@@ -1436,6 +1530,14 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         if (copy || misaligned || (saddr & (mem::kPageSize - 1))) {
             static const bool rtrace = getenv("IOSUSER_REMAP_TRACE") != nullptr;
             if (rtrace) fprintf(stderr, "[remap] COPY src pid %d 0x%x size 0x%x copy %u misaligned %d flags 0x%x taddr 0x%x\n", st->pid, saddr, size, copy, (int)misaligned, flags, taddr);
+            // xnu vm_map_remap works in whole pages: the source is page-truncated and the size rounded to cover it
+            // (vm_map_remap_extract), the target page-truncated. iOS 9 libobjc passes its Thumb trampoline address
+            // (odd): copying from it as given shifted the trampoline page by a byte.
+            if (const uint32_t soff = saddr & mem::kPageMask) {
+                saddr -= soff;
+                size = (size + soff + mem::kPageMask) & ~mem::kPageMask;
+                taddr &= ~mem::kPageMask;
+            }
             std::vector<uint8_t> buf(size);
             if (!st->mem->read(saddr, buf.data(), size)) { simple(KERN_INVALID_ADDRESS); break; }
             if (flags & 1) {
@@ -1669,16 +1771,16 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         // NOTE: xnu requires the privileged host port; HostObj::priv is not enforced here because
         // mach_host_self() hands every task the unprivileged port.
         uint32_t which = q.arg(1);
-        if (which == 0 || which > 20) { simple(KERN_INVALID_ARGUMENT); break; }   // HOST_SECURITY_PORT, > HOST_MAX_SPECIAL_PORT
+        if (which == 0 || which > host_max_special()) { simple(KERN_INVALID_ARGUMENT); break; }   // HOST_SECURITY_PORT, > HOST_MAX_SPECIAL_PORT
         PortRef p = which == 1 ? host_port : which == 2 ? host_priv_port : which == 3 ? io_main_port : host_special()[which].port;
         Reply r(m); r.port(send_right(p)); rep = r.build();
         break;
     }
-    case 413: {  // host_set_special_port(which, port): only 8..20 (above HOST_MAX_SPECIAL_KERNEL_PORT)
+    case 413: {  // host_set_special_port(which, port): only 8..host_max_special() (above HOST_MAX_SPECIAL_KERNEL_PORT)
         uint32_t which = q.arg(0);
         Desc* d = q.desc(0);
         Right nr = d ? std::move(d->right) : Right{};
-        if (which <= 7 || which > 20) { ipc.release(nr); simple(KERN_INVALID_ARGUMENT); break; }
+        if (which <= 7 || which > host_max_special()) { ipc.release(nr); simple(KERN_INVALID_ARGUMENT); break; }
         Right old = std::move(host_special()[which]);
         host_special()[which] = std::move(nr);
         ipc.release(old);

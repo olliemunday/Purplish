@@ -72,8 +72,11 @@ const char* type_name(int t) {
 
 uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
-// Entitlements blob (magic 0xfade7171, big endian, header included) of a Mach-O file, or empty.
-std::vector<uint8_t> entitlements_of(const std::string& host_path) {
+// A code signature blob of a Mach-O file (big endian, header included) by slot type and magic, or empty:
+// entitlements (5, 0xfade7171), CodeDirectory (0, 0xfade0c02).
+std::vector<uint8_t> sig_blob_of(const std::string& host_path, uint32_t want_type, uint32_t want_magic);
+std::vector<uint8_t> entitlements_of(const std::string& host_path) { return sig_blob_of(host_path, 5, 0xfade7171); }
+std::vector<uint8_t> sig_blob_of(const std::string& host_path, uint32_t want_type, uint32_t want_magic) {
     std::vector<uint8_t> none;
     FILE* f = fopen(host_path.c_str(), "rb");
     if (!f) return none;
@@ -109,7 +112,7 @@ std::vector<uint8_t> entitlements_of(const std::string& host_path) {
             uint32_t count = be32(sig.data() + 8);
             for (uint32_t j = 0; j < count && 12 + 8 * j + 8 <= sig.size(); j++) {
                 uint32_t type = be32(sig.data() + 12 + 8 * j), bo = be32(sig.data() + 16 + 8 * j);
-                if (type != 5 || bo + 8 > sig.size() || be32(sig.data() + bo) != 0xfade7171) continue;
+                if (type != want_type || bo + 8 > sig.size() || be32(sig.data() + bo) != want_magic) continue;
                 uint32_t bl = be32(sig.data() + bo + 4);
                 if (bo + bl > sig.size()) break;
                 fclose(f);
@@ -188,6 +191,37 @@ kern::Ret csops_entitlements(kern::Kernel& k, const uint32_t* a) {
     if (blob.size() > usize) { k.mem().write(a[2], blob.data(), 8); return kern::Ret::fail(ERANGE); }
     k.mem().write(a[2], blob.data(), blob.size());
     return kern::Ret::ok(0);
+}
+
+// CS_OPS_IDENTITY (xnu-2422+ csops_internal): an 8-byte fake blob header (length big endian, header included), then
+// the CodeDirectory identifier with its NUL. ERANGE (header written) when the buffer is short. containermanagerd
+// takes a caller's container identity from it (iOS 9 lsd: "Failed to copy signing ID", no system container).
+kern::Ret csops_identity(kern::Kernel& k, const uint32_t* a) {
+    int pid = (int)a[0];
+    std::string exe;
+    uint32_t csflags;
+    if (pid == 0 || pid == k.task().pid) exe = k.task().exe, csflags = k.task().csflags;
+    else {
+        std::lock_guard<std::mutex> g(k.ipc.mu);
+        kern::Task* t = k.find_task(pid);
+        if (!t) return kern::Ret::fail(ESRCH);
+        exe = t->exe, csflags = t->csflags;
+    }
+    if (!(csflags & (1 | 0x10000000))) return kern::Ret::fail(EINVAL);   // CS_VALID | CS_DEBUGGED
+    std::vector<uint8_t> cd = sig_blob_of(k.vfs.resolve(exe, "/"), 0, 0xfade0c02);
+    std::string id;
+    if (cd.size() >= 24) {
+        uint32_t io = be32(cd.data() + 20);   // identOffset
+        if (io < cd.size()) id.assign((const char*)cd.data() + io, strnlen((const char*)cd.data() + io, cd.size() - io));
+    }
+    if (config().trace) fprintf(stderr, "[wifi] csops(%d %s, IDENTITY) -> \"%s\"\n", pid, exe.c_str(), id.c_str());
+    if (id.empty()) return kern::Ret::fail(ENOENT);
+    uint32_t usize = a[3], len = (uint32_t)id.size() + 1 + 8;
+    if (usize < 8) return kern::Ret::fail(ERANGE);
+    uint8_t hdr[8] = {0, 0, 0, 0, uint8_t(len >> 24), uint8_t(len >> 16), uint8_t(len >> 8), uint8_t(len)};
+    if (!k.mem().write(a[2], hdr, 8)) return kern::Ret::fail(EFAULT);
+    if (usize < len) return kern::Ret::fail(ERANGE);
+    return k.mem().write(a[2] + 8, id.c_str(), id.size() + 1) ? kern::Ret::ok(0) : kern::Ret::fail(EFAULT);
 }
 
 void register_iokit() {

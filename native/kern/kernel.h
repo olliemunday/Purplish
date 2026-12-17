@@ -19,6 +19,10 @@
 
 namespace kern {
 
+// iOS 9 GL override (main.cpp): dyld 360 takes a cache dylib's override only from a DYLD_VERSIONED_FRAMEWORK_PATH
+// directory holding a newer current_version. Set before launchd starts; every exec then carries the variable.
+inline const char* g_dyld_versioned_framework_path = nullptr;
+
 struct Ret {
     int64_t val = 0;
     int err = 0;          // BSD errno (carry set) when non-zero
@@ -53,6 +57,7 @@ const SyscallTable& ios5_table();  // ios6_table minus the xnu-2107-only calls (
 const SyscallTable& ios6_table();   // ios4_table + xnu-2107 deltas (kern/syscalls_ios6.cpp)
 const SyscallTable& ios7_table();   // ios6_table + xnu-2423 deltas (kern/syscalls_ios7.cpp)
 const SyscallTable& ios8_table();   // ios7_table + xnu-2782 deltas (kern/syscalls_ios8.cpp)
+const SyscallTable& ios9_table();   // ios8_table + xnu-3248 deltas (kern/syscalls_ios9.cpp)
 
 namespace iokit { class Registry; }
 class Bootstrap;
@@ -234,6 +239,9 @@ void psynch_forget_task(Kernel& k, Task& t);  // kern/psynch.cpp: exec in place 
 bool kern_proc_sysctl(Kernel& k, const int* mib, uint32_t namelen, std::vector<uint8_t>& out);   // kern/bsd_extra.cpp: reboot, POSIX semaphores, xattrs, misc
 void kqueue_closed(int fd);
 Ret sys_kevent64_ios6(Kernel& k, const uint32_t* a);
+Ret sys_kevent_qos(Kernel& k, const uint32_t* a);   // iOS 9 (kern/bsd_kqueue.cpp)
+Ret sys_fsgetpath(Kernel& k, const uint32_t* a);    // iOS 9 (kern/bsd_file.cpp)
+void set_data_mounted();   // mount(hfs, /private/var): the data partition appears (iOS 9 boot order, kern/bsd_file.cpp)
 void kq_fd_closed(FdTable* fdt, int gfd, int hostfd);   // guest fd closed: drop its host knotes
 // Host fd now names a new host file (dup2 over it, net::network_resume): register the guest's knotes on it again.
 int kq_host_fd_replaced(int hostfd);

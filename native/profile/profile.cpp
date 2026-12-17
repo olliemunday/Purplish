@@ -159,6 +159,11 @@ static const Os kOses[] = {
     {"ios8.0", "12A365", "8.0", "14.0.0", 199506, "xnu-2783.1.72~8", &kern::ios8_table,
      0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
      0x2be00000},
+    // iOS 9.3.5 (13G36, xnu-3248.61, Darwin 15.6.0), bring-up on the iPhone 5 (32-bit A6: armv7s userland, A32 path).
+    // The iOS 7/8 flags; table ios9_table (xnu-3248 deltas on ios8_table).
+    {"ios9.3.5", "13G36", "9.3.5", "15.6.0", 199506, "xnu-3248.61.1~1", &kern::ios9_table,
+     0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
+     0x1fe00000},   // 13G36 dyld __TEXT at 0x1fe00000; the armv7s cache spans 0x20000000-0x3aa8c000
     // iOS 4.2.1 (xnu-1504), the first bring-up target; back in bring-up on branch ios-versions (untested).
     {"ios4.2.1", "8C148", "4.2.1", "10.4.0", 199506, "xnu-1504.58.28~3", &kern::ios4_table,
      2, 1, 1, true, true, 108037ull * 8192, false, false, 0x40000000, false, false, true},
@@ -339,6 +344,7 @@ bool select(const std::string& spec, const std::string& root, const std::string&
                 : (!strcmp(o->build, "5A347") || !strcmp(o->build, "5H11")) && d3g ? d3g
                 : !strcmp(build.c_str(), "5H11a") ? find_dev("n72ap")   // iPod touch 2G (iPod2,1) 2.2.1
                 : !strcmp(o->build, "10B350") ? find_dev("n41ap")   // iOS 6.1.4 shipped for the iPhone 5 only
+                : !strcmp(o->build, "13G36") ? find_dev("n41ap")    // iOS 9.3.5: brought up on the iPhone 5
                 : !strcmp(o->build, "7B367") ? find_dev("k48ap")    // iOS 3.2: iPad only
                 : !strcmp(o->build, "10B500") && d3gs ? d3gs        // iOS 6.1.6: iPhone 3GS only
                 : &kDevices[0];

@@ -65,7 +65,12 @@ constexpr uint32_t kNOTE_VM_PRESSURE = 0x80000000u;
 struct SoftKnote {
     int16_t filter; uint64_t ident; uint16_t flags; uint32_t fflags; uint64_t udata; bool enabled = true;
     uint32_t pend_fflags = 0; int64_t data = 0; bool pending = false;
+    bool uspec = false;   // EV_UDATA_SPECIFIC: one knote per (ident, filter, udata)
 };
+// xnu-3248 kevent_register: an EV_UDATA_SPECIFIC change names the knote with the same ident, filter and
+// udata (libdispatch sources: launchd keeps two EVFILT_PROC sources on one pid, its job's and xpcproxy's
+// exec watch; matching on ident alone let the second replace the first, so the job never saw NOTE_EXIT).
+constexpr uint16_t kEV_UDATA_SPECIFIC = 0x0100;
 // A guest kqueue is two host kqueues: G (the guest-visible fd: guest fd filters, timers, plus a
 // "ready" EVFILT_USER fired only when a Mach or soft knote has an event, so select()/poll() on
 // the kqueue fd reports readable exactly when kevent() would return something) and W, private,
@@ -252,7 +257,20 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
 // kevent(kq, changelist, nchanges, eventlist, nevents, const struct timespec* timeout)
 // kevent64_s (iOS 6): ident u64, filter i16, flags u16, fflags u32, data i64, udata u64, ext[2] u64.
 // A 64-bit task's struct kevent (LP64) is kevent64_s without ext[2]: 32 bytes.
-bool kev_read(Kernel& k, bool k64, uint32_t addr, uint32_t i, GKevent& c) {
+// kevent_qos_s (iOS 9, xnu-3248): ident u64, filter i16, flags u16, qos i32, udata u64, fflags u32, xflags u32,
+// data i64, ext[4] u64: 72 bytes. Layouts: kLayLegacy (kevent), kLayK64 (kevent64), kLayQos (kevent_qos).
+enum { kLayLegacy = 0, kLayK64 = 1, kLayQos = 2 };
+bool kev_read(Kernel& k, int lay, uint32_t addr, uint32_t i, GKevent& c) {
+    const bool k64 = lay != kLayLegacy;
+    if (lay == kLayQos) {
+        uint8_t b[72];
+        if (!k.mem().read(addr + 72 * i, b, 72)) return false;
+        c = GKevent{};
+        memcpy(&c.ident, b, 8); memcpy(&c.filter, b + 8, 2); memcpy(&c.flags, b + 10, 2);
+        memcpy(&c.udata, b + 16, 8); memcpy(&c.fflags, b + 24, 4); memcpy(&c.data, b + 32, 8);
+        memcpy(&c.ext0, b + 40, 8); memcpy(&c.ext1, b + 48, 8);
+        return true;
+    }
     if (!k64 && k.mem().is64) {
         uint8_t b[32];
         if (!k.mem().read(addr + 32 * i, b, 32)) return false;
@@ -274,7 +292,16 @@ bool kev_read(Kernel& k, bool k64, uint32_t addr, uint32_t i, GKevent& c) {
     memcpy(&c.ext0, b + 32, 8); memcpy(&c.ext1, b + 40, 8);
     return true;
 }
-void kev_write(Kernel& k, bool k64, uint32_t addr, uint32_t i, const GKevent& e) {
+void kev_write(Kernel& k, int lay, uint32_t addr, uint32_t i, const GKevent& e) {
+    const bool k64 = lay != kLayLegacy;
+    if (lay == kLayQos) {   // qos, xflags and ext[2..3] out as 0
+        uint8_t b[72] = {};
+        memcpy(b, &e.ident, 8); memcpy(b + 8, &e.filter, 2); memcpy(b + 10, &e.flags, 2);
+        memcpy(b + 16, &e.udata, 8); memcpy(b + 24, &e.fflags, 4); memcpy(b + 32, &e.data, 8);
+        memcpy(b + 40, &e.ext0, 8); memcpy(b + 48, &e.ext1, 8);
+        k.mem().write(addr + 72 * i, b, 72);
+        return;
+    }
     if (!k64 && k.mem().is64) {
         uint8_t b[32];
         memcpy(b, &e.ident, 8); memcpy(b + 8, &e.filter, 2); memcpy(b + 10, &e.flags, 2);
@@ -296,10 +323,18 @@ void kev_write(Kernel& k, bool k64, uint32_t addr, uint32_t i, const GKevent& e)
     k.mem().write(addr + 48 * i, b, 48);
 }
 
-Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
+// kevent_qos KEVENT_FLAG_* (xnu-3248 sys/event.h).
+constexpr uint32_t kKevImmediate = 0x01, kKevErrorEvents = 0x02, kKevStackEvents = 0x04, kKevWorkq = 0x20;
+
+Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
     // a[5] (kevent64 `flags`) is ignored, as in xnu 2107 (kevent_internal: __unused flags; the iOS 6 SDK has
     // no KEVENT_FLAG_*). The timeout is checked first (itimerfix: negative or >= 1e9 ns is EINVAL).
-    uint32_t tsaddr = k64 ? a[6] : a[5];
+    // kevent_qos (lay kLayQos) has no timeout: it waits forever unless qflags has KEVENT_FLAG_IMMEDIATE;
+    // KEVENT_FLAG_ERROR_EVENTS returns only the change errors/receipts, never waiting; KEVENT_FLAG_STACK_EVENTS
+    // fills the event list from its end down (xnu-3248 kevent_internal / kevent_copyout).
+    const bool k64 = lay != kLayLegacy;
+    const bool immediate = qflags & kKevImmediate;
+    uint32_t tsaddr = lay == kLayQos ? 0 : k64 ? a[6] : a[5];
     int32_t tsv[2] = {0, 0};
     if (tsaddr) {
         if (!abi64::read_tvs(k.mem(), tsaddr, tsv, 1)) return Ret::fail(EFAULT);
@@ -314,6 +349,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
     }
     std::vector<GKevent> out;
     const uint32_t max = a[4];
+    auto slot = [&](size_t i) { return (uint32_t)((qflags & kKevStackEvents) ? max - 1 - i : i); };
     // xnu kevent_internal: an error or EV_RECEIPT takes an output slot (data = errno). With no slot left
     // an error ends the call and is returned as the errno (nevents == 0: the first error).
     int32_t fatal = 0;
@@ -325,7 +361,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
     // Changes.
     for (uint32_t i = 0; i < a[2] && !fatal; i++) {
         GKevent c;
-        if (!kev_read(k, k64, a[1], i, c)) return Ret::fail(EFAULT);
+        if (!kev_read(k, lay, a[1], i, c)) return Ret::fail(EFAULT);
         if (k.trace) fprintf(stderr, "[kq] t%llu change ident %llu filter %d flags 0x%x fflags 0x%x udata 0x%llx\n", (unsigned long long)k.thread().tid, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, (unsigned long long)c.udata);
         if (c.filter == kFiltMachPort) {
             int32_t err = 0;
@@ -362,10 +398,13 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
             if (!err) {
                 std::lock_guard<std::mutex> g(g_mu);
                 auto& v = g_kqs[kqfd].soft;
-                auto it = std::find_if(v.begin(), v.end(), [&](const SoftKnote& n) { return n.filter == c.filter && n.ident == c.ident; });
+                const bool us = (c.flags & kEV_UDATA_SPECIFIC) != 0;
+                auto it = std::find_if(v.begin(), v.end(), [&](const SoftKnote& n) {
+                    return n.filter == c.filter && n.ident == c.ident && n.uspec == us && (!us || n.udata == c.udata);
+                });
                 if (c.flags & EV_DELETE) { if (it != v.end()) v.erase(it); else err = ENOENT; }
                 else {
-                    if (it == v.end() && (c.flags & EV_ADD)) { v.push_back(SoftKnote{c.filter, c.ident}); it = v.end() - 1; }
+                    if (it == v.end() && (c.flags & EV_ADD)) { v.push_back(SoftKnote{c.filter, c.ident}); it = v.end() - 1; it->uspec = us; }
                     if (it != v.end()) {
                         it->flags = c.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH);
                         if (c.filter == kEVFILT_VM) it->flags |= EV_CLEAR;   // xnu filt_vmattach
@@ -414,7 +453,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
         if ((err || (c.flags & EV_RECEIPT)) && !emit(GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, err, c.udata}, err)) break;
     }
     if (fatal) {
-        for (size_t i = 0; i < out.size(); i++) kev_write(k, k64, a[3], (uint32_t)i, out[i]);
+        for (size_t i = 0; i < out.size(); i++) kev_write(k, lay, a[3], slot(i), out[i]);
         return Ret::fail(fatal);
     }
     if (a[2]) {
@@ -423,11 +462,11 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
         if (mach_any(g_kqs[kqfd])) trigger(kqfd, kReadyIdent);
     }
     if (k.trace) fprintf(stderr, "[kq] t%llu kevent(%d, nchanges %u, nevents %u) -> %zu receipts/errors\n", (unsigned long long)k.thread().tid, kqfd, a[2], max, out.size());
-    if (max == 0 || !out.empty()) {
-        for (size_t i = 0; i < out.size(); i++) kev_write(k, k64, a[3], (uint32_t)i, out[i]);
+    if (max == 0 || !out.empty() || (qflags & kKevErrorEvents)) {
+        for (size_t i = 0; i < out.size(); i++) kev_write(k, lay, a[3], slot(i), out[i]);
         return Ret::ok((int64_t)out.size());
     }
-    bool has_timeout = tsaddr != 0;
+    bool has_timeout = tsaddr != 0 || immediate;
     struct timespec deadline_ts{};
     struct timeval start;
     gettimeofday(&start, nullptr);
@@ -553,7 +592,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
         for (auto& kn : q.soft) more |= kn.enabled && kn.pending;
         if (more) trigger(kqfd, kReadyIdent);
     }
-    for (size_t i = 0; i < out.size(); i++) kev_write(k, k64, a[3], (uint32_t)i, out[i]);
+    for (size_t i = 0; i < out.size(); i++) kev_write(k, lay, a[3], slot(i), out[i]);
     if (k.trace) {
         fprintf(stderr, "[kq] kevent(%d) -> %zu events", kqfd, out.size());
         for (auto& e : out) fprintf(stderr, " {ident 0x%llx filter %d flags 0x%x fflags 0x%x data %lld}", (unsigned long long)e.ident, e.filter, e.flags, e.fflags, (long long)e.data);
@@ -562,12 +601,23 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
     return Ret::ok((int64_t)out.size());
 }
 
-Ret sys_kevent(Kernel& k, const uint32_t* a) { uint32_t v[8] = {}; for (int i = 0; i < 8; i++) v[i] = a[i]; return sys_kevent_impl(k, v, false); }
-Ret sys_kevent64(Kernel& k, const uint32_t* a) { uint32_t v[8] = {}; for (int i = 0; i < 8; i++) v[i] = a[i]; return sys_kevent_impl(k, v, true); }
+Ret sys_kevent(Kernel& k, const uint32_t* a) { uint32_t v[8] = {}; for (int i = 0; i < 8; i++) v[i] = a[i]; return sys_kevent_impl(k, v, kLayLegacy); }
+Ret sys_kevent64(Kernel& k, const uint32_t* a) { uint32_t v[8] = {}; for (int i = 0; i < 8; i++) v[i] = a[i]; return sys_kevent_impl(k, v, kLayK64); }
+// kevent_qos(fd, changelist, nchanges, eventlist, nevents, data_out, size_t* data_available, flags) (iOS 9).
+// No filter here returns out-of-line data, so data_out / *data_available are left alone (xnu writes
+// *data_available back only when it changed). The workq kqueue (KEVENT_FLAG_WORKQ) is never set up:
+// bsdthread_register reports no kevent workqueue feature, so libdispatch does not ask for it.
+Ret kevent_qos_impl(Kernel& k, const uint32_t* a) {
+    uint32_t v[8] = {}; for (int i = 0; i < 8; i++) v[i] = a[i];
+    if (k.trace) fprintf(stderr, "[kq] kevent_qos(fd %d, nchanges %u, nevents %u, data_out 0x%x, avail 0x%x, flags 0x%x)\n", (int)v[0], v[2], v[4], v[5], v[6], v[7]);
+    if (v[7] & kKevWorkq) return Ret::fail(EINVAL);
+    return sys_kevent_impl(k, v, kLayQos, v[7] & 0x2f);
+}
 
 }  // namespace
 
 Ret sys_kevent64_ios6(Kernel& k, const uint32_t* a) { return sys_kevent64(k, a); }
+Ret sys_kevent_qos(Kernel& k, const uint32_t* a) { return kevent_qos_impl(k, a); }
 
 void kqueue_closed(int fd) {
     std::lock_guard<std::mutex> g(g_mu);

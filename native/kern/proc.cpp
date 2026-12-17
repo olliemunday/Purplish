@@ -292,6 +292,11 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         for (auto& v : env2) set |= v.rfind("CA_ENABLE_MBX2D=", 0) == 0;
         if (!set) env2.push_back("CA_ENABLE_MBX2D=0");
     }
+    if (g_dyld_versioned_framework_path) {
+        bool set = false;
+        for (auto& v : env2) set |= v.rfind("DYLD_VERSIONED_FRAMEWORK_PATH=", 0) == 0;
+        if (!set) env2.push_back(std::string("DYLD_VERSIONED_FRAMEWORK_PATH=") + g_dyld_versioned_framework_path);
+    }
     if (const char* ee = getenv("IOSUSER_EXEC_ENV")) {
         std::string spec = ee;
         size_t p = 0;
@@ -616,6 +621,10 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     reset_caught(*c);
     const bool suspended = (flags & kPS_START_SUSPENDED) != 0;
     if (suspended) c->pid_suspended = true;
+    // xnu-2422+ exec also sets p_stat = SSTOP for a START_SUSPENDED child, and SIGCONT to an SSTOP process resumes
+    // its task (psignal_internal): iOS 9 launchd starts fsck and its jobs with kill(pid, SIGCONT). xnu-2107 only
+    // task_suspends it (resumed by pid_resume / task_resume).
+    if (suspended && profile::ios7plus()) c->spawn_stopped = true;
     Kernel* kp = &k;
     Thread* nt = k.create_thread(*c, true, [ctx, kp, c, suspended](cpu::Cpu& cc) {
         cc.load(ctx);
@@ -1246,6 +1255,7 @@ Ret pid_hold(Kernel& k, const uint32_t* a, bool on) {
     std::lock_guard<std::mutex> g(k.ipc.mu);
     Task* t = k.find_task(pid);
     if (!t || t->zombie || t->reaped) return Ret::fail(ESRCH);
+    if (!on) t->spawn_stopped = false;
     if (t->pid_suspended != on) {
         t->pid_suspended = on;
         k.hold_task(*t, 2, on);
@@ -1404,6 +1414,11 @@ void Kernel::post_signal(Task& t, int sig, const SigInfoRec* info, Thread* only)
     if (sig == kSIGCONT) {
         t.sigpending &= ~kStopMask;
         for (Thread* th : t.threads) th->sigpend_thr &= ~kStopMask;
+        if (t.spawn_stopped) {   // a START_SUSPENDED child (iOS 7+): SIGCONT starts it
+            t.spawn_stopped = false;
+            t.pid_suspended = false;
+            ipc.cv.notify_key(&t.pid_suspended);
+        }
         continue_task(t);
     } else if (is_default_stop(sig)) {
         t.sigpending &= ~kContBit;
@@ -1840,6 +1855,14 @@ Ret proc_pidinfo(Kernel& k, int pid, uint32_t flavor, uint64_t arg, uint32_t buf
     }
     if (size < need && flavor != 11) return Ret::fail(ENOMEM);
     if (flavor == 11 && size > 4096) return Ret::fail(EOVERFLOW);
+    if (pid == 0 && flavor == 13) {   // xnu: pid 0 is kernproc (kernel_task), a running system process
+        uint8_t b[64] = {};
+        b[12] = 2;   // SRUN
+        memcpy(b + 16, "kernel_task", 11);
+        b[32] = 1;   // pbsi_flags (after pid, ppid, pgid, status, comm[16]): PROC_FLAG_SYSTEM
+        if (!k.mem().write(buf, b, 64)) return Ret::fail(EFAULT);
+        return Ret::ok(64);
+    }
     Task* t = k.find_task(pid);
     // BSDINFO / SHORTBSDINFO / PATHINFO may look at zombies (arg != 0 for the first two); the rest need a live task.
     if (!t || t->reaped) return Ret::fail(ESRCH);

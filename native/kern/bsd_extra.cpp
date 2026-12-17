@@ -32,6 +32,8 @@ Ret sys_reboot(Kernel& k, const uint32_t* a) {
     int howto = (int)a[0];
     fprintf(stderr, "[proc] reboot(0x%x%s) from pid %d (%s)\n", howto, (howto & 8) ? " RB_HALT" : " RB_AUTOBOOT", k.task().pid,
             k.task().exe.c_str());
+    // RB_PANIC (0x800): reboot(howto, msg) panics with the caller's message (xnu-2782+; launchd's fatal errors).
+    if ((howto & 0x800) && a[1]) fprintf(stderr, "[proc] reboot RB_PANIC: %s\n", k.str(a[1]).c_str());
     // iPhone OS 2.0 SpringBoard runs as mobile (launchd UserName) and halts the phone with reboot(RB_HALT)
     // itself; the shipped kernel lets it (xnu-1228 source would say EPERM, and SB then just exits).
     const bool sb2 = profile::pre3() && k.task().exe.find("/SpringBoard.app/SpringBoard") != std::string::npos;
@@ -258,7 +260,10 @@ Ret sys_mount(Kernel& k, const uint32_t* a) {
     std::string type = k.str(a[0]);
     std::string g = k.vfs.canonical(k.gpath(a[1]), "/");
     if (k.trace) fprintf(stderr, "[bsd] mount(%s, %s, 0x%x)\n", type.c_str(), g.c_str(), a[2]);
-    if (type == "hfs" && (g == "/" || g == "/private/var")) return Ret::ok(0);
+    if (type == "hfs" && (g == "/" || g == "/private/var")) {
+        if (g == "/private/var") set_data_mounted();   // iOS 9: the data partition appears now (bsd_file.cpp)
+        return Ret::ok(0);
+    }
     return Ret::fail(EPERM);
 }
 Ret sys_ok(Kernel&, const uint32_t*) { return Ret::ok(0); }

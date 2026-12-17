@@ -158,10 +158,10 @@ Ret sys_guarded_close(Kernel& k, const uint32_t* a) {
     uint32_t b[8] = {a[0]};
     return g_close(k, b);
 }
-// csops_audittoken(pid, ops, addr, size, audittoken*) = csops.
-// csops_audittoken(pid, ops, useraddr, usersize, audittoken*): only PIDPATH (4) and ENTITLEMENTS_BLOB (7), token required.
+// csops_audittoken(pid, ops, useraddr, usersize, audittoken*) = csops with a token (xnu csops_internal: any op;
+// iOS 9 launchd asks CS_OPS_STATUS this way for CS_PLATFORM_BINARY, "Requestor is not a platform binary").
 Ret sys_csops_audittoken(Kernel& k, const uint32_t* a) {
-    if (!a[4] || (a[1] != 4 && a[1] != 7)) return Ret::fail(EINVAL);
+    if (!a[4]) return Ret::fail(EINVAL);
     return g_csops(k, a);
 }
 

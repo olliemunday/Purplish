@@ -44,6 +44,9 @@ constexpr Layout kV70{0x24, 0x10, 0x18, 0x58, 0x24, true, true};
 // iOS 8 (12A365 IOKit _IOHIDEventCreateDigitizerEvent 0x182e03a5c): digitizer 0x5c, one more word at the end;
 // twist and auxPressure trade places (+0x28/+0x2c), both 0 here. Header and other events as 7.1.
 constexpr Layout kV8{0x1c, 0x10, 0x18, 0x5c, 0x24, true, true};
+// iOS 9 (13G36 IOKit _IOHIDEventCreateDigitizerEvent 0x20b42eac, minimum sizes at 0x20b7e8d0): digitizer 0x68,
+// fields as iOS 8 plus three words at the end (0 here); motion (accelerometer, gyro, compass) 0x28. Header as 7.1.
+constexpr Layout kV9{0x1c, 0x10, 0x18, 0x68, 0x28, true, true};
 
 // iOS 5 (9A334 IOKit _IOHIDEventCreateWithData 0x34c92504): the iOS 4 header (0x18, count at +0x14, at least
 // 0x18 bytes), events at header + running offset with the iOS 6 depth byte but no trailing 8 bytes: base 0x18
@@ -58,7 +61,7 @@ const Layout& layout(bool v6) {
     const bool ios70 = strncmp(profile::os().version, "7.0", 3) == 0;
     // iOS 4.3 (8L1 IOKit _IOHIDEventCreateWithData 0x3050fe44) already parses the iOS 5 layout: depth at +0x14.
     if (atoi(profile::os().version) == 5 || !strncmp(profile::os().version, "4.3", 3)) return kV5;
-    return !v6 ? kV4 : ios70 ? kV70 : profile::ios8plus() ? kV8 : ios7 ? kV7 : kV6;
+    return !v6 ? kV4 : ios70 ? kV70 : profile::ios9plus() ? kV9 : profile::ios8plus() ? kV8 : ios7 ? kV7 : kV6;
 }
 
 void put32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }

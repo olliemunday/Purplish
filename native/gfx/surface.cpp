@@ -552,12 +552,15 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
     // +172 two words per layer, +204 dst rects, +268 mask, +276 bg (read from backboardd's blocks).
     // iOS 8 (448 bytes): the iOS 7 block from +24 on moved down by 136 (swap id +160, ids +164, src +180,
     // dst +340, mask +404, bg +412).
-    const bool v7 = n >= 312;
+    // iOS 9 (544 bytes, 13G36 backboardd): two u64 times, +24 swap id, +28 three layer ids, +40 src rects, +88 two
+    // words per layer, +112 dst rects, +160 mask, +168 bg.
+    const bool v9 = cfg.swap_v9 && n >= 544;
+    const bool v7 = n >= 312 && !v9;
     const uint32_t d8 = n >= 448 ? 136 : 0;
     const bool sw6 = cfg.v6 || cfg.swap_v6;
-    const uint32_t mask = get32(sw + (v7 ? 268 + d8 : sw6 ? 184 : 0x70));
-    const uint32_t idOff = v7 ? 28 + d8 : 0x04, srcOff = v7 ? 44 + d8 : 0x10, dstOff = v7 ? 204 + d8 : sw6 ? 136 : 0x40,
-                   bgOff = v7 ? 276 + d8 : sw6 ? 192 : 0x78;
+    const uint32_t mask = get32(sw + (v9 ? 160 : v7 ? 268 + d8 : sw6 ? 184 : 0x70));
+    const uint32_t idOff = v9 ? 28 : v7 ? 28 + d8 : 0x04, srcOff = v9 ? 40 : v7 ? 44 + d8 : 0x10,
+                   dstOff = v9 ? 112 : v7 ? 204 + d8 : sw6 ? 136 : 0x40, bgOff = v9 ? 168 : v7 ? 276 + d8 : sw6 ? 192 : 0x78;
     if (cfg.trace)
         fprintf(stderr, "[gfx] swap mask 0x%x ids %u %u %u L0 src %d,%d %dx%d dst %d,%d %dx%d bg 0x%x\n", mask, get32(sw + idOff), get32(sw + idOff + 4),
                 get32(sw + idOff + 8), (int)get32(sw + srcOff), (int)get32(sw + srcOff + 4), (int)get32(sw + srcOff + 8), (int)get32(sw + srcOff + 12),
@@ -576,7 +579,7 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
             // iOS 5/6 216-byte block: +200 + 4L = the layer's turn. IOMobileFramebufferSwapSetLayer (10B329, 9A334,
             // 9B206) stores 3 for transform 4 (90 degrees), 1 for transform 7 (270), else 0 (the 3GS camera preview
             // asks for 4). iOS 4.3's block (swap_v6 alone) keeps something else there.
-            layers[L].rot = cfg.v6 && !v7 && n >= 212 ? get32(sw + 200 + 4 * L) : 0;
+            layers[L].rot = cfg.v6 && !v7 && !v9 && n >= 212 ? get32(sw + 200 + 4 * L) : 0;
             if (layers[L].rot != 1 && layers[L].rot != 3) layers[L].rot = 0;
         }
         if (mask & 0x80000000u) bgColor = get32(sw + bgOff) | 0xff000000u;

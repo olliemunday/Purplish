@@ -35,6 +35,7 @@ namespace kern {
 // ARM commpage (iOS 4 / 32-bit): fixed at 0x40000000 (dyld's __commpage_gettimeofday reads 0x40000040). Not mapped as guest memory: reads are
 // served from here through the unmapped-read callback and each new offset is logged once.
 static uint32_t kCommBase = 0x40000000;   // profile::os().comm_base, set in the Kernel constructor
+static bool kArg8OnStack = false;          // iOS 9+: a syscall's 8th argument is on the user stack (Kernel constructor)
 static uint8_t g_commpage[0x1000];
 static constexpr size_t kMaxThreads = 512;
 
@@ -91,6 +92,7 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
         return ((uint64_t)th->tid << 32) | (uint32_t)what;
     };
     kCommBase = profile::os().comm_base;
+    kArg8OnStack = profile::os().version[0] == '9' && profile::os().version[1] == '.';
     // Known xnu (arm) commpage fields. CPU count from the profile (A4: 1, A6: 2); kUP (0x8000) never set.
     const uint8_t ncpu = (uint8_t)profile::ncpu();
     auto w16 = [](uint32_t off, uint16_t val) { memcpy(g_commpage + off, &val, 2); };
@@ -106,6 +108,13 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
         *(g_commpage + 0x35) = ncpu;   // _COMM_PAGE_PHYSICAL_CPUS
         *(g_commpage + 0x36) = ncpu;   // _COMM_PAGE_LOGICAL_CPUS
         w32(0x38, profile::physmem_mb() << 20);   // _COMM_PAGE_MEMORY_SIZE
+    }
+    if (profile::ios8plus() && !profile::dev().arm64) {   // 32-bit iOS 9 (the A7 iOS 8 path never read them)
+        // Page shifts (4 KB pages): iOS 9 libsyscall mach_init sets vm_page_size / vm_kernel_page_size from these
+        // (zero gave vm_page_size 1, so _simple_salloc's buffers and every page-rounded size went wrong).
+        *(g_commpage + 0x24) = 12;   // _COMM_PAGE_USER_PAGE_SHIFT_32
+        *(g_commpage + 0x25) = 12;   // _COMM_PAGE_USER_PAGE_SHIFT_64 (32-bit kernel: no 16 KB pages)
+        *(g_commpage + 0x37) = 12;   // _COMM_PAGE_KERNEL_PAGE_SHIFT
     }
 
     struct sigaction sa{};
@@ -274,7 +283,11 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
             }
             cache_template->host_loading = true;   // host patches: not guest stores (no per-page marks either)
             if (b) patch_swp(*cache_template, cache_lo, cache_hi);
-            if (b && !getenv("IOSUSER_REAL_MIS")) patch_mis(*cache_template, cache_path);
+            // iOS 9 installd reads system apps' entitlements from the info dictionary MISValidateSignatureAndCopyInfo
+            // returns; the stub returns none ("Code signature not verifiable ... entitlements"), so no system app got a
+            // data container and the first boot's Safari data migration crashed (no container) on most boots. The real
+            // check passes for Apple-signed system apps. IPA installs on iOS 9 need a stub that returns the dictionary.
+            if (b && !getenv("IOSUSER_REAL_MIS") && !profile::ios9plus()) patch_mis(*cache_template, cache_path);
             cache_template->host_loading = false;
             cache_template->sc_private = false;   // host patches: every task gets them (not a guest store)
         }
@@ -1624,6 +1637,9 @@ void Kernel::on_svc(uint32_t imm) {
 #endif
     for (int i = 0; i < 7; i++) cur.sys_r[i] = c.reg(i);
     cur.sys_r[7] = c.reg(8);
+    // iOS 9 32-bit stubs (8-argument calls: kevent_qos, connectx) push {r4-r6,r8}, load args 5-7 into r4-r6 and
+    // leave the 8th on the caller's stack, which xnu copies in from sp + 7 words. Older stubs pass it in r8.
+    if (kArg8OnStack && r12 > 0 && !c.is64()) { uint32_t v; if (mem().read(c.reg(13) + 28, &v, 4)) cur.sys_r[7] = v; }
     cur.sys_pc = c.reg(15); cur.sys_lr = c.reg(14); cur.sys_r7 = c.reg(7);
     if (c.is64()) { cur.sys_fp64 = c.xreg(29); cur.sys_lr64 = c.xreg(30); }
     cur.in_sys = r12 ? r12 : 0x10000 + (int32_t)c.reg(0);
@@ -1661,7 +1677,7 @@ void Kernel::on_svc(uint32_t imm) {
         return;
     }
     a[0] = c.reg(0); a[1] = c.reg(1); a[2] = c.reg(2); a[3] = c.reg(3);
-    a[4] = c.reg(4); a[5] = c.reg(5); a[6] = c.reg(6); a[7] = c.reg(8);
+    a[4] = c.reg(4); a[5] = c.reg(5); a[6] = c.reg(6); a[7] = cur.sys_r[7];   // r8, or the stack (kArg8OnStack)
     bsd(r12, a);
 }
 
@@ -1799,8 +1815,8 @@ void Kernel::bsd(int num, const uint32_t* a) {
     } else {
         r = it->second(*this, a);
         if (trace)
-            fprintf(stderr, "[bsd] %d/t%llu %s(0x%x, 0x%x, 0x%x, 0x%x) = %lld%s%s\n", task().pid, (unsigned long long)thread().tid,
-                    name_of(table.bsd_names, num), a[0], a[1], a[2], a[3], (long long)r.val, r.err ? " errno=" : "",
+            fprintf(stderr, "[bsd] %d/t%llu %s#%d(0x%x, 0x%x, 0x%x, 0x%x) = %lld%s%s\n", task().pid, (unsigned long long)thread().tid,
+                    name_of(table.bsd_names, num), num, a[0], a[1], a[2], a[3], (long long)r.val, r.err ? " errno=" : "",
                     r.err ? strerror(r.err) : "");
     }
     // Exiting task: no result is written back, so the thread must not run on (XNU: it never returns to user space).

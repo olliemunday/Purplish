@@ -93,14 +93,26 @@ Ret sys_umask(Kernel& k, const uint32_t* a) { uint32_t o = k.task().umask; k.tas
 // 4 PIDPATH, 5 CDHASH, 6 PIDOFFSET, 7 ENTITLEMENTS_BLOB, 8 MARKRESTRICT; anything else EINVAL.
 Ret sys_csops(Kernel& k, const uint32_t* a) {
     const uint32_t op = a[1], addr = a[2], usize = a[3];
-    if (op > 8) return Ret::fail(EINVAL);
+    // xnu-2422+ (iOS 7) adds 9 SET_STATUS, 10 BLOB, 11 IDENTITY, 12 CLEARINSTALLER, 13 CLEARPLATFORM, 14 TEAMID.
+    if (op > 8 && !(profile::ios7plus() && op <= 14)) return Ret::fail(EINVAL);
     if (op == 7) return net::wifi::csops_entitlements(k, a);   // CS_OPS_ENTITLEMENTS_BLOB (net/wifi.cpp)
+    if (op == 11) return net::wifi::csops_identity(k, a);
+    if (op == 14) return Ret::fail(ENOENT);                     // TEAMID: Apple's own binaries carry none
+    if (op == 10) return Ret::fail(EINVAL);                     // BLOB: no CodeDirectory handed out
+    if (op == 9 || op == 12 || op == 13) return Ret::ok(0);
     std::lock_guard<std::mutex> g(k.ipc.mu);
     Task* t = a[0] ? k.find_task((int)a[0]) : &k.task();
     if (!t || (t->reaped && t != &k.task())) return Ret::fail(ESRCH);
     switch (op) {
-    case 0:   // CS_OPS_STATUS: the flags word
-        return k.mem().write(addr, &t->csflags, 4) ? Ret::ok(0) : Ret::fail(EFAULT);
+    case 0: {   // CS_OPS_STATUS: the flags word
+        // iOS 8+ (xnu-2782): CS_PLATFORM_BINARY (0x4000000) for Apple's own binaries (cdhash in the kernel trust
+        // cache): everything from the OS image, not apps installed under /var. iOS 9 launchd panics unless the
+        // tasks it boots carry it ("boot task is not a platform binary").
+        uint32_t f = t->csflags;
+        if (profile::ios8plus() && (f & 1) && t->exe.compare(0, 5, "/var/") != 0 && t->exe.compare(0, 13, "/private/var/") != 0)
+            f |= 0x4000000;
+        return k.mem().write(addr, &f, 4) ? Ret::ok(0) : Ret::fail(EFAULT);
+    }
     case 1: t->csflags &= ~1u; return Ret::ok(0);        // MARKINVALID: clear CS_VALID
     case 2: t->csflags |= 0x100; return Ret::ok(0);      // MARKHARD
     case 3: t->csflags |= 0x200; return Ret::ok(0);      // MARKKILL

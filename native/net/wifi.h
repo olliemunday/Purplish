@@ -20,5 +20,6 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t req
 // Mach-O code signature. WiFiManager only serves clients whose entitlements it can read
 // (SecTaskCopyValueForEntitlement); without this every MobileWiFi client is refused ("No Wi-Fi").
 kern::Ret csops_entitlements(kern::Kernel& k, const uint32_t* a);
+kern::Ret csops_identity(kern::Kernel& k, const uint32_t* a);   // CS_OPS_IDENTITY (11)
 
 }  // namespace net::wifi

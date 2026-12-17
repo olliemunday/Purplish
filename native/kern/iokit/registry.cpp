@@ -1088,15 +1088,19 @@ void Registry::load_device_tree(const std::string& path) {
     // service it returns an error and ManagedConfiguration treats the device as passcode-protected
     // (SpringBoard shows "Enter Passcode"). KeyStoreClient reports "no passcode" (see below).
     if (profile::os().keystore) {
+        // XNU attaches AppleKeyStore to IOResources (iOS 9 MobileKeyBag opens "IOService:/IOResources/AppleKeyStore").
+        Entry* kp = pe;
+        for (auto& c : root_->children)
+            if (c->name == "IOResources") kp = c.get();
         auto ks = std::make_unique<Entry>();
-        ks->parent = pe;
+        ks->parent = kp;
         ks->name = "AppleKeyStore";
         ks->classes = chain({"AppleKeyStore"});
         ks->id = next_id_++;
         ks->props.kind = Value::Dict;
         ks->set("IOClass", Value::s("AppleKeyStore"));
         ks->user_client = "AppleKeyStoreUserClient";
-        pe->children.push_back(std::move(ks));
+        kp->children.push_back(std::move(ks));
         // keybagd keeps the key of a passcode keybag in an effaceable locker; without the service it cannot set a
         // passcode. Touch ID devices only for now (Touch ID unlock needs a passcode); others keep "no passcode".
         if (profile::dev().touch_id) {
