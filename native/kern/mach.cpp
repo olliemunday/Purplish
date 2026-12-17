@@ -178,6 +178,10 @@ static uint32_t host_max_special() { return profile::os().version[0] == '9' && p
 struct VmStats { uint32_t free, active, inactive, wire; };
 VmStats vm_stats() {
     uint64_t total = (uint64_t)profile::physmem_mb() << 8;
+    if (memstatus::on()) {   // available = free + inactive (xnu counts both); the rest split active / wired as before
+        const uint64_t av = memstatus::available_pages(), used = total - std::min(av, total);
+        return {(uint32_t)(av * 3 / 4), (uint32_t)(used * 58 / 100), (uint32_t)(av - av * 3 / 4), (uint32_t)(used - used * 58 / 100)};
+    }
     return {(uint32_t)(total * 44 / 100), (uint32_t)(total * 24 / 100), (uint32_t)(total * 14 / 100), (uint32_t)(total * 17 / 100)};
 }
 void cpu_ticks(uint32_t t[4]) {   // user, system, idle, nice (100 Hz, from the wall clock)

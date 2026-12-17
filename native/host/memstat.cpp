@@ -51,6 +51,15 @@ const char* tag_name(unsigned t) {
 }
 }  // namespace
 
+// Host graphics memory (GL textures, IOSurfaces, the window's own drawables): the phys_footprint graphics ledger.
+// The guest memorystatus counts it as guest RAM, as GPU memory is on a device. 0 where the ledger is missing.
+extern "C" uint64_t ios_user_gfx_bytes() {
+    task_vm_info_data_t vi{};
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) != KERN_SUCCESS || cnt < TASK_VM_INFO_REV6_COUNT) return 0;
+    return vi.ledger_tag_graphics_footprint + vi.ledger_tag_graphics_footprint_compressed;
+}
+
 extern "C" void ios_user_mem_line(char* buf, size_t n) {
     task_vm_info_data_t vi{};
     mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;

@@ -900,6 +900,7 @@ int main(int argc, char** argv) {
 #endif
     g_host_pressure = [](const char* why) { return s_pool_k->relieve_memory_pressure(why); };
     mem::g_host_va_relief = [] { return s_pool_k->relieve_memory_pressure("host address space low"); };
+    s_pool_k->memstatus_start();
     g_net_resume = [] { net::network_resume(*s_pool_k); };
     g_guest_image = [](int pid, uint32_t pc, char* name, size_t n, uint32_t* base) -> bool {
         kern::Kernel& kk = *s_pool_k;
@@ -1437,6 +1438,16 @@ int main(int argc, char** argv) {
                     for (auto& tp : k.tasks)
                         fprintf(stderr, "[taskinsns] %s %d %llu %s%s\n", w.size() > 1 ? w[1].c_str() : "-", tp->pid,
                                 (unsigned long long)tp->insns.load(), tp->exe.c_str(), tp->zombie ? " (zombie)" : "");
+                } else if (w[0] == "taskmem") {   // taskmem <label>: guest pool frames per task (>= 1 MB), largest first
+                    std::vector<std::pair<int64_t, std::string>> v;
+                    {
+                        std::lock_guard<std::mutex> g(k.ipc.mu);
+                        for (auto& tp : k.tasks)
+                            if (!tp->zombie && tp->mem && tp->mem->pool_frames.load() >= 256)
+                                v.push_back({tp->mem->pool_frames.load(), std::to_string(tp->pid) + " " + tp->exe + (tp->pid_suspended ? " (suspended)" : "")});
+                    }
+                    std::sort(v.rbegin(), v.rend());
+                    for (auto& [f, n] : v) fprintf(stderr, "[taskmem] %s %.1f MB %s\n", w.size() > 1 ? w[1].c_str() : "-", f * 4096 / 1048576.0, n.c_str());
                 } else if (w[0] == "memscan") {   // IOSUSER_STATS: physical page census (slow, holds ipc.mu)
                     if (stats::on) {
                         stats_line("mark", (w.size() > 1 ? w[1] : std::string("-")) + "-memscan", true);

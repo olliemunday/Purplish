@@ -175,6 +175,7 @@ struct Task {
     // itimer (ITIMER_REAL)
     uint64_t itimer_deadline_ns = 0, itimer_interval_ns = 0;
     uint64_t start_ns = 0;
+    bool vm_noted = false;     // got this pressure episode's EVFILT_VM note (xnu kProcessNotifiedForPressure)
     uint64_t vm_note_ns = 0;   // last EVFILT_VM pressure note (relieve_memory_pressure rate limit), steady clock
 };
 

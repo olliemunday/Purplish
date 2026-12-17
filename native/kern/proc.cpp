@@ -2245,6 +2245,11 @@ int Kernel::relieve_memory_pressure(const char* why, int max_kills) {
         terminate_by_signal(*this, *t, kSIGKILL);
         killed++;
     }
+    if (memstatus::on()) {   // the guest memorystatus delivers the notes, xnu's way (once per task per episode)
+        fprintf(stderr, "[jetsam] %s: %d suspended app(s) killed, pressure episode opened\n", why, killed);
+        host_pressure_until_ns_ = steady_ns() + 5000000000ull;
+        return killed;
+    }
     // Pressure note to the running apps only. xnu-2050 vm_pressure_notify wakes one candidate at a time, and on a
     // device memory warnings go to apps (UIKit); a broadcast to every daemon's libdispatch kqueue at once is
     // nothing a real system does (the first background on the iPhone host, 53 kqueues, came just before guest
@@ -2261,6 +2266,141 @@ int Kernel::relieve_memory_pressure(const char* why, int max_kills) {
     }
     fprintf(stderr, "[jetsam] %s: %d suspended app(s) killed, pressure note to %d kqueue(s)\n", why, killed, noted);
     return killed;
+}
+
+extern "C" uint64_t ios_user_gfx_bytes();   // host/memstat.cpp
+
+// ---- Guest memorystatus -----------------------------------------------------------------------------------------
+// xnu-2050: memorystatus_update() keeps memorystatus_available_pages (re-read on a 5% change, or below critical),
+// memorystatus_level = available * 100 / max_mem. Pressure (15%): memorystatus_get_pressure_locked() is Warning /
+// Urgent unless more than MEMORYSTATUS_SUSPENDED_THRESHOLD (4) processes are suspended (jetsam kills those first);
+// vm_pageout_scan -> consider_vm_pressure_events -> vm_try_pressure_candidates notes one candidate per pass that
+// has a VM knote and is not suspended or notified this episode (kProcessNotifiedForPressure, cleared when the level
+// is back to Normal). Critical (5%): memorystatus_kill_top_proc, lowest priority first (suspended apps).
+namespace memstatus {
+namespace {
+std::atomic<bool> g_on{false};
+std::atomic<uint32_t> g_avail{0}, g_level{0};
+}
+bool on() { return g_on.load(std::memory_order_relaxed); }
+uint32_t total_pages() { return profile::physmem_mb() << 8; }
+uint32_t available_pages() { return g_avail.load(std::memory_order_relaxed); }
+uint32_t level() { return g_level.load(std::memory_order_relaxed); }
+}  // namespace memstatus
+
+void Kernel::memstatus_start() {
+#ifdef IOSUSER_SOFTMEM
+    static std::atomic<uint32_t> g_last_gfx_pages{0};   // for the log
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
+    // Default on from iOS 4: with no dyld shared cache (iPhone OS 1-3.0) every process holds rebased private copies of
+    // its frameworks (iOS 1.0 at Home: 166 MB of frames on a 128 MB device), so frames are no measure of the device's
+    // RAM there. IOSUSER_MEMSTATUS=1 / 0 forces it on / off.
+    const char* env = getenv("IOSUSER_MEMSTATUS");
+    if (env ? *env == '0' : atoi(profile::os().version) < 4) return;
+    const uint32_t total = memstatus::total_pages();
+    // What a device holds that the guest does not hold here: kernel + wired, file cache of the running code (GPU
+    // memory is counted: the host graphics ledger). Default 25% of RAM: iOS 6 at Home is then ~60% free on 1 GB.
+    int reserve_pct = 25;
+    if (const char* e = getenv("IOSUSER_MEMSTATUS_RESERVE_PCT")) reserve_pct = std::clamp(atoi(e), 0, 90);
+    const uint32_t reserve = (uint32_t)((uint64_t)total * reserve_pct / 100);
+    const uint32_t delta = total * 5 / 100, critical = total * 5 / 100, pressure = total * 15 / 100;
+    // GPU memory is RAM on a device: the host graphics ledger counts, less what it held when the guest started (on
+    // the iPhone host: the app's own UI, phone model and drawables).
+    const uint64_t gfx_base = ios_user_gfx_bytes() >> 12;
+    auto sample = [this, total, reserve, gfx_base](int& nsusp) {
+        nsusp = 0;
+        {
+            std::lock_guard<std::mutex> g(ipc.mu);
+            for (auto& tp : tasks)
+                if (!tp->zombie && tp->pid_suspended && is_app(*tp)) nsusp++;
+        }
+        // The ledger also holds the host's own short-lived buffers (a screenshot readback: +100 MB for a moment), so
+        // the lowest value of the last 10 s (40 samples) counts.
+        static uint32_t ring[40]; static unsigned ri = 0; static bool full = false;
+        const uint64_t g_now = ios_user_gfx_bytes() >> 12;
+        ring[ri] = (uint32_t)(g_now > gfx_base ? g_now - gfx_base : 0);
+        if (++ri == 40) { ri = 0; full = true; }
+        uint32_t lo = UINT32_MAX;
+        for (unsigned i = 0; i < (full ? 40u : ri); i++) lo = std::min(lo, ring[i]);
+        const int64_t gfx = lo == UINT32_MAX ? 0 : lo;
+        g_last_gfx_pages = (uint32_t)gfx;
+        const int64_t used = (int64_t)mem::GuestMem::frames_in_use() + gfx + reserve;
+        return (uint32_t)std::clamp<int64_t>((int64_t)total - used, 0, total);
+    };
+    int nsusp = 0;
+    const uint32_t a0 = sample(nsusp);
+    memstatus::g_avail.store(a0);
+    memstatus::g_level.store((uint32_t)((uint64_t)a0 * 100 / total));
+    memstatus::g_on.store(true);
+    fprintf(stderr, "[memstatus] on: %u MB RAM, reserve %d%%, host graphics before the guest %llu MB, pressure below %u MB free, "
+            "critical below %u MB; now %u MB free (%u%%)\n", total >> 8, reserve_pct, (unsigned long long)(gfx_base >> 8), pressure >> 8,
+            critical >> 8, a0 >> 8, memstatus::level());
+    std::thread([this, total, delta, critical, pressure, sample] {
+        enum { Normal, Warning, Urgent } state = Normal;
+        bool host_ep = false;
+        uint64_t next_kill = 0;
+        bool crit_said = false;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            int nsusp = 0;
+            const uint32_t now_avail = sample(nsusp);
+            const uint32_t cur = memstatus::g_avail.load();
+            if (now_avail < critical || now_avail >= cur + delta || cur >= now_avail + delta) {   // memorystatus_update
+                memstatus::g_avail.store(now_avail);
+                memstatus::g_level.store((uint32_t)((uint64_t)now_avail * 100 / total));
+                if (now_avail >= critical || cur >= critical)   // 5% steps: a few lines per app launch
+                    fprintf(stderr, "[memstatus] level %u%% (%u MB free; guest %zu MB, gfx %u MB)\n", memstatus::level(), now_avail >> 8,
+                            mem::GuestMem::frames_in_use() >> 8, g_last_gfx_pages.load() >> 8);
+            }
+            const uint32_t avail = memstatus::g_avail.load();
+            const uint64_t now = steady_ns();
+            const bool host = now < host_pressure_until_ns_.load();
+            int want = avail > pressure ? Normal : nsusp > 4 ? Normal : nsusp > 0 ? Warning : Urgent;
+            if (host) want = std::max<int>(want, Warning);
+            if (want != state || host != host_ep)
+                fprintf(stderr, "[memstatus] %u MB free (%u%%), %d suspended app(s)%s: pressure %s\n", avail >> 8,
+                        memstatus::level(), nsusp, host ? ", host pressure" : "",
+                        want == Normal ? "normal" : want == Warning ? "warning" : "urgent");
+            host_ep = host;
+            if (want == Normal) {
+                if (state != Normal) {   // memorystatus_check_pressure_reset: a new episode notes everyone again
+                    std::lock_guard<std::mutex> g(ipc.mu);
+                    for (auto& tp : tasks) tp->vm_noted = false;
+                }
+                state = Normal;
+            } else {
+                state = (decltype(state))want;
+                // A few candidates per tick (xnu: one per pageout pass). Running apps first: the frontmost app is the
+                // one a device's warning matters for, and xnu's list order (priority) is not modelled here. Host
+                // pressure alone (guest memory fine): apps only, as before memorystatus. A note to every daemon's
+                // kqueue at once once came just before guest networking stopped on the phone (cause not proven).
+                const bool guest_low = avail <= pressure;
+                std::lock_guard<std::mutex> g(ipc.mu);
+                int sent = 0;
+                for (int pass = 0; pass < (guest_low ? 2 : 1) && sent < 3; pass++)
+                    for (auto& tp : tasks) {
+                        Task& t = *tp;
+                        if (sent >= 3) break;
+                        if (t.vm_noted || t.zombie || t.exiting || t.pid <= 1 || t.pid_suspended) continue;
+                        if ((pass == 0) != is_app(t)) continue;
+                        t.vm_noted = true;
+                        if (kq_post_vm_pressure(&t)) sent++;
+                    }
+            }
+            // memorystatus_kill_top_proc, suspended apps only: the running app is left to the host governor (the
+            // guest's RAM is a model; the host's is real).
+            if (avail >= critical) crit_said = false;
+            else if (now >= next_kill) {
+                next_kill = now + 1000000000ull;   // one at a time: let the footprint fall
+                if (!kill_for_memory(true, 0) && !crit_said) {
+                    crit_said = true;
+                    fprintf(stderr, "[memstatus] critical (%u MB free) and no suspended app to kill\n", avail >> 8);
+                }
+            }
+        }
+    }).detach();
+#endif
 }
 
 }  // namespace kern

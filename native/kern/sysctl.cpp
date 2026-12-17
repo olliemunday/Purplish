@@ -346,7 +346,7 @@ Node& build_tree() {
         timeval t = boot_time();
         return fmt_uuid((uint64_t)t.tv_sec * 1000003u + t.tv_usec, fnv("bootsession", (uint64_t)t.tv_sec));
     });
-    lint(kn, 0x103, "memorystatus_level", [] { return (int64_t)70; });   // percent of memory free
+    lint(kn, 0x103, "memorystatus_level", [] { return (int64_t)(memstatus::on() ? memstatus::level() : 70); });   // percent of memory free
     // kern.monotonicclock_usecs (xnu-2782, "Q"): monotonic clock in microseconds, counting sleep. PowerlogCore's
     // time manager reads it; without it aggregated threw on a nil reference time every few seconds (respawn loop).
     if (profile::ios8plus()) {
@@ -374,7 +374,8 @@ Node& build_tree() {
     lint(vm, 300, "shared_region_version", [] { return (int64_t)3; });   // xnu-1357; iOS 3 dyld asks (ours); iOS 4+ dyld never does
     { Node& n = lint(vm, 0x101, "pagesize", [] { return (int64_t)4096; });
       n.get = [](Ctx& c, Out& o) { pack_i32(o, c.k.mem().is64 ? 16384 : 4096); return 0; }; }
-    lint(vm, 0x102, "page_free_count", [] { return (int64_t)(profile::physmem_mb() * 256 / 10); });   // ~10% of pages
+    lint(vm, 0x102, "page_free_count", [] {   // memorystatus free pages, or ~10% of pages
+        return memstatus::on() ? (int64_t)memstatus::available_pages() : (int64_t)(profile::physmem_mb() * 256 / 10); });
     lint(vm, 0x103, "page_speculative_count", [] { return (int64_t)0; });
     lint(vm, 0x104, "page_purgeable_count", [] { return (int64_t)0; });
     lint(vm, 0x105, "page_free_wanted", [] { return (int64_t)0; });

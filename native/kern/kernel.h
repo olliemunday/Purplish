@@ -115,6 +115,11 @@ public:
     // 3 s of critical of its own first: counted from crit_since_ns (steady clock, start of this critical spell) or
     // its start, whichever is later. False: nothing to kill. Takes Ipc::mu.
     bool kill_for_memory(bool suspended_only, uint64_t crit_since_ns);
+    // Starts the guest memorystatus thread (see kern::memstatus) unless IOSUSER_MEMSTATUS=0. Once per process.
+    void memstatus_start();
+    // Host memory pressure (relieve_memory_pressure) holds a guest pressure episode open until then (steady ns):
+    // every running app with an EVFILT_VM knote gets its one note (daemons too only when guest memory is low).
+    std::atomic<uint64_t> host_pressure_until_ns_{0};
     // Job control and pid_suspend (Ipc::mu held). stop_task: default action of SIGSTOP/TSTP/TTIN/TTOU, parks every
     // thread at its next safe point and tells the parent (SIGCHLD CLD_STOPPED). continue_task: SIGCONT.
     // hold_task: pid_suspend / pid_resume / POSIX_SPAWN_START_SUSPENDED, invisible to wait4. Native only
@@ -259,6 +264,19 @@ void kq_post_proc(int pid, uint32_t note, int32_t data);
 void kq_wake_all();
 // Guest memory pressure (EVFILT_VM NOTE_VM_PRESSURE) to every kqueue that asked, or only `only`'s. Returns kqueues hit.
 int kq_post_vm_pressure(const Task* only = nullptr);
+
+// Guest memorystatus (kern/proc.cpp; xnu-2050 kern_memorystatus.c + vm_pressure.c): free memory of the emulated
+// device = profile RAM - guest pool frames in use - host graphics memory since start - a fixed reserve for what the
+// guest does not hold here (kernel, wired, file cache). Drives kern.memorystatus_level, vm.page_free_count,
+// host_statistics, and EVFILT_VM pressure notes at 15% free (once per task per episode, as xnu), and kills a
+// suspended app at 5% (critical). Off (iOS < 4 by default, IOSUSER_MEMSTATUS=0, a build without soft memory): the old
+// constants.
+namespace memstatus {
+bool on();
+uint32_t total_pages();       // 4 KB pages of profile RAM
+uint32_t available_pages();   // xnu memorystatus_available_pages (updated in 5% steps, as xnu)
+uint32_t level();             // xnu memorystatus_level: available * 100 / total
+}
 
 #ifdef IOS_USER_COOPERATIVE
 // Restart helpers for blocking sites (SCHED-SEAMS.md): the state lives in Thread::restart, begun

@@ -195,6 +195,8 @@ void soft_ready(Kq& kq, std::vector<GKevent>& out, size_t max) {
         uint16_t fl = kn.flags;
         if (kn.filter == EVFILT_PROC && (kn.pend_fflags & NOTE_EXIT)) fl |= EV_EOF;
         out.push_back(GKevent{kn.ident, kn.filter, fl, kn.pend_fflags, kn.data, kn.udata});
+        if (kn.filter == kEVFILT_VM && kq.owner)   // rare: one per memory warning a task takes
+            fprintf(stderr, "[vm] pid %d (%s) took the memory pressure note\n", kq.owner->pid, kq.owner->exe.c_str());
         kn.pending = false;
         kn.pend_fflags = 0;
         kn.data = 0;
