@@ -80,6 +80,14 @@ static const Firmware kFirmware[] = {
      "7ab6f9149d78ade9b6900740a8312d6f81bf75be6688e72d9048fdf1ec0f231e1e6c3705",
      "2da1c0226ba06b05404523810a5c65b0960b0c2a7f08f34f2ec6b41f4ec755ea",
      "a16a5ccd5caf61d6d6531fcd1cca939c"},
+    // iOS 9.3.5 on the iPhone 5 (GSM). Keys "Eagle_13G36_(iPhone5,1)"; URL, size, SHA-1
+    // (37ed8a2f652dd7d46dfd20268c2a259703a46d6e) from api.ipsw.me/v4/ipsw/iPhone5,1/13G36. Needs GL.
+    {"ios9.3.5", "iPhone5,1", "9.3.5", "13G36", "n41ap",
+     "https://secure-appldnld.apple.com/iOS9.3.5/031-73092-20160825-6A2CE0C8-6711-11E6-8CBD-153834D2D062/iPhone5,1_9.3.5_13G36_Restore.ipsw",
+     "iPhone5,1_9.3.5_13G36_Restore.ipsw", 1697397152ull,
+     "9f95f128846a152e14a76fd032ec25aa68f18fcf2313515547b660e42e15d267983b8d8f",
+     "61049386ed1c582110dafe9c0cfaa905644a7467495e713748ddf6143681017f",
+     "efd0a7b735fa92685b91d9fdedf75c03"},
     // iOS 7.1.2 on the iPhone 4, bring-up, incomplete (branch ios-versions). "Keys:Sochi_11D257_(iPhone3,1)"; URL, size, SHA-1
     // (81da17b3e893a61508fe203849b7e1f60e2127b1) from api.ipsw.me.
     {"ios7.1.2", "iPhone3,1", "7.1.2", "11D257", "n90ap",

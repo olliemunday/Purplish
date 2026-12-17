@@ -458,7 +458,8 @@ final class EmuModel: ObservableObject {
         // iPhone 5: two colourways (3d/iphone5_slate, 3d/iphone5_white; built from 3d/iphone5-5s/iphone5.blend).
         DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5_slate", profile: "ios6.1.3:n41ap", spec: .iphone5,
                   extraFirmwares: [FirmwareDef(os: "6.1.4", profile: "ios6.1.4:n41ap"),
-                                   FirmwareDef(os: "7.1.2", profile: "ios7.1.2:n41ap", beta: true)],
+                                   FirmwareDef(os: "7.1.2", profile: "ios7.1.2:n41ap", beta: true),
+                                   FirmwareDef(os: "9.3.5", profile: "ios9.3.5:n41ap", beta: true)],
                   colors: [DeviceColor(name: "Black & Slate", model: "iphone5_slate", swatch: 0x3a3f45, front: 0x0a0a0a),
                            DeviceColor(name: "White & Silver", model: "iphone5_white", swatch: 0xd6d8d9, front: 0xf4f4f5)]),
         // iPod touch 5th generation (iPod5,1): iOS 6.1.3 (bring-up). Six colourways (3d/ipodtouch5g_*; built by
