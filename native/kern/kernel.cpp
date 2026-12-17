@@ -238,7 +238,7 @@ void sysctl_record_args(const void* mem, const std::string& path, const std::vec
 bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::vector<std::string>& argv,
                         const std::vector<std::string>& envp, cpu::Context& ctx, std::string& err, std::string* exe_out) {
     loader::Image main_img, dyld_img;
-    std::string guest = vfs.canonical(path, current() ? task().cwd : "/");
+    std::string guest = vfs.canonical(path, current() ? cwd() : "/");
     // 64-bit device: an image with an arm64 slice runs as a 64-bit task (A64 Jit, kern/abi64.h).
     const bool want64 = profile::dev().arm64 && !getenv("PURPLISH_FORCE32") && loader::has_arm64_slice(vfs.resolve(guest));
     if (want64) return load_image64(m, guest, path, argv, envp, ctx, err, exe_out);

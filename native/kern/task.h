@@ -198,6 +198,7 @@ struct Thread {
     pthread_t hthread{};                   // host thread (for interrupting blocked syscalls)
     std::atomic<bool> kicked{false};
     uint32_t sigmask = 0;
+    std::string cwd;                         // __pthread_chdir/__pthread_fchdir directory; "" = the task's
     bool assumed_id = false;                 // settid: per-thread override identity (xnu UT_SETUID)
     uint32_t tid_uid = 0, tid_gid = 0;       // that identity (gettid)
     uint32_t sigpend_thr = 0;                // signals aimed at this thread only (pthread_kill, faults)

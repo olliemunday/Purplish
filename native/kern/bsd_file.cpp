@@ -262,7 +262,7 @@ Ret sys_readv(Kernel& k, const uint32_t* a) {
 // wakes a blocked read() with EOF (0 bytes, as fmod_watch returns for a closing watcher).
 static const char kFseventsDev[] = "/dev/fsevents";
 static bool fsevents_open(Kernel& k, const std::string& g, int flags, Ret& r) {
-    if (k.vfs.normalize(g, k.task().cwd) != kFseventsDev) return false;
+    if (k.vfs.normalize(g, k.cwd()) != kFseventsDev) return false;
     int fd = open("/dev/null", O_RDONLY);
     if (fd < 0) { r = Ret::fail(errno); return true; }
     auto f = std::make_shared<HostFile>(fd);
@@ -315,7 +315,7 @@ static bool fsevents_ioctl(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, R
 static bool pf_dev(const std::string& g) { return g == "/dev/pf" || g == "/dev/pfm"; }
 static bool pf_open(Kernel& k, const std::string& g, int flags, Ret& r) {
     if (!profile::ios8plus()) return false;
-    std::string n = k.vfs.normalize(g, k.task().cwd);
+    std::string n = k.vfs.normalize(g, k.cwd());
     if (!pf_dev(n)) return false;
     int fd = open("/dev/null", O_RDWR);
     if (fd < 0) { r = Ret::fail(errno); return true; }
@@ -343,7 +343,7 @@ static bool pf_ioctl(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, Ret& r)
 // /var/mobile/Media/Purplish/jbme-progress, which SpringBoard's half of jbme.c shows as a downloading Cydia icon.
 extern "C" int ios_user_guest_event(const char* name);
 static bool jbme_open(Kernel& k, const std::string& g, int flags, Ret& r) {
-    if (k.vfs.normalize(g, k.task().cwd) != "/dev/purplish/jbme") return false;
+    if (k.vfs.normalize(g, k.cwd()) != "/dev/purplish/jbme") return false;
     int rc = ios_user_guest_event("jbme");
     if (rc < 0) { r = Ret::fail(ENOENT); return true; }
     int fd = open("/dev/null", O_RDWR);
@@ -367,7 +367,7 @@ Ret sys_open(Kernel& k, const uint32_t* a) {
     if (Ret r; gps::open_hook(k, g, flags, r)) return r;   // host location as NMEA for locationd (hid/gps.h)
     bool wr = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
     bool nofollow = flags & O_NOFOLLOW;
-    std::string h = wr ? open_write_path(k, g, k.task().cwd, flags) : k.vfs.resolve(g, k.task().cwd, !nofollow);
+    std::string h = wr ? open_write_path(k, g, k.cwd(), flags) : k.vfs.resolve(g, k.cwd(), !nofollow);
     int fd = Vfs::open_bt_uart(h);
     bool fresh = false;
     if (fd == -2) {
@@ -402,7 +402,7 @@ Ret sys_open(Kernel& k, const uint32_t* a) {
     if (k.trace || fd < 0) fprintf(stderr, "[vfs] %d open %s -> %s = %d%s\n", k.task().pid, g.c_str(), h.c_str(), fd, fd < 0 ? strerror(errno) : "");
     if (fd < 0) return Ret::fail(errno);
     auto f = std::make_shared<HostFile>(fd);
-    f->gpath = k.vfs.canonical(g, k.task().cwd);
+    f->gpath = k.vfs.canonical(g, k.cwd());
     int gfd = k.task().fds.install(f, 0, (flags & O_CLOEXEC) != 0);
     if (gfd < 0) return Ret::fail(EMFILE);   // f closes the host fd
     return Ret::ok(gfd);
@@ -479,7 +479,7 @@ static void guest_stat(Kernel& k, const std::string& g, struct stat& s) {
 Ret do_stat(Kernel& k, const uint32_t* a, bool is64, bool l) {
     if (struct stat ps; pty::stat_hook(k, k.str(a[0]), ps)) return put_stat(k, a[1], ps, is64);
     std::string g;
-    std::string h = k.vfs.resolve(k.str(a[0]), k.task().cwd, !l, &g);
+    std::string h = k.vfs.resolve(k.str(a[0]), k.cwd(), !l, &g);
     struct stat s;
     if ((l ? lstat(h.c_str(), &s) : stat(h.c_str(), &s)) < 0) {
         if (k.trace) fprintf(stderr, "[vfs] %d %sstat %s -> %s\n", k.task().pid, l ? "l" : "", g.c_str(), strerror(errno));
@@ -912,7 +912,7 @@ Ret sys_dup2(Kernel& k, const uint32_t* a) {
     return k.task().fds.install_at((int)a[1], f) ? Ret::ok(a[1]) : Ret::fail(EBADF);
 }
 Ret sys_chdir(Kernel& k, const uint32_t* a) {
-    std::string n = k.vfs.canonical(k.str(a[0]), k.task().cwd);
+    std::string n = k.vfs.canonical(k.str(a[0]), k.cwd());
     struct stat s;
     if (stat(k.vfs.resolve(n).c_str(), &s) < 0) return Ret::fail(errno);
     if (!S_ISDIR(s.st_mode)) return Ret::fail(ENOTDIR);
@@ -922,7 +922,7 @@ Ret sys_chdir(Kernel& k, const uint32_t* a) {
 // chroot(path): root only. The caller's "/" becomes the directory; the walk and ".." clamp live in Vfs::canonical.
 Ret sys_chroot(Kernel& k, const uint32_t* a) {
     if (k.task().euid != 0) return Ret::fail(EPERM);
-    std::string n = k.vfs.canonical(k.str(a[0]), k.task().cwd);
+    std::string n = k.vfs.canonical(k.str(a[0]), k.cwd());
     struct stat s;
     if (stat(k.vfs.resolve(n).c_str(), &s) < 0) return Ret::fail(errno);
     if (!S_ISDIR(s.st_mode)) return Ret::fail(ENOTDIR);
@@ -935,6 +935,28 @@ Ret sys_fchdir(Kernel& k, const uint32_t* a) {
     struct stat st;
     if (f->gpath.empty() || f->fd < 0 || hostio::fstat(f->fd, &st) < 0 || !S_ISDIR(st.st_mode)) return Ret::fail(ENOTDIR);
     k.task().cwd = f->gpath;
+    return Ret::ok(0);
+}
+// __pthread_chdir(path) / __pthread_fchdir(fd) (348 / 349): the calling thread's own directory for relative paths;
+// fd -1 (or a NULL path) goes back to the process directory (xnu vfs_syscalls.c common_chdir per_thread). iOS 9
+// Spotlight (SpotlightIndex setDir) enters its index directory this way: with ENOSYS searchd could not open or save
+// the index and rebuilt it from scratch at every boot (~7 billion guest instructions).
+Ret sys___pthread_chdir(Kernel& k, const uint32_t* a) {
+    if (!a[0]) { k.thread().cwd.clear(); return Ret::ok(0); }
+    std::string n = k.vfs.canonical(k.str(a[0]), k.cwd());
+    struct stat s;
+    if (stat(k.vfs.resolve(n).c_str(), &s) < 0) return Ret::fail(errno);
+    if (!S_ISDIR(s.st_mode)) return Ret::fail(ENOTDIR);
+    k.thread().cwd = n;
+    return Ret::ok(0);
+}
+Ret sys___pthread_fchdir(Kernel& k, const uint32_t* a) {
+    if ((int)a[0] == -1) { k.thread().cwd.clear(); return Ret::ok(0); }
+    auto f = k.task().fds.get((int)a[0]);
+    if (!f) return Ret::fail(EBADF);
+    struct stat st;
+    if (f->gpath.empty() || f->fd < 0 || hostio::fstat(f->fd, &st) < 0 || !S_ISDIR(st.st_mode)) return Ret::fail(ENOTDIR);
+    k.thread().cwd = f->gpath;
     return Ret::ok(0);
 }
 // Directory listing for getdirentries: the union of the overlay and rootfs directories.
@@ -1099,7 +1121,7 @@ Ret sys_mkdir(Kernel& k, const uint32_t* a) {
     return r < 0 ? Ret::fail(e) : Ret::ok(0);
 }
 Ret sys_rmdir(Kernel& k, const uint32_t* a) {
-    std::string g, h = k.vfs.resolve(k.str(a[0]), k.task().cwd, false, &g);
+    std::string g, h = k.vfs.resolve(k.str(a[0]), k.cwd(), false, &g);
     struct stat st;
     if (lstat(h.c_str(), &st) < 0) return Ret::fail(errno);
     if (!S_ISDIR(st.st_mode)) return Ret::fail(ENOTDIR);
@@ -1117,7 +1139,7 @@ Ret sys_rmdir(Kernel& k, const uint32_t* a) {
     return Ret::ok(0);
 }
 Ret sys_unlink(Kernel& k, const uint32_t* a) {
-    std::string g, h = k.vfs.resolve(k.str(a[0]), k.task().cwd, false, &g);
+    std::string g, h = k.vfs.resolve(k.str(a[0]), k.cwd(), false, &g);
     struct stat st;
     if (lstat(h.c_str(), &st) < 0) return Ret::fail(errno);
     if (S_ISDIR(st.st_mode)) return Ret::fail(EPERM);
@@ -1138,8 +1160,8 @@ Ret sys_unlink(Kernel& k, const uint32_t* a) {
 }
 Ret sys_rename(Kernel& k, const uint32_t* a) {
     if (k.str(a[0]).empty() || k.str(a[1]).empty()) return Ret::fail(ENOENT);   // xnu namei: empty path
-    std::string gf, hf = k.vfs.resolve(k.str(a[0]), k.task().cwd, false, &gf);
-    std::string gt, ht0 = k.vfs.resolve(k.str(a[1]), k.task().cwd, false, &gt);
+    std::string gf, hf = k.vfs.resolve(k.str(a[0]), k.cwd(), false, &gf);
+    std::string gt, ht0 = k.vfs.resolve(k.str(a[1]), k.cwd(), false, &gt);
     struct stat sf, tst;
     if (lstat(hf.c_str(), &sf) < 0) return Ret::fail(errno);
     if (gf == gt) return Ret::ok(0);
@@ -1172,7 +1194,7 @@ Ret sys_rename(Kernel& k, const uint32_t* a) {
             if (hf.empty()) return Ret::fail(EIO);
         } else return Ret::fail(EXDEV);
     }
-    std::string ht = k.vfs.resolve_write(k.str(a[1]), k.task().cwd, false);
+    std::string ht = k.vfs.resolve_write(k.str(a[1]), k.cwd(), false);
     if (rename(hf.c_str(), ht.c_str()) < 0) {
         int e = errno;
         if (!from_ov) unlink(hf.c_str());   // undo the copy-up
@@ -1196,7 +1218,7 @@ Ret sys_symlink(Kernel& k, const uint32_t* a) {
     return Ret::ok(0);
 }
 Ret sys_link(Kernel& k, const uint32_t* a) {
-    std::string gf, from = k.vfs.resolve(k.str(a[0]), k.task().cwd, true, &gf);
+    std::string gf, from = k.vfs.resolve(k.str(a[0]), k.cwd(), true, &gf);
     struct stat st;
     if (stat(from.c_str(), &st) < 0) return Ret::fail(errno);
     if (lstat(k.hpath(a[1], false).c_str(), &st) == 0) return Ret::fail(EEXIST);
@@ -1269,7 +1291,7 @@ Ret sys_fchmod(Kernel& k, const uint32_t* a) {
 // rootfs file is copied up first. uid/gid of -1 keep the value.
 static Ret chown_path(Kernel& k, uint32_t path, bool follow, uint32_t uid, uint32_t gid) {
     if (pty::set_attr_hook(k, k.str(path), -1, uid, gid)) return Ret::ok(0);
-    std::string g, h = k.vfs.resolve(k.str(path), k.task().cwd, follow, &g);
+    std::string g, h = k.vfs.resolve(k.str(path), k.cwd(), follow, &g);
     struct stat st;
     if (lstat(h.c_str(), &st) < 0) return Ret::fail(errno);
     if (!in_overlay(k, h) && S_ISREG(st.st_mode) && !k.vfs.overlay.empty() && h.rfind(k.vfs.root, 0) == 0) h = copy_up(k, g, kAttrCopyUpMax);
@@ -1330,7 +1352,7 @@ static std::string attr_target(Kernel& k, const std::string& g, const std::strin
     return copy_up(k, g, kAttrCopyUpMax);
 }
 Ret sys_utimes(Kernel& k, const uint32_t* a) {
-    std::string g, h = k.vfs.resolve(k.str(a[0]), k.task().cwd, true, &g);
+    std::string g, h = k.vfs.resolve(k.str(a[0]), k.cwd(), true, &g);
     struct stat st;
     if (stat(h.c_str(), &st) < 0) return Ret::fail(errno);
     struct timespec ts[2];
@@ -1363,7 +1385,7 @@ static void host_chflags(const std::string& h, uint32_t want, bool follow, int f
 #endif
 }
 Ret sys_chflags(Kernel& k, const uint32_t* a) {
-    std::string g, h = k.vfs.resolve(k.str(a[0]), k.task().cwd, true, &g);
+    std::string g, h = k.vfs.resolve(k.str(a[0]), k.cwd(), true, &g);
     struct stat st;
     if (stat(h.c_str(), &st) < 0) return Ret::fail(errno);
     std::string t = attr_target(k, g, h);
@@ -1381,7 +1403,7 @@ Ret sys_fchflags(Kernel& k, const uint32_t* a) {
 Ret sys_truncate(Kernel& k, const uint32_t* a) {
     int64_t len = (int64_t)((uint64_t)a[1] | ((uint64_t)a[2] << 32));
     if (len < 0) return Ret::fail(EINVAL);
-    std::string g, h = k.vfs.resolve(k.str(a[0]), k.task().cwd, true, &g);
+    std::string g, h = k.vfs.resolve(k.str(a[0]), k.cwd(), true, &g);
     struct stat st;
     if (stat(h.c_str(), &st) < 0) return Ret::fail(errno);
     if (S_ISDIR(st.st_mode)) return Ret::fail(EISDIR);
@@ -1547,7 +1569,7 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
     }
     // FULLPATH (iOS 6: CFURLEnumerator asks for it and strlcpy's the reference; without it the
     // reader took garbage and mobileassetd/passd faulted in strlen).
-    if (cmn & 0x8000000) p.ref(k.vfs.normalize(gpath, k.task().cwd));
+    if (cmn & 0x8000000) p.ref(k.vfs.normalize(gpath, k.cwd()));
     if (cmn & 0x10000000) p.ts(s.st_birthtimespec);                  // ADDEDTIME
     if (cmn & 0x40000000) p.u32(0);                                  // DATA_PROTECT_FLAGS (class set by fcntl not kept here)
     if (vol) {
@@ -1687,7 +1709,7 @@ Ret sys_getattrlist(Kernel& k, const uint32_t* a) {
 Ret sys_setattrlist(Kernel& k, const uint32_t* a) {
     struct stat s;
     bool nofollow = a[4] & 1;   // FSOPT_NOFOLLOW (lchflags): a dangling symlink still exists
-    std::string g, h = k.vfs.resolve(k.str(a[0]), k.task().cwd, !nofollow, &g);
+    std::string g, h = k.vfs.resolve(k.str(a[0]), k.cwd(), !nofollow, &g);
     if ((nofollow ? lstat(h.c_str(), &s) : stat(h.c_str(), &s)) < 0) return Ret::fail(errno);
     uint32_t al[6] = {};
     if (!k.mem().read(a[1], al, sizeof al)) return Ret::fail(EFAULT);
@@ -2036,6 +2058,8 @@ void register_bsd_file(SyscallTable& t) {
     t.bsd[9] = sys_link;
     t.bsd[10] = sys_unlink;
     t.bsd[13] = sys_fchdir;
+    t.bsd[348] = sys___pthread_chdir;
+    t.bsd[349] = sys___pthread_fchdir;
     t.bsd[15] = sys_chmod;
     t.bsd[16] = sys_chown;
     t.bsd[57] = sys_symlink;

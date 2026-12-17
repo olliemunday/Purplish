@@ -143,11 +143,11 @@ bool in_overlay(Kernel& k, const std::string& h) { return !k.vfs.overlay.empty()
 // Copy-up a rootfs-only file before an attribute write (as open for writing does).
 std::string writable(Kernel& k, uint32_t path, bool follow) {
     std::string g = k.gpath(path);
-    std::string h = k.vfs.resolve(g, k.task().cwd, follow);
+    std::string h = k.vfs.resolve(g, k.cwd(), follow);
     if (in_overlay(k, h)) return h;
     struct stat sr;
     if (stat(h.c_str(), &sr) != 0) return h;
-    std::string o = k.vfs.resolve_write(g, k.task().cwd, follow);
+    std::string o = k.vfs.resolve_write(g, k.cwd(), follow);
     if (S_ISDIR(sr.st_mode)) { mkdir(o.c_str(), sr.st_mode & 07777); return o; }
     int in = open(h.c_str(), O_RDONLY), out = open(o.c_str(), O_WRONLY | O_CREAT | O_EXCL, sr.st_mode & 0777);
     char buf[65536];
@@ -160,7 +160,7 @@ std::string writable(Kernel& k, uint32_t path, bool follow) {
 XTarget xpath(Kernel& k, uint32_t path, int opts, bool write) {
     XTarget t;
     bool follow = !(opts & XATTR_NOFOLLOW);
-    t.host = write ? writable(k, path, follow) : k.vfs.resolve(k.gpath(path), k.task().cwd, follow);
+    t.host = write ? writable(k, path, follow) : k.vfs.resolve(k.gpath(path), k.cwd(), follow);
     t.overlay = in_overlay(k, t.host);
     return t;
 }

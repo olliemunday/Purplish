@@ -272,7 +272,7 @@ bool open_slave(Kernel& k, const std::shared_ptr<Pty>& p, int flags, Ret& r) {
 }  // namespace
 
 bool open_hook(Kernel& k, const std::string& guest_path, int flags, Ret& r) {
-    const std::string g = k.vfs.normalize(guest_path, k.task().cwd);
+    const std::string g = k.vfs.normalize(guest_path, k.cwd());
     if (g == "/dev/ptmx") {   // ptmx_open: a new master
         int sv[2];
         if (hostio::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) { r = Ret::fail(errno); return true; }
@@ -509,7 +509,7 @@ std::vector<std::string> dev_names() {
 
 // The pty a guest path names: true for /dev/ptmx (p stays null) or a live /dev/ttysNNN.
 static bool node(Kernel& k, const std::string& guest_path, std::shared_ptr<Pty>& p) {
-    const std::string g = k.vfs.normalize(guest_path, k.task().cwd);
+    const std::string g = k.vfs.normalize(guest_path, k.cwd());
     if (g == "/dev/ptmx") return true;
     if (g.rfind("/dev/ttys", 0) != 0 || g.size() != 12 || !isdigit((unsigned char)g[9]) || !isdigit((unsigned char)g[10]) ||
         !isdigit((unsigned char)g[11]))

@@ -780,6 +780,20 @@ struct KeyStoreClient : UserClient {
             std::lock_guard<std::mutex> g(k.mu);
             passcode = k.bags[0].pass, locked = k.locked, once = k.unlocked_once;
         }
+        // iOS 9 aks_get_device_state / aks_get_extended_device_state (17 / 35): no scalar, a 42-byte struct out, and
+        // libaks returns kIOReturnError unless exactly 42 bytes come back (ProtectedCloudStorage 13G36 0x26e01e54).
+        // MKBGetDeviceLockState reads the lock state at +4 (MobileKeyBag 0x21feb6b6). With the empty reply every
+        // MobileKeyBag client logged "Unexpected AppleKeyStore error" and searchd/suggestd kept retrying their index.
+        if (profile::ios9plus() && (sel == 17 || sel == 35) && sout_p && *sout >= 42) {
+            bool bio = false;
+            if (soft && sel == 35) { SoftAks& k = soft_aks(); std::lock_guard<std::mutex> g(k.mu); bio = k.bio; }
+            uint8_t st[42] = {};
+            const uint32_t v = !passcode ? 3 : locked ? 1 : bio ? 7 : 0;
+            memcpy(st + 4, &v, 4);
+            memcpy(sout_p, st, sizeof st);
+            *sout = sizeof st;
+            return kIOReturnSuccess;
+        }
         // MKBGetDeviceLockState: 3 kMobileKeyBagDisabled (no passcode), else 1 locked / 0 unlocked.
         if (sel == 17 && *nout >= 1) out[0] = !passcode ? 3 : locked ? 1 : 0;
         // Extended lock state (35; MKBGetDeviceLockState with ExtendedDeviceLockState): as 17, plus 7 after an unlock

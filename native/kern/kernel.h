@@ -133,9 +133,9 @@ public:
     // Host fd of a guest fd in the current task (-1 if none).
     int hfd(uint32_t gfd) { return task().fds.host((int)gfd); }
     int new_fd(int hostfd, bool cloexec = false, bool kq = false);   // install, returns guest fd
-    std::string gpath(uint32_t a) { std::string s = str(a); return s.empty() ? s : vfs.normalize(s, task().cwd); }   // "": ENOENT (Vfs::resolve)
-    std::string hpath(uint32_t a, bool follow = true) { return vfs.resolve(str(a), task().cwd, follow); }
-    std::string hpath_w(uint32_t a, bool follow = true) { return vfs.resolve_write(str(a), task().cwd, follow); }
+    std::string gpath(uint32_t a) { std::string s = str(a); return s.empty() ? s : vfs.normalize(s, cwd()); }   // "": ENOENT (Vfs::resolve)
+    std::string hpath(uint32_t a, bool follow = true) { return vfs.resolve(str(a), cwd(), follow); }
+    std::string hpath_w(uint32_t a, bool follow = true) { return vfs.resolve_write(str(a), cwd(), follow); }
     // Creates a guest thread. If `start` is set, a host thread is spawned that builds the Jit,
     // sets the registers through `init` and runs; otherwise the caller's thread is used (main thread).
     Thread* create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)> init);
@@ -164,6 +164,8 @@ public:
     static Thread* current();
     Thread& thread() { return *current(); }
     Task& task() { return *current()->task; }
+    // Directory relative paths start from: the thread's own (__pthread_fchdir) if set, else the task's.
+    const std::string& cwd() { Thread* t = current(); return !t->cwd.empty() ? t->cwd : t->task->cwd; }
     cpu::Cpu& cpu() { return *current()->cpu; }
     mem::GuestMem& mem() { return *current()->task->mem; }
     // Every Jit of the task drops its blocks in the range (before it runs again). Skipped when no

@@ -46,7 +46,7 @@ bool sa_in(Kernel& k, uint32_t addr, uint32_t len, sockaddr_storage& out, sockle
     sockaddr_un& u = (sockaddr_un&)out;
     char gp[105] = {};
     memcpy(gp, u.sun_path, std::min<size_t>(len > 2 ? len - 2 : 0, 104));
-    std::string h = create ? k.vfs.resolve_write(gp, k.task().cwd) : k.vfs.resolve(gp, k.task().cwd);
+    std::string h = create ? k.vfs.resolve_write(gp, k.cwd()) : k.vfs.resolve(gp, k.cwd());
     if (!k.vfs.overlay.empty() && h.rfind(k.vfs.overlay + "/", 0) == 0) h = h.substr(k.vfs.overlay.size() + 1);
     if (h.size() >= sizeof u.sun_path) {
         // A name not in the overlay resolves into the rootfs mount, whose host path can pass sun_path's 104
