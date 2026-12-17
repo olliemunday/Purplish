@@ -243,6 +243,9 @@ private:
     // Center) needs FromEdgeFlat or FromEdgeTip, and without either fails as soon as the touch begins.
     static constexpr uint32_t kFromEdgeFlat = 0x400;
     const bool ios7_ = atoi(profile::os().version) >= 7;
+    // iOS 9 (and 8) read FromEdgeFlat from the finger (child) events too: with it on the hand only, the top and
+    // bottom edge swipes (Notification Center, Control Center) never started on 9.3.5.
+    const bool ios8_ = profile::ios8plus();
     static bool atEdge(float x, float y) {  // normalized 0..1
         constexpr float m = 0.04f;
         return x < m || y < m || x > 1 - m || y > 1 - m;
@@ -304,7 +307,7 @@ private:
             f.y = s.y;
             f.identity = f.index = s.identity;
             f.touching = !s.lifting;
-            f.eventMask = s.mask;
+            f.eventMask = s.mask | (s.edge && ios8_ ? kFromEdgeFlat : 0);
             fingers.push_back(f);
             parentMask |= s.mask;
             if (s.edge) parentMask |= kFromEdgeFlat;
