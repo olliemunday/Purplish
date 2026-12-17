@@ -35,8 +35,8 @@ extern "C" kern_return_t mach_vm_remap_new(vm_map_t, mach_vm_address_t*, mach_vm
 #include <unistd.h>
 
 // ---- Code-write modes ----
-// dual (default): RX view + RW alias, always writable. Chips before A15, and iOS 26+ (the debugger prepares the RX view).
-// flip (A15+ chips, TXM/SPTM, before iOS 26; TrollStore, jailbreak and sideloaded builds): DolphiniOS's way on iOS. One plain mapping (rw == rx);
+// dual (default): RX view + RW alias, always writable. Chips before A15, iOS 16 (no TXM), and iOS 26+ (the debugger prepares the RX view).
+// flip (A15+ chips, TXM/SPTM, iOS 17-25; TrollStore, jailbreak and sideloaded builds): DolphiniOS's way on iOS. One plain mapping (rw == rx);
 //   every page is RX except while a thread writes it. There the RX + RW-alias dual map dies at the first call into the
 //   pool (iPhone 15 Pro Max, iOS 17.0, 2026-12-12): a page writable through one mapping and executable through another.
 //   A code write inside oaknut::JitWriteScope (oaknut_jit_write_begin/end) faults; flip_fault makes that page RW and
@@ -379,6 +379,8 @@ int pick_mode() {
                          : why(kWxDual, "PURPLISH_JIT_MODE=mapjit, but no known per-thread JIT switch");
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
     if (atoi(v) >= 26) return why(kWxDual, "iOS %s: TXM debugger path", v);
+    // TXM arrived with iOS 17: on iOS 16 an A15/A16 is a PPL chip like the A14, and the dual map runs code there.
+    if (atoi(v) < 17) return why(kWxDual, "iOS %s, cpufamily %#x: before TXM (iOS 16)", v, fam);
     switch (fam) {   // chips before A15 have no TXM/SPTM: the dual map runs code there
     case CPUFAMILY_ARM_SWIFT: case CPUFAMILY_ARM_CYCLONE: case CPUFAMILY_ARM_TYPHOON: case CPUFAMILY_ARM_TWISTER:
     case CPUFAMILY_ARM_HURRICANE: case CPUFAMILY_ARM_MONSOON_MISTRAL: case CPUFAMILY_ARM_VORTEX_TEMPEST:
