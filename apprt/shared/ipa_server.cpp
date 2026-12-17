@@ -684,6 +684,10 @@ void ipa_server_seed_prefs(const std::string& overlay, const std::string& base) 
 // the overlay (copied from the rootfs, ReleaseType added). This is device-independent -- unlike the bag disk-cache key,
 // it needs no per-device reverse-engineering. It does make other system frameworks run in internal-build mode (extra
 // logging/asserts); benign for the emulator. Call before iOS boots.
+// Not from iOS 8: there internal mode shows on screen (SpringBoard's raw INTERNAL_INSTALL_LEGAL_* lock screen text,
+// AppleBasebandManager's "Baseband Firmware Not Found" alert) and the store backend serves iOS 6 and older. An
+// overlay marked by an older build gets the mark taken off, and its MobileGestalt cache (which kept ReleaseType
+// Internal in CacheExtra) is dropped so it is rebuilt.
 void ipa_server_seed_internal_build(const std::string& overlay, const std::string& rootfs) {
     const std::string rel = "/System/Library/CoreServices/SystemVersion.plist";
     std::string dst = overlay + rel, src = rootfs + rel;
@@ -702,6 +706,25 @@ void ipa_server_seed_internal_build(const std::string& overlay, const std::strin
         }
     }
     if (!m) return;   // no SystemVersion to base it on: leave the overlay as is
+    char ver[16] = "";
+    if (CFStringRef v = (CFStringRef)CFDictionaryGetValue(m, CFSTR("ProductVersion")); v && CFGetTypeID(v) == CFStringGetTypeID())
+        CFStringGetCString(v, ver, sizeof ver, kCFStringEncodingUTF8);
+    if (atoi(ver) >= 8) {
+        CFRelease(m);
+        if (access(dst.c_str(), F_OK) == 0) {
+            unlink(dst.c_str());   // only this function writes the overlay copy
+            const std::string mg = overlay + "/private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist";
+            if (FILE* f = fopen(mg.c_str(), "rb")) {
+                std::vector<uint8_t> b; uint8_t buf[65536];
+                for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) b.insert(b.end(), buf, buf + n);
+                fclose(f);
+                // base64(MD5("MGCopyAnswerReleaseType"))[:22], the cached ReleaseType answer
+                static const char key[] = "9UCjT7Qfi4xLVvPAKIzTCQ";
+                if (std::search(b.begin(), b.end(), key, key + sizeof key - 1) != b.end()) unlink(mg.c_str());
+            }
+        }
+        return;
+    }
     CFDictionarySetValue(m, CFSTR("ReleaseType"), CFSTR("Internal"));
     CFDataRef x = CFPropertyListCreateData(nullptr, m, kCFPropertyListXMLFormat_v1_0, 0, nullptr);
     CFRelease(m);
