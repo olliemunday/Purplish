@@ -2101,6 +2101,7 @@ void register_bsd_file(SyscallTable& t) {
 }
 
 void set_data_mounted() { mark_data_mounted(); }
+void reset_data_mounted() { g_data_mounted = false; }   // a new boot (Kernel ctor): the app restarts the guest in one process
 
 // fsgetpath(buf, bufsize, fsid_t*, u64 objid): the path of a file by volume and file id (vfs_syscalls.c; returns the
 // length with the NUL). The ids are the ones getattrlist / stat hand out: the fake mount's guest_dev and the host inode,

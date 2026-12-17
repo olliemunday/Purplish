@@ -1180,6 +1180,7 @@ int main(int argc, char** argv) {
         seed_overlay_dir();
         net::reseed(overlay);   // Wi-Fi service: an erased overlay has none, and configd would write a DHCP one
         kern::iokit::aks_reboot();   // passcode keybag: locked again, or gone after an erase
+        kern::reset_data_mounted();   // iOS 9: /private/var unmounted until launchd mounts it (else fsck -q fails, halt)
         auto nm = std::make_unique<mem::GuestMem>();
         cpu::Context c2;
         std::string e2, g2;

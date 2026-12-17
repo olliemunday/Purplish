@@ -254,6 +254,7 @@ void kqueue_closed(int fd);
 Ret sys_kevent64_ios6(Kernel& k, const uint32_t* a);
 Ret sys_kevent_qos(Kernel& k, const uint32_t* a);   // iOS 9 (kern/bsd_kqueue.cpp)
 Ret sys_fsgetpath(Kernel& k, const uint32_t* a);    // iOS 9 (kern/bsd_file.cpp)
+void reset_data_mounted();   // Kernel ctor: unmounted again for the next boot
 void set_data_mounted();   // mount(hfs, /private/var): the data partition appears (iOS 9 boot order, kern/bsd_file.cpp)
 void kq_fd_closed(FdTable* fdt, int gfd, int hostfd);   // guest fd closed: drop its host knotes
 // Host fd now names a new host file (dup2 over it, net::network_resume): register the guest's knotes on it again.

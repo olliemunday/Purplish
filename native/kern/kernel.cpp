@@ -78,6 +78,9 @@ static const char* perf_key_name(uint32_t key, char* buf, size_t n) {
 
 Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace(tr), ipc(*this) {
     ipc.trace = tr;
+    // iOS 9 data partition: unmounted until launchd mounts it, also on a restart in the same process (the app's
+    // Restart / reboot): left set, the next boot's fsck -q saw /private/var mounted read-write and launchd halted.
+    reset_data_mounted();
     g_perf_kernel = this;
     perf::set_call_namer(perf_key_name);
 #ifndef IOS_USER_COOPERATIVE
