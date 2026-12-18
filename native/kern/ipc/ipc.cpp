@@ -752,7 +752,7 @@ int32_t Ipc::copyout(Task& t, Message& m, uint32_t addr, uint32_t rcv_size, uint
             uint32_t size = (uint32_t)d.ool.size(), a = 0;
             if (size) {
                 std::lock_guard<std::recursive_mutex> g(t.mem->mu);
-                uint32_t len = (size + mem::kPageMask) & ~mem::kPageMask;
+                uint32_t len = (uint32_t)(((uint64_t)size + t.mem->gran_mask()) & ~(uint64_t)t.mem->gran_mask());
                 a = t.mem->find_free(len, t.mmap_hint);
                 if (a) { t.mem->map(a, len, 3); t.mem->write(a, d.ool.data(), size); }
             }
@@ -763,7 +763,7 @@ int32_t Ipc::copyout(Task& t, Message& m, uint32_t addr, uint32_t rcv_size, uint
             uint32_t count = (uint32_t)d.ports.size(), a = 0;
             if (count) {
                 std::lock_guard<std::recursive_mutex> g(t.mem->mu);
-                uint32_t len = (4 * count + mem::kPageMask) & ~mem::kPageMask;
+                uint32_t len = (uint32_t)(((uint64_t)4 * count + t.mem->gran_mask()) & ~(uint64_t)t.mem->gran_mask());
                 a = t.mem->find_free(len, t.mmap_hint);
                 if (a) t.mem->map(a, len, 3);
                 for (uint32_t j = 0; j < count; j++) t.mem->w32(a + 4 * j, insert(t, std::move(d.ports[j])));

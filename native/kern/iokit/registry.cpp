@@ -1004,6 +1004,16 @@ void Registry::load_device_tree(const std::string& path) {
                                                      0xe9, 0x1d, 0xcf, 0xe6, 0x32, 0xa4, 0x36, 0xff, 0xd6, 0xfb};
                 c->set("product-id", Value::d(std::string((const char*)id, 20)));
             }
+    // iBoot fills product/device-color-policy from syscfg (zero in the image). MobileGestalt answers it as
+    // DeviceColorMapPolicy; iOS 7+ ProgressUI (boot logo) draws black on white when it is 1, as white/silver/gold
+    // phones show it. The app sets IOSUSER_DEVICE_COLOR_POLICY from the picked colourway (EmuModel.applyBootLook).
+    if (const char* e = getenv("IOSUSER_DEVICE_COLOR_POLICY"); e && *e)
+        for (auto& c : pe->children)
+            if (c->props.get("device-color-policy")) {
+                uint32_t v = (uint32_t)strtoul(e, nullptr, 0);
+                c->set("device-color-policy", Value::d(std::string((const char*)&v, 4)));
+                fprintf(stderr, "[iokit] %s/device-color-policy = %u\n", c->dt_name.c_str(), v);
+            }
     pe->set("IOPlatformUUID", Value::s("00000000-0000-1000-8000-000000000001"));
 
     // IODTNVRAM on the "options" node (synthesized if missing). Variables are this host's fakes.
@@ -1347,7 +1357,7 @@ static void bindTaskMemory(UserClientHost& h, Task& t, Kernel& k) {
     h.write = [gm](uint32_t a, const void* s, size_t n) { return gm->write(a, s, n); };
     h.map_anywhere = [gm, st](uint32_t size) {
         std::lock_guard<std::recursive_mutex> g(gm->mu);
-        uint32_t len = (size + mem::kPageMask) & ~mem::kPageMask;
+        uint32_t len = (uint32_t)(((uint64_t)size + gm->gran_mask()) & ~(uint64_t)gm->gran_mask());
         uint32_t a = gm->find_free(len, st->mmap_hint);
         if (a) gm->map(a, len, 3);
         return a;

@@ -129,6 +129,8 @@ public:
     uint32_t host_page() const { return (uint32_t)host_page_; }
     // Free range aligned to the host page (for MAP_SHARED placement).
     uint32_t find_free_aligned(uint32_t len, uint32_t from) const;
+    // VM granule of the task: 16K for a 64-bit task (arm64 vm_page_size), else 4K. Anywhere-allocations round to it.
+    uint32_t gran_mask() const { return is64 ? 0x3fffu : (uint32_t)kPageMask; }
     bool is_mapped(uint32_t addr) const { return prot_[addr >> 12] & Mapped; }
     bool range_free(uint32_t addr, uint32_t len) const;
     // First fit at or above `from`, page aligned. Returns 0 on failure.

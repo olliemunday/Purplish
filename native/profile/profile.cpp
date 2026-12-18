@@ -121,6 +121,18 @@ static const Device kDevices[] = {
      "arm64", 0, 0x2c91a47e, 1400000000, "AppleCS42L67Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L67Audio:Voice:glob=ap2v/ap2d "
      "AppleCS42L67Audio:Reference:glob=ap2x", 2, "Codec", true, nullptr, true, false, true},
+    // iPhone 6s (iPhone8,1, N71AP = Samsung A9 s8000; the TSMC variant N71mAP is s8003), 16 GB space grey (iOS 9.3.5
+    // bring-up, 13G36 from iPhone8,1_9.3.5_13G36_Restore.ipsw). 750x1334 at scale 2, 2 GB, A9 (S8000 "Twister", arm64,
+    // 2 cores, 1.85 GHz, 3 MB L2), 1715 mAh. From the DT: compatible N71AP, pmu,d2255, audio-control,cs42l71 + cs35l19,
+    // arm-io,s8000. GUESSES (not read from the kernelcache): AppleD2255PMUPowerSource, AppleCS42L71Audio, model number
+    // MKQJ2, dev_model N71DEV, L2 size; AppleVXD390 is the n51 PLACEHOLDER (A9 decode is not VXD). Speaker/Voice/
+    // Reference audio_extra is the n51 PLACEHOLDER with the CS42L71 codec. hw.cpufamily CPUFAMILY_ARM_TWISTER 0x92fb37c8.
+    // cpu_subtype 0 as n61 (the 64-bit rows never read it).
+    {"n71ap", "N71AP", "iPhone8,1", "N71AP", "N71DEV", "MKQJ2", "B", "s8000", "RELEASE_ARM64_S8000",
+     750, 1334, 2048, 3145728, "AppleD2255PMUPowerSource", 1715, nullptr,
+     "arm64", 0, 0x92fb37c8, 1850000000, "AppleCS42L71Audio", "AppleVXD390",
+     "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L71Audio:Voice:glob=ap2v/ap2d "
+     "AppleCS42L71Audio:Reference:glob=ap2x", 2, "Codec", true, nullptr, true, false, true},
 };
 
 // iOS 6.1.3 status bar % per CurrentCapacity (UIKit _UIDeviceBatteryDisplayLevel). Unplugged it is
@@ -171,7 +183,9 @@ static const Os kOses[] = {
     {"ios8.0", "12A365", "8.0", "14.0.0", 199506, "xnu-2783.1.72~8", &kern::ios8_table,
      0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
      0x2be00000},
-    // iOS 9.3.5 (13G36, xnu-3248.61, Darwin 15.6.0), bring-up on the iPhone 5 (32-bit A6: armv7s userland, A32 path).
+    // iOS 9.3.5 (13G36, xnu-3248.61, Darwin 15.6.0), bring-up on the iPhone 5 (32-bit A6: armv7s userland, A32 path)
+    // and the iPhone 6s (arm64). One row serves both: the 0x1fe00000 dyld/usrstack is only the 32-bit tasks' (armv7s
+    // dyld __TEXT); an arm64 dyld is __TEXT 0x120000000 and the arm64 cache is picked per device in kernel.cpp.
     // The iOS 7/8 flags; table ios9_table (xnu-3248 deltas on ios8_table).
     {"ios9.3.5", "13G36", "9.3.5", "15.6.0", 199506, "xnu-3248.61.1~1", &kern::ios9_table,
      0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,

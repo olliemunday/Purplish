@@ -202,8 +202,11 @@ uint32_t give_send(Kernel& k, Task& t, const PortRef& p) { return k.ipc.insert(t
 // separate check, another thread's anywhere allocation could land in the range in between
 // and be overwritten. The Jits are invalidated after the lock is dropped, as do_mmap does.
 uint32_t map_fixed_if_free(Kernel& k, Task& tt, uint32_t addr, uint32_t size, int& err) {
-    uint32_t where = addr & ~mem::kPageMask;
-    uint32_t len = ((addr + size + mem::kPageMask) & ~mem::kPageMask) - where;
+    // A 64-bit task's VM granule is 16K (xnu: vm_map_trunc_page/round_page on its map): a fixed vm_allocate covers whole
+    // 16K pages, or libmalloc's use of the page tail faults.
+    const uint32_t pm = tt.mem->is64 ? 0x3fffu : mem::kPageMask;
+    uint32_t where = addr & ~pm;
+    uint32_t len = (uint32_t)((((uint64_t)addr + size + pm) & ~(uint64_t)pm) - where);
     {
         std::lock_guard<std::recursive_mutex> g(tt.mem->mu);
         if (!size || !tt.mem->range_free(where, len)) { err = 1; return 0; }
@@ -553,7 +556,15 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         break;
     }
     case 104801: {  // mach_vm_deallocate(u64 address, u64 size)
-        uint32_t addr = q.arg(0), size = q.arg(2);
+        // xnu: vm_map_remove(trunc_page(addr), round_page(addr + size)) in 64-bit arithmetic. A caller's size can be
+        // "negative" (launchd passes -231: addr + size wraps to one byte below addr + 0, so the range is one page).
+        const uint64_t ps = tt.mem->is64 ? 0x4000 : mem::kPageSize;
+        const uint64_t a64 = q.arg64(0), sz64 = q.arg64(2);
+        uint32_t addr = 0, size = 0;
+        if (sz64) {
+            const uint64_t s0 = a64 & ~(ps - 1), e0 = (a64 + sz64 + ps - 1) & ~(ps - 1);
+            if (e0 > s0) { addr = (uint32_t)abi64::win(s0); size = (uint32_t)(e0 - s0); }
+        }
         if (size) { check_stack_unmap(tt, addr, size, "vm_deallocate"); tt.mem->unmap(addr, size); invalidate(tt, addr, size, Inval::VmDealloc); }
         simple(0);
         break;
@@ -1546,8 +1557,10 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             if (!st->mem->read(saddr, buf.data(), size)) { simple(KERN_INVALID_ADDRESS); break; }
             if (flags & 1) {
                 std::lock_guard<std::recursive_mutex> g(tt.mem->mu);
-                uint32_t align = mask + 1 > mem::kPageSize ? mask + 1 : mem::kPageSize;
-                uint32_t len = (size + mem::kPageMask) & ~mem::kPageMask;
+                // 64-bit task: 16K VM granule (xnu rounds the size and aligns the address to its map page).
+                const uint32_t gpm = tt.mem->is64 ? 0x3fffu : mem::kPageMask;
+                uint32_t align = mask + 1 > gpm + 1 ? mask + 1 : gpm + 1;
+                uint32_t len = (uint32_t)(((uint64_t)size + gpm) & ~(uint64_t)gpm);
                 where = tt.mem->find_free(len + align, tt.mmap_hint);
                 if (where) { where = (where + align - 1) & ~(align - 1); tt.mem->map(where, len, 3); }
             } else if (!(flags & 0x4000)) {
@@ -1642,8 +1655,10 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         uint32_t where;
         if (flags & 1) {  // VM_FLAGS_ANYWHERE (honour the alignment mask)
             std::lock_guard<std::recursive_mutex> g(tt.mem->mu);
-            uint32_t align = mask + 1 > mem::kPageSize ? mask + 1 : mem::kPageSize;
-            uint32_t len = (size + mem::kPageMask) & ~mem::kPageMask;
+            // 64-bit task: 16K VM granule (xnu rounds the size and aligns the address to its map page).
+            const uint32_t gpm = tt.mem->is64 ? 0x3fffu : mem::kPageMask;
+            uint32_t align = mask + 1 > gpm + 1 ? mask + 1 : gpm + 1;
+            uint32_t len = (uint32_t)(((uint64_t)size + gpm) & ~(uint64_t)gpm);
             where = tt.mem->find_free(len + align, tt.mmap_hint);
             if (where) { where = (where + align - 1) & ~(align - 1); tt.mem->map(where, len, 3); }
             else err = 1;

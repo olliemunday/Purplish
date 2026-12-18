@@ -88,6 +88,16 @@ static const Firmware kFirmware[] = {
      "9f95f128846a152e14a76fd032ec25aa68f18fcf2313515547b660e42e15d267983b8d8f",
      "61049386ed1c582110dafe9c0cfaa905644a7467495e713748ddf6143681017f",
      "efd0a7b735fa92685b91d9fdedf75c03"},
+    // iOS 9.3.5 on the iPhone 6s (iPhone8,1, n71ap, A9 s8000), bring-up. RootFS key (058-49357-036.dmg) from
+    // api.ipsw.me/v4/keys/ipsw/iPhone8,1/13G36 and "Genoa_13G36_(iPhone8,1)" (theiphonewiki, archived copy); DeviceTree
+    // key/IV (DeviceTree.n71ap.im4p) from the same wiki page. URL, size, SHA-1 (0f04c6e685a1ffc87b0bb3ff6bdf390b962cf95d)
+    // from api.ipsw.me/v4/ipsw/iPhone8,1/13G36. Needs GL.
+    {"ios9.3.5", "iPhone8,1", "9.3.5", "13G36", "n71ap",
+     "http://appldnld.apple.com/iOS9.3.5/031-73998-20160825-34E22EF6-6715-11E6-A9F0-5D3E34D2D062/iPhone8,1_9.3.5_13G36_Restore.ipsw",
+     "iPhone8,1_9.3.5_13G36_Restore.ipsw", 2200234157ull,
+     "788e9d563c15933bbff63e9ca13853df7e63e81d8ae256c515e0cbedcc5032d8effc6154",
+     "d3b702ca9bc1b02fd242a578881cb9b622300f5e0698126e1b4aa19b61dda4bc",
+     "1c0426360a5dae04ff8d3f5004c5dd34"},
     // iOS 7.1.2 on the iPhone 4, bring-up, incomplete (branch ios-versions). "Keys:Sochi_11D257_(iPhone3,1)"; URL, size, SHA-1
     // (81da17b3e893a61508fe203849b7e1f60e2127b1) from api.ipsw.me.
     {"ios7.1.2", "iPhone3,1", "7.1.2", "11D257", "n90ap",
