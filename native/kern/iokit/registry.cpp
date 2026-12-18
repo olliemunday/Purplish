@@ -1137,6 +1137,17 @@ void Registry::load_device_tree(const std::string& path) {
                                                      0xe9, 0x1d, 0xcf, 0xe6, 0x32, 0xa4, 0x36, 0xff, 0xd6, 0xfb};
                 c->set("product-id", Value::d(std::string((const char*)id, 20)));
             }
+    // iOS 8/9 IPSW DeviceTrees ship product/product-id non-zero, but as five big-endian words: libMobileGestalt's
+    // MGGetProductType (a 20-byte table keyed by "product-id") matches the bytes of each word
+    // swapped, as iBoot hands them over. Unswapped, the product type is -1 and VirtualAudio logs "Unknown device!"
+    // (no routing database, no sound). All-zero ids (iOS 6/7 images) are left alone.
+    for (auto& c : pe->children)
+        if (c->dt_name == "product")
+            if (const Value* v = c->props.get("product-id"); v && v->str.size() == 20 && v->str != std::string(20, '\0') && atoi(profile::os().version) >= 8) {
+                std::string s = v->str;
+                for (int i = 0; i < 20; i += 4) std::swap(s[i], s[i + 3]), std::swap(s[i + 1], s[i + 2]);
+                c->set("product-id", Value::d(s));
+            }
     // iBoot fills product/device-color-policy from syscfg (zero in the image). MobileGestalt answers it as
     // DeviceColorMapPolicy; iOS 7+ ProgressUI (boot logo) draws black on white when it is 1, as white/silver/gold
     // phones show it. The app sets IOSUSER_DEVICE_COLOR_POLICY from the picked colourway (EmuModel.applyBootLook).

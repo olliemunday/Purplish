@@ -700,7 +700,8 @@ int main(int argc, char** argv) {
     // Networking (net/): en0 Wi-Fi over host sockets; seeds the overlay's network preferences and
     // publishes the Wi-Fi IOKit entries (before load_device_tree). --net off: lo0 only.
     // Audio (audio/): iOS 6 IOAudio2Device probe. Opt-in while it is a probe (IOSUSER_AUDIO=1).
-    if (profile::os().audio_v6) audio::register_ios6();
+    // iOS 8/9 use the same IOAudio2Device (VirtualAudio finds its routing database once iokit/registry.cpp serves product-id).
+    if (profile::os().audio_v6 || atoi(profile::os().version) >= 8) audio::register_ios6();
     // iPhone OS 2.x / 3.x: the hardware AAC decoder movie playback needs.
     if (profile::os().version[1] == '.' && (profile::os().version[0] == '2' || profile::os().version[0] == '3')) audio::register_amc();
     net::config().known_network = profile::os().wifi_known_network;
