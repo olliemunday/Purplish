@@ -84,6 +84,13 @@ public:
         return wait_until(lk, Clock::now() + d, std::move(pred), wp);
     }
 
+    // Wakes every waiter with no key (arbitrary-condition waits: thread drains, wait4, sigsuspend); keyed
+    // waiters have their own notify_key.
+    void notify_unkeyed() {
+        std::lock_guard<std::mutex> g(list_mu_);
+        for (Node* n = head_.next; n != &head_; n = n->next) if (!n->key) n->cv.notify_one();
+    }
+
     // --- keyed waits ---
     // Wakes waiters on `key` only (and no unkeyed waiter). key == nullptr does nothing.
     void notify_key(const void* key) {
@@ -216,6 +223,7 @@ class WaitHub {
 public:
     using Clock = std::chrono::steady_clock;
     void notify_all() { coop::notify_all(); }
+    void notify_unkeyed() { coop::notify_all(); }
     void notify_key(const void* key) { if (key) coop::notify_key(key); }
     bool notify_key_one(const void* key) { if (key) coop::notify_key(key); return key != nullptr; }
     bool parked() const { return parked_; }

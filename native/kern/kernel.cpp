@@ -802,7 +802,14 @@ void Kernel::thread_exit(Thread& th) {
         if (!t.exiting.exchange(true)) t.wait_status = 0;
         task_died(t);
     }
-    ipc.cv.notify_all();
+    // One broadcast per exiting thread woke every blocked guest thread (~600 at iOS 9 boot; ~1.5k exits: ~800k
+    // wake-ups a minute, each re-taking Ipc::mu), which convoyed on the lock and delayed launchd's XPC replies by
+    // tens of ms (cfprefsd then piled up ~200 workqueue threads). Only waiters on an arbitrary condition (exec /
+    // exit thread drains, wait4, sigsuspend) care that a thread left; keyed waits have their own notify_key.
+    // IOSUSER_THREXIT_BROADCAST=1: the old broadcast.
+    static const bool bc = getenv("IOSUSER_THREXIT_BROADCAST") != nullptr;
+    if (bc || t.exiting || t.zombie) ipc.cv.notify_all();
+    else ipc.cv.notify_unkeyed();
 }
 
 void Kernel::exit_task(Task& t, int code, bool set_status) {
