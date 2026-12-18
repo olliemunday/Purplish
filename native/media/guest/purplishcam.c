@@ -529,7 +529,11 @@ static CFTypeRef supported_properties(void) {
         {"SupportedFormatsArray", "Collection", "ReadOnly"}, {"FormatIndex", "Number", "ReadWrite"},
         {"FormatDescription", "FormatDescription", "ReadOnly"}, {"MaximumFrameRate", "Number", "ReadWrite"},
         {"MinimumFrameRate", "Number", "ReadWrite"}, {"PortType", "String", "ReadOnly"},
-        {"StillImageCaptureNow", "Unused", "WriteOnly"}, {"ModuleInfo", "Collection", "ReadOnly"}};
+        {"StillImageCaptureNow", "Unused", "WriteOnly"}, {"ModuleInfo", "Collection", "ReadOnly"}
+#if CAM_ISP >= 6
+        , {"MultipleOutputSupportEnabled", "Boolean", "ReadWrite"}   // Celestial: UseMultiStream needs this in the supported set
+#endif
+    };
     enum { N = sizeof props / sizeof *props };
     const void *names[N], *entries[N];
     const void* k[3] = {konst(F.mt, "kFigCapturePropertyTypeKey"), konst(F.mt, "kFigCapturePropertyReadWriteStatusKey"),
@@ -585,6 +589,7 @@ static OSStatus stream_copy(CFTypeRef base, CFTypeRef key, CFTypeRef alloc, CFTy
         *out = F.CFRetain(konst(F.mt, s->front ? "kFigCapturePortType_FrontFacingCamera" : "kFigCapturePortType_Camera"));
     else if (is(key, "kFigCaptureStreamProperty_SupportedFormatsArray")) *out = supported_formats(s);
 #if CAM_ISP >= 6
+    else if (is(key, "kFigCaptureStreamProperty_MultipleOutputSupportEnabled")) *out = F.CFRetain(*F.kTrue);
     else if (named(key, "LensFNumber")) { float v = 2.2f; *out = F.CFNumberCreate(0, 12, &v); }
     else if (named(key, "WhiteBalanceGain")) {
         float one = 1.0f; const char* nm[3] = {"RedGain", "GreenGain", "BlueGain"};
