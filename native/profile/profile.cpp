@@ -124,7 +124,8 @@ static const Device kDevices[] = {
     // iPhone 6s (iPhone8,1, N71AP = Samsung A9 s8000; the TSMC variant N71mAP is s8003), 16 GB space grey (iOS 9.3.5
     // bring-up, 13G36 from iPhone8,1_9.3.5_13G36_Restore.ipsw). 750x1334 at scale 2, 2 GB, A9 (S8000 "Twister", arm64,
     // 2 cores, 1.85 GHz, 3 MB L2), 1715 mAh. From the DT: compatible N71AP, pmu,d2255, audio-control,cs42l71 + cs35l19,
-    // arm-io,s8000. GUESSES (not read from the kernelcache): AppleD2255PMUPowerSource, AppleCS42L71Audio, model number
+    // arm-io,s8000. AppleCS42L71Audio is confirmed by the 13G36 shared cache ("codecctl AppleCS42L71Audio dump"). GUESSES (not read
+    // from the kernelcache; none for 13G36 here): AppleD2255PMUPowerSource (the AppleD<pmu,dNNNN>PMUPowerSource pattern), model number
     // MKQJ2, dev_model N71DEV, L2 size; AppleVXD390 is the n51 PLACEHOLDER (A9 decode is not VXD). Speaker/Voice/
     // Reference audio_extra is the n51 PLACEHOLDER with the CS42L71 codec. hw.cpufamily CPUFAMILY_ARM_TWISTER 0x92fb37c8.
     // cpu_subtype 0 as n61 (the 64-bit rows never read it).

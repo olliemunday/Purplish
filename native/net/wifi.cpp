@@ -326,8 +326,16 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
         r[30] = 8;
         const uint32_t rates[8] = {1, 2, 5, 11, 6, 12, 24, 54};
         memcpy(r + 32, rates, sizeof rates);
-        r[92] = (uint8_t)std::min<size_t>(ssid.size(), 32);
-        memcpy(r + 93, ssid.data(), r[92]);
+        const uint8_t ssid_n = (uint8_t)std::min<size_t>(ssid.size(), 32);
+        r[92] = ssid_n;
+        memcpy(r + 93, ssid.data(), ssid_n);
+        // iOS 9 (144-byte record): the rate table has one more entry, so ssid_len is at 96 and the SSID at 97
+        // (the 4-byte shift showed the Wi-Fi list "user" for "ios-user").
+        if (profile::ios9plus()) {   // scan list and current network (types 11/201/103)
+            memset(r + 92, 0, 5 + 32);
+            r[96] = ssid_n;
+            memcpy(r + 97, ssid.data(), ssid_n);
+        }
         // iOS 3 layout: same fields to 0x80 (age), then ie_len (u16) at 0x88 and the caller's IE
         // buffer pointer at 0x8c (capacity in ie_len). iPhone OS 1.x: the same 4 bytes earlier (ie_len
         // 0x84, pointer 0x88, 140-byte record); its Apple80211Parse80211dIE fails on a NULL buffer.
@@ -338,8 +346,8 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
             // on an empty buffer.
             uint16_t cap = (uint16_t)k.mem().r32(data + ie_off);
             uint32_t ie_ptr = lp64 ? (uint32_t)kern::abi64::win(k.mem().r64(data + ptr_off)) : k.mem().r32(data + ie_off + 4);
-            std::vector<uint8_t> ie = {0, r[92]};
-            ie.insert(ie.end(), ssid.begin(), ssid.begin() + r[92]);
+            std::vector<uint8_t> ie = {0, ssid_n};
+            ie.insert(ie.end(), ssid.begin(), ssid.begin() + ssid_n);
             for (uint8_t b : {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30, 0x6c, 3, 1, 6}) ie.push_back(b);
             k.mem().write(data, r, ie_off);
             if (ie_ptr && cap >= ie.size()) {

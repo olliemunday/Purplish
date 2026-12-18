@@ -839,6 +839,7 @@ std::map<std::string, UserClientFactory>& factories() {
         {"AppleKeyStore", [](const std::string&, uint32_t) { return std::make_unique<KeyStoreClient>(); }},
         {"AppleEffaceableStorage", [](const std::string&, uint32_t) { return std::make_unique<EffaceableClient>(); }},
         {"AppleCLCD", [](const std::string& c, uint32_t) { return std::make_unique<StubClient>(c); }},
+        {"IOAESAccelerator", [](const std::string& c, uint32_t) { return std::make_unique<StubClient>(c); }},
         {"IOCoreSurfaceRoot", [](const std::string& c, uint32_t) { return std::make_unique<StubClient>(c); }},
     };
     return f;
@@ -1125,6 +1126,20 @@ void Registry::load_device_tree(const std::string& path) {
         ks->set("IOClass", Value::s("AppleKeyStore"));
         ks->user_client = "AppleKeyStoreUserClient";
         kp->children.push_back(std::move(ks));
+        // IOAESAccelerator (iOS 9): backupd opens it for CryptoAcceleratorEncrypt and throws MBException
+        // ("Unable to connect to CryptoAcceleratorEncrypt", SIGABRT) when it is missing. Open succeeds, requests are
+        // unsupported (stub client): no backup is made, but the daemon stays up.
+        if (profile::ios9plus()) {
+            auto ae = std::make_unique<Entry>();
+            ae->parent = pe;
+            ae->name = "IOAESAccelerator";
+            ae->classes = chain({"IOAESAccelerator"});
+            ae->id = next_id_++;
+            ae->props.kind = Value::Dict;
+            ae->set("IOClass", Value::s("IOAESAccelerator"));
+            ae->user_client = "IOAESAcceleratorUserClient";
+            pe->children.push_back(std::move(ae));
+        }
         // keybagd keeps the key of a passcode keybag in an effaceable locker; without the service it cannot set a
         // passcode. Touch ID devices only for now (Touch ID unlock needs a passcode); others keep "no passcode".
         if (profile::dev().touch_id) {
@@ -1404,6 +1419,8 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
     // one below the numbers here (9A334 kernelcache iokit subsystem 2800..2873). Replies keep m.id.
     int mid = m.id;
     if (profile::os().iokit_no_var_output && (mid == 2872 || mid == 2873)) mid++;
+    // xnu-3248 (iOS 9): io_registry_create_iterator is 2806 (same arguments as the 2812 handled here).
+    if (profile::ios9plus() && mid == 2806) mid = 2812;
 
     switch (mid) {
     case 2800: {  // io_object_get_class -> className

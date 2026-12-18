@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace kern {
@@ -206,6 +207,7 @@ Ret sys_fileport_makefd(Kernel& k, const uint32_t* a) {
 //     its clients with it; failing it made tccd deny assetsd (NSInternalInconsistencyException
 //     "should be allowed to access the photo service"), which kept DataMigrator, and so
 //     backboardd's bootstrap of SpringBoard, waiting.
+//   4 sandbox_container_path_for_pid(pid, buf, len), iOS 9+: the task's HOME when it is a data container.
 //   5 sandbox_extension_issue_*: args {class, 0, u64 pid?, path, 0, flags, 0, char* token(2048)}:
 //     write a token string (only a consume ever reads it, and that is accepted too).
 //   6/7/8 extension consume/release/update: accepted.
@@ -231,6 +233,19 @@ Ret sys_mac_syscall_log(Kernel& k, const uint32_t* a) {
             std::string t = std::string(40, '0') + ";00000000;00000000;" + cls + ";" + path;
             if (t.size() > 2000) t.resize(2000);
             ok = tok && k.mem().write(tok, t.c_str(), t.size() + 1);
+            break;
+        }
+        case 4: {   // sandbox_container_path_for_pid: args {u64 pid, u64 buf, u64 len}; iOS 9 PlugInKit aborts on "invalid sandbox or container"
+            if (!profile::ios9plus()) break;
+            uint32_t pid = k.mem().r32(a[2]), buf = k.mem().r32(a[2] + 8), len = k.mem().r32(a[2] + 16);
+            std::string home;
+            {
+                std::lock_guard<std::mutex> g(k.ipc.mu);
+                Task* t = k.find_task((int)pid);
+                if (t) home = t->home;
+            }
+            for (const char* pre : {"/private/var/mobile/Containers/Data/", "/var/mobile/Containers/Data/"})
+                if (home.rfind(pre, 0) == 0 && buf && len > home.size()) ok = k.mem().write(buf, home.c_str(), home.size() + 1);
             break;
         }
         case 6: case 7: case 8: ok = true; break;

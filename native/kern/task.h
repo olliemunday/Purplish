@@ -118,6 +118,7 @@ struct Task {
     uint64_t cru_utime_us = 0, cru_stime_us = 0;   // RUSAGE_CHILDREN: reaped children (and their children)
     uint64_t itimer_vp_interval_us[2] = {}, itimer_vp_value_us[2] = {};   // ITIMER_VIRTUAL / ITIMER_PROF: stored, never fire
     std::string exe;
+    std::string home;                        // HOME from the last exec's environment (container path for __mac_syscall Sandbox 4)
     mem::GuestMem* mem = nullptr;
     std::vector<uint32_t> bkpt_pending;                 // IOSUSER_BKPT addresses not mapped yet (bit 31: Thumb)
     struct RelBkpt { uint32_t len, off; char kind; };

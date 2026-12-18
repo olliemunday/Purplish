@@ -246,6 +246,12 @@ static void apply_setuid_image(Kernel& k, Task& t, const std::string& guest) {
     }
 }
 
+// HOME of an exec's environment, kept on the task: sandbox_container_path_for_pid answers it (see bsd_ios6.cpp).
+static std::string env_home(const std::vector<std::string>& env) {
+    for (auto& v : env) if (v.rfind("HOME=", 0) == 0) return v.substr(5);
+    return "";
+}
+
 Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::string>& argv, const std::vector<std::string>& envp,
                   const char* how) {
     Task& t = k.task();
@@ -350,6 +356,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
     {
         std::lock_guard<std::mutex> g(k.ipc.mu);
         t.exe = exe;
+        t.home = env_home(envp);
 #ifndef IOS_USER_COOPERATIVE
         qos::note_exe(t);
 #endif
@@ -607,6 +614,7 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     Task* c = k.create_task(m.get(), exe, &p);
     inherit_state(*c, p);
     c->execed = true;
+    c->home = env_home(envp);
     c->own_mem = std::move(m);
     {
         std::lock_guard<std::mutex> g(c->fds.mu);
