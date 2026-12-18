@@ -329,6 +329,35 @@ static void attach_metadata(CFTypeRef sb) {
     if (key) F.CMSetAttachment(sb, key, meta, 1 /* propagate */);
 }
 
+#if CAM_ISP >= 6
+// iOS 9 (multi-stream): the pixel buffer handed to an output handler carries the frame's metadata dictionary
+// (kFigCaptureSampleBufferAttachmentKey_MetadataDictionary). When the still comes from the video stream (front camera:
+// CaptureStillsFromVideoStream, no StillImage output) Celestial takes the frame of the capture output that has a
+// BracketedCaptureSequenceNumber for the picture.
+static void attach_frame_metadata(CFTypeRef pb, int still) {
+    const void* k[5];
+    const void* v[5];
+    int n = 0;
+    static const char* const stable[] = {"kFigCaptureStreamMetadata_AEStable", "kFigCaptureStreamMetadata_AFStable",
+                                         "kFigCaptureStreamMetadata_AWBStable"};
+    for (int i = 0; i < 3; i++) {
+        k[n] = konst(F.mt, stable[i]);
+        v[n] = *F.kTrue;
+        if (k[n]) n++;
+    }
+    CFTypeRef seq = 0;
+    if (still && (k[n] = konst(F.mt, "kFigCaptureStreamMetadata_BracketedCaptureSequenceNumber"))) {
+        seq = num(1);
+        v[n++] = seq;
+    }
+    CFTypeRef meta = dict(k, v, n);
+    CFTypeRef key = konst(F.mt, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
+    if (key && meta) F.CMSetAttachment(pb, key, meta, 1);
+    if (meta) F.CFRelease(meta);
+    if (seq) F.CFRelease(seq);
+}
+#endif
+
 // One picture from the host into `queue`.
 static void deliver(Stream* s, CFTypeRef queue) {
     CFTypeRef pb = 0;
@@ -410,6 +439,7 @@ static void deliver_out(Stream* s, int o) {
     i32 kr = F.IOConnectCallStructMethod(s->conn, 5, in, sizeof in, out, &outSize);
     F.CVPixelBufferUnlockBaseAddress(pb, 0);
     if (!kr && !out[0] && s->handler[o]) {
+        attach_frame_metadata(pb, s->still && o == 0 && !s->oen[3]);
         CMTime t;
         memset(&t, 0, sizeof t);
         t.value = F.FigHostTimeToNanoseconds(F.mach_absolute_time()); t.timescale = 1000000000; t.flags = 1;
@@ -426,6 +456,7 @@ static void* pump(void* arg) {
         if (has_handlers(s)) {
             for (int o = 0; o < NOUT; o++)
                 if (s->handler[o] && s->oen[o] && (o < 3 || (s->still && o == 3))) deliver_out(s, o);
+
             s->still = 0;
         } else
 #endif
@@ -783,7 +814,12 @@ static OSStatus stream_set(CFTypeRef base, CFTypeRef key, CFTypeRef value) {
             CFTypeRef b = id ? F.CFDictionaryGetValue(value, id) : 0;
             s->oen[o] = b && F.CFEqual(b, *F.kTrue);
         }
-        host_log("outputs enabled set", 0);
+        {   // debug line: enabled mask, handler mask
+            char msg[96] = "outputs enabled (hex en handlers) ";
+            i32 en = 0, hm = 0;
+            for (int o = 0; o < NOUT; o++) { en |= s->oen[o] << o; hm |= (s->handler[o] != 0) << o; }
+            host_num(msg, en, hm, 0, 0);
+        }
 #endif
     } else {
         host_log("stream set", key);

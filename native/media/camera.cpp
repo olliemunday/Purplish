@@ -315,7 +315,7 @@ void registerCamera(std::shared_ptr<gfx::Gfx> g) {
     const char* v = profile::os().version;
     // The JPEG hardware is on every iOS 6 device, camera or not: without the service the Music app's Cover Flow
     // (MPPipelineJPEGDecoder) gives up on a cover before reading it (iPod touch 5G, iPad mini).
-    const bool jpeg = profile::camera_plugin() || (v[0] == '6' && v[1] == '.');
+    const bool jpeg = profile::camera_plugin() || profile::camera_plugin9() || (v[0] == '6' && v[1] == '.');
     if (profile::camera_plugin9()) {
         kern::iokit::register_service("AppleH6CamIn", {"AppleH6CamIn"}, "<dict><key>FirmwareLoaded</key><true/></dict>");
         kern::iokit::register_user_client("AppleH6CamIn", [](const std::string&, uint32_t) { return std::make_unique<CameraClient>(); });

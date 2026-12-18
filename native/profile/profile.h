@@ -154,8 +154,12 @@ inline bool camera_plugin() {
             !strcmp(dev().id, "n88ap") || !strcmp(dev().id, "n78ap"));
 }
 // iOS 9.3.5 on the iPhone 6s: the guest capture plugin as H6ISP.mediacapture (media/guest/purplishcam.c, arm64) + AppleH6CamIn.
-// Off unless PURPLISH_CAM9=1: Celestial still asserts defaultActiveFormat != nil on Camera open (mediaserverd abort).
-inline bool camera_plugin9() { return getenv("PURPLISH_CAM9") && os().version[0] == '9' && os().version[1] == '.' && !strcmp(dev().id, "n71ap"); }
+// On by default (back and front stills, front flip, preview); PURPLISH_CAM9=0 turns it off. Without it the iPhone 6s
+// has no camera: Celestial asserts defaultActiveFormat != nil on Camera open.
+inline bool camera_plugin9() {
+    const char* e = getenv("PURPLISH_CAM9");
+    return !(e && !atoi(e)) && os().version[0] == '9' && os().version[1] == '.' && !strcmp(dev().id, "n71ap");
+}
 // 64-bit MIG layouts: iOS 6+ (commpage moved off 0x40000000) or Os::mig64.
 inline bool mig64() { return os().comm_base != 0x40000000 || os().mig64; }
 uint32_t ncpu();                 // dev().ncpu, or PURPLISH_NCPU (1..8) to override for tests

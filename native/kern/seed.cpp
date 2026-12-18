@@ -473,10 +473,56 @@ static void seed_no_stabilization(const std::string& root, const std::string& ov
     CFRelease(pl);
 }
 
+// iPhone 6s front camera: the plist marks its Photo format QuadraHighResStillImageSupported (5 MP stills from a Bayer
+// capture + an ISP bayer processing session, which the stand-in H6ISP plugin has not got: Celestial then configures the
+// StillImageQuadra output 0x0 and mediaserverd dereferences the missing session). An overlay copy of
+// AVCaptureSession.plist without the flag makes the front camera take its stills from the preview-size stream.
+static void seed_no_quadra(const std::string& root, const std::string& overlay) {
+    std::string board = profile::dev().hw_model;
+    if (board.size() > 2) board.resize(board.size() - 2);   // N71AP -> N71
+    const std::string rel = "/System/Library/Frameworks/MediaToolbox.framework/" + board + "/AVCaptureSession.plist";
+    struct stat st;
+    if (!stat((overlay + rel).c_str(), &st)) return;
+    CFPropertyListRef pl = read_plist(root + rel);
+    if (!pl) return;
+    bool changed = false;
+    auto dict = [](const void* v) { return v && CFGetTypeID(v) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)v : nullptr; };
+    CFDictionaryRef top = dict(pl);
+    const void* devs = top ? CFDictionaryGetValue(top, CFSTR("AVCaptureDevices")) : nullptr;
+    if (devs && CFGetTypeID(devs) == CFArrayGetTypeID())
+        for (CFIndex i = 0; i < CFArrayGetCount((CFArrayRef)devs); i++) {
+            CFMutableDictionaryRef d = dict(CFArrayGetValueAtIndex((CFArrayRef)devs, i));
+            CFMutableDictionaryRef ms = d ? dict(CFDictionaryGetValue(d, CFSTR("MultiStream"))) : nullptr;
+            CFMutableDictionaryRef fs = ms ? dict(CFDictionaryGetValue(ms, CFSTR("AVCaptureDeviceFormats"))) : nullptr;
+            if (!fs) continue;
+            CFIndex n = CFDictionaryGetCount(fs);
+            std::vector<const void*> vals((size_t)n);
+            CFDictionaryGetKeysAndValues(fs, nullptr, vals.data());
+            for (const void* v : vals)
+                if (CFMutableDictionaryRef f = dict(v))
+                    if (CFDictionaryContainsKey(f, CFSTR("QuadraHighResStillImageSupported"))) {
+                        CFDictionaryRemoveValue(f, CFSTR("QuadraHighResStillImageSupported"));
+                        changed = true;
+                    }
+        }
+    if (changed)
+        if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+            for (size_t k = rel.find('/', 1); k != std::string::npos; k = rel.find('/', k + 1))
+                mkdir((overlay + rel.substr(0, k)).c_str(), 0755);
+            if (FILE* o = fopen((overlay + rel).c_str(), "wb")) {
+                fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o);
+                fclose(o);
+            }
+            CFRelease(out);
+        }
+    CFRelease(pl);
+}
+
 // iOS 6 camera: the guest capture plugin (media/guest/purplishcam.c) where Celestial loads the AppleH1CamIn one.
 static void seed_camera_plugin(const std::string& root, const std::string& overlay) {
 #ifdef IOS_USER_GUEST_VD
     if (profile::camera_plugin9()) {   // iPhone 6s, iOS 9: arm64 H6ISP stand-in, found through DYLD_VERSIONED_LIBRARY_PATH (proc.cpp)
+        seed_no_quadra(root, overlay);
         std::string dir = overlay;
         for (const char* d : {"/System", "/System/Library", "/System/Library/PurplishCam"}) { dir = overlay + d; mkdir(dir.c_str(), 0755); }
         std::string path = dir + "/H6ISP.mediacapture";
