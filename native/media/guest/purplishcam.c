@@ -66,6 +66,9 @@ static struct {
     CFTypeRef (*CFRetain)(CFTypeRef);
     void (*CFRelease)(CFTypeRef);
     void (*CMSetAttachment)(CFTypeRef, CFTypeRef, CFTypeRef, u32);
+#if CAM_ISP >= 6
+    const void* (*CFDictionaryGetValue)(CFTypeRef, const void*);
+#endif
     const void *keyCB, *valCB, *arrayCB;
     const CFTypeRef *kTrue, *kFalse;
     // CoreMedia
@@ -127,6 +130,9 @@ static int load(void) {
     SYM(cf, CFStringCreateWithCString); SYM(cf, CFStringGetCString); SYM(cf, CFDictionaryCreate); SYM(cf, CFArrayCreate); SYM(cf, CFDictionaryCreateMutable); SYM(cf, CFDictionarySetValue); SYM(cf, CFArrayCreateMutable); SYM(cf, CFArrayAppendValue);
     SYM(cf, CFNumberCreate); SYM(cf, CFNumberGetValue); SYM(cf, CFGetTypeID); SYM(cf, CFNumberGetTypeID); SYM(cf, CFEqual); SYM(cf, CFHash);
     SYM(cf, CFRetain); SYM(cf, CFRelease);
+#if CAM_ISP >= 6
+    SYM(cf, CFDictionaryGetValue);
+#endif
     F.keyCB = dlsym(cf, "kCFTypeDictionaryKeyCallBacks"); F.valCB = dlsym(cf, "kCFTypeDictionaryValueCallBacks");
     F.arrayCB = dlsym(cf, "kCFTypeArrayCallBacks");
     F.kTrue = dlsym(cf, "kCFBooleanTrue"); F.kFalse = dlsym(cf, "kCFBooleanFalse");
@@ -215,6 +221,25 @@ static void host_log(const char* what, CFTypeRef key) {
     if (g_conn) F.IOConnectCallStructMethod(g_conn, 3, b, (size_t)n, 0, &out);
 }
 
+#if CAM_ISP >= 6
+// Debug line "<what> a b c d" to the host log.
+static void host_num(char* what, i32 a, i32 b, i32 c, i32 d) {
+    i32 v[4] = {a, b, c, d};
+    int n = 0;
+    while (what[n]) n++;
+    for (int i = 0; i < 4; i++) {
+        char t[12];
+        int l = 0;
+        unsigned u = (unsigned)v[i];
+        do { t[l++] = "0123456789abcdef"[u & 15]; u >>= 4; } while (u);
+        while (l) what[n++] = t[--l];
+        what[n++] = ' ';
+    }
+    what[n] = 0;
+    size_t out = 0;
+    if (g_conn) F.IOConnectCallStructMethod(g_conn, 3, what, (size_t)n, 0, &out);
+}
+#endif
 
 typedef struct { i32 w, h, fps, binned, sw, sh, hdr; } Fmt;   // sw/sh: sensor size when the output is a FES crop (0 = same)
 static const Fmt kBack[] = {{2592, 1936, 15}, {1280, 720, 30}, {960, 540, 30}, {640, 480, 30}, {352, 288, 30}};
@@ -241,6 +266,14 @@ static const Fmt kBack6s[] = {{4096, 3024, 30, 0, 0, 0},      // FullSensor
 static const Fmt kFront6s[] = {{1376, 968, 60, 0, 0, 0, 0}, {1376, 968, 60, 0, 0, 0, 1}};   // + its sensor-HDR companion
 #define COUNT(a) (int)(sizeof(a) / sizeof *(a))
 
+#if CAM_ISP >= 6
+enum { NOUT = 6 };
+static const char* const kOutID[NOUT] = {
+    "kFigCaptureStreamVideoOutputID_PrimaryScaler", "kFigCaptureStreamVideoOutputID_SecondaryScaler",
+    "kFigCaptureStreamVideoOutputID_IntermediateTap", "kFigCaptureStreamVideoOutputID_StillImage",
+    "kFigCaptureStreamVideoOutputID_StillImageIntermediateTap", "kFigCaptureStreamVideoOutputID_StillImageQuadra"};
+#endif
+
 typedef struct {
     CFTypeRef self;           // the stream object (not retained)
     int front;
@@ -253,15 +286,23 @@ typedef struct {
     CFTypeRef desc;           // format description of the pool's buffers
     void* thread;
     volatile int run, still;
+#if CAM_ISP >= 6
+    // iOS 9 multi-stream: Celestial hands the stream one pixel buffer handler (a block) per output and turns outputs on.
+    CFTypeRef handler[NOUT];  // the handler blocks (retained)
+    CFTypeRef opool[NOUT];    // one pixel buffer pool per output, sized by VideoOutputConfigurations
+    i32 ow[NOUT], oh[NOUT], ofmt[NOUT];
+    int oen[NOUT];
+    CFTypeRef cfg;            // VideoOutputConfigurations as set (retained)
+#endif
 } Stream;
 
 static Stream* stream_of(CFTypeRef base) { return (Stream*)F.CMBaseObjectGetDerivedStorage(base); }
 
-static CFTypeRef make_pool(i32 w, i32 h) {
+static CFTypeRef make_pool(i32 w, i32 h, i32 fmt) {
     CFTypeRef empty = dict(0, 0, 0);
     const void* k[4] = {konst(F.cv, "kCVPixelBufferPixelFormatTypeKey"), konst(F.cv, "kCVPixelBufferWidthKey"),
                         konst(F.cv, "kCVPixelBufferHeightKey"), konst(F.cv, "kCVPixelBufferIOSurfacePropertiesKey")};
-    const void* v[4] = {num(kFmt420v), num(w), num(h), empty};
+    const void* v[4] = {num(fmt), num(w), num(h), empty};
     CFTypeRef attrs = dict(k, v, 4), pool = 0;
     F.CVPixelBufferPoolCreate(0, 0, attrs, &pool);
     for (int i = 0; i < 4; i++) F.CFRelease(v[i]);
@@ -340,17 +381,67 @@ static void deliver(Stream* s, CFTypeRef queue) {
     F.CFRelease(pb);
 }
 
+#if CAM_ISP >= 6
+typedef struct { void* isa; i32 flags, reserved; void (*invoke)(void*, CFTypeRef, const CMTime*); } Block;
+
+static int has_handlers(const Stream* s) {
+    for (int i = 0; i < NOUT; i++) if (s->handler[i]) return 1;
+    return 0;
+}
+
+// One picture for output `o`: its pool's buffer filled by the host, then the pixel buffer handler Celestial set for it
+// (a block taking the CVPixelBuffer and its presentation CMTime).
+static void deliver_out(Stream* s, int o) {
+    CFTypeRef pb = 0;
+    if (!s->opool[o] && s->ow[o] > 0 && s->oh[o] > 0) s->opool[o] = make_pool(s->ow[o], s->oh[o], s->ofmt[o]);
+    if (!s->opool[o] || F.CVPixelBufferPoolCreatePixelBuffer(0, s->opool[o], &pb) || !pb) return;
+    u32 out[2] = {1, 0};
+    size_t outSize = sizeof out;
+    F.CVPixelBufferLockBaseAddress(pb, 0);
+    u32 in[14] = {kFmt420v};
+    for (int p = 0; p < 2; p++) {
+        u64 base = (u64)F.CVPixelBufferGetBaseAddressOfPlane(pb, (size_t)p);
+        in[2 + 6 * p] = (u32)base;
+        in[3 + 6 * p] = (u32)(base >> 32);
+        in[4 + 6 * p] = (u32)F.CVPixelBufferGetBytesPerRowOfPlane(pb, (size_t)p);
+        in[5 + 6 * p] = (u32)F.CVPixelBufferGetWidthOfPlane(pb, (size_t)p);
+        in[6 + 6 * p] = (u32)F.CVPixelBufferGetHeightOfPlane(pb, (size_t)p);
+    }
+    i32 kr = F.IOConnectCallStructMethod(s->conn, 5, in, sizeof in, out, &outSize);
+    F.CVPixelBufferUnlockBaseAddress(pb, 0);
+    if (!kr && !out[0] && s->handler[o]) {
+        CMTime t;
+        memset(&t, 0, sizeof t);
+        t.value = F.FigHostTimeToNanoseconds(F.mach_absolute_time()); t.timescale = 1000000000; t.flags = 1;
+        ((Block*)s->handler[o])->invoke((void*)s->handler[o], pb, &t);
+    }
+    F.CFRelease(pb);
+}
+#endif
+
 static void* pump(void* arg) {
     Stream* s = arg;
     while (s->run) {
-        deliver(s, s->queue);
-        if (s->still) { s->still = 0; deliver(s, s->stillQueue); }
+#if CAM_ISP >= 6
+        if (has_handlers(s)) {
+            for (int o = 0; o < NOUT; o++)
+                if (s->handler[o] && s->oen[o] && (o < 3 || (s->still && o == 3))) deliver_out(s, o);
+            s->still = 0;
+        } else
+#endif
+        {
+            deliver(s, s->queue);
+            if (s->still) { s->still = 0; deliver(s, s->stillQueue); }
+        }
         F.usleep(s->fps >= 24 ? 33000 : 66000);   // no divide: no libgcc helpers here
     }
     return 0;
 }
 
 static void drop_pool(Stream* s) {
+#if CAM_ISP >= 6
+    for (int o = 0; o < NOUT; o++) { if (s->opool[o]) F.CFRelease(s->opool[o]); s->opool[o] = 0; }
+#endif
     if (s->pool) F.CFRelease(s->pool);
     if (s->desc) F.CFRelease(s->desc);
     s->pool = s->desc = 0;
@@ -385,7 +476,7 @@ static OSStatus stream_start(CFTypeRef stream) {
     size_t outSize = sizeof out;
     if (F.IOConnectCallStructMethod(s->conn, 0, in, sizeof in, &out, &outSize) || out) return kErrParam;
     drop_pool(s);
-    s->pool = make_pool(f->w, f->h);
+    s->pool = make_pool(f->w, f->h, kFmt420v);
     s->run = 1;
     if (F.pthread_create(&s->thread, 0, pump, s)) { s->run = 0; return kErrParam; }
     post(s, "kFigCaptureStreamNotification_StreamStarted");
@@ -590,6 +681,24 @@ static OSStatus stream_copy(CFTypeRef base, CFTypeRef key, CFTypeRef alloc, CFTy
     else if (is(key, "kFigCaptureStreamProperty_SupportedFormatsArray")) *out = supported_formats(s);
 #if CAM_ISP >= 6
     else if (is(key, "kFigCaptureStreamProperty_MultipleOutputSupportEnabled")) *out = F.CFRetain(*F.kTrue);
+    else if (is(key, "kFigCaptureStreamProperty_VideoOutputConfigurations"))
+        *out = s->cfg ? F.CFRetain(s->cfg) : F.CFDictionaryCreateMutable(0, 0, F.keyCB, F.valCB);
+    else if (is(key, "kFigCaptureStreamProperty_MaxZoomFactor")) { float v = 4.0f; *out = F.CFNumberCreate(0, 12, &v); }   // _updateMaxISPZoomFactor
+    else if (is(key, "kFigCaptureStreamProperty_VideoOutputsColorInfo")) {
+        // {output ID: {ColorPrimaries, TransferFunction, YCbCrMatrix}} (BT.709, what BWMultiStreamCameraSourceNode expects of 420v)
+        CFTypeRef d = F.CFDictionaryCreateMutable(0, 0, F.keyCB, F.valCB);
+        const void* k[3] = {konst(F.cv, "kCVImageBufferColorPrimariesKey"), konst(F.cv, "kCVImageBufferTransferFunctionKey"),
+                            konst(F.cv, "kCVImageBufferYCbCrMatrixKey")};
+        const void* v[3] = {konst(F.cv, "kCVImageBufferColorPrimaries_ITU_R_709_2"), konst(F.cv, "kCVImageBufferTransferFunction_ITU_R_709_2"),
+                            konst(F.cv, "kCVImageBufferYCbCrMatrix_ITU_R_709_2")};
+        if (k[0] && k[1] && k[2] && v[0] && v[1] && v[2])
+            for (int o = 0; o < NOUT; o++) {
+                CFTypeRef id = konst(F.mt, kOutID[o]), c = dict(k, v, 3);
+                if (id) F.CFDictionarySetValue(d, id, c);
+                F.CFRelease(c);
+            }
+        *out = d;
+    }
     else if (named(key, "LensFNumber")) { float v = 2.2f; *out = F.CFNumberCreate(0, 12, &v); }
     else if (named(key, "WhiteBalanceGain")) {
         float one = 1.0f; const char* nm[3] = {"RedGain", "GreenGain", "BlueGain"};
@@ -629,6 +738,53 @@ static OSStatus stream_set(CFTypeRef base, CFTypeRef key, CFTypeRef value) {
     } else if (is(key, "kFigCaptureStreamProperty_StillImageCaptureNow")) {
         s->still = 1;
         host_log("still", 0);
+#if CAM_ISP >= 6
+    } else if (is(key, "kFigCaptureStreamProperty_VideoOutputHandlers")) {
+        // {output ID: {kFigCaptureStreamVideoOutputHandlerKey_PixelBufferHandler: block}}; Celestial sets it once per output
+        CFTypeRef hk = konst(F.mt, "kFigCaptureStreamVideoOutputHandlerKey_PixelBufferHandler");
+        for (int o = 0; value && hk && o < NOUT; o++) {
+            CFTypeRef id = konst(F.mt, kOutID[o]);
+            CFTypeRef inner = id ? F.CFDictionaryGetValue(value, id) : 0;
+            CFTypeRef blk = inner ? F.CFDictionaryGetValue(inner, hk) : 0;
+            if (!blk) continue;
+            F.CFRetain(blk);
+            if (s->handler[o]) F.CFRelease(s->handler[o]);
+            s->handler[o] = blk;
+        }
+        host_log("output handlers set", 0);
+    } else if (is(key, "kFigCaptureStreamProperty_VideoOutputConfigurations")) {
+        // {output ID: {Width, Height, PixelFormat, RetainedBufferCount, BufferCacheMode[, CropRect]}}
+        CFTypeRef kw = konst(F.mt, "kFigCaptureStreamVideoOutputConfigurationKey_Width"),
+                  kh = konst(F.mt, "kFigCaptureStreamVideoOutputConfigurationKey_Height"),
+                  kf = konst(F.mt, "kFigCaptureStreamVideoOutputConfigurationKey_PixelFormat");
+        for (int o = 0; value && o < NOUT; o++) {
+            CFTypeRef id = konst(F.mt, kOutID[o]);
+            CFTypeRef c = id ? F.CFDictionaryGetValue(value, id) : 0;
+            if (!c) continue;
+            i32 w = 0, h = 0, f = 0;
+            CFTypeRef n;
+            if (kw && (n = F.CFDictionaryGetValue(c, kw))) F.CFNumberGetValue(n, 3, &w);
+            if (kh && (n = F.CFDictionaryGetValue(c, kh))) F.CFNumberGetValue(n, 3, &h);
+            if (kf && (n = F.CFDictionaryGetValue(c, kf))) F.CFNumberGetValue(n, 3, &f);
+            if (w != s->ow[o] || h != s->oh[o] || f != s->ofmt[o]) {
+                if (s->opool[o]) F.CFRelease(s->opool[o]);
+                s->opool[o] = 0;
+            }
+            s->ow[o] = w & ~1; s->oh[o] = h; s->ofmt[o] = f == 0x34323066 ? f : kFmt420v;   // the host writes 4:2:0 only
+            char msg[96] = "output cfg (hex o w h fmt) ";
+            host_num(msg, o, w, h, f);
+        }
+        F.CFRetain(value);
+        if (s->cfg) F.CFRelease(s->cfg);
+        s->cfg = value;
+    } else if (is(key, "kFigCaptureStreamProperty_VideoOutputsEnabled")) {
+        for (int o = 0; value && o < NOUT; o++) {
+            CFTypeRef id = konst(F.mt, kOutID[o]);
+            CFTypeRef b = id ? F.CFDictionaryGetValue(value, id) : 0;
+            s->oen[o] = b && F.CFEqual(b, *F.kTrue);
+        }
+        host_log("outputs enabled set", 0);
+#endif
     } else {
         host_log("stream set", key);
     }
@@ -641,6 +797,10 @@ static void stream_finalize(CFTypeRef base) {
     drop_pool(s);
     if (s->queue) F.CFRelease(s->queue);
     if (s->stillQueue) F.CFRelease(s->stillQueue);
+#if CAM_ISP >= 6
+    for (int o = 0; o < NOUT; o++) if (s->handler[o]) F.CFRelease(s->handler[o]);
+    if (s->cfg) F.CFRelease(s->cfg);
+#endif
     if (s->conn) F.IOServiceClose(s->conn);
 }
 

@@ -90,9 +90,13 @@ struct CameraClient : UserClient {
             o[1] = frames;
             *soutSize = 8;
             if (!width || !host || !host->write) return kIOReturnSuccess;
+            int fw = width, fh = height;   // the picture's size (a 64-bit guest's outputs have their own)
             if (!host_cam || !camera::frame(width, height, y, uv)) {
                 if (host_cam) return kIOReturnSuccess;   // no picture yet
-                testPattern(width, height, frames, front, y, uv);
+                {   // 64-bit guest (multi-stream outputs): the pattern at the size of the buffer it is written to
+                    if (sel == 5 && w[5] > 0 && w[6] > 0 && w[5] <= 8192 && w[6] <= 8192 && !(w[5] & 1)) fw = (int)w[5], fh = (int)w[6];
+                    testPattern(fw, fh, frames, front, y, uv);
+                }
             }
             // Per plane i: base (guest address; a 64-bit va keeps the offset in its low 32 bits), bytes per row, rows.
             const uint32_t* pl = w + 1;
@@ -106,7 +110,7 @@ struct CameraClient : UserClient {
                     if (!host->write(base + (uint32_t)(r * bpr), src.data() + r * rowBytes, n)) return false;
                 return true;
             };
-            if (plane(0, y, (size_t)width, (size_t)height) && plane(1, uv, (size_t)width, (size_t)(height + 1) / 2)) {
+            if (plane(0, y, (size_t)fw, (size_t)fh) && plane(1, uv, (size_t)fw, (size_t)(fh + 1) / 2)) {
                 o[0] = 0;
                 o[1] = ++frames;
                 if (frames == 1 || frames % 60 == 0) fprintf(stderr, "[camera] %u frames\n", frames);

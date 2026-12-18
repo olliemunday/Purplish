@@ -438,6 +438,17 @@ struct AccelClient : UserClient {
             const uint32_t* w = (const uint32_t*)sin;
             if (!transfer(w[6], w[7], sinSize >= 48 ? w[11] : 0)) rc = kIOReturnError;
         }
+        // iOS 9 (camera_plugin9): BlitSurface is selector 1, a 200-byte struct {w0 source id, w1 destination id,
+        // w8 transform flags, w14/w16 source size in 16.16, w24/w25 destination size}. The camera preview turns each
+        // 4:2:0 picture to portrait with it; no completion callout is asked for.
+        if (sel == 1 && sin && sinSize >= 104 && profile::camera_plugin9() && biplanar(((const uint32_t*)sin)[0])) {
+            const uint32_t* b = (const uint32_t*)sin;
+            uint32_t v[20] = {0};
+            v[6] = b[0]; v[7] = b[1]; v[11] = 0;   // the turn is picked from the two sizes; w8's bits are not decoded yet
+            bool ok = blit(v);
+            static uint32_t lastFlags;
+            if (b[8] != lastFlags) { lastFlags = b[8]; fprintf(stderr, "[accel] blit9 %u -> %u flags %x: %s\n", b[0], b[1], b[8], ok ? "ok" : "failed"); }
+        }
         if (sel == 4 && sin && sinSize >= 80 && profile::camera_plugin() && biplanar(((const uint32_t*)sin)[6])) {
             const uint32_t* w = (const uint32_t*)sin;
             bool ok = blit(w);
