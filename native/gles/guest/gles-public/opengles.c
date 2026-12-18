@@ -1594,6 +1594,20 @@ static void **fe_macro(GuestGC *gc, void ***cache)
 static int fe_native_dispatch(const unsigned char *p, unsigned slot,
                               unsigned *key, unsigned *gc_word)
 {
+#ifdef __aarch64__
+    /* iOS 9 arm64: mov x8,x1; mrs x9,TPIDRRO_EL0; and x9,x9,#~7; ldr x9,[x9,#key*8]; cbz x9; ldr x3,[x9,#target];
+     * ldr x9,[x9,#gc*8]; ... br x3 (the first move depends on the argument count, so it is not checked). */
+    unsigned w[12], i;
+    for (i = 0; i < 12; i++) w[i] = fe_u32(p + 4 * i);
+    if (w[1] != 0xd53bd069 || w[2] != 0x927df129 || (w[3] & 0xffc003ff) != 0xf9400129 ||
+        (w[4] & 0xff00001f) != 0xb4000009 || (w[5] & 0xffc003ff) != 0xf9400123 ||
+        (w[6] & 0xffc003ff) != 0xf9400129 || w[10] != 0xd61f0060) return 0;
+    unsigned k = (w[3] >> 10) & 0xfff, g = (w[6] >> 10) & 0xfff, t = (w[5] >> 10) & 0xfff;
+    if (!k || slot > 1024 || g != 4 || t != g + 1 + slot) return 0;
+    *key = k;
+    *gc_word = g;
+    return 1;
+#else
     unsigned at = 16;
     /* Later engines return through an IT block when the TLS context is null,
      * instead of branching around an early return. Keep validating the entire
@@ -1615,6 +1629,7 @@ static int fe_native_dispatch(const unsigned char *p, unsigned slot,
     *gc_word = gc_offset / 4;
     *key = tls_offset / 4;
     return 1;
+#endif
 }
 
 static void fe_native_layout(void)
@@ -1626,7 +1641,11 @@ static void fe_native_layout(void)
         gles_export_lookup = fe_stock_symbol;
         if (!gles_discover(0)) return;
         void *symbol = fe_stock_symbol("glGetIntegerv");
+#ifdef __aarch64__
+        if (!symbol) return;
+#else
         if (!symbol || !((unsigned long)symbol & 1)) return;
+#endif
         p = (const unsigned char *)((unsigned long)symbol & ~1UL);
         int slot = gles_slot_of(GLES_ID_glGetIntegerv);
         unsigned key, gc_word;

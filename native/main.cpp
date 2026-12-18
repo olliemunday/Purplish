@@ -210,6 +210,7 @@ static std::atomic<double> g_boot_t0{0}, g_boot_cpu0{0};
 
 #ifdef IOS_USER_GLES
 // GL guest service: one renderer per process, called on the trapping guest thread.
+extern "C" void gles_host_set_native_dispatch(bool);
 static gles::Host* g_gles = nullptr;
 static int gles_rw(void* o, uint32_t va, void* buf, size_t len, bool write) {
     auto* m = static_cast<mem::GuestMem*>(o);
@@ -668,6 +669,7 @@ int main(int argc, char** argv) {
         if (!g_gles) g_gles = new gles::Host(gc);
         else g_gles->reset();
         cpu::set_guest_service(&gles_service);
+        gles_host_set_native_dispatch(profile::ios9plus());   // cached stock GL stubs live (iOS 9 mediaserverd)
         // iOS 7 lazy flush (gles_host.h): backboardd flushes the display surface 5-7 times a frame; written
         // back once at the swap instead (gfx Config::sync_surface below). iOS 6 keeps the qualified path.
         // PURPLISH_GL_LAZY=0 turns it off (A/B).

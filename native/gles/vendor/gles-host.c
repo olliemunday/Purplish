@@ -934,8 +934,13 @@ void gles_host_set_a6(bool on)
 {
     gles_host_a6 = on;
 }
+/* Purplish: iOS 9's CoreMedia (dyld shared cache) calls the stock OpenGLES stubs, which are no-ops unless the guest
+ * shim installs the thread's native dispatch table (GLES_CAP_NATIVE_DISPATCH); off elsewhere. */
+bool gles_host_native_dispatch;
+void gles_host_set_native_dispatch(bool on) { gles_host_native_dispatch = on; }
 #else
 extern bool gles_host_a6;
+extern bool gles_host_native_dispatch;
 #endif
 #define gles_a6 gles_host_a6
 #define gh (*gh_current)
@@ -8985,6 +8990,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
 
     /* ---- engine-level operations (not framework dispatch slots) ---- */
     case GLES_OP_CAPABILITIES:
+        if (!gles_a6 && gles_host_native_dispatch) return (gles_host_fetch ? gles_fetch_capabilities() : 0) | GLES_CAP_NATIVE_DISPATCH;
         return gles_a6 ? gles_fetch_capabilities() | GLES_CAP_MAP_BUFFER | GLES_CAP_NATIVE_DISPATCH |
                                  GLES_CAP_FENCE_FINISH
                        : gles_host_fetch ? gles_fetch_capabilities() : 0;
