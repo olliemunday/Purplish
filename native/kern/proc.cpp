@@ -305,6 +305,12 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         for (auto& v : env2) set |= v.rfind("DYLD_VERSIONED_FRAMEWORK_PATH=", 0) == 0;
         if (!set) env2.push_back(std::string("DYLD_VERSIONED_FRAMEWORK_PATH=") + g_dyld_versioned_framework_path);
     }
+    // iPhone 6s iOS 9: mediaserverd loads the arm64 camera stand-in (seed.cpp) over the shared-cache H6ISP one.
+    if (profile::camera_plugin9() && guest.find("/mediaserverd") != std::string::npos) {
+        bool set = false;
+        for (auto& v : env2) set |= v.rfind("DYLD_VERSIONED_LIBRARY_PATH=", 0) == 0;
+        if (!set) env2.push_back("DYLD_VERSIONED_LIBRARY_PATH=/System/Library/PurplishCam");
+    }
     if (const char* ee = getenv("IOSUSER_EXEC_ENV")) {
         std::string spec = ee;
         size_t p = 0;

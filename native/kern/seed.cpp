@@ -476,6 +476,19 @@ static void seed_no_stabilization(const std::string& root, const std::string& ov
 // iOS 6 camera: the guest capture plugin (media/guest/purplishcam.c) where Celestial loads the AppleH1CamIn one.
 static void seed_camera_plugin(const std::string& root, const std::string& overlay) {
 #ifdef IOS_USER_GUEST_VD
+    if (profile::camera_plugin9()) {   // iPhone 6s, iOS 9: arm64 H6ISP stand-in, found through DYLD_VERSIONED_LIBRARY_PATH (proc.cpp)
+        std::string dir = overlay;
+        for (const char* d : {"/System", "/System/Library", "/System/Library/PurplishCam"}) { dir = overlay + d; mkdir(dir.c_str(), 0755); }
+        std::string path = dir + "/H6ISP.mediacapture";
+        if (FILE* f = fopen(path.c_str(), "rb")) {
+            std::string cur(kPurplishCam9Size + 1, '\0');
+            bool same = fread(&cur[0], 1, cur.size(), f) == kPurplishCam9Size && !memcmp(cur.data(), kPurplishCam9, kPurplishCam9Size);
+            fclose(f);
+            if (same) return;
+        }
+        if (FILE* f = fopen(path.c_str(), "wb")) { fwrite(kPurplishCam9, 1, kPurplishCam9Size, f); fclose(f); chmod(path.c_str(), 0755); }
+        return;
+    }
     if (!profile::camera_plugin()) return;
     seed_no_stabilization(root, overlay);
     std::string dir = overlay;

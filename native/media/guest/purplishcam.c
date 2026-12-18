@@ -1,4 +1,4 @@
-// purplishcam: the camera capture source for iOS 6 guests (armv7).
+// purplishcam: the camera capture source for iOS 6 guests (armv7) and iOS 9 (arm64: -DCAM_ISP=6 n71ap).
 //
 // Celestial finds the camera by IOService name and loads a capture plugin for it: AppleH1CamIn means
 // /System/Library/MediaCapture/H1ISP.mediacapture, symbol H1ISPCaptureDeviceCreate. It tries H1 first, and that
@@ -16,9 +16,22 @@
 typedef unsigned int u32;
 typedef int i32;
 typedef long long i64;
+typedef unsigned long long u64;
 typedef const void* CFTypeRef;
 typedef i32 OSStatus;
 typedef unsigned long size_t;
+#ifdef __LP64__
+typedef long cfidx;           // CFIndex / CMItemCount / CFNumberType
+#else
+typedef i32 cfidx;
+#endif
+#ifndef CAM_ISP
+#define CAM_ISP 1             // 1: H1ISP / AppleH1CamIn (iOS 6); 6: H6ISP / AppleH6CamIn (iOS 9, iPhone 6s)
+#endif
+#define CAT2(a, b) a##b
+#define CAT(a, b) CAT2(a, b)
+#define STR2(a) #a
+#define STR(a) STR2(a)
 
 void* dlopen(const char*, int);
 void* dlsym(void*, const char*);
@@ -37,14 +50,19 @@ static struct {
     int ready;
     // CoreFoundation
     CFTypeRef (*CFStringCreateWithCString)(CFTypeRef, const char*, u32);
-    int (*CFStringGetCString)(CFTypeRef, char*, i32, u32);
-    CFTypeRef (*CFDictionaryCreate)(CFTypeRef, const void**, const void**, i32, const void*, const void*);
-    CFTypeRef (*CFArrayCreate)(CFTypeRef, const void**, i32, const void*);
-    CFTypeRef (*CFNumberCreate)(CFTypeRef, i32, const void*);
-    int (*CFNumberGetValue)(CFTypeRef, i32, void*);
+    int (*CFStringGetCString)(CFTypeRef, char*, cfidx, u32);
+    CFTypeRef (*CFDictionaryCreate)(CFTypeRef, const void**, const void**, cfidx, const void*, const void*);
+    CFTypeRef (*CFArrayCreate)(CFTypeRef, const void**, cfidx, const void*);
+    CFTypeRef (*CFDictionaryCreateMutable)(CFTypeRef, cfidx, const void*, const void*);
+    void (*CFDictionarySetValue)(CFTypeRef, const void*, const void*);
+    CFTypeRef (*CFArrayCreateMutable)(CFTypeRef, cfidx, const void*);
+    void (*CFArrayAppendValue)(CFTypeRef, const void*);
+    CFTypeRef (*CFNumberCreate)(CFTypeRef, cfidx, const void*);
+    int (*CFNumberGetValue)(CFTypeRef, cfidx, void*);
     u32 (*CFGetTypeID)(CFTypeRef);
     u32 (*CFNumberGetTypeID)(void);
     int (*CFEqual)(CFTypeRef, CFTypeRef);
+    unsigned long (*CFHash)(CFTypeRef);
     CFTypeRef (*CFRetain)(CFTypeRef);
     void (*CFRelease)(CFTypeRef);
     void (*CMSetAttachment)(CFTypeRef, CFTypeRef, CFTypeRef, u32);
@@ -57,10 +75,10 @@ static struct {
     OSStatus (*CMVideoFormatDescriptionCreateForImageBuffer)(CFTypeRef, CFTypeRef, CFTypeRef*);
     OSStatus (*CMSampleBufferCreateForImageBuffer)(CFTypeRef, CFTypeRef, int, void*, void*, CFTypeRef, const Timing*, CFTypeRef*);
     const void* (*CMBufferQueueGetCallbacksForUnsortedSampleBuffers)(void);
-    OSStatus (*CMBufferQueueCreate)(CFTypeRef, i32, const void*, CFTypeRef*);
+    OSStatus (*CMBufferQueueCreate)(CFTypeRef, cfidx, const void*, CFTypeRef*);
     OSStatus (*CMBufferQueueEnqueue)(CFTypeRef, CFTypeRef);
     CFTypeRef (*CMBufferQueueDequeueAndRetain)(CFTypeRef);
-    i32 (*CMBufferQueueGetBufferCount)(CFTypeRef);
+    cfidx (*CMBufferQueueGetBufferCount)(CFTypeRef);
     OSStatus (*CMNotificationCenterPostNotification)(CFTypeRef, CFTypeRef, const void*, CFTypeRef, u32);
     CFTypeRef (*CMClockGetHostTimeClock)(void);
     i64 (*FigHostTimeToNanoseconds)(i64);
@@ -106,8 +124,8 @@ static int load(void) {
     void* sys = dlopen("/usr/lib/libSystem.B.dylib", 1);
     if (!cf || !cm || !cv || !mt || !io || !sys) return 0;
     F.mt = mt; F.cm = cm; F.cv = cv;
-    SYM(cf, CFStringCreateWithCString); SYM(cf, CFStringGetCString); SYM(cf, CFDictionaryCreate); SYM(cf, CFArrayCreate);
-    SYM(cf, CFNumberCreate); SYM(cf, CFNumberGetValue); SYM(cf, CFGetTypeID); SYM(cf, CFNumberGetTypeID); SYM(cf, CFEqual);
+    SYM(cf, CFStringCreateWithCString); SYM(cf, CFStringGetCString); SYM(cf, CFDictionaryCreate); SYM(cf, CFArrayCreate); SYM(cf, CFDictionaryCreateMutable); SYM(cf, CFDictionarySetValue); SYM(cf, CFArrayCreateMutable); SYM(cf, CFArrayAppendValue);
+    SYM(cf, CFNumberCreate); SYM(cf, CFNumberGetValue); SYM(cf, CFGetTypeID); SYM(cf, CFNumberGetTypeID); SYM(cf, CFEqual); SYM(cf, CFHash);
     SYM(cf, CFRetain); SYM(cf, CFRelease);
     F.keyCB = dlsym(cf, "kCFTypeDictionaryKeyCallBacks"); F.valCB = dlsym(cf, "kCFTypeDictionaryValueCallBacks");
     F.arrayCB = dlsym(cf, "kCFTypeArrayCallBacks");
@@ -138,13 +156,40 @@ static CFTypeRef num(i32 v) { return F.CFNumberCreate(0, 3 /* kCFNumberSInt32Typ
 // An exported CFStringRef constant, or null.
 static CFTypeRef konst(void* image, const char* name) {
     const CFTypeRef* p = dlsym(image, name);
+    // iOS 9 moved some Fig constants between CoreMedia and MediaToolbox: dlsym on one handle misses re-exports.
+    if (!p && F.cm && image != F.cm) p = dlsym(F.cm, name);
+    if (!p && F.mt && image != F.mt) p = dlsym(F.mt, name);
+#ifdef CAM_TRACE
+    if (!p) { extern void cam_log_missing(const char*); cam_log_missing(name); }
+#endif
     return p ? *p : 0;
 }
-static CFTypeRef dict(const void** k, const void** v, i32 n) { return F.CFDictionaryCreate(0, k, v, n, F.keyCB, F.valCB); }
+static CFTypeRef dict(const void** k, const void** v, cfidx n) { return F.CFDictionaryCreate(0, k, v, n, F.keyCB, F.valCB); }
+// iOS 9 Celestial adds keys to the dictionaries it is handed (the supported formats): they must be mutable.
+#ifdef CAM_TRACE
+// Debug: log every key Celestial looks up in a format entry (the key callbacks' hash runs on each lookup).
+static int g_tracing;
+static struct { cfidx version; void *retain, *release, *desc, *equal, *hash; } g_tcb;
+static void host_log(const char* what, CFTypeRef key);
+static unsigned long thash(CFTypeRef k) {
+    if (g_tracing) host_log("lookup", k);
+    return F.CFHash(k);
+}
+#endif
+static CFTypeRef mdict(const void** k, const void** v, cfidx n) {
+#ifdef CAM_TRACE
+    if (!g_tcb.hash) { const void* const* src = F.keyCB; for (int i = 0; i < 6; i++) ((const void**)&g_tcb)[i] = src[i]; g_tcb.hash = (void*)thash; }
+    CFTypeRef d = F.CFDictionaryCreateMutable(0, 0, &g_tcb, F.valCB);
+#else
+    CFTypeRef d = F.CFDictionaryCreateMutable(0, 0, F.keyCB, F.valCB);
+#endif
+    for (cfidx i = 0; d && i < n; i++) F.CFDictionarySetValue(d, k[i], v[i]);
+    return d;
+}
 
 // Host user client (media/camera.cpp). sel 0 start, 1 frame, 2 stop, 3 log; see there.
 static u32 host_open(void) {
-    CFTypeRef m = F.IOServiceMatching("AppleH1CamIn");
+    CFTypeRef m = F.IOServiceMatching("AppleH" STR(CAM_ISP) "CamIn");
     u32 svc = m ? F.IOServiceGetMatchingService(0, m) : 0;
     if (!svc) return 0;
     u32 conn = 0;
@@ -154,20 +199,24 @@ static u32 host_open(void) {
 }
 
 static u32 g_conn;
+static void host_log(const char* what, CFTypeRef key);
+#ifdef CAM_TRACE
+void cam_log_missing(const char* n) { CFTypeRef k = F.CFStringCreateWithCString(0, n, 0x08000100); host_log("no const", k); F.CFRelease(k); }
+#endif
 static void host_log(const char* what, CFTypeRef key) {
     char b[160];
     int n = 0;
     while (*what && n < 60) b[n++] = *what++;
     b[n++] = ' ';
     b[n] = 0;
-    if (key && !F.CFStringGetCString(key, b + n, (i32)sizeof b - n, 0x08000100)) b[n] = 0;
+    if (key && !F.CFStringGetCString(key, b + n, (cfidx)sizeof b - n, 0x08000100)) b[n] = 0;
     while (b[n]) n++;
     size_t out = 0;
     if (g_conn) F.IOConnectCallStructMethod(g_conn, 3, b, (size_t)n, 0, &out);
 }
 
 
-typedef struct { i32 w, h, fps; } Fmt;
+typedef struct { i32 w, h, fps, binned, sw, sh, hdr; } Fmt;   // sw/sh: sensor size when the output is a FES crop (0 = same)
 static const Fmt kBack[] = {{2592, 1936, 15}, {1280, 720, 30}, {960, 540, 30}, {640, 480, 30}, {352, 288, 30}};
 static const Fmt kFront[] = {{640, 480, 30}, {352, 288, 30}, {320, 240, 30}};
 // iPhone 5 (MediaToolbox N41/AVCaptureSession.plist).
@@ -178,6 +227,18 @@ static const Fmt kBack4S[] = {{3264, 2448, 20}, {2592, 1936, 20}, {2048, 1536, 2
 static const Fmt kFront4S[] = {{640, 480, 30}, {480, 360, 30}, {352, 288, 30}, {320, 240, 30}};
 // iPod touch 5G (MediaToolbox N78/AVCaptureSession.plist): 5 MP back, the iPhone 5's front camera.
 static const Fmt kBackIpod5[] = {{2592, 1936, 24}, {1920, 1080, 30}, {1280, 720, 30}, {960, 540, 30}, {640, 480, 30}, {480, 360, 30}};
+// iPhone 6s (MediaToolbox N71/AVCaptureSession.plist, subset).
+// One entry per ISP mode, in the order the real H6ISP plugin lists them; matches the FigCaptureStreamFormats of N71/AVCaptureSession.plist
+// ({w, h, fps, binned, sensor w, sensor h}; the sensor size is given where the output is a front-end-scaler crop).
+static const Fmt kBack6s[] = {{4096, 3024, 30, 0, 0, 0},      // FullSensor
+                              {4032, 3024, 30, 0, 0, 0},      // Photo
+                              {1440, 1080, 30, 0, 4032, 3024},  // Video-4by3-Low-Resolution (FES) and the Photo FES companion
+                              {4096, 2304, 30, 0, 0, 0},      // Video-BES-30
+                              {1920, 1080, 30, 0, 4096, 2304},  // Video-FES-30
+                              {1920, 1080, 60, 0, 4096, 2304},  // Video-FES-60
+                              {2048, 1152, 120, 1, 0, 0},     // Video-Binned-120
+                              {1280, 720, 240, 1, 2048, 1152}};  // Video-Binned-240 (FES)
+static const Fmt kFront6s[] = {{1376, 968, 60, 0, 0, 0, 0}, {1376, 968, 60, 0, 0, 0, 1}};   // + its sensor-HDR companion
 #define COUNT(a) (int)(sizeof(a) / sizeof *(a))
 
 typedef struct {
@@ -231,10 +292,23 @@ static void attach_metadata(CFTypeRef sb) {
 static void deliver(Stream* s, CFTypeRef queue) {
     CFTypeRef pb = 0;
     if (!s->pool || F.CVPixelBufferPoolCreatePixelBuffer(0, s->pool, &pb) || !pb) return;
-    u32 in[9] = {kFmt420v};
     u32 out[2] = {1, 0};
     size_t outSize = sizeof out;
     F.CVPixelBufferLockBaseAddress(pb, 0);
+#ifdef __LP64__
+    // 64-bit guests: {fmt, 0, then per plane {u64 base, bytes per row, width, height, 0}} (host takes the low 32 bits).
+    u32 in[14] = {kFmt420v};
+    for (int p = 0; p < 2; p++) {
+        u64 base = (u64)F.CVPixelBufferGetBaseAddressOfPlane(pb, (size_t)p);
+        in[2 + 6 * p] = (u32)base;
+        in[3 + 6 * p] = (u32)(base >> 32);
+        in[4 + 6 * p] = (u32)F.CVPixelBufferGetBytesPerRowOfPlane(pb, (size_t)p);
+        in[5 + 6 * p] = (u32)F.CVPixelBufferGetWidthOfPlane(pb, (size_t)p);
+        in[6 + 6 * p] = (u32)F.CVPixelBufferGetHeightOfPlane(pb, (size_t)p);
+    }
+    i32 kr = F.IOConnectCallStructMethod(s->conn, 5, in, sizeof in, out, &outSize);
+#else
+    u32 in[9] = {kFmt420v};
     for (int p = 0; p < 2; p++) {
         in[1 + 4 * p] = (u32)F.CVPixelBufferGetBaseAddressOfPlane(pb, (size_t)p);
         in[2 + 4 * p] = (u32)F.CVPixelBufferGetBytesPerRowOfPlane(pb, (size_t)p);
@@ -242,6 +316,7 @@ static void deliver(Stream* s, CFTypeRef queue) {
         in[4 + 4 * p] = (u32)F.CVPixelBufferGetHeightOfPlane(pb, (size_t)p);
     }
     i32 kr = F.IOConnectCallStructMethod(s->conn, 1, in, sizeof in, out, &outSize);
+#endif
     F.CVPixelBufferUnlockBaseAddress(pb, 0);
     CFTypeRef sb = 0;
     if (!kr && !out[0]) {
@@ -317,19 +392,127 @@ static OSStatus stream_start(CFTypeRef stream) {
     return 0;
 }
 
+#if CAM_ISP >= 6
+static void set_i(CFTypeRef d, const char* key, i32 v) {
+    CFTypeRef k = konst(F.mt, key), n = num(v);
+    if (k) F.CFDictionarySetValue(d, k, n);
+    F.CFRelease(n);
+}
+// One entry of kFigCaptureStreamVideoFormatKey_SupportedOutputs (what the real ISP plugin publishes per sensor mode).
+static void add_output(CFTypeRef outs, const char* id, i32 w, i32 h) {
+    CFTypeRef o = F.CFDictionaryCreateMutable(0, 0, F.keyCB, F.valCB), idk = konst(F.mt, id);
+    if (!o || !idk) { if (o) F.CFRelease(o); return; }
+    set_i(o, "kFigCaptureStreamVideoOutputKey_NativeWidth", w);
+    set_i(o, "kFigCaptureStreamVideoOutputKey_NativeHeight", h);
+    float down = 0.25f;
+    CFTypeRef dk = konst(F.mt, "kFigCaptureStreamVideoOutputKey_MaxDownscaleFactor"), dn = F.CFNumberCreate(0, 12, &down);
+    if (dk) F.CFDictionarySetValue(o, dk, dn);
+    F.CFRelease(dn);
+    // DefaultCropRect: a CGRect dictionary ({X, Y, Width, Height} as doubles)
+    CFTypeRef rk = konst(F.mt, "kFigCaptureStreamVideoOutputKey_DefaultCropRect");
+    if (rk) {
+        CFTypeRef r = F.CFDictionaryCreateMutable(0, 0, F.keyCB, F.valCB);
+        const char* nm[4] = {"X", "Y", "Width", "Height"};
+        double val[4] = {0, 0, (double)w, (double)h};
+        for (int i = 0; i < 4; i++) {
+            CFTypeRef ks = str(nm[i]), n = F.CFNumberCreate(0, 6 /* kCFNumberFloat64Type */, &val[i]);
+            F.CFDictionarySetValue(r, ks, n);
+            F.CFRelease(ks); F.CFRelease(n);
+        }
+        F.CFDictionarySetValue(o, rk, r);
+        F.CFRelease(r);
+    }
+    CFTypeRef pk = konst(F.mt, "kFigCaptureStreamVideoOutputKey_SupportedPixelFormats");
+    if (pk) {
+        CFTypeRef arr = F.CFArrayCreateMutable(0, 0, F.arrayCB);
+        const i32 pf[4] = {0x79757673 /* yuvs */, 0x79757666 /* yuvf */, 0x34323076 /* 420v */, 0x34323066 /* 420f */};
+        for (int i = 0; i < 4; i++) { CFTypeRef n = num(pf[i]); F.CFArrayAppendValue(arr, n); F.CFRelease(n); }
+        F.CFDictionarySetValue(o, pk, arr);
+        F.CFRelease(arr);
+    }
+    F.CFDictionarySetValue(outs, idk, o);
+    F.CFRelease(o);
+}
+#endif
+
 static CFTypeRef supported_formats(const Stream* s) {
+#ifdef CAM_TRACE
+    g_tracing = 0;
+#endif
     const void* k[4] = {konst(F.mt, "kFigSupportedFormat_FormatDescription"), konst(F.mt, "kFigSupportedFormat_VideoIsBinned"),
                         konst(F.mt, "kFigSupportedFormat_VideoScaleFactor"), konst(F.mt, "kFigSupportedFormat_VideoMaxFrameRate")};
-    const void* all[8];
+    const void* all[16];
     for (int i = 0; i < s->nfmt; i++) {
         CFTypeRef d = 0;
         F.CMVideoFormatDescriptionCreate(0, kFmt420v, s->fmts[i].w, s->fmts[i].h, 0, &d);
         float one = 1.0f;
-        const void* v[4] = {d, *F.kFalse, F.CFNumberCreate(0, 12 /* kCFNumberFloatType */, &one), num(s->fmts[i].fps)};
-        all[i] = dict(k, v, 4);
+        const void* v[4] = {d, s->fmts[i].binned ? *F.kTrue : *F.kFalse, F.CFNumberCreate(0, 12 /* kCFNumberFloatType */, &one), num(s->fmts[i].fps)};
+        all[i] = mdict(k, v, 4);
+#if CAM_ISP >= 6
+        {   // iOS 9: the rest of the sensor mode (the plugin fills these from the ISP's camera config)
+            float fov = 63.0f;
+            const char* const names[] = {"VideoMaxWidth", "VideoMaxHeight", "VideoMinFrameRate", "VideoMinIntegrationTime",
+                                         "VideoMaxIntegrationTime", "VideoRawBitDepth"};
+            const i32 vals[] = {s->fmts[i].sw ? s->fmts[i].sw : s->fmts[i].w, s->fmts[i].sh ? s->fmts[i].sh : s->fmts[i].h, 1, 100, 33333, 10};
+            for (int n = 0; n < 6; n++) {
+                char nm[64] = "kFigSupportedFormat_";
+                int a = 0;
+                while (nm[a]) a++;
+                for (const char* q = names[n]; (nm[a++] = *q); q++) {}
+                CFTypeRef key = konst(F.mt, nm), val = num(vals[n]);
+                if (key) F.CFDictionarySetValue(all[i], key, val);
+                F.CFRelease(val);
+            }
+            CFTypeRef key = konst(F.mt, "kFigSupportedFormat_VideoFieldOfView"), val = F.CFNumberCreate(0, 12, &fov);
+            if (key) F.CFDictionarySetValue(all[i], key, val);
+            F.CFRelease(val);
+            for (int j = 0; j < s->nfmt; j++)
+                if (s->fmts[j].sw == s->fmts[i].w && s->fmts[j].sh == s->fmts[i].h && !s->fmts[i].sw) {
+                    // output i is the full-size mode; j is its FES companion
+                    key = konst(F.mt, "kFigSupportedFormat_VideoOverscannedCompanionModeIndex");
+                    val = num(j);
+                    if (key) F.CFDictionarySetValue(all[i], key, val);
+                    F.CFRelease(val);
+                    break;
+                }
+            {   // kFigCaptureStreamVideoFormatKey_*: sensor geometry, front-end-scaler size and the outputs the mode can feed
+                i32 sw = s->fmts[i].sw ? s->fmts[i].sw : s->fmts[i].w, sh = s->fmts[i].sh ? s->fmts[i].sh : s->fmts[i].h;
+                set_i(all[i], "kFigCaptureStreamVideoFormatKey_SensorWidth", sw);
+                set_i(all[i], "kFigCaptureStreamVideoFormatKey_SensorHeight", sh);
+                if (s->fmts[i].sw) {
+                    set_i(all[i], "kFigCaptureStreamVideoFormatKey_FrontEndScalerOutputWidth", s->fmts[i].w);
+                    set_i(all[i], "kFigCaptureStreamVideoFormatKey_FrontEndScalerOutputHeight", s->fmts[i].h);
+                }
+                set_i(all[i], "kFigCaptureStreamVideoFormatKey_ISOBase", 50);
+                set_i(all[i], "kFigCaptureStreamVideoFormatKey_SensorHDRMode", s->fmts[i].hdr);
+                float aeg = 32.0f;
+                CFTypeRef gk = konst(F.mt, "kFigCaptureStreamVideoFormatKey_DefaultAEMaxGain"), gv = F.CFNumberCreate(0, 12, &aeg);
+                if (gk) F.CFDictionarySetValue(all[i], gk, gv);
+                F.CFRelease(gv);
+                CFTypeRef ok = konst(F.mt, "kFigCaptureStreamVideoFormatKey_SupportedOutputs");
+                CFTypeRef outs = F.CFDictionaryCreateMutable(0, 0, F.keyCB, F.valCB);
+                if (ok && outs) {
+                    add_output(outs, "kFigCaptureStreamVideoOutputID_PrimaryScaler", s->fmts[i].w, s->fmts[i].h);
+                    add_output(outs, "kFigCaptureStreamVideoOutputID_SecondaryScaler", s->fmts[i].w, s->fmts[i].h);
+                    add_output(outs, "kFigCaptureStreamVideoOutputID_IntermediateTap", sw, sh);
+                    add_output(outs, "kFigCaptureStreamVideoOutputID_StillImage", sw, sh);
+                    F.CFDictionarySetValue(all[i], ok, outs);
+                }
+                if (outs) F.CFRelease(outs);
+            }
+            key = konst(F.mt, "kFigSupportedFormat_Experimental");
+            if (key) F.CFDictionarySetValue(all[i], key, *F.kFalse);
+            key = konst(F.mt, "kFigSupportedFormat_VideoLowLightContextSwitchSupported");
+            if (key) F.CFDictionarySetValue(all[i], key, *F.kFalse);
+        }
+#endif
         F.CFRelease(v[0]); F.CFRelease(v[2]); F.CFRelease(v[3]);
     }
-    CFTypeRef a = F.CFArrayCreate(0, all, s->nfmt, F.arrayCB);
+#ifdef CAM_TRACE
+    g_tracing = 1;
+#endif
+    CFTypeRef a = F.CFArrayCreateMutable(0, 0, F.arrayCB);   // iOS 9 edits the list it is handed
+    for (int i = 0; i < s->nfmt; i++) F.CFArrayAppendValue(a, all[i]);
     for (int i = 0; i < s->nfmt; i++) F.CFRelease(all[i]);
     return a;
 }
@@ -393,11 +576,24 @@ static OSStatus stream_copy(CFTypeRef base, CFTypeRef key, CFTypeRef alloc, CFTy
     Stream* s = stream_of(base);
     if (!out) return kErrParam;
     *out = 0;
+#ifdef CAM_TRACE
+    host_log("stream get", key);
+#endif
     if (is(key, "kFigCaptureStreamProperty_BufferQueue")) *out = F.CFRetain(s->queue);
     else if (is(key, "kFigCaptureStreamProperty_StillImageBufferQueue")) *out = F.CFRetain(s->stillQueue);
     else if (is(key, "kFigCaptureStreamProperty_PortType"))
         *out = F.CFRetain(konst(F.mt, s->front ? "kFigCapturePortType_FrontFacingCamera" : "kFigCapturePortType_Camera"));
     else if (is(key, "kFigCaptureStreamProperty_SupportedFormatsArray")) *out = supported_formats(s);
+#if CAM_ISP >= 6
+    else if (named(key, "LensFNumber")) { float v = 2.2f; *out = F.CFNumberCreate(0, 12, &v); }
+    else if (named(key, "WhiteBalanceGain")) {
+        float one = 1.0f; const char* nm[3] = {"RedGain", "GreenGain", "BlueGain"};
+        CFTypeRef d = F.CFDictionaryCreateMutable(0, 0, F.keyCB, F.valCB);
+        for (int i = 0; i < 3; i++) { CFTypeRef k = str(nm[i]), n = F.CFNumberCreate(0, 12, &one); F.CFDictionarySetValue(d, k, n); F.CFRelease(k); F.CFRelease(n); }
+        *out = d;
+    }
+    else if (named(key, "WhiteBalanceCalibrations") || named(key, "VibeMitigationInfo")) *out = F.CFDictionaryCreateMutable(0, 0, F.keyCB, F.valCB);
+#endif
     else if (is(key, "kFigCaptureStreamProperty_FormatIndex")) *out = num(s->fmt);
     else if (is(key, "kFigCaptureStreamProperty_FormatDescription"))
         F.CMVideoFormatDescriptionCreate(0, kFmt420v, s->fmts[s->fmt].w, s->fmts[s->fmt].h, 0, out);
@@ -450,6 +646,9 @@ static OSStatus device_copy(CFTypeRef base, CFTypeRef key, CFTypeRef alloc, CFTy
     Device* d = (Device*)F.CMBaseObjectGetDerivedStorage(base);
     if (!out) return kErrParam;
     *out = 0;
+#ifdef CAM_TRACE
+    host_log("device get", key);
+#endif
     if (is(key, "kFigCaptureDeviceProperty_StreamArray")) *out = F.CFRetain(d->streams);
     else if (is(key, "kFigCaptureDeviceProperty_Clock")) *out = F.CFRetain(d->clock);
     else {
@@ -470,17 +669,21 @@ static void device_finalize(CFTypeRef base) {
 }
 static CFTypeRef copy_desc(CFTypeRef base) { (void)base; return str("<purplish camera>"); }
 
+#pragma pack(push, 4)   // CoreMedia's class structs are packed to 4 (arm64: pointers at 4 mod 8)
 typedef struct {
-    u32 version, size;
+    u32 version;
+    size_t size;
     void* equal;
     void* invalidate;
     void* finalize;
     void* copyDesc;
     void* copyProperty;
     void* setProperty;
+    void* notificationBarrier;
 } BaseClass;
-typedef struct { u32 version; void* start; void* stop; void* reserved; } StreamClass;
-typedef struct { u32 version; const void* base; const void* cls; } VTable;
+typedef struct { u32 version; void* start; void* stop; void* reserved[4]; } StreamClass;
+typedef struct { const void* reserved; const void* base; const void* cls; } VTable;
+#pragma pack(pop)
 
 static BaseClass g_devBase, g_streamBase;
 static StreamClass g_streamClass, g_devClass;
@@ -497,7 +700,11 @@ static CFTypeRef make_stream(CFTypeRef alloc, int front, u32 conn) {
     size_t boardSize = sizeof board;
     if (F.IOConnectCallStructMethod(conn, 4, &in, sizeof in, &board, &boardSize)) board = 4;
     // Sensor IDs as in each board's CameraSetup.plist (the 4S keeps the iPhone 4's, as before).
-    if (board == 5) {
+    if (board == 71) {
+        s->fmts = front ? kFront6s : kBack6s;
+        s->nfmt = front ? COUNT(kFront6s) : COUNT(kBack6s);
+        s->sensor = front ? 0x0190 : 0x0247;
+    } else if (board == 5) {
         s->fmts = front ? kFront5 : kBack5;
         s->nfmt = front ? COUNT(kFront5) : COUNT(kBack5);
         s->sensor = front ? 0x9760 : 0x0149;
@@ -522,7 +729,7 @@ static CFTypeRef make_stream(CFTypeRef alloc, int front, u32 conn) {
     return obj;
 }
 
-__attribute__((visibility("default"))) OSStatus H1ISPCaptureDeviceCreate(CFTypeRef alloc, u32 flags, CFTypeRef* out) {
+__attribute__((visibility("default"))) OSStatus CAT(CAT(H, CAM_ISP), ISPCaptureDeviceCreate)(CFTypeRef alloc, u32 flags, CFTypeRef* out) {
     (void)flags;
     if (!out || !load()) return kErrParam;
     // One connection per stream: each runs its own host capture.
@@ -534,8 +741,8 @@ __attribute__((visibility("default"))) OSStatus H1ISPCaptureDeviceCreate(CFTypeR
                             (void*)device_copy, (void*)device_set};
     g_streamBase = (BaseClass){1, sizeof(Stream), 0, (void*)invalidate, (void*)stream_finalize, (void*)copy_desc,
                                (void*)stream_copy, (void*)stream_set};
-    g_devClass = (StreamClass){1, 0, 0, 0};
-    g_streamClass = (StreamClass){1, (void*)stream_start, (void*)stream_stop, 0};
+    g_devClass = (StreamClass){1, 0, 0, {0}};
+    g_streamClass = (StreamClass){1, (void*)stream_start, (void*)stream_stop, {0}};
     g_devVT = (VTable){0, &g_devBase, &g_devClass};
     g_streamVT = (VTable){0, &g_streamBase, &g_streamClass};
 

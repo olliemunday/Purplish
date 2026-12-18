@@ -67,7 +67,7 @@ struct CameraClient : UserClient {
         if (sel == 2) { stop(); return kIOReturnSuccess; }
         if (sel == 4 && o && outMax >= 4) {
             const std::string id = profile::dev().id;   // board for the guest's format table (purplishcam.c)
-            o[0] = id == "n41ap" ? 5 : id == "n94ap" ? 41 : id == "n78ap" ? 78 : 4;
+            o[0] = id == "n41ap" ? 5 : id == "n94ap" ? 41 : id == "n78ap" ? 78 : id == "n71ap" ? 71 : 4;
             *soutSize = 4;
             return kIOReturnSuccess;
         }
@@ -84,7 +84,8 @@ struct CameraClient : UserClient {
             *soutSize = 4;
             return kIOReturnSuccess;
         }
-        if (sel == 1 && sinSize >= 36 && o && outMax >= 8) {
+        // sel 5 = sel 1 for a 64-bit guest: in {fmt, 0, per plane (2) {base lo, base hi, bytes per row, width, height, 0}}.
+        if ((sel == 1 && sinSize >= 36 && o && outMax >= 8) || (sel == 5 && sinSize >= 56 && o && outMax >= 8)) {
             o[0] = 1;
             o[1] = frames;
             *soutSize = 8;
@@ -93,10 +94,12 @@ struct CameraClient : UserClient {
                 if (host_cam) return kIOReturnSuccess;   // no picture yet
                 testPattern(width, height, frames, front, y, uv);
             }
+            // Per plane i: base (guest address; a 64-bit va keeps the offset in its low 32 bits), bytes per row, rows.
             const uint32_t* pl = w + 1;
+            auto field = [&](int i, int k) { return sel == 5 ? pl[1 + 6 * i + (k ? k + 1 : 0)] : pl[4 * i + k]; };
             auto plane = [&](int i, const std::vector<uint8_t>& src, size_t rowBytes, size_t rows) {
-                uint32_t base = pl[4 * i], bpr = pl[4 * i + 1];
-                rows = std::min<size_t>(rows, pl[4 * i + 3]);
+                uint32_t base = field(i, 0), bpr = field(i, 1);
+                rows = std::min<size_t>(rows, field(i, 3));
                 size_t n = std::min<size_t>(rowBytes, bpr);
                 if (!base) return false;
                 for (size_t r = 0; r < rows; r++)
@@ -309,6 +312,10 @@ void registerCamera(std::shared_ptr<gfx::Gfx> g) {
     // The JPEG hardware is on every iOS 6 device, camera or not: without the service the Music app's Cover Flow
     // (MPPipelineJPEGDecoder) gives up on a cover before reading it (iPod touch 5G, iPad mini).
     const bool jpeg = profile::camera_plugin() || (v[0] == '6' && v[1] == '.');
+    if (profile::camera_plugin9()) {
+        kern::iokit::register_service("AppleH6CamIn", {"AppleH6CamIn"}, "<dict><key>FirmwareLoaded</key><true/></dict>");
+        kern::iokit::register_user_client("AppleH6CamIn", [](const std::string&, uint32_t) { return std::make_unique<CameraClient>(); });
+    }
     if (profile::camera_plugin()) {
         kern::iokit::register_service("AppleH1CamIn", {"AppleH1CamIn"}, "<dict></dict>");
         kern::iokit::register_user_client("AppleH1CamIn", [](const std::string&, uint32_t) { return std::make_unique<CameraClient>(); });
