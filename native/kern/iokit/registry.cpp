@@ -490,6 +490,18 @@ struct StubClient : UserClient {
         return kIOReturnUnsupported;
     }
 };
+// AppleCredentialManager (iOS 9+, LocalAuthentication / libACM). Probe client: logs what libACM sends.
+struct CredMgrClient : UserClient {
+    int externalMethod(uint32_t sel, const uint64_t* in, uint32_t nin, const void* sin_p, size_t sin, uint64_t* out, uint32_t* nout,
+                       void* sout_p, size_t* sout) override {
+        fprintf(stderr, "[iokit] AppleCredentialManager externalMethod(selector %u, %u scalars, %zu struct bytes, out cap %zu)\n", sel, nin, sin, sout ? *sout : 0);
+        if (sin_p) { const uint8_t* b = (const uint8_t*)sin_p; fprintf(stderr, "[acm] in:"); for (size_t i = 0; i < sin && i < 96; i++) fprintf(stderr, " %02x", b[i]); fprintf(stderr, "\n"); }
+        (void)in; (void)out; (void)sout_p;
+        *nout = 0;
+        *sout = 0;
+        return kIOReturnSuccess;
+    }
+};
 // AppleKeyStore with no passcode and no content protection keys: every call succeeds with zero
 // outputs, except selector 17 (MKBGetDeviceLockState) = 3 (kMobileKeyBagDisabled: no passcode), and the
 // key wrap pair securityd uses for every keychain item (aks_wrap_key / aks_unwrap_key): selector 10 wraps
@@ -838,6 +850,7 @@ std::map<std::string, UserClientFactory>& factories() {
     static std::map<std::string, UserClientFactory> f = {
         {"AppleKeyStore", [](const std::string&, uint32_t) { return std::make_unique<KeyStoreClient>(); }},
         {"AppleEffaceableStorage", [](const std::string&, uint32_t) { return std::make_unique<EffaceableClient>(); }},
+        {"AppleCredentialManager", [](const std::string&, uint32_t) { return std::make_unique<CredMgrClient>(); }},
         {"AppleCLCD", [](const std::string& c, uint32_t) { return std::make_unique<StubClient>(c); }},
         {"IOAESAccelerator", [](const std::string& c, uint32_t) { return std::make_unique<StubClient>(c); }},
         {"IOCoreSurfaceRoot", [](const std::string& c, uint32_t) { return std::make_unique<StubClient>(c); }},
@@ -1130,6 +1143,15 @@ void Registry::load_device_tree(const std::string& path) {
         // ("Unable to connect to CryptoAcceleratorEncrypt", SIGABRT) when it is missing. Open succeeds, requests are
         // unsupported (stub client): no backup is made, but the daemon stays up.
         if (profile::ios9plus()) {
+            auto cm = std::make_unique<Entry>();
+            cm->parent = pe;
+            cm->name = "AppleCredentialManager";
+            cm->classes = chain({"AppleCredentialManager"});
+            cm->id = next_id_++;
+            cm->props.kind = Value::Dict;
+            cm->set("IOClass", Value::s("AppleCredentialManager"));
+            cm->user_client = "AppleCredentialManagerUserClient";
+            pe->children.push_back(std::move(cm));
             auto ae = std::make_unique<Entry>();
             ae->parent = pe;
             ae->name = "IOAESAccelerator";
