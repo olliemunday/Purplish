@@ -119,6 +119,7 @@ Ret sys_bsdthread_create(Kernel& k, const uint32_t* a) {
         c.set_reg(15, entry & ~1u);
         c.set_cpsr(0x10 | ((entry & 1) ? 0x20 : 0));
     });
+    if (!nt) return Ret::fail(EAGAIN);   // host thread limit: pthread_create fails as at XNU's task thread limit
     if (getenv("IOSUSER_STK_TRACE")) fprintf(stderr, "[stk] %d create tid %llu flags 0x%x stack 0x%x size 0x%x pthread 0x%x\n", t.pid, (unsigned long long)nt->tid, flags, th_stack, stacksize, th_pthread);
     if (!(flags & kStartCustom)) { nt->stk_lo = th_stack - stacksize - mem::kPageSize; nt->stk_hi = th_stack + ((t.pthsize + mem::kPageMask) & ~mem::kPageMask); }
     nt->port->srights++;

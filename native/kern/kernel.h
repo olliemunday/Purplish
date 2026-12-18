@@ -149,7 +149,11 @@ public:
     std::string hpath_w(uint32_t a, bool follow = true) { return vfs.resolve_write(str(a), cwd(), follow); }
     // Creates a guest thread. If `start` is set, a host thread is spawned that builds the Jit,
     // sets the registers through `init` and runs; otherwise the caller's thread is used (main thread).
-    Thread* create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)> init);
+    // Returns nullptr when the host refuses a thread (start only; nothing is registered then). `host` is a host thread
+    // reserved earlier with reserve_host_thread (fork / posix_spawn take it before the child task exists).
+    Thread* create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)> init, std::shared_ptr<struct HostLaunch> host = nullptr);
+    static std::shared_ptr<struct HostLaunch> reserve_host_thread(Task& creator);
+    static int host_threads();   // live host threads running guest threads
     void run_current(Thread& th);              // run loop of the calling host thread
     void thread_exit(Thread& th);              // end of a thread's run loop (run_current / run_slice)
 #ifdef IOS_USER_COOPERATIVE

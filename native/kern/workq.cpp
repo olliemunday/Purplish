@@ -8,6 +8,7 @@
 // When the item is done the thread calls WQOPS_THREAD_RETURN: the kernel either re-enters
 // wqthread with the next item (reuse = 1, same stack) or parks the thread.
 #include <cerrno>
+#include <TargetConditionals.h>
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -90,6 +91,7 @@ bool spawn_wq_thread(Kernel& k, Task& t, uint32_t item, int prio = 0) {
     uint32_t self = base + kGuard + kStackSize, stack = base + kGuard, entry = t.wqthread;
     auto box = std::make_shared<Thread*>(nullptr);
     Thread* nt = k.create_thread(t, true, [box, entry, item, prio](cpu::Cpu& c) { enter_item(c, **box, entry, item, 0, prio); });
+    if (!nt) { t.mem->unmap(base, kGuard + kStackSize + pth); return false; }   // no host thread: the item waits
     *box = nt;
     nt->wq = true;
     nt->sigmask = kWqSigMask;
@@ -178,15 +180,32 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
 #else
         t.wq_idle++;
 #endif
-        auto idle_until = std::chrono::steady_clock::now() + std::chrono::seconds(kReducePoolSecs);
+        const auto parked_at = std::chrono::steady_clock::now();
+        auto idle_until = parked_at + std::chrono::seconds(kReducePoolSecs);
 #ifdef IOS_USER_COOPERATIVE
         idle_until = coop::deadline_once(me, idle_until);
 #endif
+        // Host thread pressure: every guest thread is a host thread, and iOS caps an app's threads (iOS 9 boots
+        // ~950 at peak, ~470 of them workqueue threads parked here). Past the threshold a parked thread retires
+        // after kPressureIdle instead of the 5 s window, waking in slices to see the pressure change.
+        static const int pressure = [] {   // IOSUSER_WQ_PRESSURE=<host threads> (0 = off); iPhone host default 500
+            const char* e = getenv("IOSUSER_WQ_PRESSURE");
+#if TARGET_OS_IPHONE
+            return e ? atoi(e) : 500;
+#else
+            return e ? atoi(e) : 0;
+#endif
+        }();
+        constexpr auto kPressureIdle = std::chrono::milliseconds(500);
         bool got = false;
         for (;;) {
             if (pop_item(t, item, &prio)) { got = true; break; }
             if (t.exiting) break;
-            if (k.ipc.cv.wait_key_until(lk, &t.wq_items, idle_until, ipc::WaitPoint::WorkqPark) == std::cv_status::timeout && t.wq_items.empty()) break;
+            auto now = std::chrono::steady_clock::now();
+            if (pressure > 0 && Kernel::host_threads() > pressure && now >= parked_at + kPressureIdle) break;
+            auto until = pressure > 0 ? std::min(idle_until, now + kPressureIdle) : idle_until;
+            if (k.ipc.cv.wait_key_until(lk, &t.wq_items, until, ipc::WaitPoint::WorkqPark) == std::cv_status::timeout && t.wq_items.empty()
+                && until == idle_until) break;
 #ifdef IOS_USER_COOPERATIVE
             if (k.ipc.cv.parked()) return Ret::fail(EINTR);   // cooperative: restart, still counted
 #endif

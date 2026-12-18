@@ -27,6 +27,10 @@
 namespace gfx { void y420_shadow(uint32_t id); }   // gfx/surface.cpp
 #include <signal.h>
 #include <pthread.h>
+#include <sys/sysctl.h>
+#include <condition_variable>
+#include <atomic>
+#include <memory>
 #include <algorithm>
 #include <array>
 
@@ -518,9 +522,94 @@ void Kernel::wire_cpu(Thread* raw, cpu::Cpu* c) {
     };
 }
 
-Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)> init) {
+// A host thread that waits for its body (create_thread hands it over once the guest thread is registered).
+struct HostLaunch {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::function<void()>* body = nullptr;
+};
+#ifdef IOS_USER_COOPERATIVE
+std::shared_ptr<HostLaunch> Kernel::reserve_host_thread(Task&) { return std::make_shared<HostLaunch>(); }   // no host threads
+int Kernel::host_threads() { return 0; }
+#else
+static std::atomic<int> g_host_threads{0};   // live guest host threads
+int Kernel::host_threads() { return g_host_threads.load(std::memory_order_relaxed); }
+std::shared_ptr<HostLaunch> Kernel::reserve_host_thread(Task& t) {
+    // IOSUSER_MAX_HOST_THREADS=<n>: refuse past n live guest host threads (the iPhone's per-app cap, on a Mac).
+    static const int cap = [] { const char* e = getenv("IOSUSER_MAX_HOST_THREADS"); return e ? atoi(e) : 0; }();
+    if (cap > 0 && g_host_threads.load() >= cap) {
+        fprintf(stderr, "[proc] pid %d (%s): no host thread (IOSUSER_MAX_HOST_THREADS %d): guest thread not created\n", t.pid, t.exe.c_str(), cap);
+        return nullptr;
+    }
+    auto launch = std::make_shared<HostLaunch>();
+    auto* hold = new std::shared_ptr<HostLaunch>(launch);
+    auto entry = [](void* p) -> void* {
+        std::unique_ptr<std::shared_ptr<HostLaunch>> l(static_cast<std::shared_ptr<HostLaunch>*>(p));
+        std::function<void()>* body;
+        {
+            std::unique_lock<std::mutex> lk((*l)->mu);
+            (*l)->cv.wait(lk, [&] { return (*l)->body != nullptr; });
+            body = (*l)->body;
+        }
+        std::unique_ptr<std::function<void()>> f(body);
+        (*f)();
+        g_host_threads--;
+        return nullptr;
+    };
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    // 2 MB: host VA is tight on iOS (no extended-virtual-addressing) and iOS 7 runs ~500 guest threads;
+    // measured use is ~30 KB per thread, the biggest frame a 64 KB buffer.
+    static const size_t stack = [] {   // IOSUSER_THREAD_STACK_KB overrides (A/B, overflow hunts)
+        const char* e = getenv("IOSUSER_THREAD_STACK_KB");
+        size_t kb = e ? strtoul(e, nullptr, 0) : 0;
+        // iOS 8 (64-bit): ~600 guest threads plus the 2x-mapped JIT pool ran the host out of VA at 2 MB
+        // (pthread_create EAGAIN, 2026-12-06); 512 KB is the iOS default for secondary threads.
+        // iPhone host: 512 KB for every profile. iOS 16 gives an app 7.3 GB of range with 3.9 GB of it the host
+        // shared cache; ~180 guest threads at 2 MB took 369 MB and iOS 6.1.4 (iPhone 5) ran out (2026-12-11).
+#if TARGET_OS_IPHONE
+        return kb >= 256 ? kb << 10 : (size_t)512 << 10;
+#else
+        return kb >= 256 ? kb << 10 : profile::ios8plus() ? (size_t)512 << 10 : (size_t)2 << 20;
+#endif
+    }();
+    pthread_attr_setstacksize(&attr, stack);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t pt;
+    int rc = pthread_create(&pt, &attr, entry, hold);
+    if (rc == EAGAIN && profile::ios8plus()) {
+        // Host VA or thread limit: retry with a smaller stack, then after a pause (exiting threads free theirs).
+        int maxth = 0; size_t sz = sizeof maxth;
+        sysctlbyname("kern.num_taskthreads", &maxth, &sz, nullptr, 0);   // XNU task_threadmax
+        fprintf(stderr, "[proc] pid %d (%s): host thread create failed (EAGAIN, %zu threads in task, %d guest host threads, host cap %d); retrying\n",
+                t.pid, t.exe.c_str(), t.threads.size(), g_host_threads.load(), maxth);
+        pthread_attr_setstacksize(&attr, (size_t)256 << 10);
+        for (int i = 0; i < 4 && rc == EAGAIN; i++) {
+            if (i) usleep(50000);
+            rc = pthread_create(&pt, &attr, entry, hold);
+        }
+    }
+    pthread_attr_destroy(&attr);
+    if (rc == 0) g_host_threads++;
+    if (rc != 0) {
+        delete hold;
+        fprintf(stderr, "[proc] pid %d (%s): no host thread (%s): guest thread not created\n", t.pid, t.exe.c_str(), strerror(rc));
+        return nullptr;
+    }
+    return launch;
+}
+#endif
+
+Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)> init, std::shared_ptr<HostLaunch> host) {
     // start == true: new host thread, caller holds ipc.mu (main.cpp, bsdthread_create, fork, spawn).
     // start == false: set up on the calling host thread, which then calls run_current().
+#ifndef IOS_USER_COOPERATIVE
+    // The host thread is made first, before anything is registered: when the host refuses one (EAGAIN, iOS caps an
+    // app's threads near 1024 and iOS 9 boots ~700 guest threads) this returns nullptr with nothing to undo, and the
+    // caller fails the guest call as XNU does at its thread limit (bsdthread_create EAGAIN, workqueue item waits).
+    std::shared_ptr<HostLaunch> launch = std::move(host);
+    if (start && !launch && !(launch = reserve_host_thread(t))) return nullptr;
+#endif
     auto th = std::make_unique<Thread>();
     Thread* raw = th.get();
     raw->task = &t;
@@ -620,47 +709,13 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
             if (setup()) run_current(*raw);
             else thread_exit(*raw);
         });
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        // 2 MB: host VA is tight on iOS (no extended-virtual-addressing) and iOS 7 runs ~500 guest threads;
-        // measured use is ~30 KB per thread, the biggest frame a 64 KB buffer.
-        static const size_t stack = [] {   // IOSUSER_THREAD_STACK_KB overrides (A/B, overflow hunts)
-            const char* e = getenv("IOSUSER_THREAD_STACK_KB");
-            size_t kb = e ? strtoul(e, nullptr, 0) : 0;
-            // iOS 8 (64-bit): ~600 guest threads plus the 2x-mapped JIT pool ran the host out of VA at 2 MB
-            // (pthread_create EAGAIN, 2026-12-06); 512 KB is the iOS default for secondary threads.
-            // iPhone host: 512 KB for every profile. iOS 16 gives an app 7.3 GB of range with 3.9 GB of it the host
-            // shared cache; ~180 guest threads at 2 MB took 369 MB and iOS 6.1.4 (iPhone 5) ran out (2026-12-11).
-#if TARGET_OS_IPHONE
-            return kb >= 256 ? kb << 10 : (size_t)512 << 10;
-#else
-            return kb >= 256 ? kb << 10 : profile::ios8plus() ? (size_t)512 << 10 : (size_t)2 << 20;
-#endif
-        }();
-        pthread_attr_setstacksize(&attr, stack);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_t pt;
-        int rc = pthread_create(&pt, &attr, [](void* p) -> void* {
-            std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()>*>(p));
-            (*f)();
-            return nullptr;
-        }, body);
-        if (rc == EAGAIN && profile::ios8plus()) {
-            // Host VA or thread limit: retry with a smaller stack, then after a pause (exiting threads free theirs).
-            fprintf(stderr, "[proc] pid %d (%s): host thread create failed (EAGAIN, %zu threads in task); retrying\n",
-                    t.pid, t.exe.c_str(), t.threads.size());
-            pthread_attr_setstacksize(&attr, (size_t)256 << 10);
-            for (int i = 0; i < 20 && rc == EAGAIN; i++) {
-                if (i) usleep(50000);
-                rc = pthread_create(&pt, &attr, [](void* p) -> void* {
-                    std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()>*>(p));
-                    (*f)();
-                    return nullptr;
-                }, body);
-            }
+#ifndef IOS_USER_COOPERATIVE
+        {
+            std::lock_guard<std::mutex> g(launch->mu);
+            launch->body = body;
         }
-        pthread_attr_destroy(&attr);
-        if (rc != 0) { delete body; throw std::system_error(rc, std::generic_category(), "guest host thread"); }
+        launch->cv.notify_one();
+#endif
     } else {
         setup();
     }

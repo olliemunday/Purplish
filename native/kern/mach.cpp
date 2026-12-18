@@ -1061,6 +1061,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             c.set_reg(15, pc & ~1u);
             c.set_cpsr(0x10 | (thumb ? 0x20 : 0));
         });
+        if (!nt) { simple(6 /* KERN_RESOURCE_SHORTAGE */); break; }
         Reply r(m); r.port(send_right(nt->port));
         rep = r.build();
         if (trace) fprintf(stderr, "[thr] thread_create_running pc 0x%x sp 0x%x r0 0x%x -> tid %llu\n", st[15], st[13], st[0], (unsigned long long)nt->tid);
@@ -1078,6 +1079,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             c.set_reg(15, pc & ~1u);
             c.set_cpsr(0x10 | (thumb ? 0x20 : 0));
         });
+        if (!nt) { simple(6 /* KERN_RESOURCE_SHORTAGE */); break; }
         nt->pending = ps;
         Reply r(m); r.port(send_right(nt->port));
         rep = r.build();

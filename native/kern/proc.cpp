@@ -160,6 +160,8 @@ Ret do_fork(Kernel& k, bool vfork) {
     ctx.cpsr &= ~(1u << 29);   // carry clear: success
     ctx.r[1] = 1;              // libSystem's fork stub: r1 != 0 in the child
     if (ctx.is64) { ctx.a64.pstate &= ~(1u << 29); ctx.a64.x[1] = 1; }   // A64: same in x1
+    auto host = k.reserve_host_thread(p);   // before the child exists: nothing to undo when the host has no thread
+    if (!host) return Ret::fail(EAGAIN);
     std::unique_lock<std::mutex> lk(k.ipc.mu);
     Task* c = k.create_task(m.get(), p.exe, &p);
     inherit_state(*c, p);
@@ -175,7 +177,7 @@ Ret do_fork(Kernel& k, bool vfork) {
     ctx.r[0] = (uint32_t)c->pid;
     if (ctx.is64) ctx.a64.x[0] = (uint32_t)c->pid;
     uint32_t mask = k.thread().sigmask;
-    Thread* nt = k.create_thread(*c, true, [ctx](cpu::Cpu& cc) { cc.load(ctx); });
+    Thread* nt = k.create_thread(*c, true, [ctx](cpu::Cpu& cc) { cc.load(ctx); }, host);
     nt->sigmask = mask;
     auto us = (now_ns() - t0) / 1000;
     fprintf(stderr, "[proc] %d %s: %s -> child pid %d (%llu us) t=%.3f\n", p.pid, p.exe.c_str(), vfork ? "vfork" : "fork", c->pid, (unsigned long long)us, perf::t_s());
@@ -616,6 +618,8 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
         fprintf(stderr, "[proc] %d: posix_spawn %s: %s\n", p.pid, path.c_str(), err.c_str());
         return Ret::fail(ENOEXEC);
     }
+    auto host = k.reserve_host_thread(p);   // before the child exists: nothing to undo when the host has no thread
+    if (!host) return Ret::fail(EAGAIN);
     std::unique_lock<std::mutex> lk(k.ipc.mu);
     Task* c = k.create_task(m.get(), exe, &p);
     inherit_state(*c, p);
@@ -655,7 +659,7 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
 #else
         (void)kp; (void)c; (void)suspended;   // cooperative: starts running (no safe-point parking)
 #endif
-    });
+    }, host);
     nt->sigmask = sigmask;
 #ifdef IOS_USER_COOPERATIVE
     if (suspended) fprintf(stderr, "[proc] spawn: POSIX_SPAWN_START_SUSPENDED not supported on the cooperative scheduler\n");
