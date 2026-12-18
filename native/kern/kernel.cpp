@@ -147,6 +147,18 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
         Thread* t = g_cur;
         if (!t || !t->cpu || !t->task || !t->task->mem) { snprintf(b, n, "host"); return; }   // spawn waits run before the CPU exists
         int o = snprintf(b, n, "pid %d tid %llu pc=%08x lr=%08x bt:", t->task->pid, (unsigned long long)t->tid, t->cpu->reg(15), t->cpu->reg(14));
+        if (t->cpu->is64()) {   // A64: x29 chain, [fp] = caller fp, [fp+8] = return address (64-bit window: low 32 bits of the VA)
+            uint64_t fp64 = abi64::win(t->cpu->xreg(29));
+            for (int i = 0; i < 16 && fp64 && o > 0 && (size_t)o + 12 < n; i++) {
+                uint64_t fr[2] = {};
+                if (!t->task->mem->read((uint32_t)fp64, fr, 16)) break;
+                o += snprintf(b + o, n - o, " %08x", (uint32_t)fr[1]);
+                uint64_t nf = abi64::win(fr[0]);
+                if (nf <= fp64) break;
+                fp64 = nf;
+            }
+            return;
+        }
         uint32_t fp = t->cpu->reg(7);   // r7 frame chain (iOS ARM/Thumb convention): [fp] = caller fp, [fp+4] = return address
         for (int i = 0; i < 16 && fp && o > 0 && (size_t)o + 12 < n; i++) {
             uint32_t fr[2] = {};
