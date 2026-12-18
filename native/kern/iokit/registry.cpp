@@ -868,7 +868,126 @@ void register_service(const std::string& name, const std::vector<std::string>& c
 }
 
 std::string serialize_xml(const Value& v) { std::string o; ser(v, o); return o; }
-ValueRef parse_xml(const std::string& text) { Parser p(text); return p.value(); }
+
+// OSSerializeBinary (xnu libkern OSSerializeBinary.h, iOS 8+ *_bin routines and OOL matching): signature word 0xd3,
+// then tokens: type bits 24-30, bit 31 = last element of its collection, low 24 bits = length/count/value.
+// Data is padded to 4 bytes; a Number carries 8 bytes (token length = bit size); Object refers to an earlier
+// object by creation index (every non-reference object counts, dictionary key symbols included).
+namespace {
+enum : uint32_t { kBinDict = 1, kBinArray = 2, kBinSet = 3, kBinNumber = 4, kBinSymbol = 8, kBinString = 9, kBinData = 10, kBinBool = 11, kBinObject = 12 };
+struct BinParser {
+    const uint8_t* p; size_t n, pos = 4;
+    std::vector<ValueRef> objs;
+    bool bad = false;
+    uint32_t word() { if (pos + 4 > n) { bad = true; return 0; } uint32_t w; memcpy(&w, p + pos, 4); pos += 4; return w; }
+    ValueRef obj(bool* last, int depth) {
+        uint32_t t = word();
+        if (bad || depth > 64) { bad = true; return nullptr; }
+        *last = t >> 31;
+        uint32_t type = (t >> 24) & 0x7f, len = t & 0xffffff;
+        ValueRef v;
+        switch (type) {
+        case kBinDict: case kBinArray: case kBinSet: {
+            v = std::make_shared<Value>();
+            v->kind = type == kBinDict ? Value::Dict : Value::Array;
+            objs.push_back(v);
+            if (!len) break;
+            for (bool end = false; !end && !bad;) {
+                if (type == kBinDict) {
+                    bool kl;
+                    ValueRef k = obj(&kl, depth + 1);
+                    if (bad || !k || k->kind != Value::String) { bad = true; return nullptr; }
+                    ValueRef x = obj(&end, depth + 1);
+                    if (bad || !x) return nullptr;
+                    v->dict.emplace_back(k->str, x);
+                } else {
+                    ValueRef x = obj(&end, depth + 1);
+                    if (bad || !x) return nullptr;
+                    v->array.push_back(x);
+                }
+            }
+            break;
+        }
+        case kBinNumber: {
+            if (len > 64) { bad = true; return nullptr; }
+            uint32_t lo = word(), hi = word();
+            v = Value::n((uint64_t)lo | ((uint64_t)hi << 32), (int)len);
+            objs.push_back(v);
+            break;
+        }
+        case kBinSymbol: case kBinString: case kBinData: {
+            size_t padded = ((size_t)len + 3) & ~size_t(3);
+            if (pos + padded > n) { bad = true; return nullptr; }
+            std::string b((const char*)p + pos, len);
+            pos += padded;
+            if (type != kBinData && !b.empty() && b.back() == 0) b.pop_back();
+            v = type == kBinData ? Value::d(b) : Value::s(b);
+            objs.push_back(v);
+            break;
+        }
+        case kBinBool: v = Value::boolean(len != 0); objs.push_back(v); break;
+        case kBinObject:
+            if (len >= objs.size()) { bad = true; return nullptr; }
+            return objs[len];
+        default: bad = true; return nullptr;
+        }
+        return v;
+    }
+};
+bool is_bin(const std::string& t) { return t.size() >= 4 && memcmp(t.data(), "\xd3\0\0\0", 4) == 0; }
+void bin_word(std::string& o, uint32_t w) { o.append((const char*)&w, 4); }
+void ser_bin(const Value& v, std::string& o, bool last) {
+    const uint32_t L = last ? 0x80000000u : 0;
+    auto blob = [&](uint32_t type, const std::string& s, bool nul, uint32_t L) {
+        uint32_t len = (uint32_t)s.size() + (nul ? 1 : 0);
+        bin_word(o, (type << 24) | len | L);
+        o += s;
+        if (nul) o.push_back(0);
+        while (o.size() & 3) o.push_back(0);
+    };
+    switch (v.kind) {
+    case Value::Dict:
+        bin_word(o, (kBinDict << 24) | (uint32_t)v.dict.size() | L);
+        for (size_t i = 0; i < v.dict.size(); i++) {
+            blob(kBinSymbol, v.dict[i].first, true, 0);   // keys are never "last"
+            ser_bin(*v.dict[i].second, o, i + 1 == v.dict.size());
+        }
+        break;
+    case Value::Array:
+        bin_word(o, (kBinArray << 24) | (uint32_t)v.array.size() | L);
+        for (size_t i = 0; i < v.array.size(); i++) ser_bin(*v.array[i], o, i + 1 == v.array.size());
+        break;
+    case Value::String: blob(kBinString, v.str, false, L); break;   // string length excludes the NUL (symbols include it)
+    case Value::Data: blob(kBinData, v.str, false, L); break;
+    case Value::Number:
+        bin_word(o, (kBinNumber << 24) | (uint32_t)v.bits | L);
+        bin_word(o, (uint32_t)v.num);
+        bin_word(o, (uint32_t)(v.num >> 32));
+        break;
+    case Value::Bool: bin_word(o, (kBinBool << 24) | (v.b ? 1u : 0u) | L); break;
+    }
+}
+}  // namespace
+
+std::string serialize_bin(const Value& v) {
+    std::string o;
+    bin_word(o, 0xd3);
+    ser_bin(v, o, true);
+    return o;
+}
+
+ValueRef parse_xml(const std::string& text) {
+    if (is_bin(text)) {
+        BinParser bp{(const uint8_t*)text.data(), text.size()};
+        bool last = false;
+        ValueRef v = bp.obj(&last, 0);
+        return bp.bad ? nullptr : v;
+    }
+    // Text callers used to pass c_str(): the OOL copy's trailing NUL ended the text there.
+    const std::string t = text.find('\0') != std::string::npos ? std::string(text.c_str()) : text;   // Parser keeps a reference
+    Parser p(t);
+    return p.value();
+}
 
 const Value* Value::get(const std::string& k) const {
     for (auto& [kk, v] : dict)
@@ -1406,6 +1525,8 @@ static void bindTaskMemory(UserClientHost& h, Task& t, Kernel& k) {
 #endif
 }
 
+static constexpr uint64_t kIOServerVersion = 0x20140421;   // kIOKitServerVersionMarch2014 (xnu-2782): any value makes libIOKit use the _bin routines
+
 void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, Iter* it, Conn* conn) {
     Message& m = *mp;
     Req q(m);
@@ -1422,6 +1543,21 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         std::string x = serialize_xml(v);
         std::vector<uint8_t> b(x.begin(), x.end());
         b.push_back(0);
+        uint32_t n = (uint32_t)b.size();
+        Reply r(m); r.ool(std::move(b)); r.ndr(); r.u32(n);
+        rep = r.build();
+    };
+    // io_struct_inband_t at word `i`: {count, bytes padded to 4}.
+    auto inband = [&](int i, int* next) {
+        uint32_t cnt = std::min<uint32_t>(q.arg(i), 4096), off = q.args_off() + 4 * (i + 1);
+        std::string s;
+        if (off + cnt <= m.data.size()) s.assign((const char*)m.data.data() + off, cnt);
+        if (next) *next = i + 1 + (int)((cnt + 3) / 4);
+        return s;
+    };
+    auto bin_ool_value = [&](const Value& v) {
+        std::string x = serialize_bin(v);
+        std::vector<uint8_t> b(x.begin(), x.end());
         uint32_t n = (uint32_t)b.size();
         Reply r(m); r.ool(std::move(b)); r.ndr(); r.u32(n);
         rep = r.build();
@@ -1472,7 +1608,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         std::string text;
         if (m.id == 2804) text = q.cstr(0);
         else if (Desc* d = q.desc(0)) text.assign(d->ool.begin(), d->ool.end());
-        ValueRef md = parse_xml(text.c_str());
+        ValueRef md = parse_xml(text);
         std::vector<Entry*> found = md ? match(*md) : std::vector<Entry*>{};
         fprintf(stderr, "[iokit] get_matching_services %s -> %zu\n", text.c_str(), found.size());
         Reply r(m); r.port(send(new_iter(std::move(found))));
@@ -1485,7 +1621,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         std::string text;
         if (mid == 2873) text = q.cstr(0);
         else if (Desc* d = q.desc(0)) text.assign(d->ool.begin(), d->ool.end());
-        ValueRef md = parse_xml(text.c_str());
+        ValueRef md = parse_xml(text);
         std::vector<Entry*> found = md ? match(*md) : std::vector<Entry*>{};
         if (k_.trace || found.empty()) fprintf(stderr, "[iokit] get_matching_service %s -> %zu\n", text.c_str(), found.size());
         Reply r(m);
@@ -1610,7 +1746,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         Desc* d = q.desc(0);
         std::string text = d ? std::string(d->ool.begin(), d->ool.end()) : "";
         fprintf(stderr, "[iokit] set_properties(%s, %s)\n", target ? target->name.c_str() : "?", text.c_str());
-        if (ValueRef v = parse_xml(text.c_str()); v && target)
+        if (ValueRef v = parse_xml(text); v && target)
             for (auto& [k, x] : v->dict) {
                 target->set(k, x);
                 // iPhone OS 1.x/2.x SpringBoard -setBacklightFactor: (1.0 0x3b1ec, IOHIDEventSystemSetProperty): 0 = off.
@@ -1832,7 +1968,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         int nx = 0;
         std::string type = q.cstr(0, &nx);
         std::string text = q.cstr(nx);
-        ValueRef md = parse_xml(text.c_str());
+        ValueRef md = parse_xml(text);
         std::vector<Entry*> found = md ? match(*md) : std::vector<Entry*>{};
         fprintf(stderr, "[iokit] add_notification(%s, %s) -> %zu now\n", type.c_str(), text.c_str(), found.size());
         if (type != "IOServicePublish" && type != "IOServiceFirstPublish" && type != "IOServiceMatched" && type != "IOServiceFirstMatch") found.clear();
@@ -1861,6 +1997,73 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
             fprintf(stderr, "[iokit] add_interest_notification(%s, %s) by pid %d, %zu ref bytes\n", target ? target->name.c_str() : "?",
                     type.c_str(), sender.pid, rb);
         Reply r(m); r.port(send(obj));
+        rep = r.build();
+        break;
+    }
+    // ---- iOS 8+ (xnu-2782/3248): io_server_version and the *_bin routines it makes libIOKit use. Matching
+    // dictionaries and results are OSSerializeBinary; inband arrays are {count, bytes padded to 4}. ----
+    case 2877: {  // io_server_version(master_port) -> version (u64)
+        static const bool off = getenv("IOSUSER_NO_IO_SERVER_VERSION") != nullptr;   // A/B: libIOKit's old XML routines
+        if (!profile::ios8plus() || off) { simple(MIG_BAD_ID); break; }
+        Reply r(m); r.ndr(); r.u32(0); r.u64(kIOServerVersion);
+        rep = r.build();
+        break;
+    }
+    case 2878: {  // io_registry_entry_get_properties_bin -> OOL
+        if (!target) { simple(kIOReturnBadArgument); break; }
+        bin_ool_value(target->props);
+        break;
+    }
+    case 2879: {  // io_registry_entry_get_property_bin(plane, name, options) -> OOL
+        int nx = 0, nx2 = 0;
+        std::string plane = q.cstr(0, &nx);
+        std::string name = q.cstr(nx, &nx2);
+        uint32_t options = q.arg(nx2);
+        const Value* v = nullptr;
+        if (target) {
+            std::vector<Entry*> order;
+            if (options & 1) {   // kIORegistryIterateRecursively
+                if (options & 2) for (Entry* e = target; e; e = e->parent) order.push_back(e);   // ...Parents
+                else walk(target, order);
+            } else order.push_back(target);
+            for (Entry* e : order)
+                if ((v = e->props.get(name))) break;
+        }
+        if (k_.trace || !v) fprintf(stderr, "[iokit] get_property_bin(%s, \"%s\") -> %s\n", target ? target->name.c_str() : "?", name.c_str(), v ? "ok" : "not found");
+        if (!v) { simple(kIOReturnNotFound); break; }
+        bin_ool_value(*v);
+        break;
+    }
+    case 2880:    // io_service_get_matching_service_bin(matching) -> service
+    case 2881: {  // io_service_get_matching_services_bin(matching) -> existing iterator
+        std::string text = inband(0, nullptr);
+        ValueRef md = parse_xml(text);
+        std::vector<Entry*> found = md ? match(*md) : std::vector<Entry*>{};
+        if (k_.trace || found.empty()) fprintf(stderr, "[iokit] %s_bin(%zu bytes) -> %zu\n", mid == 2880 ? "get_matching_service" : "get_matching_services", text.size(), found.size());
+        Reply r(m);
+        if (mid == 2881) r.port(send(new_iter(std::move(found))));
+        else if (found.empty()) r.port(Right{});
+        else r.port(send(port_of(found[0])));
+        rep = r.build();
+        break;
+    }
+    case 2882: {  // io_service_match_property_table_bin(service, matching) -> matches
+        ValueRef md = parse_xml(inband(0, nullptr));
+        bool ok = false;
+        if (md && target) { std::vector<Entry*> f = match(*md); ok = std::find(f.begin(), f.end(), target) != f.end(); }
+        Reply r(m); r.ndr(); r.u32(0); r.u32(ok);
+        rep = r.build();
+        break;
+    }
+    case 2883: case 2884: {  // io_service_add_notification_bin (ILP32 2883, LP64 2884): type, matching, wake_port, ref
+        int nx = 0;
+        std::string type = q.cstr(0, &nx);
+        std::string text = inband(nx, nullptr);
+        ValueRef md = parse_xml(text);
+        std::vector<Entry*> found = md ? match(*md) : std::vector<Entry*>{};
+        fprintf(stderr, "[iokit] add_notification_bin(%s, %zu bytes) -> %zu now\n", type.c_str(), text.size(), found.size());
+        if (type != "IOServicePublish" && type != "IOServiceFirstPublish" && type != "IOServiceMatched" && type != "IOServiceFirstMatch") found.clear();
+        Reply r(m); r.port(send(new_iter(std::move(found))));
         rep = r.build();
         break;
     }

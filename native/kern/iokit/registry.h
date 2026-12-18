@@ -40,7 +40,8 @@ using ValueRef = std::shared_ptr<Value>;
 void set_host_battery(int percent, bool charging, bool external);
 
 std::string serialize_xml(const Value& v);        // OSSerialize XML (what IOCFUnserialize reads)
-ValueRef parse_xml(const std::string& text);      // IOCFSerialize XML (matching dicts, set_properties)
+ValueRef parse_xml(const std::string& text);      // IOCFSerialize XML (matching dicts, set_properties); also OSSerializeBinary (0xd3 signature)
+std::string serialize_bin(const Value& v);        // OSSerializeBinary (iOS 8+ *_bin routines)
 
 struct Entry {
     std::string name;             // IOService plane name
