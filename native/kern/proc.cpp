@@ -380,8 +380,11 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         t.threadstart = t.wqthread = t.pthsize = 0;
         t.wq_fineprio = false;
         t.targconc = t.dispatchqueue_offset = 0;
-        t.wq_open = false;
-        t.wq_items.clear();
+        {
+            std::lock_guard<std::mutex> g(t.wq_mu);
+            t.wq_open = false;
+            t.wq_items.clear();
+        }
         t.mmap_hint = 0x00100000;
     }
 #ifdef __APPLE__
@@ -1928,7 +1931,11 @@ Ret proc_pidinfo(Kernel& k, int pid, uint32_t flavor, uint64_t arg, uint32_t buf
         return Ret::ok(n - 1);
     }
     case 12: {
-        uint32_t b[4] = {(uint32_t)t->wq_threads, (uint32_t)std::max(0, t->wq_threads - t->wq_idle), 0, 0};
+        uint32_t b[4];
+        {
+            std::lock_guard<std::mutex> g(t->wq_mu);
+            b[0] = (uint32_t)t->wq_threads; b[1] = (uint32_t)std::max(0, t->wq_threads - t->wq_idle); b[2] = b[3] = 0;
+        }
         if (!k.mem().write(buf, b, 16)) return Ret::fail(EFAULT);
         return Ret::ok(16);
     }

@@ -46,7 +46,13 @@ constexpr int kReducePoolSecs = 5;   // WQ_REDUCE_POOL_WINDOW_USECS
 // (xnu workq_threadmask = threadmask | sigcantmask); the thread kept at this on every return.
 constexpr uint32_t kWqSigMask = ~0x11ff8u;
 
-// Highest priority (lowest number) first, FIFO within a priority. Ipc::mu held.
+// Workqueue state (Task::wq_*) has its own lock, Task::wq_mu, not Ipc::mu: libdispatch parks and requests a
+// worker around nearly every item, and with the global lock that was the busiest Ipc::mu site after mach_msg.
+// Idle threads still park on Ipc::cv (WaitHub works with any mutex: each waiter links its node under its own
+// lock, and notifiers only take the hub's list lock), so exit's notify_all and the keyed wakeups reach them.
+// Only spawning a thread needs Ipc::mu (port right, thread creation): it is taken with wq_mu released.
+
+// Highest priority (lowest number) first, FIFO within a priority. Task::wq_mu held.
 bool pop_item(Task& t, uint32_t& item, int* prio = nullptr) {
     if (t.wq_items.empty()) return false;
     auto best = t.wq_items.begin();
@@ -81,7 +87,7 @@ void enter_item(cpu::Cpu& c, const Thread& th, uint32_t entry, uint32_t item, ui
     c.set_cpsr(0x10 | ((entry & 1) ? 0x20 : 0));
 }
 
-// New workqueue thread for `item`. Ipc::mu held.
+// New workqueue thread for `item`. Ipc::mu held, wq_mu not; the caller counted it in t.wq_threads.
 bool spawn_wq_thread(Kernel& k, Task& t, uint32_t item, int prio = 0) {
     uint32_t pth = (t.pthsize + mem::kPageMask) & ~mem::kPageMask;
     int err;
@@ -100,14 +106,28 @@ bool spawn_wq_thread(Kernel& k, Task& t, uint32_t item, int prio = 0) {
     nt->stk_lo = base; nt->stk_hi = self + pth;
     nt->port->srights++;
     nt->wq_kport = k.ipc.insert(t, ipc::Right{nt->port, ipc::PORT_SEND});
-    t.wq_threads++;
     if (k.trace) fprintf(stderr, "[wq] %d new workqueue thread tid %llu for item 0x%x (self 0x%x)\n", t.pid, (unsigned long long)nt->tid, item, self);
     return true;
 }
 
+// One more worker for `item`: counted under wq_mu (held via lk), created under Ipc::mu with wq_mu
+// released (lock order), then lk is held again. On failure the item goes back to the front.
+bool spawn_unlocked(Kernel& k, Task& t, std::unique_lock<std::mutex>& lk, uint32_t item, int prio, int back_prio) {
+    t.wq_threads++;
+    lk.unlock();
+    bool ok;
+    {
+        std::lock_guard<std::mutex> g(k.ipc.mu);
+        ok = spawn_wq_thread(k, t, item, prio);
+    }
+    lk.lock();
+    if (!ok) { t.wq_threads--; t.wq_items.push_front({item, back_prio}); }
+    return ok;
+}
+
 Ret sys_workq_open(Kernel& k, const uint32_t*) {
-    std::lock_guard<std::mutex> g(k.ipc.mu);
     Task& t = k.task();
+    std::lock_guard<std::mutex> g(t.wq_mu);
     if (!t.wqthread) return Ret::fail(EINVAL);
     t.wq_open = true;
     if (k.trace) fprintf(stderr, "[wq] %d workq_open\n", t.pid);
@@ -118,7 +138,13 @@ Ret sys_workq_open(Kernel& k, const uint32_t*) {
 Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
     Thread& me = k.thread();
-    std::unique_lock<std::mutex> lk(k.ipc.mu);
+    if ((int)a[0] == kThreadReturn && me.wq && me.sigmask != kWqSigMask) {
+        // Back to the default workqueue thread mask. Thread masks are under Ipc::mu (kill / sigprocmask
+        // read them from other threads); taken here, before wq_mu (lock order), and only when it changed.
+        std::lock_guard<std::mutex> g(k.ipc.mu);
+        me.sigmask = kWqSigMask;
+    }
+    std::unique_lock<std::mutex> lk(t.wq_mu);
     if ((int)a[0] == kQueueNewSpiSupp) return Ret::ok(0);
     if ((int)a[0] == kQueueReqThreads) {
         if (!t.wqthread) return Ret::fail(EINVAL);
@@ -137,7 +163,7 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
             if (t.wq_threads < kMaxWqThreads) {
                 uint32_t item; int pr;
                 pop_item(t, item, &pr);
-                if (!spawn_wq_thread(k, t, item, pr)) { t.wq_items.push_front({item, pr}); return Ret::fail(ENOMEM); }
+                if (!spawn_unlocked(k, t, lk, item, pr, pr)) return Ret::fail(ENOMEM);
             } else if (!(a[3] & kWqOvercommit)) {
                 // at the thread limit: the request waits for a returning thread
             }
@@ -159,7 +185,7 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
         if (t.wq_threads < kMaxWqThreads) {
             uint32_t item;
             pop_item(t, item);
-            if (!spawn_wq_thread(k, t, item)) { t.wq_items.push_front({item, (int)a[3]}); return Ret::fail(ENOMEM); }
+            if (!spawn_unlocked(k, t, lk, item, 0, (int)a[3])) return Ret::fail(ENOMEM);
         }
         return Ret::ok(0);
     }
@@ -169,8 +195,7 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
         return Ret::fail(ESRCH);
     }
     case kThreadReturn: {
-        if (!me.wq) return Ret::fail(EINVAL);
-        me.sigmask = kWqSigMask;   // reset to the default workqueue thread mask
+        if (!me.wq) return Ret::fail(EINVAL);   // (mask reset to kWqSigMask above, under Ipc::mu)
         uint32_t item; int prio = 0;
 #ifdef IOS_USER_COOPERATIVE
         // A parked idle thread stays counted (QUEUE_ADD must see it as idle, or every add while a

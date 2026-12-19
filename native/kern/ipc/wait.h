@@ -8,8 +8,9 @@
 // task: ~130 threads at ~5000 messages/s burned 6-8 host cores in futex wakeups alone.
 //
 // Each waiter has its own condition variable on its stack, linked into the hub while it waits.
-// Waiters always hold Ipc::mu when they register; notifiers may or may not hold it, so the
-// list has its own small lock (order: Ipc::mu, then list_mu_). Keyed waits also wake every
+// Waiters hold their own lock when they register (Ipc::mu, or Task::wq_mu for workqueue parks);
+// notifiers may or may not hold it, so the list has its own small lock (order: the waiter's lock,
+// then list_mu_). Keyed waits also wake every
 // kKeyedRecheck to re-check their condition, as a backstop for a state change somewhere that
 // only used to be noticed through an unrelated broadcast.
 //

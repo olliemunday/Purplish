@@ -830,6 +830,9 @@ void Kernel::exit_task_locked(Task& t, int code, bool set_status) {
         if (th != current() && th->hthread) hostio::interrupt(th->hthread);
 #endif
     }
+    // A parking workqueue thread checks `exiting` under wq_mu, not Ipc::mu (kern/workq.cpp): taking it once
+    // here means it either saw the flag or is already linked in the hub when notify_all runs.
+    { std::lock_guard<std::mutex> g(t.wq_mu); }
     ipc.cv.notify_all();
     if (ipc.on_enqueue) ipc.on_enqueue(nullptr);
 }

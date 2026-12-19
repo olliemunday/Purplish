@@ -161,7 +161,8 @@ struct Task {
     SigAction sig[32];
     uint32_t sigpending = 0;                 // bit (sig - 1), under Ipc::mu
     SigInfoRec siginfo[32];                  // info of the pending (or last posted) signal, by sig
-    // workqueue
+    // workqueue, under wq_mu (kern/workq.cpp). Lock order: Ipc::mu, then wq_mu; never Ipc::mu while holding wq_mu.
+    std::mutex wq_mu;
     bool wq_open = false;
     std::deque<std::pair<uint32_t, int>> wq_items;   // (item, prio)
     int wq_idle = 0, wq_threads = 0;
