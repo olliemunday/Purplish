@@ -131,6 +131,10 @@ std::atomic<int> g_scan_next{0};
 // iOS 3 (config().known_network): the card starts unassociated; WiFiManager's autojoin scans,
 // finds the known network and associates (SET ASSOCIATE), which links at once.
 std::atomic<bool> g_assoc{false};
+// Signal every version reports: strongest the scale allows. Bars derive from it (iOS 6: ceil(3 * (rssi-min)/(max-min)),
+// clamped), so it sits at the RSSI bounds' max (-30 dBm) and all versions draw full bars.
+constexpr int32_t kRssiMax = -30;
+std::atomic<bool> g_user_join{false};   // a SET ASSOCIATE has been seen (iOS 4/6/9 join flow)
 bool associated() { return !config().known_network || g_assoc.load(); }
 
 // The entitlements dictionary as IOKit XML (<dict>...</dict>, what IOCFUnserialize reads), or "".
@@ -235,6 +239,15 @@ void register_amfi() {
     kern::iokit::register_user_client("AppleMobileFileIntegrity", [](const std::string&, uint32_t) { return std::make_unique<AmfiClient>(); });
 }
 
+void link_listener_added() {
+    if (config().known_network) return;   // iOS 3 posts its own events
+    uint8_t ev[48] = {'e', 'n', '0'};
+    int32_t down = 0, rssi = kRssiMax;
+    memcpy(ev + 16, &down, 4);
+    memcpy(ev + 20, &rssi, 4);
+    post_kev(1, 6, 1, 4, ev, sizeof ev);   // LINK_CHANGED: up, rssi at 20
+}
+
 kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) {
     int32_t type = (int32_t)k.mem().r32(a + 16), val = (int32_t)k.mem().r32(a + 20);
     const bool lp64 = k.mem().is64;
@@ -267,12 +280,17 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
         // ASSOC_DONE (status 0) and link up at -45 dBm.
         if (!config().known_network && (type == 22 || type == 20)) {
             uint8_t ev[48] = {'e', 'n', '0'};
-            int32_t rssi = -45;
-            if (type == 22) {
+            int32_t rssi = kRssiMax;
+            if (type == 22 && profile::ios9plus() && !g_user_join.load()) {
+                // iOS 9 wifid resets the radio once at start-up (DISASSOCIATE, no join after it: the boot association is
+                // adopted). A real card keeps its association through that; posting link down here left wifid's link
+                // state (and so the status bar Wi-Fi bars) at the 1-bar floor until a later poll.
+            } else if (type == 22) {
                 uint32_t down = 1;
                 memcpy(ev + 16, &down, 4);
                 post_kev(1, 6, 1, 4, ev, sizeof ev);    // LINK_CHANGED: down
             } else {
+                g_user_join = true;
                 post_kev(1, 6, 1, 2, ev, 16);           // SSID_CHANGED
                 post_kev(1, 6, 1, 3, ev, 16);           // BSSID_CHANGED
                 post_kev(1, 6, 1, 9, ev, sizeof ev);    // ASSOC_DONE: status 0 (success) at 16
@@ -295,9 +313,9 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
     // en0 is associated from boot here, so no link event ever came and the bars sat at the 1-bar
     // floor. Post one link-up at the first current-network poll, as the driver does on association.
     static std::atomic<bool> link_posted{false};
-    if (type == 103 && !link_posted.exchange(true)) {
+    if ((type == 103 || type == 201) && !link_posted.exchange(true)) {
         uint8_t ev[48] = {'e', 'n', '0'};
-        int32_t down = 0, rssi = -45;
+        int32_t down = 0, rssi = kRssiMax;
         memcpy(ev + 16, &down, 4);
         memcpy(ev + 20, &rssi, 4);
         post_kev(1, 6, 1, 4, ev, sizeof ev);
@@ -315,7 +333,7 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
         put32(4, 1); put32(8, 6); put32(12, 0x2 | 0x8);    // channel 6, 20 MHz, 2.4 GHz
         // iOS 4 layout (from Apple80211's parser): noise 16, rssi 18, beacon 20, cap 22, bssid 24,
         // rate count 30, rates[15] 32, ssid_len 92, ssid 93.
-        put16(16, -92); put16(18, -45);                     // noise, rssi (dBm)
+        put16(16, -92); put16(18, (int16_t)kRssiMax);                     // noise, rssi (dBm)
         // iPhone OS 2.x reports RSSI on a positive scale, not dBm: Apple80211 `_addScanResultToList` drops a result
         // below the caller's minimum (Preferences passes 0, so -45 gave -3), and AirPortSettings
         // `_scanCompletedWithResults:` lists only RSSI >= SignalStrengthThreshold (default 10); its bars are
@@ -385,7 +403,7 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
     case 16:                                                                                  // RSSI (dBm)
         // 2.x: {version, num_radios, unit, rssi[4], aggregate, ext[4], ext aggregate}, positive scale
         if (config().apple80211_v2) w = {1, 1, 0, 60, 0, 0, 0, 60, 0, 0, 0, 0, 0};
-        else w = {1, 1, (uint32_t)-45, 0, 0, 0, (uint32_t)-45, 0};
+        else w = {1, 1, (uint32_t)kRssiMax, 0, 0, 0, (uint32_t)kRssiMax, 0};
         break;
     case 17: w = {1, 1, (uint32_t)-92, 0, 0, 0, (uint32_t)-92, 0}; break;                     // NOISE
     case 19: oval = 1; w = {1, 1, 1, 0, 0, 0}; break;                                         // POWER: on
@@ -408,10 +426,10 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
     case 21: oval = 1; w = {1, (uint32_t)oval}; break;   // ASSOCIATE_RESULT: SUCCESS (1; 0 is UNAVAILABLE, which iOS 6 wifid polls until its join times out)
     case 106:   // RSSI bounds {min, max, threshold}: iOS 6 wifid logs them as "Device RSSI bounds" (RSSI_MIN/MAX);
                 // real-driver-like values instead of zeros (the Wi-Fi bars come from the link event, not these)
-        w = {1, (uint32_t)-90, (uint32_t)-40, (uint32_t)-80};
+        w = {1, (uint32_t)-90, (uint32_t)kRssiMax, (uint32_t)-80};
         break;
     case 204:                                                                                 // RSSI bounds {min, max, threshold}: iOS 3
-        if (config().known_network) w = {1, (uint32_t)-90, (uint32_t)-40, (uint32_t)-80};      // scans drop networks below the threshold
+        if (config().known_network) w = {1, (uint32_t)-90, (uint32_t)kRssiMax, (uint32_t)-80};      // scans drop networks below the threshold
         else w = {1};
         break;
     case 23:                                                                                  // STATUS_DEV_NAME (iOS 3 event device)

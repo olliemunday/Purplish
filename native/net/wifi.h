@@ -14,6 +14,10 @@ void register_iokit();
 void register_amfi();   // AppleMobileFileIntegrity (entitlements); registered whether networking is on or off
 // main.cpp, once the kernel exists (AppleMobileFileIntegrity looks tasks up by audit-token pid).
 void attach(kern::Kernel& k);
+// A socket just subscribed to the 802.11 kernel events (class 6, subclass 1). The card has been up since boot, so the
+// link-up event it posted came before any listener; replay it (iOS 9+ wifid takes the link RSSI, hence the status bar
+// Wi-Fi bars, only from LINK_CHANGED).
+void link_listener_added();
 kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t req_addr);
 
 // csops(pid, CS_OPS_ENTITLEMENTS_BLOB = 7, buf, size): the target's entitlements blob from its

@@ -610,6 +610,7 @@ bool ioctl_hook(kern::Kernel& k, kern::HostFile& f, uint32_t req, uint32_t arg, 
         if (nr == 2 && e && arg) {   // SIOCSKEVFILT kev_request {vendor, class, subclass}
             k.mem().read(arg, e->kev, 12);
             if (config().trace) fprintf(stderr, "[net] %d SIOCSKEVFILT vendor %u class %u subclass %u\n", k.task().pid, e->kev[0], e->kev[1], e->kev[2]);
+            if (e->kev[0] == 1 && e->kev[1] == 6 && e->kev[2] == 1) wifi::link_listener_added();   // wifid (Apple80211 events)
         } else if (nr == 3 && e && arg) {   // SIOCGKEVFILT
             k.mem().write(arg, e->kev, 12);
         } else if (nr == 4 && arg) {        // SIOCGKEVVENDOR {u32 code; char string[200]}: "com.apple" = KEV_VENDOR_APPLE
