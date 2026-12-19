@@ -44,6 +44,9 @@ rm -r "$o6"
 # appcompat.dylib: per-app fixes, inserted into user apps (see appcompat.c)
 xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -dynamiclib \
   -install_name /usr/lib/purplish/appcompat.dylib "$here/appcompat.c" -L"$here" -lSystem -lobjc -o "$out/appcompat.dylib"
+# fullscreen.dylib: apps fill a non-stock panel size (PURPLISH_SCREEN; see fullscreen.c)
+xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -dynamiclib \
+  -install_name /usr/lib/purplish/fullscreen.dylib "$here/fullscreen.c" -L"$here" -lSystem -lobjc -o "$out/fullscreen.dylib"
 # jbme.dylib: JailbreakMe 3.0 in Safari on iOS 4.x (see jbme.c; 2.0 on iOS 3.1.x is jbme.armv6.dylib above): swaps the payload PDF for a host-side Cydia install
 xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -dynamiclib \
   -install_name /usr/lib/purplish/jbme.dylib "$here/jbme.c" -L"$here" -lSystem -lobjc -Wl,-undefined,dynamic_lookup -o "$out/jbme.dylib"
@@ -90,6 +93,7 @@ ldid -S"$here/appinstalld.entitlements" "$out/appinstalld"
 # ISMessageAddDownload and the App Store path (placeholder icon + progress) never starts.
 ldid -S"$here/appinstalld.entitlements" "$out/appinstalld.armv6"
 ldid -S "$out/appcompat.dylib"
+ldid -S "$out/fullscreen.dylib"
 [ ! -f "$out/tlsshim.dylib" ] || ldid -S "$out/tlsshim.dylib"
 [ ! -f "$out/tlsshim.armv6.dylib" ] || ldid -S "$out/tlsshim.armv6.dylib"
 ldid -S "$out/jbme.dylib"

@@ -686,6 +686,31 @@ static void seed_cydia_ui(const std::string& ov) {
     set_exec_rule(kCydiaUiRule, true);
 }
 
+// PURPLISH_SCREEN=<w>x<h> test switch (purplish.env; native/profile/profile.cpp sizes the panel): fullscreen.dylib
+// (apprt/ios/guest/fullscreen.c) tells every app's UIKit the panel's point size, so apps fill it instead of the
+// 480-point letterbox. iOS 6 only. The rule carries the size, so the one set last boot is remembered to clear it.
+static std::string g_fullscreen_rule;
+static void seed_fullscreen(const std::string& ov, bool on) {
+    if (!g_fullscreen_rule.empty()) set_exec_rule(g_fullscreen_rule, false);
+    g_fullscreen_rule.clear();
+    unsigned w = 0, h = 0;
+    const char* s = getenv("PURPLISH_SCREEN");
+    if (!on || !s || sscanf(s, "%ux%u", &w, &h) != 2 || w < 640 || h < w || (w & 1) || (h & 1)) return;
+    std::string dylib = guest_resource(@"fullscreen");
+    if (dylib.empty()) { LOG("no fullscreen.dylib in this build: PURPLISH_SCREEN apps stay letterboxed"); return; }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(ov + "/usr/lib/purplish", ec);
+    if (!fs::copy_file(dylib, ov + "/usr/lib/purplish/fullscreen.dylib", fs::copy_options::overwrite_existing, ec)) {
+        LOG("fullscreen: seed failed (%s)", ec.message().c_str());
+        return;
+    }
+    g_fullscreen_rule = "/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/fullscreen.dylib,PURPLISH_FS_PT=" +
+                        std::to_string(w / 2) + "x" + std::to_string(h / 2);
+    set_exec_rule(g_fullscreen_rule, true);
+    LOG("fullscreen: apps at %ux%u points", w / 2, h / 2);
+}
+
 static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     // App installs (appinstalld + the App Store path) are tested on iOS 3, 4, 5 and 6; other versions boot without them.
     // The per-app fixes (appcompat.dylib) are iOS 6 only.
@@ -705,6 +730,7 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
         seed_jbme(ov, @"jbme-armv6");
     }
     if (is_ios6()) seed_tls_shim(ov);
+    seed_fullscreen(ov, is_ios6());
     if (om != "2"&& om != "3" && om != "4" && om != "5" && !is_ios6()) { LOG("iOS %s: app installs and app fixes are off (iOS 2-6 only for now)", om.c_str()); return false; }
     if (is_ios6()) seed_app_compat(ov);
     // armv6 guests: the armv6 builds (armv6fix.py). iPhone OS 1/2 always are.

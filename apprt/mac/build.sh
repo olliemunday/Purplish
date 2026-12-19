@@ -92,6 +92,7 @@ if command -v ldid >/dev/null && "$ROOT/apprt/ios/guest/build.sh" "$GUEST"; then
   cp "$GUEST/appinstalld.armv6" "$R/appinstalld-armv6.guest"     # iPhone OS 1/2
   cp "$GUEST/syslogd-wrap.armv6" "$R/syslogd-wrap-armv6.guest"
   cp "$GUEST/appcompat.dylib" "$R/appcompat.guest"
+  cp "$GUEST/fullscreen.dylib" "$R/fullscreen.guest"            # PURPLISH_SCREEN apps full screen (iOS 6)
   cp "$GUEST/jbme.dylib" "$R/jbme.guest"
   cp "$GUEST/jbme.armv6.dylib" "$R/jbme-armv6.guest"            # JailbreakMe 2.0, iOS 3.1.x
   cp "$GUEST/cydiaui.dylib" "$R/cydiaui.guest"                  # Cydia's pre-iOS 7 button, iOS 3-6

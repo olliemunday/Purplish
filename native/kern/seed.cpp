@@ -237,6 +237,54 @@ static void seed_ios40_gscap(const std::string& overlay) {
     }
     CFRelease(caps);
 }
+// GSCapabilities screen-dimensions (iOS 5/6): SpringBoard rewrites the shm file from the display at start, but
+// UIKit processes launched before that (and SpringBoard itself) read the copy mkoverlay or the last boot left. When
+// the panel size differs from it (PURPLISH_SCREEN, profile.cpp), set main-screen-width/height to the panel pixels.
+// A file that already matches is left byte-identical.
+static void seed_screen_dims(const std::string& overlay) {
+    std::string path = overlay + "/private/var/shm/GSCapabilities";
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return;
+    std::string buf;
+    char tmp[16384];
+    for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
+    fclose(f);
+    uint32_t len = 0;
+    if (buf.size() >= 4) memcpy(&len, buf.data(), 4);
+    if (!len || 4 + (size_t)len > buf.size()) return;
+    CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data() + 4, (CFIndex)len);
+    CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, nullptr, nullptr);
+    CFRelease(in);
+    if (!pl) return;
+    CFMutableDictionaryRef dims = CFGetTypeID(pl) == CFDictionaryGetTypeID()
+        ? (CFMutableDictionaryRef)CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("screen-dimensions")) : nullptr;
+    if (!dims || CFGetTypeID(dims) != CFDictionaryGetTypeID()) { CFRelease(pl); return; }
+    auto num = [&](CFStringRef k) {
+        int v = 0;
+        CFTypeRef n = CFDictionaryGetValue(dims, k);
+        if (n && CFGetTypeID(n) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)n, kCFNumberIntType, &v);
+        return v;
+    };
+    int w = (int)profile::dev().screen_w, h = (int)profile::dev().screen_h;
+    if (num(CFSTR("main-screen-width")) == w && num(CFSTR("main-screen-height")) == h) { CFRelease(pl); return; }
+    for (auto [k, v] : {std::pair{CFSTR("main-screen-width"), w}, std::pair{CFSTR("main-screen-height"), h}}) {
+        CFNumberRef n = CFNumberCreate(nullptr, kCFNumberIntType, &v);
+        CFDictionarySetValue(dims, k, n);
+        CFRelease(n);
+    }
+    if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+        if (FILE* o = fopen(path.c_str(), "wb")) {
+            uint32_t ol = (uint32_t)CFDataGetLength(out);
+            fwrite(&ol, 4, 1, o);
+            fwrite(CFDataGetBytePtr(out), 1, ol, o);
+            fclose(o);
+            fprintf(stderr, "ios-user: GSCapabilities screen-dimensions -> %dx%d\n", w, h);
+        }
+        CFRelease(out);
+    }
+    CFRelease(pl);
+}
+
 static void seed_no_telephony(const std::string& root, const std::string& overlay) {
     const bool telephony = getenv("IOSUSER_TELEPHONY") != nullptr;
     const bool no_mirroring = atoi(profile::os().version) == 5;
@@ -1007,6 +1055,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_no_telephony(root, overlay);
     seed_no_legal_text(overlay);
     seed_ios40_gscap(overlay);
+    if (getenv("PURPLISH_SCREEN") && !strncmp(profile::os().version, "6.", 2)) seed_screen_dims(overlay);
     seed_ios2_carrier_label(root, overlay);
     seed_video_decoders(overlay);
     seed_camera_plugin(root, overlay);

@@ -404,6 +404,30 @@ static void seed_app_compat(const std::string& ov) {
     set_app_compat_env(true);
 }
 
+// PURPLISH_SCREEN=<w>x<h> test switch (launch env; native/profile/profile.cpp sizes the panel): fullscreen.dylib
+// tells every app's UIKit the panel's point size, as on the iPhone (apprt/ios/main.mm seed_fullscreen). iOS 6 only.
+static std::string g_fullscreen_rule;
+static void seed_fullscreen(const std::string& ov, bool on) {
+    if (!g_fullscreen_rule.empty()) set_exec_rule(g_fullscreen_rule, false);
+    g_fullscreen_rule.clear();
+    unsigned w = 0, h = 0;
+    const char* s = getenv("PURPLISH_SCREEN");
+    if (!on || !s || sscanf(s, "%ux%u", &w, &h) != 2 || w < 640 || h < w || (w & 1) || (h & 1)) return;
+    NSString* dylib = [NSBundle.mainBundle pathForResource:@"fullscreen" ofType:@"guest"];
+    if (!dylib) { LOG("no fullscreen.dylib in this build: PURPLISH_SCREEN apps stay letterboxed"); return; }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(ov + "/usr/lib/purplish", ec);
+    if (!fs::copy_file(dylib.UTF8String, ov + "/usr/lib/purplish/fullscreen.dylib", fs::copy_options::overwrite_existing, ec)) {
+        LOG("fullscreen: seed failed (%s)", ec.message().c_str());
+        return;
+    }
+    g_fullscreen_rule = "/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/fullscreen.dylib,PURPLISH_FS_PT=" +
+                        std::to_string(w / 2) + "x" + std::to_string(h / 2);
+    set_exec_rule(g_fullscreen_rule, true);
+    LOG("fullscreen: apps at %ux%u points", w / 2, h / 2);
+}
+
 static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     // The per-app fixes are iOS 6 only (apprt/ios/guest/appcompat.c), as on the iPhone.
     set_app_compat_env(false);
@@ -425,6 +449,8 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
         seed_tls_shim(ov, @"tlsshim-armv6");
         seed_jbme(ov, @"jbme-armv6");
     }
+    const ipsw::Firmware* ffs = ipsw::known_firmware(profile_name());
+    seed_fullscreen(ov, ffs && ffs->version[0] == '6' && ffs->version[1] == '.');
     if (const ipsw::Firmware* f6 = ipsw::known_firmware(profile_name()); f6 && f6->version[0] == '6' && f6->version[1] == '.') {
         seed_app_compat(ov);
         seed_tls_shim(ov);

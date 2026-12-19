@@ -380,6 +380,23 @@ bool select(const std::string& spec, const std::string& root, const std::string&
     }
     if (o->version[0] == '1' || o->version[0] == '2' || o->version[0] == '3' || o->version[0] == '4' || o->version[0] == '5')
         fprintf(stderr, "ios-user: WARNING: profile %s is in bring-up and untested; iOS 6.1.3 is the supported target.\n", o->id);
+    // PURPLISH_SCREEN=<w>x<h> (test switch): panel pixels (portrait) instead of the device's, e.g. 750x1334 for a
+    // 375x667-point screen. Scale stays 2 (even, 640+ wide): everything that sizes the screen (display, HID, IOMFB
+    // GetDisplaySize, DT display-scale) reads screen_w/h, so SpringBoard draws the whole panel. Apps still letterbox
+    // to 480/568 points until the guest full-screen dylib (apprt/ios/guest/fullscreen.c) tells UIKit the new size.
+    static Device screen_dev;
+    if (const char* s = getenv("PURPLISH_SCREEN"); s && *s && o->version[0] == '6' && o->version[1] == '.') {   // iOS 6 only
+        unsigned w = 0, h = 0;
+        if (sscanf(s, "%ux%u", &w, &h) == 2 && w >= 640 && h >= w && w <= 2048 && h <= 4096 && !(w & 1) && !(h & 1)) {
+            screen_dev = *d;
+            screen_dev.screen_w = w;
+            screen_dev.screen_h = h;
+            d = &screen_dev;
+            fprintf(stderr, "ios-user: PURPLISH_SCREEN: %ux%u pixels (%ux%u points)\n", w, h, w / 2, h / 2);
+        } else {
+            fprintf(stderr, "ios-user: PURPLISH_SCREEN=%s ignored (want <w>x<h> pixels, even, 640+ wide, portrait)\n", s);
+        }
+    }
     g_cur.os = o;
     g_cur.dev = d;
     g_cur.root_disk_bytes = o->root_disk_bytes;
