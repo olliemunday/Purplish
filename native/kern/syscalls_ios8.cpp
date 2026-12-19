@@ -4,6 +4,7 @@
 // libpthread and libdispatch keep the legacy (iOS 7) workqueue path.
 #include "kern/kernel.h"
 #include "kern/task.h"
+#include "profile/profile.h"
 
 #include <atomic>
 #include <cerrno>
@@ -163,8 +164,14 @@ const SyscallTable& ios8_table() {
         // necp_match_policy(parameters, size, returned_result): no NECP policies are installed, so (as xnu with none)
         // the 40-byte necp_aggregate_result is all zero: routing_result NECP_KERNEL_POLICY_RESULT_NONE.
         s.bsd[460] = [](Kernel& k, const uint32_t* a) {
-            uint8_t z[40] = {};
-            if (a[2] && !k.mem().write(a[2], z, sizeof z)) return Ret::fail(EFAULT);
+            // iOS 9 (xnu-3248) widened necp_aggregate_result to 0xd0 bytes; routed_interface_index sits at +0x28.
+            // libnetwork's nw_path_network_is_satisfied_update_reason marks a path unsatisfied when it is 0 and the
+            // path cannot span interfaces, so every SCNetworkReachability flags word came back 0. The default
+            // route runs over en0 (net.cpp Ifc index 2).
+            uint8_t z[0xd0] = {};
+            size_t n = 40;
+            if (profile::ios9plus()) { n = sizeof z; z[0x28] = 2; }
+            if (a[2] && !k.mem().write(a[2], z, n)) return Ret::fail(EFAULT);
             return Ret::ok(0);
         };
         s.bsd_names[460] = "necp_match_policy";
