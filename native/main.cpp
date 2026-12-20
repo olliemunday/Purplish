@@ -234,7 +234,7 @@ static void* gles_translate(void* o, uint32_t va, bool write) {
     if (!m->is_mapped(va)) return nullptr;
     static const bool stats = getenv("IOSUSER_GLES_XLATE_STATS") != nullptr;
     uint64_t all = g_gles_xlate.fetch_add(1, std::memory_order_relaxed) + 1;
-    bool nowrite = reinterpret_cast<uintptr_t>(m->page_table()[va >> 12]) & 1;   // zero / COW / file page
+    bool nowrite = m->page_nowrite(va);   // zero / COW / file page
     uint64_t cow = nowrite ? g_gles_xlate_cow.fetch_add(1, std::memory_order_relaxed) + 1 : g_gles_xlate_cow.load();
     if (stats && ((nowrite && !(cow & (cow - 1))) || !(all & (all - 1))))
         fprintf(stderr, "[gles] translate: %llu pages translated, %llu were NOWRITE (made private)\n",

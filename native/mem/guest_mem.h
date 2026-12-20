@@ -86,7 +86,16 @@ public:
     // Page table for dynarmic (1<<20 entries): host pointer of the 4K guest page | flags, null = unmapped.
     //   bit 0 = NOWRITE (shared with another task / zero page / file-backed private: stores take the slow
     //           path, which breaks the sharing: write_fault), bit 1 = POOL (refcounted frame of the pool).
-    uint8_t* const* page_table() const { return reinterpret_cast<uint8_t* const*>(pt_); }
+    // Table the JIT loads from. Tagged offset page table (default when the host has Top Byte Ignore; off with
+    // IOSUSER_SPLIT_PT=0 or no TBI): entry = (host page - guest page) | NOWRITE << 63 | POOL << 62, 0 = unmapped, so
+    // a JIT load is one LDR [entry + addr] (TBI drops the tag) and a store tests bit 63 first. Same 8 MB per task as
+    // the classic layout. Classic: host page | flags (bit 0 = NOWRITE, bit 1 = POOL), which the JIT masks. Host code
+    // goes through pte()/set_pte() either way and never sees a tagged pointer.
+    static bool split_pt_on();
+    static constexpr unsigned kTagNoWrite = 63, kTagPool = 62;   // entry bits (TBI tag byte, clear of MTE 56-59)
+    uint8_t* const* jit_page_table() const { return reinterpret_cast<uint8_t* const*>(rt_ ? rt_ : pt_); }
+    // The page of a is NOWRITE (zero page / COW / file page): a store breaks it first (stats only, racy).
+    bool page_nowrite(uint32_t a) const;
     // Host address of guest address a (valid to the end of its 4K page only), or null if unmapped.
     // write=true breaks copy-on-write first, so the page may be stored to.
     uint8_t* page_ptr(uint32_t a, bool write);
@@ -234,7 +243,11 @@ private:
     struct Region;                      // host memory a Mapping keeps alive (file map, shared region, alias)
     struct Mapping { uint32_t addr, len; std::shared_ptr<Region> reg; };
     std::vector<Mapping> maps_;         // host-backed ranges (not pool frames), under mu
-    uintptr_t* pt_ = nullptr;
+    uintptr_t* pt_ = nullptr;           // off: host page | flags per page; offset layout: null
+    uintptr_t* rt_ = nullptr;           // tagged offset layout (see jit_page_table); off: null
+    uintptr_t pte(uint32_t i) const;                 // entry i as host page | F_NOWRITE | F_POOL, 0 = unmapped
+    void set_pte(uint32_t i, uintptr_t v) const;     // all table stores (writes through the table pointers)
+    static uintptr_t share_entry(const GuestMem& owner, uint32_t i, uintptr_t e);
     void release_pages(uint32_t addr, uint32_t len);    // drop frames / mappings of the pages, PTEs -> 0 (prot_ untouched)
     void trim_maps(uint32_t addr, uint32_t len);
     void add_map(uint32_t addr, uint32_t len, std::shared_ptr<Region> r);

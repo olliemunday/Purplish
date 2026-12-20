@@ -91,11 +91,16 @@ public:
 #ifdef IOSUSER_SOFTMEM
         // Soft-table memory only: flat memory's entries are base() + offset, which a 4 GB-biased va cannot use.
         if (use_pt) {
-            cfg.page_table = (void**)m.page_table();
+            cfg.page_table = (void**)m.jit_page_table();
             cfg.page_table_address_space_bits = 32;
             cfg.silently_mirror_page_table = true;
             cfg.absolute_offset_page_table = false;
-            cfg.page_table_pointer_mask_bits = 12;
+            if (mem::GuestMem::split_pt_on()) {   // tagged offset page table, stores test bit 63 (NOWRITE)
+                cfg.tagged_offset_page_table = true;
+                static_assert(mem::GuestMem::kTagNoWrite == 63);
+            } else {
+                cfg.page_table_pointer_mask_bits = 12;
+            }
             cfg.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
             cfg.only_detect_misalignment_via_page_table_on_page_boundary = true;
         }

@@ -699,12 +699,19 @@ void DynarmicA32::setup(mem::GuestMem& m) {
 #endif
     if (use_pt) {
         // Page-table mode: [entry + guest address], entry null = unmapped (falls back to the callbacks).
-        cfg.page_table = (std::array<uint8_t*, 1u << 20>*)m.page_table();
 #ifdef IOSUSER_SOFTMEM
-        // entry = host address of the 4K guest page | flags; flags are masked off on loads, bit 0 (NOWRITE) sends stores to the callbacks.
-        cfg.absolute_offset_page_table = false;
-        cfg.page_table_pointer_mask_bits = 12;
+        cfg.page_table = (std::array<uint8_t*, 1u << 20>*)m.jit_page_table();
+        if (mem::GuestMem::split_pt_on()) {
+            // Tagged offset page table: [entry + addr], stores test bit 63 (NOWRITE).
+            cfg.tagged_offset_page_table = true;
+            static_assert(mem::GuestMem::kTagNoWrite == 63);
+        } else {
+            // entry = host address of the 4K guest page | flags; flags are masked off on loads, bit 0 (NOWRITE) sends stores to the callbacks.
+            cfg.absolute_offset_page_table = false;
+            cfg.page_table_pointer_mask_bits = 12;
+        }
 #else
+        cfg.page_table = (std::array<uint8_t*, 1u << 20>*)m.page_table();
         cfg.absolute_offset_page_table = true;
 #endif
         cfg.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;

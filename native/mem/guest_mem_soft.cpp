@@ -13,6 +13,8 @@
 // threads race each other. Known small race: a store that already passed the NOWRITE check can land
 // in a frame that fork()/cow_copy_from() is just sharing (the copy then sees or misses that store).
 #ifdef IOSUSER_SOFTMEM
+#include <setjmp.h>
+#include <signal.h>
 #include "mem/guest_mem.h"
 
 #include <mach/vm_statistics.h>
@@ -171,6 +173,83 @@ inline uint8_t* hp_of(uintptr_t e) { return (uint8_t*)(e & ~F_MASK); }
 
 }  // namespace
 
+namespace {
+sigjmp_buf g_tbi_jb;
+void tbi_fault(int) { siglongjmp(g_tbi_jb, 1); }
+// The host ignores the top byte of data addresses (TBI) for a load and a store through a pointer tagged with bits 63
+// and 62 (the bits the tagged page table uses). Faults are caught with temporary SIGSEGV/SIGBUS handlers (the ones
+// in place are put back), as cpu/dual_map.cpp's probes do.
+bool host_tbi_ok() {
+    void* pg = mmap(nullptr, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (pg == MAP_FAILED) return false;
+    struct sigaction sa = {}, osegv, obus;
+    sa.sa_handler = tbi_fault;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &osegv);
+    sigaction(SIGBUS, &sa, &obus);
+    bool ok = false;
+    if (sigsetjmp(g_tbi_jb, 1) == 0) {
+        volatile uint32_t* plain = (volatile uint32_t*)pg;
+        volatile uint32_t* tagged = (volatile uint32_t*)((uintptr_t)pg | (uintptr_t(1) << 63) | (uintptr_t(1) << 62));
+        plain[1] = 0x5a5a1234u;
+        const uint32_t a = tagged[1];
+        tagged[2] = 0x13572468u;
+        ok = a == 0x5a5a1234u && plain[2] == 0x13572468u;
+    }
+    sigaction(SIGSEGV, &osegv, nullptr);
+    sigaction(SIGBUS, &obus, nullptr);
+    munmap(pg, 0x4000);
+    return ok;
+}
+}  // namespace
+
+bool GuestMem::split_pt_on() {
+    static const bool on = [] {
+        const char* e = getenv("IOSUSER_SPLIT_PT");
+        if (e && atoi(e) == 0) return false;
+        const bool tbi = host_tbi_ok();
+        fprintf(stderr, tbi ? "[mem] TBI page table on\n" : "[mem] TBI off: classic page table\n");
+        return tbi;
+    }();
+    return on;
+}
+
+// Tagged offset layout (split_pt_on): rt_[i] = (host page - guest page i) | NOWRITE << 63 | POOL << 62, 0 = unmapped.
+// The JIT does LDR/STR [entry + UXTW(addr)] (Top Byte Ignore drops bits 56-63 of the address) and a store takes the
+// slow path when bit 63 is set. Host code sees the classic entry (host page | F_NOWRITE | F_POOL) through pte(), so no
+// host path ever holds a tagged pointer. Pointer and flags are one word, as in the classic table, so the ordering is the
+// classic one (a JIT access sees both from one load); no new window. A writable page whose host page equals its guest
+// page would encode as 0: arm64 Darwin maps nothing below 4 GB (__PAGEZERO), so set_pte() aborts on it.
+// Off (IOSUSER_SPLIT_PT=0, or the host faults on tagged addresses): pt_ holds the classic entry, JIT code as before.
+namespace {
+constexpr uintptr_t kTagMask = (uintptr_t(1) << GuestMem::kTagNoWrite) | (uintptr_t(1) << GuestMem::kTagPool);
+inline uintptr_t enc_pte(uint32_t i, uintptr_t v) {
+    if (!v) return 0;
+    const uintptr_t r = ((uintptr_t)hp_of(v) - ((uintptr_t)i << 12)) | ((v & F_NOWRITE) ? uintptr_t(1) << GuestMem::kTagNoWrite : 0) |
+                        ((v & F_POOL) ? uintptr_t(1) << GuestMem::kTagPool : 0);
+    if (!r || ((uintptr_t)hp_of(v) - ((uintptr_t)i << 12)) & (kTagMask | (uintptr_t(0xff) << 56))) {
+        fprintf(stderr, "[mem] host page %p cannot be put in the tagged page table (IOSUSER_SPLIT_PT=0)\n", (void*)hp_of(v));
+        abort();
+    }
+    return r;
+}
+inline uintptr_t dec_pte(uint32_t i, uintptr_t r) {
+    if (!r) return 0;
+    return ((r & ~kTagMask) + ((uintptr_t)i << 12)) | ((r >> GuestMem::kTagNoWrite) & 1 ? F_NOWRITE : 0) |
+           ((r >> GuestMem::kTagPool) & 1 ? F_POOL : 0);
+}
+}  // namespace
+
+uintptr_t GuestMem::pte(uint32_t i) const { return rt_ ? dec_pte(i, ld(&rt_[i])) : ld(&pt_[i]); }
+
+// Every table store goes through here; callers hold mu (of the task that owns the table).
+void GuestMem::set_pte(uint32_t i, uintptr_t v) const {
+    if (rt_) st(&rt_[i], enc_pte(i, v));
+    else st(&pt_[i], v);
+}
+
+bool GuestMem::page_nowrite(uint32_t a) const { return pte(a >> 12) & F_NOWRITE; }
+
 
 // Host memory kept alive by Mapping records (munmap when the last record goes).
 struct GuestMem::Region {
@@ -221,7 +300,7 @@ GuestMem::GuestMem() : prot_(kPages) {
         return true;
     }();
     (void)tripwire;
-    const size_t pt_bytes = (size_t)kPages * sizeof(uintptr_t);
+    const size_t pt_bytes = (size_t)kPages * sizeof(uintptr_t);   // tagged offset or classic table, 8 MB either way
     void* t = mmap(nullptr, pt_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(kTagGuestTables), 0);
     if (t == MAP_FAILED) {
         perror("mmap page table");
@@ -238,23 +317,24 @@ GuestMem::GuestMem() : prot_(kPages) {
         }
         fprintf(stderr, "[mem] page table: mapped after %d app(s) killed\n", killed);
     }
-    pt_ = (uintptr_t*)t;
-    va_add(VA_PT, (int64_t)kPages * (int64_t)(sizeof(uintptr_t) + 1));   // page table + prot table
+    (split_pt_on() ? rt_ : pt_) = (uintptr_t*)t;
+    va_add(VA_PT, (int64_t)pt_bytes + (int64_t)kPages);   // page table + prot table
 }
 
 GuestMem::~GuestMem() {
     clear();
     delete[] sc_page_bits.load();
-    munmap(pt_, (size_t)kPages * sizeof(uintptr_t));
-    va_add(VA_PT, -(int64_t)kPages * (int64_t)(sizeof(uintptr_t) + 1));
+    const size_t pt_bytes = (size_t)kPages * sizeof(uintptr_t);
+    munmap(rt_ ? (void*)rt_ : (void*)pt_, pt_bytes);
+    va_add(VA_PT, -((int64_t)pt_bytes + (int64_t)kPages));
 }
 
 void GuestMem::release_pages(uint32_t addr, uint32_t len) {
     uint64_t end = ((uint64_t)addr + len + kPageMask) >> 12;
     for (uint64_t i = addr >> 12; i < end && i < kPages; i++) {
-        uintptr_t e = ld(&pt_[i]);
+        uintptr_t e = pte(i);
         if (!e) continue;
-        st(&pt_[i], 0);
+        set_pte((uint32_t)i, 0);
         if (e & F_POOL) { pool().unref(hp_of(e)); pool_frames.fetch_sub(1, std::memory_order_relaxed); }
     }
 }
@@ -292,7 +372,7 @@ void GuestMem::install(uint32_t addr, std::shared_ptr<Region> r, uint8_t* base, 
     for (uint32_t o = 0; o < len; o += kPageSize) {
         uint32_t i = (addr + o) >> 12;
         prot_[i] = Mapped | (prot & 7);
-        st(&pt_[i], (uintptr_t)(base + o) | flags);
+        set_pte(i, (uintptr_t)(base + o) | flags);
     }
     add_map(addr, len, std::move(r));
 }
@@ -307,7 +387,7 @@ bool GuestMem::map(uint32_t addr, uint32_t len, uint8_t prot) {
     release_pages(addr, (uint32_t)(end - addr));
     for (uint64_t a = addr; a < end; a += kPageSize) {
         prot_[a >> 12] = Mapped | (prot & 7);
-        st(&pt_[a >> 12], (uintptr_t)g_zero | F_NOWRITE);   // demand zero: first store breaks it
+        set_pte((uint32_t)(a >> 12), (uintptr_t)g_zero | F_NOWRITE);   // demand zero: first store breaks it
     }
     return true;
 }
@@ -346,20 +426,24 @@ void GuestMem::protect(uint32_t addr, uint32_t len, uint8_t prot) {
 }
 
 // Take one more reference on the page of entry e (pool frames) and return the entry a second
-// holder gets. For a pool frame both holders become NOWRITE; `slot` (the first holder) is updated.
-static uintptr_t share_entry(uintptr_t* slot, uintptr_t e, bool cow_everything) {
+// holder gets. Holder `owner` (its mu held by the caller: cow_copy_from / fork_from) keeps entry i = e; for a pool frame both
+// holders become NOWRITE. Off: the CAS keeps today's atomic update of the one table word. Split: set_pte (under mu)
+// revokes the write entry and FL_W before the frame is shared.
+uintptr_t GuestMem::share_entry(const GuestMem& owner, uint32_t i, uintptr_t e) {
     if (e & F_POOL) {
         pool().ref(hp_of(e));
         if (!(e & F_NOWRITE)) {
-            uintptr_t cur = e;
-            while (!__atomic_compare_exchange_n(slot, &cur, e | F_NOWRITE, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-                if (cur & F_NOWRITE) break;
-                e = cur;
+            // CAS on the owner's entry word (classic or tagged: same word, same ordering as before).
+            uintptr_t* slot = owner.rt_ ? &owner.rt_[i] : &owner.pt_[i];
+            auto enc = [&](uintptr_t v) { return owner.rt_ ? enc_pte(i, v) : v; };
+            uintptr_t cur = enc(e);
+            while (!__atomic_compare_exchange_n(slot, &cur, enc(e | F_NOWRITE), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                e = owner.rt_ ? dec_pte(i, cur) : cur;
+                if (e & F_NOWRITE) break;
             }
         }
         return (e | F_NOWRITE);
     }
-    (void)cow_everything;
     return e;   // zero page / file-private (NOWRITE already) / shared-writable (stays shared)
 }
 
@@ -374,17 +458,17 @@ void GuestMem::cow_copy_from(const GuestMem& src, uint32_t addr, uint32_t len) {
     for (uint64_t a = addr; a < end; a += kPageSize) {
         uint32_t i = (uint32_t)(a >> 12);
         prot_[i] = src.prot_[i];
-        uintptr_t e = ld(&src.pt_[i]);
+        uintptr_t e = src.pte(i);
         if (!e) continue;
         if (!(e & F_POOL) && !(e & F_NOWRITE)) {
             // Shared-writable host memory: a COW copy gets its own bytes (the old mach_vm_remap copy did too).
             uint8_t* f = pool().alloc();
             memcpy(f, hp_of(e), kPageSize);
-            st(&pt_[i], (uintptr_t)f | F_POOL);
+            set_pte(i, (uintptr_t)f | F_POOL);
             pool_frames.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        st(&pt_[i], share_entry(&src.pt_[i], e, true));
+        set_pte(i, share_entry(src, i, e));
         if (e & F_POOL) pool_frames.fetch_add(1, std::memory_order_relaxed);
     }
     copy_maps_from(src, addr, n);
@@ -410,9 +494,9 @@ void GuestMem::fork_from(const GuestMem& parent) {
     prot_ = parent.prot_;
     for (uint32_t i = 0; i < kPages; i++) {
         if (!(prot_[i] & Mapped)) continue;
-        uintptr_t e = ld(&parent.pt_[i]);
+        uintptr_t e = parent.pte(i);
         if (!e) continue;
-        st(&pt_[i], share_entry(&parent.pt_[i], e, false));   // MAP_SHARED pages stay shared
+        set_pte(i, share_entry(parent, i, e));   // MAP_SHARED pages stay shared
         if (e & F_POOL) pool_frames.fetch_add(1, std::memory_order_relaxed);
     }
     maps_ = parent.maps_;
@@ -423,11 +507,11 @@ void GuestMem::fork_from(const GuestMem& parent) {
         if (!m.reg->fork_copy) continue;
         for (uint32_t o = 0; o < m.len; o += kPageSize) {
             uint32_t i = (m.addr + o) >> 12;
-            uintptr_t e = ld(&parent.pt_[i]);
+            uintptr_t e = parent.pte(i);
             if (!(prot_[i] & Mapped) || !e || (e & F_POOL)) continue;
             uint8_t* f = pool().alloc();
             memcpy(f, hp_of(e), kPageSize);
-            st(&pt_[i], (uintptr_t)f | F_POOL);
+            set_pte(i, (uintptr_t)f | F_POOL);
             pool_frames.fetch_add(1, std::memory_order_relaxed);
         }
         if (getenv("IOSUSER_THR_LOG")) fprintf(stderr, "[mem] fork: child copies share_range region [0x%x, +0x%x)\n", m.addr, m.len);
@@ -439,8 +523,8 @@ void GuestMem::clear() {
     std::lock_guard<std::recursive_mutex> g(mu);
     for (uint32_t i = 0; i < kPages; i++) {
         if (!(prot_[i] & Mapped)) continue;
-        uintptr_t e = ld(&pt_[i]);
-        st(&pt_[i], 0);
+        uintptr_t e = pte(i);
+        set_pte(i, 0);
         if (e & F_POOL) { pool().unref(hp_of(e)); pool_frames.fetch_sub(1, std::memory_order_relaxed); }
         prot_[i] = 0;
     }
@@ -462,8 +546,7 @@ bool GuestMem::write_fault(uint32_t a) {
     // perf: a host-handled write fault (copy-on-write break or re-enable), lock wait included.
     struct PerfFault { uint64_t t0 = perf::fault_begin(); bool hit = false; ~PerfFault() { if (hit) perf::fault_end(t0); } } pf;
     std::lock_guard<std::recursive_mutex> g(mu);   // keeps fork/cow from sharing the frame under us
-    uintptr_t* slot = &pt_[a >> 12];
-    uintptr_t e = ld(slot);
+    uintptr_t e = pte(a >> 12);
     if (!e) return false;
     if (!(e & F_NOWRITE)) return true;
     pf.hit = true;
@@ -494,23 +577,23 @@ bool GuestMem::write_fault(uint32_t a) {
                 tag_hook ? (unsigned long long)tag_hook() : 0ull, a);
     uint8_t* src = hp_of(e);
     if ((e & F_POOL) && pool().refs(src) == 1) {   // last holder: just make it writable again
-        st(slot, e & ~F_NOWRITE);
+        set_pte(a >> 12, e & ~F_NOWRITE);
         return true;
     }
     uint8_t* f = pool().alloc();
     memcpy(f, src, kPageSize);
-    st(slot, (uintptr_t)f | F_POOL);
+    set_pte(a >> 12, (uintptr_t)f | F_POOL);
     if (e & F_POOL) pool().unref(src);
     else pool_frames.fetch_add(1, std::memory_order_relaxed);   // was the zero page or a file page
     return true;
 }
 
 uint8_t* GuestMem::page_ptr(uint32_t a, bool write) {
-    uintptr_t e = ld(&pt_[a >> 12]);
+    uintptr_t e = pte(a >> 12);
     if (!e) return nullptr;
     if (write && (e & F_NOWRITE)) {
         if (!write_fault(a)) return nullptr;
-        e = ld(&pt_[a >> 12]);
+        e = pte(a >> 12);
         if (!e) return nullptr;
     }
     return hp_of(e) + (a & kPageMask);
@@ -675,14 +758,14 @@ uint8_t* GuestMem::share_range(uint32_t addr, uint32_t len) {
     r->base = (uint8_t*)p; r->len = len; r->shared = true; r->gaddr = addr; r->fork_copy = true;
     r->kind = VA_SHARE; va_add(VA_SHARE, (int64_t)len);
     for (uint32_t o = 0; o < len; o += kPageSize) {
-        uintptr_t e = ld(&pt_[(addr + o) >> 12]);
+        uintptr_t e = pte((addr + o) >> 12);
         if (e) memcpy(r->base + o, hp_of(e), kPageSize);
     }
     trim_maps(addr, len);
     release_pages(addr, len);
     for (uint32_t o = 0; o < len; o += kPageSize) {
         uint32_t i = (addr + o) >> 12;
-        if (prot_[i] & Mapped) st(&pt_[i], (uintptr_t)(r->base + o));
+        if (prot_[i] & Mapped) set_pte(i, (uintptr_t)(r->base + o));
     }
     add_map(addr, len, r);
     return r->base;
@@ -733,7 +816,7 @@ uint32_t GuestMem::find_free(uint32_t len, uint32_t from) const {
 bool GuestMem::read(uint32_t a, void* dst, size_t n) const {
     for (size_t i = 0; i < n;) {
         uint32_t cur = a + (uint32_t)i;
-        uintptr_t e = ld(&pt_[cur >> 12]);
+        uintptr_t e = pte(cur >> 12);
         if (!e) return false;
         size_t chunk = std::min<size_t>(n - i, kPageSize - (cur & kPageMask));
         memcpy((uint8_t*)dst + i, hp_of(e) + (cur & kPageMask), chunk);
@@ -760,7 +843,7 @@ bool GuestMem::write(uint32_t a, const void* src, size_t n) {
 std::string GuestMem::read_cstr(uint32_t a, size_t max) const {
     std::string s;
     for (size_t i = 0; i < max; i++) {
-        uintptr_t e = ld(&pt_[(uint32_t)(a + i) >> 12]);
+        uintptr_t e = pte((uint32_t)(a + i) >> 12);
         if (!e) break;
         char c = (char)*(hp_of(e) + ((a + i) & kPageMask));
         if (!c) break;
