@@ -10,6 +10,8 @@ namespace cpu {
 // `slots` is the maximum number of live Jits; each Jit gets a unique slot (processor id).
 class ExclusiveMonitorHandle;
 std::shared_ptr<ExclusiveMonitorHandle> make_exclusive_monitor(size_t slots);
+// Free processor ids in the process-wide A32 exclusive monitor (one per live Jit, parked spare Jits included).
+size_t free_monitor_slots();
 
 // 32-bit ARM (ARMv7: ARM + Thumb-2 + VFPv3/NEON) through dynarmic's A32 JIT with fastmem.
 // Construct it on the host thread that will run it (Apple Silicon JIT write protection is per thread).
@@ -47,5 +49,7 @@ void set_shared_dyld_range(uint32_t lo, uint32_t hi);
 // apps switch firmware without restarting). The cross-task shared-cache JIT space still holds code translated from the
 // previous cache at the same guest addresses: it is cleared before the next CPU uses it.
 void reset_shared_code();
+void drop_shared_code64();
+void reset_shared_code_all();   // Kernel ctor: drop every shared-cache range and code space of the previous boot
 
 }  // namespace cpu

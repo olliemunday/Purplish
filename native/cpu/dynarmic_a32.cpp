@@ -1,6 +1,7 @@
 #include "cpu/dynarmic_a32.h"
 #include "kern/yield.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -30,6 +31,14 @@
 
 namespace cpu {
 
+// Debug (IOSUSER_GIL=1): one guest thread executes JIT code at a time, switching every ~20000 instructions and at every
+// syscall, to tell guest races from emulator logic bugs.
+static const bool g_gil_on = getenv("IOSUSER_GIL") != nullptr;
+static std::mutex g_gil_mu;
+static thread_local bool t_gil_held = false;
+struct GilHold { GilHold() { if (g_gil_on) { g_gil_mu.lock(); t_gil_held = true; } } ~GilHold() { if (g_gil_on && t_gil_held) { t_gil_held = false; g_gil_mu.unlock(); } } };
+struct GilRelease { bool was; GilRelease() : was(g_gil_on && t_gil_held) { if (was) { t_gil_held = false; g_gil_mu.unlock(); } } ~GilRelease() { if (was) { g_gil_mu.lock(); t_gil_held = true; } } };
+
 class ExclusiveMonitorHandle {
 public:
     explicit ExclusiveMonitorHandle(size_t n) : m(n) {}
@@ -48,6 +57,7 @@ static size_t alloc_gslot() {
     fprintf(stderr, "[cpu] out of exclusive-monitor slots\n"); abort();
 }
 static void free_gslot(size_t i) { std::lock_guard<std::mutex> g(g_slot_mu); g_slot_used[i] = false; }
+size_t free_monitor_slots() { std::lock_guard<std::mutex> g(g_slot_mu); return (size_t)std::count(g_slot_used.begin(), g_slot_used.end(), false); }
 // S1: SIGILL in JIT code (seen once: Mac default build, faulting word in memory was a valid LDR, ESR EC 0,
 // i.e. the core fetched stale icache contents). Log the PC and the word memory holds there, flush that
 // line from the icache and retry the instruction once. A retry that runs on proves a missing icache flush;
@@ -121,6 +131,16 @@ static std::atomic<uint32_t> g_dl_lo{0}, g_dl_hi{0};
 void set_shared_dyld_range(uint32_t lo, uint32_t hi) { g_dl_lo = lo; g_dl_hi = hi; }
 static std::atomic<uint32_t> g_sc_gen{0};
 void reset_shared_code() { g_sc_gen++; }
+// A new Kernel (firmware or device switch in the same process): no shared-cache code or range of the previous boot may
+// survive, whether or not the new firmware has a cache of its own (iOS 1-3 have none).
+void reset_shared_code_all() {
+    g_sc_gen++;
+    set_shared_code_range(0, 0);
+    set_shared_dyld_range(0, 0);
+    set_shared_code_range64(0, 0);
+    set_shared_dyld_range64(0, 0);
+    drop_shared_code64();
+}
 
 static GuestServiceFn g_guest_service = nullptr;
 void set_guest_service(GuestServiceFn fn) { g_guest_service = fn; }
@@ -289,7 +309,8 @@ public:
                 if (mem_.sc_private.load(std::memory_order_relaxed)) drop_shared_code();
                 else sync_sc_pages();
             }
-            HaltReason hr = jit_->Run();
+            HaltReason hr;
+            { GilHold gh_; hr = jit_->Run(); }
             if (stop_) break;
             if (Has(hr, HaltReason::UserDefined1)) break;
             if (Has(hr, HaltReason::CodeMemoryLow)) {
@@ -425,6 +446,7 @@ public:
         if (on_fault) on_fault(pc, "interpreter fallback");
     }
     void CallSVC(uint32_t imm) override {
+        GilRelease gr_;   // IOSUSER_GIL: syscalls (which may block) run outside the guest-code lock
         svc_count++;
         if (stats::on) stats::svc.fetch_add(1, std::memory_order_relaxed);
         if (on_svc) on_svc(imm);
@@ -545,7 +567,7 @@ public:
         stats::insns.fetch_add(t, std::memory_order_relaxed);
         if (insn_sink) insn_sink->fetch_add(t, std::memory_order_relaxed);
     }
-    uint64_t GetTicksRemaining() override { return stats::on ? 1000000ull : ~0ull; }
+    uint64_t GetTicksRemaining() override { return g_gil_on ? 20000ull : stats::on ? 1000000ull : ~0ull; }
 
     static size_t cur_slot() { return g_cur->gslot_; }
     static mem::GuestMem* cur_mem() { return &g_cur->mem_; }
@@ -698,7 +720,7 @@ void DynarmicA32::setup(mem::GuestMem& m) {
     cfg.processor_id = gslot_;   // cur_slot() on this Jit's thread: the inline exclusives use this id's reservation
     cfg.inline_exclusive_access = inline_excl_enabled();
     cfg.inline_exclusive_lse = host_has_lse();
-    cfg.enable_cycle_counting = stats::on;   // IOSUSER_STATS: count guest instructions (AddTicks)
+    cfg.enable_cycle_counting = stats::on || g_gil_on;   // IOSUSER_STATS: count guest instructions (AddTicks)
     cfg.define_unpredictable_behaviour = true;
     cp15_ = std::make_shared<Cp15>();
     cp15_->mem = &m;

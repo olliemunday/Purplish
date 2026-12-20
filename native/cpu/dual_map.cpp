@@ -266,7 +266,8 @@ namespace {
 constexpr uintptr_t kBlessLimit = 0x1000000000;   // 64 GB: what a 9-hex-digit bless address reaches
 
 // One dual-mapped region (RX + RW alias) of `size` bytes.
-bool map_region(size_t size, void** rx, void** rw) {
+// allow_high = false: on the TXM debugger path, fail rather than place the region above 64 GB (caller shrinks first).
+bool map_region(size_t size, void** rx, void** rw, bool allow_high = true) {
 #if TARGET_OS_IPHONE
     const bool traced = jit_traced();
     if (!traced && !purplish_jit_granted()) {
@@ -284,18 +285,34 @@ bool map_region(size_t size, void** rx, void** rw) {
     if (traced && txm) {
         // StikJIT up to a9ccad9 (built-in helper; the StikDebug app too) blesses with 9 hex address digits: a region
         // at or above 64 GB is blessed at the wrong address and never runs code (iOS 27, 1 GB pool at 0x7000000000:
-        // the pool check hung). Ask for a place below 64 GB; keep one only if it ends there.
-        for (uintptr_t hint = 0x200000000; !(x != MAP_FAILED) && hint + size <= kBlessLimit; hint += 0x40000000) {
-            void* p = mmap((void*)hint, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
-            if (p == MAP_FAILED) continue;
-            if ((uintptr_t)p + size <= kBlessLimit) { x = p; break; }
-            munmap(p, size);
+        // the pool check hung; a 16-digit helper build still failed there on iOS 27.0.1, 12-16). Walk the VM map for a
+        // real hole below 64 GB, from 4 GB up: iOS 27 fills 8-64 GB, the free space is just under the shared cache
+        // (0x180000000), which the old 1 GB-step hints from 8 GB never tried.
+        vm_address_t cur = 0x100000000;
+        while (x == MAP_FAILED && cur + size <= kBlessLimit) {
+            vm_address_t ra = cur; vm_size_t rs = 0;
+            vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t obj = MACH_PORT_NULL;
+            kern_return_t kr = vm_region_64(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64,
+                                            (vm_region_info_t)&info, &cnt, &obj);
+            if (kr != KERN_SUCCESS) ra = kBlessLimit;            // no region above cur: hole runs to the limit
+            if (ra > cur && ra - cur >= size) {
+                void* p = mmap((void*)cur, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (p == (void*)cur) { x = p; break; }
+                if (p != MAP_FAILED) munmap(p, size);           // raced: something took the hole
+            }
+            if (kr != KERN_SUCCESS) break;
+            cur = ra + rs;
         }
-        if (x == MAP_FAILED) fprintf(stderr, "[jit] no %zu MB hole below 64 GB: a 9-digit bless will miss the pool\n", size >> 20);
+        if (x == MAP_FAILED) {
+            fprintf(stderr, "[jit] no %zu MB hole below 64 GB%s\n", size >> 20, allow_high ? ": pool goes above, bless may miss it" : "");
+            if (!allow_high) return false;
+        }
     }
     if (x == MAP_FAILED) x = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (x == MAP_FAILED) return false;
-    if (traced && txm) purplish_jit_prepare(x, size);
+    if (traced && txm && !purplish_jit_prepare(x, size))
+        fprintf(stderr, "[jit] the debugger refused some pages of the %zu MB region at %p\n", size >> 20, x);
     vm_address_t w = 0;
     vm_prot_t cur, max;
     kern_return_t kr = vm_remap(mach_task_self(), &w, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
@@ -499,11 +516,18 @@ struct Pool {
             }
         }
         // The reservation must fit the address space (RX + RW alias): retry at 3/4 and 1/2.
-        bool mapped = g_wx != kWxDual || map_region(size, &x, &w);
+        // Below 64 GB first (bless reach, map_region), shrinking; only then the full size anywhere.
+        const size_t full = size;
+        bool mapped = g_wx != kWxDual || map_region(size, &x, &w, false);
         for (int i = 0; !mapped && i < 2; i++) {
             fprintf(stderr, "[jit] pool of %zu MB failed, trying %zu MB\n", size >> 20, (size * 3 / 4) >> 20);
             size = (size * 3 / 4) & ~(size_t)0x3fff;
-            mapped = map_region(size, &x, &w);
+            mapped = map_region(size, &x, &w, false);
+        }
+        if (!mapped) { size = full; mapped = map_region(size, &x, &w, true); }
+        for (int i = 0; !mapped && i < 2; i++) {
+            size = (size * 3 / 4) & ~(size_t)0x3fff;
+            mapped = map_region(size, &x, &w, true);
         }
         if (!mapped) { fprintf(stderr, "[jit] pool of %zu MB failed\n", mb); return; }
         mb = size >> 20;
@@ -523,7 +547,9 @@ struct Pool {
             dynarmic_set_shared_cap(pct > 0 && pct < 100 ? size / 100 * (size_t)pct : 0);
         }
         gov_start();
-        if (stats) {
+        static bool stats_started = false;   // setup() runs again when the verify shrinks the pool
+        if (stats && !stats_started) {
+            stats_started = true;
             // IOSUSER_JIT_STATS_SECS: report interval (default 10 s).
             double every = 10;
             if (const char* e = getenv("IOSUSER_JIT_STATS_SECS")) every = atof(e) > 0 ? atof(e) : 10;
@@ -1218,21 +1244,82 @@ extern "C" bool purplish_jit_pool_verify(bool reprepare) {
     // resident; an unblessed one never was. Calling into an unblessed page under the debugger does not signal us: the
     // fault stops at the debugger and the check hangs (iOS 27 2026-12-13: StikJIT blessed a pool at 0x7000000000 at
     // the wrong address). So look first; this runs no code. mincore failing = unknown: call as before.
+    //
+    // Written, not resident: a 1 GB bless dirties the whole pool and iOS may compress the oldest pages before this
+    // runs (12-16, iOS 27: "first 0, last 1" on every try, then a launch where the same pool passed). A compressed page
+    // reads as MINCORE_PAGED_OUT and still runs code once faulted back (jitprobe: code runs from re-faulted pages). So a
+    // page counts as blessed if it is resident, paged out, or holds the bless byte (0x69, read through the RW alias:
+    // reading through RX could stop at the debugger).
+    constexpr char kBlessByte = 0x69;
+    auto written = [&](size_t off, char* flags) {
+        char v = 0;
+        if (mincore(g_pool.rx + off, 1, &v) != 0) v = -1;
+        if (flags) *flags = v;
+        if (v != -1 && (v & (MINCORE_INCORE | MINCORE_PAGED_OUT))) return true;
+        return g_pool.rw[off] == kBlessByte;
+    };
+    // One line on the whole pool: how many pages are resident, paged out (compressed) or neither (never written).
+    auto diag = [&](const char* when) {
+        if (!reprepare) return;
+        const size_t n = g_pool.size / (size_t)getpagesize();
+        std::vector<char> v(n);
+        if (mincore(g_pool.rx, g_pool.size, v.data()) != 0) { jit_step("jit pool scan (%s): mincore failed %d", when, errno); return; }
+        size_t in = 0, out = 0, none = 0, first_none = SIZE_MAX, run = 0, longest = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (v[i] & MINCORE_INCORE) in++;
+            else if (v[i] & MINCORE_PAGED_OUT) out++;
+            else { none++; if (first_none == SIZE_MAX) first_none = i; if (++run > longest) longest = run; continue; }
+            run = 0;
+        }
+        const size_t last = g_pool.size - Pool::kPg;
+        char line[256];
+        snprintf(line, sizeof line, "jit pool scan (%s): %zu pages: %zu resident, %zu paged out, %zu neither (first %zd, longest run %zu); "
+                 "flags first 0x%02x last 0x%02x; bless byte first 0x%02x last 0x%02x",
+                 when, n, in, out, none, first_none == SIZE_MAX ? (ssize_t)-1 : (ssize_t)first_none, longest,
+                 (unsigned char)v[0], (unsigned char)v[n - 1], (unsigned char)g_pool.rw[0], (unsigned char)g_pool.rw[last]);
+        fprintf(stderr, "[jit] %s\n", line);
+        jit_step("%s", line);
+    };
     auto blessed = [&] {
         if (!reprepare) return true;
         char a = 0, b = 0;
         const size_t last = g_pool.size - Pool::kPg;
-        if (mincore(g_pool.rx, 1, &a) != 0 || mincore(g_pool.rx + last, 1, &b) != 0) return true;
-        const bool ok = (a & MINCORE_INCORE) && (b & MINCORE_INCORE);
-        jit_step("jit check: pool pages %s by the debugger (first %d, last %d)", ok ? "blessed" : "NOT blessed", a & 1, b & 1);
+        const bool ok = written(0, &a) && written(last, &b);
+        jit_step("jit check: pool pages %s by the debugger (first 0x%02x, last 0x%02x)", ok ? "blessed" : "NOT blessed",
+                 (unsigned char)a, (unsigned char)b);
         return ok;
     };
+    diag("before check");
     if (blessed() && runs()) return true;
 #if TARGET_OS_IPHONE
+    // purplish_jit_prepare returns 0 when the helper reports refused pages (StikJIT universal.js, Purplish patch);
+    // other debuggers hand back the address either way.
     for (int i = 1; reprepare && i <= 2 && jit_traced(); i++) {
         fprintf(stderr, "[jit] pool does not run code: asking the debugger to prepare it again (try %d)\n", i);
-        purplish_jit_prepare(g_pool.rx, g_pool.size);
+        if (!purplish_jit_prepare(g_pool.rx, g_pool.size)) fprintf(stderr, "[jit] prepare try %d: the debugger refused some pages\n", i);
+        diag("after prepare");
         if (blessed() && runs()) { fprintf(stderr, "[jit] pool runs code after prepare try %d\n", i); return true; }
+    }
+    // Still no code: map a smaller pool while the debugger is attached to bless it (1024 -> 512 -> 256 MB). Nothing is
+    // in the pool yet (the emulator has not allocated code), so it can go and come back smaller, as in the mode
+    // fallback above. One region still: dynarmic and the governor see a pool of the new size.
+    while (reprepare && jit_traced() && g_wx == kWxDual && g_pool.size > (256u << 20)) {
+        const size_t half = (g_pool.size >> 20) / 2;
+        fprintf(stderr, "[jit] %zu MB pool does not run code: trying %zu MB while the debugger is attached\n", g_pool.size >> 20, half);
+        jit_step("jit: %zu MB pool does not run code: shrinking to %zu MB", g_pool.size >> 20, half);
+        munmap(g_pool.rx, g_pool.size);
+        munmap(g_pool.rw, g_pool.size);
+        g_pool.init = false; g_pool.on = false; g_pool.rx = g_pool.rw = nullptr;
+        g_pool.given.clear(); g_pool.freed_at.clear(); g_pool.freed.clear();
+        g_pool.bump = g_pool.live = g_pool.nalloc = g_pool.nfree = g_pool.peak = 0;
+        g_pool.given_bytes = 0;
+        char mb[16];
+        snprintf(mb, sizeof mb, "%zu", half);
+        setenv("IOSUSER_JIT_POOL_MB", mb, 1);
+        g_pool.setup();   // maps below 64 GB and asks the debugger to prepare it (map_region)
+        if (!g_pool.on) break;
+        diag("after shrink");
+        if (blessed() && runs()) { fprintf(stderr, "[jit] pool runs code at %zu MB\n", g_pool.size >> 20); return true; }
     }
 #endif
     fprintf(stderr, "[jit] pool cannot run code: no JIT\n");

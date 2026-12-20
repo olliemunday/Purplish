@@ -47,6 +47,9 @@ inline bool in_win(uint64_t va) { return (va >> 32) == 1; }
 
 uint64_t g_sc64_lo = 0, g_sc64_hi = 0;
 uint64_t g_dl64_lo = 0, g_dl64_hi = 0;   // dyld's text: translated in the same cross-task space
+std::mutex g_sc64_mu;
+std::unique_ptr<A64::Jit> g_sc64_jit;      // the cross-task shared code space (dropped per boot)
+std::atomic<uint32_t> g_sc64_gen{0};     // bumped per boot's cache mapping: the shared space is rebuilt
 class DynarmicA64;
 thread_local DynarmicA64* t_cur64 = nullptr;   // the Jit running on this host thread (shared-space callbacks)
 
@@ -440,10 +443,17 @@ struct Router64 final : A64::UserCallbacks {
 A64::Jit* DynarmicA64::shared_jit(const A64::UserConfig& base) {
     static const bool on = [] { const char* e = getenv("IOSUSER_JIT_SC64"); return !e || atoi(e) != 0; }();
     if (!on || !g_sc64_hi) return nullptr;
-    static std::mutex mu;
-    static std::unique_ptr<A64::Jit> jit;
     static Router64 router;
-    std::lock_guard<std::mutex> g(mu);
+    static uint32_t gen = 0;
+    std::lock_guard<std::mutex> g(g_sc64_mu);
+    std::unique_ptr<A64::Jit>& jit = g_sc64_jit;
+    if (jit && gen != g_sc64_gen.load()) {
+        // Another boot mapped its shared cache (firmware switch or restart in the same process): the space holds the
+        // previous build's code at the same addresses and 200+ MB of the JIT pool. That boot's tasks are gone: drop it.
+        jit.reset();
+        fprintf(stderr, "[jit64] shared code space dropped (new shared cache)\n");
+    }
+    gen = g_sc64_gen.load();
     if (!jit) {
         A64::UserConfig c = base;
         c.callbacks = &router;
@@ -481,7 +491,13 @@ std::shared_ptr<A64::Jit> DynarmicA64::task_jit(mem::GuestMem& m, const A64::Use
 
 }  // namespace
 
-void set_shared_code_range64(uint64_t lo, uint64_t hi) { g_sc64_lo = lo; g_sc64_hi = hi; }
+void set_shared_code_range64(uint64_t lo, uint64_t hi) { g_sc64_lo = lo; g_sc64_hi = hi; g_sc64_gen++; }
+// Kernel ctor of the next boot: the previous boot's tasks are gone, so its shared space (200+ MB of the JIT pool after an
+// iOS 8/9 boot) goes now, not at the next 64-bit task.
+void drop_shared_code64() {
+    std::lock_guard<std::mutex> g(g_sc64_mu);
+    if (g_sc64_jit) { g_sc64_jit.reset(); fprintf(stderr, "[jit64] shared code space dropped (new boot)\n"); }
+}
 void set_shared_dyld_range64(uint64_t lo, uint64_t hi) { g_dl64_lo = lo; g_dl64_hi = hi; }
 
 extern "C" size_t dynarmic_jit_reclaim(size_t want);
