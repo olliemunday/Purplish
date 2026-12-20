@@ -230,6 +230,11 @@ public:
     void set_tls(uint32_t v) override { tpidrro_ = v ? (kWin | v) : 0; }
     uint32_t tls() const override { return (uint32_t)tpidrro_; }
     void invalidate(uint32_t a, uint32_t len) override { jit_->InvalidateCacheRange(kWin | a, len); }
+    // MemoryReadCode marks code_pages (Kernel::invalidate filter). IOSUSER_A64_CODE_PAGES=0: no marks, filter off (A/B).
+    bool tracks_code_pages() const override {
+        static const bool on = [] { const char* e = getenv("IOSUSER_A64_CODE_PAGES"); return !e || atoi(e) != 0; }();
+        return on;
+    }
     void clear_cache() override {
         jit_->ClearCache();
         jit_->ClearExclusiveState();
@@ -313,7 +318,16 @@ public:
         if (on_fault) on_fault((uint32_t)jit_->GetPC(), kind);
     }
 
+    // Code reads for this Jit's own space and the task space (Router64 of task_jit): mark the page before the read
+    // (cpu.h CodePages: race with invalidate), so Kernel::invalidate can skip ranges with no code.
     std::optional<uint32_t> MemoryReadCode(uint64_t va) override {
+        if (!in_win(va)) return std::nullopt;
+        if (code_pages) code_pages->mark((uint32_t)va);
+        return read_code(va);
+    }
+    // Code reads for the cross-task shared-cache space (Router64 of shared_jit): no mark. A task's invalidation never
+    // reaches that space (dynarmic drops ranges in the own and task spaces only), so a bit would only add work.
+    std::optional<uint32_t> read_code(uint64_t va) {
         if (!in_win(va) || !mem_.is_mapped((uint32_t)va)) return std::nullopt;
         uint32_t v = 0;
         mem_.read((uint32_t)va, &v, 4);
@@ -449,8 +463,10 @@ private:
 
 // Callbacks of the shared code space: its trampolines are thread-agnostic, so route to this thread's Jit.
 struct Router64 final : A64::UserCallbacks {
+    explicit Router64(bool shared) : shared_(shared) {}
+    const bool shared_;   // the cross-task shared-cache space: code reads leave code_pages alone
     static DynarmicA64& c() { return *t_cur64; }
-    std::optional<uint32_t> MemoryReadCode(uint64_t va) override { return c().MemoryReadCode(va); }
+    std::optional<uint32_t> MemoryReadCode(uint64_t va) override { return shared_ ? c().read_code(va) : c().MemoryReadCode(va); }
     uint8_t MemoryRead8(uint64_t a) override { return c().MemoryRead8(a); }
     uint16_t MemoryRead16(uint64_t a) override { return c().MemoryRead16(a); }
     uint32_t MemoryRead32(uint64_t a) override { return c().MemoryRead32(a); }
@@ -477,7 +493,7 @@ struct Router64 final : A64::UserCallbacks {
 A64::Jit* DynarmicA64::shared_jit(const A64::UserConfig& base) {
     static const bool on = [] { const char* e = getenv("IOSUSER_JIT_SC64"); return !e || atoi(e) != 0; }();
     if (!on || !g_sc64_hi) return nullptr;
-    static Router64 router;
+    static Router64 router(true);
     static uint32_t gen = 0;
     std::lock_guard<std::mutex> g(g_sc64_mu);
     std::unique_ptr<A64::Jit>& jit = g_sc64_jit;
@@ -504,7 +520,7 @@ A64::Jit* DynarmicA64::shared_jit(const A64::UserConfig& base) {
 std::shared_ptr<A64::Jit> DynarmicA64::task_jit(mem::GuestMem& m, const A64::UserConfig& base, bool fresh) {
     static std::mutex mu;
     static std::unordered_map<mem::GuestMem*, std::weak_ptr<A64::Jit>> tasks;
-    static Router64 router;
+    static Router64 router(false);
     std::lock_guard<std::mutex> g(mu);
     for (auto it = tasks.begin(); it != tasks.end();) it = it->second.expired() ? tasks.erase(it) : std::next(it);
     if (!fresh) {
