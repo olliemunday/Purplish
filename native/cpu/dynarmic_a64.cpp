@@ -97,6 +97,8 @@ public:
             cfg.absolute_offset_page_table = false;
             if (mem::GuestMem::split_pt_on()) {   // tagged offset page table, stores test bit 63 (NOWRITE)
                 cfg.tagged_offset_page_table = true;
+                cfg.mem_group_reuse = mem::GuestMem::mem_group_on();
+                { const char* e = getenv("IOSUSER_PT_GROUP2"); cfg.mem_group_second_reg = e && atoi(e) != 0; }   // second group register (x23): off, gain within noise   // one lookup per same-base group (IOSUSER_PT_GROUP=0: off)
                 static_assert(mem::GuestMem::kTagNoWrite == 63);
             } else {
                 cfg.page_table_pointer_mask_bits = 12;
@@ -113,6 +115,11 @@ public:
         base_cfg_ = cfg;
         bind_task_space(false);
 #endif
+#ifdef IOSUSER_SOFTMEM
+        presence_.kick = [](void* a) { static_cast<DynarmicA64*>(a)->jit_->HaltExecution(HaltReason::UserDefined3); };
+        presence_.arg = this;
+        mem_.jit_attach(&presence_);   // deferred frame release (memory groups)
+#endif
     }
     static A64::Jit* shared_jit(const A64::UserConfig& base);
     static std::shared_ptr<A64::Jit> task_jit(mem::GuestMem& m, const A64::UserConfig& base, bool fresh);
@@ -128,7 +135,11 @@ public:
         jit_->SetTaskSpace(task_owner_.get());
     }
     static size_t cur_slot() { return t_cur64 ? t_cur64->slot_ : 0; }
-    ~DynarmicA64() override { monitor64().ClearProcessor(slot_); free_slot(slot_); }
+    ~DynarmicA64() override {
+#ifdef IOSUSER_SOFTMEM
+        mem_.jit_detach(&presence_);
+#endif
+        monitor64().ClearProcessor(slot_); free_slot(slot_); }
 
     // --- Cpu ---
     bool is64() const override { return true; }
@@ -137,7 +148,13 @@ public:
         while (!stop_) {
             in_run_ = true;
             t_cur64 = this;
+#ifdef IOSUSER_SOFTMEM
+            mem::GuestMem::jit_enter(presence_);
             HaltReason hr = jit_->Run();
+            mem::GuestMem::jit_leave(presence_);
+#else
+            HaltReason hr = jit_->Run();
+#endif
             in_run_ = false;
             if (stop_) break;
             if (Has(hr, HaltReason::UserDefined2) && sample_pid_ >= 0) { print_sample("run"); sample_pid_ = -1; }
@@ -369,6 +386,10 @@ public:
         svc_count++;
         if (stats::on) stats::svc.fetch_add(1, std::memory_order_relaxed);
         in_run_ = false;   // pcsample: registers are at rest while the syscall runs (and maybe blocks)
+#ifdef IOSUSER_SOFTMEM
+        mem::GuestMem::jit_leave(presence_);   // an SVC ends every memory group (deferred frame release)
+        struct Back { mem::GuestMem::JitPresence& p; ~Back() { mem::GuestMem::jit_enter(p); } } back{presence_};
+#endif
         if (imm == kSvcGuestService) {   // guest GL shim (arm64 slice): x0 = qemu_call_t VA
             if (GuestServiceFn fn = guest_service()) fn(mem_, (uint32_t)xreg(0));
             in_run_ = true;
@@ -402,6 +423,14 @@ public:
 
 private:
     mem::GuestMem& mem_;
+#ifdef IOSUSER_SOFTMEM
+    mem::GuestMem::JitPresence presence_;
+#endif
+#ifdef IOSUSER_SOFTMEM
+public:
+    const std::atomic<uint64_t>* jit_presence() const override { return &presence_.word; }
+private:
+#endif
     bool trace_;
     size_t slot_;
     uint64_t tpidrro_ = 0, tpidr_ = 0;

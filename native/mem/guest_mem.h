@@ -7,6 +7,7 @@
 #include <cstring>
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -92,6 +93,9 @@ public:
     // the classic layout. Classic: host page | flags (bit 0 = NOWRITE, bit 1 = POOL), which the JIT masks. Host code
     // goes through pte()/set_pte() either way and never sees a tagged pointer.
     static bool split_pt_on();
+    // JIT memory groups on (IOSUSER_PT_GROUP, default on with the tagged table): JIT code may keep a writable page's
+    // host pointer to the end of a block, so frames that leave a page table are freed only after a grace period.
+    static bool mem_group_on();
     static constexpr unsigned kTagNoWrite = 63, kTagPool = 62;   // entry bits (TBI tag byte, clear of MTE 56-59)
     uint8_t* const* jit_page_table() const { return reinterpret_cast<uint8_t* const*>(rt_ ? rt_ : pt_); }
     // The page of a is NOWRITE (zero page / COW / file page): a store breaks it first (stats only, racy).
@@ -172,6 +176,23 @@ public:
     uint32_t map_shared_from(GuestMem& src, uint32_t src_addr, uint32_t len, uint8_t prot, uint32_t from);
 #endif
 
+#ifdef IOSUSER_SOFTMEM
+    // JIT presence (memory groups, mem_group_on): one per guest thread's Jit. word is odd while the thread runs JIT
+    // code (jit_enter / jit_leave around Jit::Run and around each SVC). Frames and host regions that leave the page
+    // table go back only after every thread that was in JIT code then has left it once (or detached): JIT code may
+    // hold a writable page's host pointer until a block boundary or SVC. kick(arg) asks the Jit to leave soon (a halt
+    // that only re-runs). See dfr_commit().
+    struct JitPresence {
+        std::atomic<uint64_t> word{0};
+        void (*kick)(void*) = nullptr;
+        void* arg = nullptr;
+    };
+    void jit_attach(JitPresence* p);
+    void jit_detach(JitPresence* p);
+    static void jit_enter(JitPresence& p) { p.word.fetch_add(1, std::memory_order_seq_cst); }
+    static void jit_leave(JitPresence& p) { p.word.fetch_add(1, std::memory_order_seq_cst); }
+#endif
+
     // Guards the page table (map/unmap/protect/find_free). Recursive so callers can hold it
     // across find_free + map. Reads/writes of guest data are not locked (guest threads race
     // like real threads would).
@@ -249,6 +270,22 @@ private:
     void set_pte(uint32_t i, uintptr_t v) const;     // all table stores (writes through the table pointers)
     static uintptr_t share_entry(const GuestMem& owner, uint32_t i, uintptr_t e);
     void release_pages(uint32_t addr, uint32_t len);    // drop frames / mappings of the pages, PTEs -> 0 (prot_ untouched)
+    // Deferred release (JitPresence): frames / regions taken out of the table wait in dfr_pend_* (under mu) until
+    // dfr_commit() turns them into a batch with a snapshot of the threads in JIT code; dfr_reclaim() frees batches
+    // whose threads have all moved on (force: all of them).
+    struct DeferBatch {
+        std::vector<uint8_t*> frames;
+        std::vector<std::shared_ptr<Region>> regs;
+        std::vector<std::pair<JitPresence*, uint64_t>> snap;
+    };
+    std::vector<uint8_t*> dfr_pend_frames_;
+    std::vector<std::shared_ptr<Region>> dfr_pend_regs_;
+    std::deque<DeferBatch> dfr_;
+    size_t dfr_held_ = 0;
+    mutable std::mutex jp_mu_;
+    std::vector<JitPresence*> jp_;
+    void dfr_commit();
+    void dfr_reclaim(bool force);
     void trim_maps(uint32_t addr, uint32_t len);
     void add_map(uint32_t addr, uint32_t len, std::shared_ptr<Region> r);
     void copy_maps_from(const GuestMem& src, uint32_t addr, uint32_t len);

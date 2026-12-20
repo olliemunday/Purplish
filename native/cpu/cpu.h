@@ -140,6 +140,9 @@ public:
     virtual bool is64() const { return false; }
     // Inside Jit::Run (guest code or a callback from it); false once a halt has taken it out. A64 only.
     virtual bool in_guest() const { return false; }
+    // Soft memory JIT presence word (mem::GuestMem::JitPresence): odd while in JIT code, changes at every entry /
+    // exit / SVC. null = not tracked.
+    virtual const std::atomic<uint64_t>* jit_presence() const { return nullptr; }
     virtual uint64_t xreg(int i) const { return reg(i); }
     virtual void set_xreg(int i, uint64_t v) { set_reg(i, (uint32_t)v); }
 };

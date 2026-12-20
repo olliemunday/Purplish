@@ -294,12 +294,20 @@ public:
             free_gslot(gslot_);
             throw;
         }
+#ifdef IOSUSER_SOFTMEM
+        presence_.kick = [](void* a) { static_cast<DynarmicA32*>(a)->jit_->HaltExecution(HaltReason::UserDefined3); };
+        presence_.arg = this;
+        mem_.jit_attach(&presence_);   // deferred frame release (memory groups)
+#endif
     }
     void setup(mem::GuestMem& m);   // defined after TaskShared
 
     // --- Cpu ---
     ~DynarmicA32() override {
         if (getenv("IOSUSER_JIT_STATS")) { auto s = jit_->CodeStats(); fprintf(stderr, "[jit] cpu end: space %zu KB, %zu blocks\n", s.first >> 10, s.second); }
+#ifdef IOSUSER_SOFTMEM
+        mem_.jit_detach(&presence_);
+#endif
         global_monitor().m.ClearProcessor(gslot_); free_gslot(gslot_); }
     void run() override {
         CodeMemoryWait wait;
@@ -310,7 +318,13 @@ public:
                 else sync_sc_pages();
             }
             HaltReason hr;
+#ifdef IOSUSER_SOFTMEM
+            mem::GuestMem::jit_enter(presence_);
             { GilHold gh_; hr = jit_->Run(); }
+            mem::GuestMem::jit_leave(presence_);
+#else
+            { GilHold gh_; hr = jit_->Run(); }
+#endif
             if (stop_) break;
             if (Has(hr, HaltReason::UserDefined1)) break;
             if (Has(hr, HaltReason::CodeMemoryLow)) {
@@ -449,7 +463,13 @@ public:
         GilRelease gr_;   // IOSUSER_GIL: syscalls (which may block) run outside the guest-code lock
         svc_count++;
         if (stats::on) stats::svc.fetch_add(1, std::memory_order_relaxed);
+#ifdef IOSUSER_SOFTMEM
+        mem::GuestMem::jit_leave(presence_);   // an SVC ends every memory group: out of JIT code for the release grace
         if (on_svc) on_svc(imm);
+        mem::GuestMem::jit_enter(presence_);
+#else
+        if (on_svc) on_svc(imm);
+#endif
     }
     // SVC from the cross-task shared-cache space (TaskShared::from_shared_cache): the host stack holds
     // no return address into this task's private code, so the private space may be reclaimed while the
@@ -574,6 +594,14 @@ public:
 private:
     friend struct TaskShared;
     mem::GuestMem& mem_;
+#ifdef IOSUSER_SOFTMEM
+    mem::GuestMem::JitPresence presence_;
+#endif
+#ifdef IOSUSER_SOFTMEM
+public:
+    const std::atomic<uint64_t>* jit_presence() const override { return &presence_.word; }
+private:
+#endif
     bool trace_;
     std::atomic<bool> stop_{false};
     std::shared_ptr<ExclusiveMonitorHandle> monitor_;
@@ -704,6 +732,7 @@ void DynarmicA32::setup(mem::GuestMem& m) {
         if (mem::GuestMem::split_pt_on()) {
             // Tagged offset page table: [entry + addr], stores test bit 63 (NOWRITE).
             cfg.tagged_offset_page_table = true;
+            cfg.mem_group_reuse = mem::GuestMem::mem_group_on();   // one lookup per same-base group (IOSUSER_PT_GROUP=0: off)
             static_assert(mem::GuestMem::kTagNoWrite == 63);
         } else {
             // entry = host address of the 4K guest page | flags; flags are masked off on loads, bit 0 (NOWRITE) sends stores to the callbacks.

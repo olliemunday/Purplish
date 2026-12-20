@@ -203,6 +203,14 @@ bool host_tbi_ok() {
 }
 }  // namespace
 
+bool GuestMem::mem_group_on() {
+    static const bool on = [] {
+        const char* e = getenv("IOSUSER_PT_GROUP");
+        return split_pt_on() && !(e && atoi(e) == 0);
+    }();
+    return on;
+}
+
 bool GuestMem::split_pt_on() {
     static const bool on = [] {
         const char* e = getenv("IOSUSER_SPLIT_PT");
@@ -331,11 +339,90 @@ GuestMem::~GuestMem() {
 
 void GuestMem::release_pages(uint32_t addr, uint32_t len) {
     uint64_t end = ((uint64_t)addr + len + kPageMask) >> 12;
+    static const bool no_defer = getenv("IOSUSER_PT_NODEFER") != nullptr;   // debug only: shows what deferral prevents
+    const bool defer = mem_group_on() && !no_defer;
     for (uint64_t i = addr >> 12; i < end && i < kPages; i++) {
         uintptr_t e = pte(i);
         if (!e) continue;
         set_pte((uint32_t)i, 0);
-        if (e & F_POOL) { pool().unref(hp_of(e)); pool_frames.fetch_sub(1, std::memory_order_relaxed); }
+        if (e & F_POOL) {
+            if (defer) dfr_pend_frames_.push_back(hp_of(e));
+            else pool().unref(hp_of(e));
+            pool_frames.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    if (defer) dfr_commit();
+}
+
+void GuestMem::jit_attach(JitPresence* p) {
+    std::lock_guard<std::mutex> g(jp_mu_);
+    jp_.push_back(p);
+}
+
+void GuestMem::jit_detach(JitPresence* p) {
+    std::lock_guard<std::mutex> g(jp_mu_);
+    jp_.erase(std::remove(jp_.begin(), jp_.end(), p), jp_.end());
+}
+
+namespace {
+std::atomic<size_t> g_dfr_held{0}, g_dfr_peak{0}, g_dfr_forced{0};
+constexpr size_t kDfrCap = 8192;   // frames one address space may hold back (32 MB): over it, free now
+}
+
+// Deferred release (memory groups). Callers hold mu. The table entries are already cleared; the fence orders those
+// stores before the presence loads (the Jit side: jit_enter's seq_cst RMW before its next table load), so a thread
+// seen out of JIT code here reloads the cleared entry when it comes back, and a thread seen in it is waited for
+// until its word changes (it left at a block end / SVC; its earlier stores through a cached pointer come first).
+void GuestMem::dfr_commit() {
+    dfr_reclaim(false);
+    if (dfr_pend_frames_.empty() && dfr_pend_regs_.empty()) return;
+    DeferBatch b;
+    b.frames.swap(dfr_pend_frames_);
+    b.regs.swap(dfr_pend_regs_);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    {
+        std::lock_guard<std::mutex> g(jp_mu_);
+        for (JitPresence* p : jp_) {
+            const uint64_t w = p->word.load(std::memory_order_seq_cst);
+            if (w & 1) {
+                b.snap.push_back({p, w});
+                if (p->kick) p->kick(p->arg);
+            }
+        }
+    }
+    if (b.snap.empty()) {
+        for (uint8_t* f : b.frames) pool().unref(f);
+        return;   // regions drop with b
+    }
+    dfr_held_ += b.frames.size();
+    const size_t held = g_dfr_held.fetch_add(b.frames.size()) + b.frames.size();
+    size_t pk = g_dfr_peak.load();
+    while (held > pk && !g_dfr_peak.compare_exchange_weak(pk, held)) {}
+    if (held > pk && (held & (held - 1)) == 0 && getenv("IOSUSER_PT_GROUP_STATS"))
+        fprintf(stderr, "[mem] deferred frames peak %zu (forced %zu)\n", held, g_dfr_forced.load());
+    dfr_.push_back(std::move(b));
+    if (dfr_held_ > kDfrCap) {
+        g_dfr_forced.fetch_add(1);
+        dfr_reclaim(true);
+    }
+}
+
+void GuestMem::dfr_reclaim(bool force) {
+    std::lock_guard<std::mutex> g(jp_mu_);
+    while (!dfr_.empty()) {
+        DeferBatch& b = dfr_.front();
+        if (!force) {
+            bool passed = true;
+            for (auto& [p, w] : b.snap) {
+                if (std::find(jp_.begin(), jp_.end(), p) == jp_.end()) continue;   // detached
+                if (p->word.load(std::memory_order_seq_cst) == w) { passed = false; break; }
+            }
+            if (!passed) return;   // later batches wait behind it (their snapshots are no older)
+        }
+        for (uint8_t* f : b.frames) pool().unref(f);
+        dfr_held_ -= b.frames.size();
+        g_dfr_held.fetch_sub(b.frames.size());
+        dfr_.pop_front();
     }
 }
 
@@ -347,6 +434,7 @@ void GuestMem::trim_maps(uint32_t addr, uint32_t len) {
     for (auto& m : maps_) {
         uint64_t ms = m.addr, me = ms + m.len;
         if (me <= s || ms >= e) { keep.push_back(m); continue; }
+        if (mem_group_on()) dfr_pend_regs_.push_back(m.reg);   // host memory stays until dfr_commit's grace period
         if (ms < s) keep.push_back({(uint32_t)ms, (uint32_t)(s - ms), m.reg});
         if (me > e) keep.push_back({(uint32_t)e, (uint32_t)(me - e), m.reg});
     }
@@ -529,6 +617,10 @@ void GuestMem::clear() {
         prot_[i] = 0;
     }
     maps_.clear();
+    for (uint8_t* f : dfr_pend_frames_) pool().unref(f);   // teardown / exec: no other thread runs this table
+    dfr_pend_frames_.clear();
+    dfr_pend_regs_.clear();
+    dfr_reclaim(true);
     sc_private.store(false);
     if (std::atomic<uint64_t>* b = sc_page_bits.load()) {   // exec: the new image has unpatched shared code again
         const uint32_t words = (sc_page_count() + 63) / 64;

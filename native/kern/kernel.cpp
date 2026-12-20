@@ -865,6 +865,46 @@ void Kernel::fork_quiesce(Task& t, bool on) {
     fork_quiesce(t, on, lk);
 }
 
+// After fork_quiesce's park timeout: JIT code may still hold a writable page's host pointer to the end of its block
+// (memory groups), and the sharing that follows makes that page copy-on-write. Each thread of t that is in JIT code
+// now (odd JitPresence word) is halted and waited for until its word changes: it left the block (or entered an SVC,
+// which ends every group), detached or finished. Even words (in an SVC, a GL call or out of the Jit) need no wait:
+// so a thread in an SVC that itself waits for this fork (fork_gate_wait) never blocks it. ipc.mu is released while
+// waiting, as in the park loop. Capped at 2 s (logged, then the fork goes on as before).
+void Kernel::fork_quiesce_jit_wait(Task& t, Thread* me, std::unique_lock<std::mutex>& lk) {
+    std::vector<std::pair<Thread*, uint64_t>> wait;
+    for (Thread* th : t.threads)
+        if (th != me && !th->done && th->cpu)
+            if (const std::atomic<uint64_t>* w = th->cpu->jit_presence()) {
+                const uint64_t v = w->load();
+                if (v & 1) { wait.push_back({th, v}); th->cpu->halt(); }
+            }
+    if (wait.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        bool left = false;
+        for (auto& [th, v] : wait) {
+            bool still = std::find(t.threads.begin(), t.threads.end(), th) != t.threads.end() && !th->done && th->cpu;
+            if (still) {
+                const std::atomic<uint64_t>* w = th->cpu->jit_presence();
+                still = w && w->load() == v;
+            }
+            if (still) { left = true; th->cpu->halt(); }
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (!left) {
+            if (ms > 50) fprintf(stderr, "[proc] fork %d: JIT threads left their blocks after %lld ms\n", t.pid, (long long)ms);
+            return;
+        }
+        if (t.exiting) return;
+        if (ms > 2000) {
+            fprintf(stderr, "[proc] fork %d: a JIT thread did not leave its block in 2 s (forking anyway)\n", t.pid);
+            return;
+        }
+        ipc.cv.wait_key_until(lk, &t.fork_gate, std::chrono::steady_clock::now() + std::chrono::milliseconds(2));
+    }
+}
+
 void Kernel::fork_quiesce(Task& t, bool on, std::unique_lock<std::mutex>& lk) {
     Thread* me = current();
     if (!on) {
@@ -876,7 +916,9 @@ void Kernel::fork_quiesce(Task& t, bool on, std::unique_lock<std::mutex>& lk) {
     for (Thread* th : t.threads)
         if (th != me && th->cpu) th->cpu->halt();
     // A thread in a syscall stays out of the Jit until fork_gate_wait at its end; others stop at a block end.
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    // IOSUSER_FORK_PARK_MS (debug): park timeout, default 500; IOSUSER_FORK_NOJITWAIT=1 (debug) skips the JIT wait.
+    static const int park_ms = getenv("IOSUSER_FORK_PARK_MS") ? atoi(getenv("IOSUSER_FORK_PARK_MS")) : 500;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(park_ms);
     for (;;) {
         Thread* busy = nullptr;
         for (Thread* th : t.threads)
@@ -888,6 +930,8 @@ void Kernel::fork_quiesce(Task& t, bool on, std::unique_lock<std::mutex>& lk) {
         if (!busy || t.exiting) return;
         if (std::chrono::steady_clock::now() >= deadline) {
             fprintf(stderr, "[proc] fork %d: tid %llu did not park (forking anyway)\n", t.pid, (unsigned long long)busy->tid);
+            static const bool no_jit_wait = getenv("IOSUSER_FORK_NOJITWAIT") != nullptr;
+            if (!no_jit_wait) fork_quiesce_jit_wait(t, me, lk);
             return;
         }
         busy->cpu->halt();
