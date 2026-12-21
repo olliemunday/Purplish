@@ -298,6 +298,14 @@ static const Firmware kFirmware[] = {
      "https://secure-appldnld.apple.com/iPod/SBML/osx/bundles/061-3882.20070910.N8uyT/iPod1,1_1.1_3A101a_Restore.ipsw",
      "iPod1,1_1.1_3A101a_Restore.ipsw", 157890186ull,
      "6f021b478cc21ff77f775850c0efc2e66fd015f6a6894be079ee1351dce9af069f915f3d", "", ""},
+    // iOS 3.1.3 on the iPod touch 1st generation, bring-up: the last OS for this board. Keys "SUNorthstarTwo_7E18_(iPod1,1)"
+    // from the archived iPhone Wiki (RootFS 018-6539-012.dmg; DeviceTree.n45ap.img3). Paid update, not on api.ipsw.me: the
+    // IPSW is the archive.org copy (item ipod1g2gios23), SHA-1 5f897990f19d2f093b35e0813d7d77806404fb1f.
+    {"ios3.1.3", "iPod1,1", "3.1.3", "7E18", "n45ap",
+     "https://archive.org/download/ipod1g2gios23/iPod%20Touch%201/iPod1,1_3.1.3_7E18_Restore.ipsw",
+     "iPod1,1_3.1.3_7E18_Restore.ipsw", 235678189ull,
+     "467e695041d01e3f58886314bfe70c9b89a7f0c09d6622931f57d1cfa1f7abd9c307563a",
+     "1e15fe11d1c45b7632345aa6e2525e06", "97c9d0d3bc305f85d44964cffccd41f3"},
     // iPhone OS 2.0 on the iPhone 3G, bring-up (branch ios-versions). Keys from api.ipsw.me/v4/keys/ipsw/iPhone1,2/5A347
     // (RootFS 018-3782-2.dmg; DeviceTree.n82ap.img3 AES-128); URL, size, SHA-1 (af9506ca0034e462674f9f59c5406f159eaf9fc1)
     // from api.ipsw.me/v4/ipsw/iPhone1,2/5A347.

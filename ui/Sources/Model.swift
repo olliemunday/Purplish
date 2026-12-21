@@ -422,8 +422,9 @@ final class EmuModel: ObservableObject {
         // iPhone (2007, a.k.a. iPhone 2G): iOS 1.0 and 3.0 (bring-up).
         DeviceDef(id: "m68ap", name: "iPhone", os: "1.0", model: "iphone2g", profile: "ios1.0:m68ap", spec: .iphone2g,
                   extraFirmwares: [FirmwareDef(os: "3.0", profile: "ios3.0:m68ap", beta: true)]),
-        // iPod touch 1st generation (iPod1,1, 2007): iPhone OS 1.1 (bring-up), the OS it shipped with. Own model (3d/ipodtouch1g).
-        DeviceDef(id: "n45ap", name: "iPod touch", os: "1.1", model: "ipodtouch1g", profile: "ios1.1:n45ap", spec: .ipodtouch1g, beta: true),
+        // iPod touch 1st generation (iPod1,1, 2007): iPhone OS 1.1, the OS it shipped with, and iOS 3.1.3, its last (bring-up). Own model (3d/ipodtouch1g).
+        DeviceDef(id: "n45ap", name: "iPod touch", os: "1.1", model: "ipodtouch1g", profile: "ios1.1:n45ap", spec: .ipodtouch1g,
+                  extraFirmwares: [FirmwareDef(os: "3.1.3", profile: "ios3.1.3:n45ap", beta: true)], beta: true),
         // iPhone 3G: iOS 2.0, 2.2.1 and 3.0 (bring-up). Same shell as the 3GS: own model (3d/iphone3g, grey back print), 3GS sizes.
         DeviceDef(id: "n82ap", name: "iPhone 3G", os: "2.0", model: "iphone3g", profile: "ios2.0:n82ap", spec: .iphone3gs,
                   extraFirmwares: [FirmwareDef(os: "2.2.1", profile: "ios2.2.1:n82ap", beta: true),

@@ -74,6 +74,10 @@ std::map<uint32_t, Control> g_controls;
 std::atomic<uint32_t> g_play_dev{kCodecDev};   // device whose I/O host_out plays (one at a time)
 uint32_t dev_of(uint32_t control_id) { return control_id < kExtraDev ? kCodecDev : control_id / kDevIds * kDevIds; }
 
+// The iPod touch 1G has no speaker (only a beeper). Under iPhone OS 3 an unplugged jack leaves the fixed-level dock line out
+// as its only route, where the volume buttons do nothing. So its headphones are plugged in ('jack' in device_props).
+bool phones_plugged_in() { return !strcmp(profile::dev().id, "n45ap") && profile::os().version[0] == '3'; }
+
 // Output gain of a device. The codec: the master (element 0) volume times the loudest unmuted
 // output element (1 headphones, 2 line out, 3 receiver, 4 speaker; VirtualAudio routes by
 // muting the others). Another device (N41 Speaker amp): its master volume and mute. Volumes are
@@ -99,6 +103,9 @@ float output_gain(uint32_t dev = g_play_dev) {
         if (c.cls == fourcc("vlme")) vol[c.element] = c.value;
         if (c.cls == fourcc("mute")) mute[c.element] = c.value;
     }
+    // Only the headphones' own volume counts here: the N45 route handler never sets the master, leaves elements 3 and 4 (parts
+    // this iPod lacks) unmuted, and keeps the line out at 100. Its volume bar tops out at step 64 (-23 dB): play that as 0 dB.
+    if (phones_plugged_in()) return dmut || mute[1] ? 0 : lin(std::min(vol[1], 64u)) / lin(64);
     uint32_t best = 0;
     bool any = false;
     for (int e = 1; e <= 4; e++)
@@ -109,6 +116,10 @@ float output_gain(uint32_t dev = g_play_dev) {
 
 std::string streams_xml(uint32_t id, uint32_t flags);
 std::map<std::string, uint32_t> g_first_id;   // service class -> its first control ID (register_ios6)
+
+// UID of the codec device. The WM8758 name in the 2G / iPod touch 1G rows is the iPhone OS 1.x (MeCCA) one; VirtualAudio
+// (2.x+) builds a PhysicalDevice only for "Codec" on these boards, else mediaserverd has no routes and no sound.
+const char* codec_uid() { return profile::os().version[0] == '1' && profile::os().version[1] == '.' ? profile::dev().audio_uid : "Codec"; }
 
 // Device::audio_codec_dsrc on iOS 4 and later. iPhone OS 2 / 3 VirtualAudio gets its own codec 'inpt' list
 // (register_ios6) and input gain controls (device_props).
@@ -221,7 +232,7 @@ struct CodecClient : UserClient {
                 // so feed it the host microphone. Elsewhere only when the HAL enabled the input stream (sel 6): it
                 // turns it off for playback-only I/O.
                 const kern::iokit::Value* uid = host && host->get_property_held ? host->get_property_held("device UID") : nullptr;
-                const bool codec = codec_mics() && uid && uid->str == profile::dev().audio_uid;
+                const bool codec = codec_mics() && uid && uid->str == codec_uid();
                 start_io(codec && (profile::dev().audio_codec_records || in_stream_on));
             } else {
                 stop_io();
@@ -443,7 +454,7 @@ std::string device_props(const char* uid = "Codec", uint32_t first_id = kCodecDe
     // Controls. VirtualAudio (GetElementForPortType, VirtualAudio+0x21334) maps its output ports
     // to device elements: 1 headphones 'phpw' (and TTY), 2 line out 'plou', 3 receiver 'prec',
     // 4 speaker 'pspk'. Per element: volume ('levl'/'vlme', 0..100 steps over -64..0 dB) + mute;
-    // the headphone jack ('togl'/'jack', element 1) reads unplugged.
+    // the headphone jack ('togl'/'jack', element 1) reads unplugged, except on the iPod touch 1G (phones_plugged_in).
     uint32_t next_id = first_id;
     auto ctl = [&](uint32_t base, uint32_t cls, uint32_t scope, uint32_t elem, uint32_t value, const std::string& extra,
                    const std::string& value_xml = "") {
@@ -458,7 +469,8 @@ std::string device_props(const char* uid = "Codec", uint32_t first_id = kCodecDe
                                             kv("integer steps", num(100)) + kv("db per step", num((uint64_t)(64ll << 32) / 100, 64)) +
                                             "</dict></array>") +
                         kv("transfer function", num(0));
-    std::string controls = ctl(fourcc("togl"), fourcc("jack"), fourcc("outp"), 1, 0, "");
+    const bool phones_in = phones_plugged_in();
+    std::string controls = ctl(fourcc("togl"), fourcc("jack"), fourcc("outp"), 1, phones_in, "");
     for (uint32_t e = 0; e <= 4; e++)   // 0 = master
         controls += ctl(fourcc("levl"), fourcc("vlme"), fourcc("outp"), e, 75, range) + ctl(fourcc("togl"), fourcc("mute"), fourcc("outp"), e, 0, "");
     // Input gain. With built-in mics published (Device::audio_codec_dsrc) VirtualAudio's
@@ -478,20 +490,24 @@ std::string device_props(const char* uid = "Codec", uint32_t first_id = kCodecDe
     // without that control the HAL answers 'who?' and the whole route change throws (nothing plays).
     if (profile::os().version[0] == '3' && profile::os().version[1] == '.') controls += ctl(fourcc("levl"), fourcc("vlme"), fourcc("inpt"), 0, 75, range);
     // Play-through toggles VirtualAudio's codec code sets while routing (baseband <-> codec paths).
-    // Not on the iPod touch 2G under iPhone OS 3: it has no baseband, so VirtualAudio builds no synchronizer for them,
+    // Not on the iPod touch 1G and 2G under iPhone OS 3: they have no baseband, so VirtualAudio builds no synchronizer for them,
     // and finding the controls it still sets them ("mBBToCodecPlayThroughPropertySynchronizer is NULL"): no route,
     // every StartIO fails, no sound.
-    if (!(!strcmp(profile::dev().id, "n72ap") && profile::os().version[0] == '3'))
+    if (!((!strcmp(profile::dev().id, "n72ap") || !strcmp(profile::dev().id, "n45ap")) && profile::os().version[0] == '3'))
         for (const char* c : {"bb2w", "w2bb"}) controls += ctl(fourcc("togl"), fourcc(c), fourcc("ptru"), 0, 0, "");
     // iPhone OS 1.x MeCCA (MeCCAAudioDevice_CoreAudio::getPlaythruPropertyIDForAudioRoute) enables each route
     // with a 'ptru' toggle on the Wolfson / baseband devices, and reads 'jack' in both scopes, element 0.
-    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') {
+    // VirtualAudio in iPhone OS 3 switches the same WM8758 paths while routing (N45 handler: 'fm2r' first, 'who?' = no route).
+    const bool os1 = profile::os().version[0] == '1' && profile::os().version[1] == '.';
+    if (os1 || (profile::os().version[0] == '3' && !strcmp(profile::dev().audio_class, "AppleWM8758Audio"))) {
         for (const char* c : {"bhsc", "bhsp", "bhsr", "dhpp", "fm2r", "l2bb", "linr", "lioc", "mhpc", "micr", "mrcc", "mspc", "recp",
                               "spkp", "ttyc", "whsc", "whsr"})
             controls += ctl(fourcc("togl"), fourcc(c), fourcc("ptru"), 0, 0, "");
-        controls += ctl(fourcc("togl"), fourcc("jack"), fourcc("outp"), 0, 0, "") + ctl(fourcc("togl"), fourcc("jack"), fourcc("inpt"), 0, 0, "");
-        controls += ctl(fourcc("togl"), fourcc("solo"), fourcc("outp"), 1, 0, "");   // MeccaCoreAudioDevice::SetOutputMute (line out)
     }
+    if (os1 || phones_in)   // VirtualAudio 3.x reads 'jack' at element 0 too
+        controls += ctl(fourcc("togl"), fourcc("jack"), fourcc("outp"), 0, phones_in, "") + ctl(fourcc("togl"), fourcc("jack"), fourcc("inpt"), 0, 0, "");
+    if (os1)
+        controls += ctl(fourcc("togl"), fourcc("solo"), fourcc("outp"), 1, 0, "");   // MeccaCoreAudioDevice::SetOutputMute (line out)
     // iPod touch 2G (N72, iPhone OS 2.2.1): its VirtualAudio routing handlers (RoutingHandler_*_N72) switch these
     // play-through paths while routing; a missing control makes the HAL answer 'who?', the route throws and has no ports.
     if (!strcmp(profile::dev().id, "n72ap"))
@@ -571,7 +587,7 @@ void register_ios6() {
             p = *e ? e + 1 : e;
         }
     kern::iokit::register_service(profile::dev().audio_class, {profile::dev().audio_class, "IOAudio2Device"},
-                                  device_props(profile::dev().audio_uid, kCodecDev, codec_dsrc));
+                                  device_props(codec_uid(), kCodecDev, codec_dsrc));
     g_first_id[profile::dev().audio_class] = kCodecDev;
     // iPhone 3GS on iOS 6: RoutingHandler_Base_N88::ClearRouting looks up UID "Codec", then "Baseband"; with no
     // Baseband IOAudio2Device it throws ("error getting the baseband device"), routing fails ('nort'), and
