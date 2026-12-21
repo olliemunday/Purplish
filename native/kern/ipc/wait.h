@@ -10,9 +10,10 @@
 // Each waiter has its own condition variable on its stack, linked into the hub while it waits.
 // Waiters hold their own lock when they register (Ipc::mu, or Task::wq_mu for workqueue parks);
 // notifiers may or may not hold it, so the list has its own small lock (order: the waiter's lock,
-// then list_mu_). Keyed waits also wake every
-// kKeyedRecheck to re-check their condition, as a backstop for a state change somewhere that
-// only used to be noticed through an unrelated broadcast.
+// then list_mu_). Keyed waits wake only on a notify or their deadline, as in XNU. Debug backstop:
+// IOSUSER_KEYED_RECHECK_MS=<ms> (default 0 = none) wakes them that often to re-check their condition;
+// IOSUSER_KEYED_RESCUE_LOG=1 (backstop 500 ms if unset) logs each backstop wake that ended a wait,
+// i.e. a state change with no notify: an emulator bug to fix at the notifier.
 //
 // Scheduler seam: WaitHub is the one place a guest thread blocks in the kernel ("until condition
 // or timeout, woken by notify or kick"). Every blocking call site passes a WaitPoint saying which
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
@@ -51,11 +53,33 @@ enum class WaitPoint : uint8_t {
 inline void (*g_wait_describe)(char* buf, size_t n) = nullptr;
 inline double g_wait_long_ms = 0;   // IOSUSER_WAITLONG=<ms>: log each keyed wait at least this long with its guest backtrace (kernel.cpp)
 
+// Keyed-wait backstop (0 = none) and rescue logger, read once (header comment).
+inline bool keyed_rescue_log() {
+    static const bool on = [] { const char* e = getenv("IOSUSER_KEYED_RESCUE_LOG"); return e && atoi(e) != 0; }();
+    return on;
+}
+inline std::chrono::milliseconds keyed_recheck() {
+    static const std::chrono::milliseconds v = [] {
+        const char* e = getenv("IOSUSER_KEYED_RECHECK_MS");
+        return std::chrono::milliseconds(e ? atoi(e) : keyed_rescue_log() ? 500 : 0);
+    }();
+    return v;
+}
+// Rescue logger: a backstop wake leaves its waiter here; the next keyed wait on the same key clears it (the
+// condition was still false), anything else (next svc, thread end, another key) logs it as a rescue.
+struct Rescue { const void* key = nullptr; uint8_t wp = 0; std::chrono::steady_clock::time_point at; char tag[320]; };
+inline thread_local Rescue t_rescue;
+inline void rescue_flush(const char* where) {
+    if (!t_rescue.key) return;
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rescue.at).count();
+    fprintf(stderr, "[rescue] wp=%d key=%p at %s +%.1f ms %s\n", t_rescue.wp, t_rescue.key, where, ms, t_rescue.tag);
+    t_rescue.key = nullptr;
+}
+
 #ifndef IOS_USER_COOPERATIVE
 class WaitHub {
 public:
     using Clock = std::chrono::steady_clock;
-    static constexpr auto kKeyedRecheck = std::chrono::milliseconds(500);
 
     // Cooperative builds: the last wait parked the thread instead of blocking; the call site
     // returns its restart sentinel (SCHED-SEAMS.md). Never true here: native waits block.
@@ -123,12 +147,14 @@ public:
     // Callers loop on their own condition: wakeups may be spurious.
     // perf (host/perf.h): each wait is blocked time for the calling thread, charged to its syscall.
     void wait_key(std::unique_lock<std::mutex>& lk, const void* key, WaitPoint wp = WaitPoint::Other) {
+        if (keyed_rescue_log()) rescue_enter(key);
         Node n(key, wp);
         link(n);
         auto t0 = std::chrono::steady_clock::now();
         uint64_t pt = perf::wait_begin((uint32_t)wp);
         yield::block_begin();
-        if (key) n.cv.wait_for(lk, kKeyedRecheck);
+        const auto rc = keyed_recheck();
+        if (key && rc.count() > 0) { if (n.cv.wait_for(lk, rc) == std::cv_status::timeout) rescue_note(n); }
         else n.cv.wait(lk);
         yield::block_end();
         perf::wait_end(pt);
@@ -136,14 +162,16 @@ public:
         unlink(n);
     }
     template <class C, class D> std::cv_status wait_key_until(std::unique_lock<std::mutex>& lk, const void* key, const std::chrono::time_point<C, D>& tp, WaitPoint wp = WaitPoint::Other) {
+        if (keyed_rescue_log()) rescue_enter(key);
         Node n(key, wp);
         link(n);
         auto t0 = std::chrono::steady_clock::now();
         uint64_t pt = perf::wait_begin((uint32_t)wp);
         yield::block_begin();
         std::cv_status st;
-        if (key && tp - C::now() > kKeyedRecheck) {
-            n.cv.wait_for(lk, kKeyedRecheck);
+        const auto rc = keyed_recheck();
+        if (key && rc.count() > 0 && tp - C::now() > rc) {
+            if (n.cv.wait_for(lk, rc) == std::cv_status::timeout && C::now() + std::chrono::milliseconds(5) < tp) rescue_note(n);   // not at the deadline
             st = std::cv_status::no_timeout;   // backstop wakeup: the caller re-checks
         } else {
             st = n.cv.wait_until(lk, tp);
@@ -164,6 +192,22 @@ public:
     }
 private:
     struct Node;
+    static void rescue_enter(const void* key) {
+        if (t_rescue.key == key) t_rescue.key = nullptr;   // waiting again: the backstop found nothing
+        else rescue_flush("wait");
+    }
+    void rescue_note(const Node& n) {
+        if (!keyed_rescue_log()) return;
+        std::lock_guard<std::mutex> g(list_mu_);
+        if (n.woken) return;
+        // Another waiter on the key already notified (a pool: it beat that one to the item): a race, not a rescue.
+        if (auto it = by_key_.find(n.key); it != by_key_.end())
+            for (Node* o = it->second; o; o = o->knext) if (o->woken) return;
+        t_rescue.key = n.key;
+        t_rescue.wp = (uint8_t)n.wp;
+        t_rescue.at = std::chrono::steady_clock::now();
+        snprintf(t_rescue.tag, sizeof t_rescue.tag, "%s", n.tag);
+    }
     static void log_long(const Node& n, std::chrono::steady_clock::time_point t0) {
         if (g_wait_long_ms <= 0 || !n.tag[0]) return;
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

@@ -141,9 +141,9 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
             }
         }).detach();
     }
-    // Each blocked waiter's description for IOSUSER_WAITDUMP only (a 16-frame guest walk + snprintf on every wait).
+    // Each blocked waiter's description for IOSUSER_WAITDUMP / WAITLONG / KEYED_RESCUE_LOG only (a 16-frame guest walk + snprintf on every wait).
     if (const char* wl = getenv("IOSUSER_WAITLONG")) ipc::g_wait_long_ms = atof(wl);   // ms: log each wait this long
-    if (getenv("IOSUSER_WAITDUMP") || ipc::g_wait_long_ms > 0) ipc::g_wait_describe = [](char* b, size_t n) {
+    if (getenv("IOSUSER_WAITDUMP") || ipc::g_wait_long_ms > 0 || ipc::keyed_rescue_log()) ipc::g_wait_describe = [](char* b, size_t n) {
         Thread* t = g_cur;
         if (!t || !t->cpu || !t->task || !t->task->mem) { snprintf(b, n, "host"); return; }   // spawn waits run before the CPU exists
         int o = snprintf(b, n, "pid %d tid %llu pc=%08x lr=%08x bt:", t->task->pid, (unsigned long long)t->tid, t->cpu->reg(15), t->cpu->reg(14));
@@ -771,6 +771,7 @@ void Kernel::run_current(Thread& th) {
 }
 
 void Kernel::thread_exit(Thread& th) {
+    if (ipc::keyed_rescue_log() && &th == current()) ipc::rescue_flush("exit");
     std::lock_guard<std::mutex> g(ipc.mu);
 #ifdef IOS_USER_COOPERATIVE
     th.restart.abort();
@@ -1594,6 +1595,7 @@ static void syscall_lr_note(Kernel& k, cpu::Cpu& c, int num) {
 }
 
 void Kernel::on_svc(uint32_t imm) {
+    if (ipc::keyed_rescue_log()) ipc::rescue_flush("svc");   // IOSUSER_KEYED_RESCUE_LOG (ipc/wait.h)
     cpu::Cpu& c = cpu();
     if (imm == kSvcBkpt) {
         uint32_t pc = c.reg(15), at = 0;
