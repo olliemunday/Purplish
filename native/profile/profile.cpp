@@ -88,6 +88,14 @@ static const Device kDevices[] = {
      "armv7", 9, 0x96077ef1, 800000000, "AppleCS42L81Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L81Audio:Voice:glob=ap2v", 2, "Codec",
      false, "inpt=imic", false, true},
+    // iPod touch 4th generation (iPod4,1), 8 GB (iOS 6.1.6 bring-up). 640x960 retina, 256 MB, A4 (S5L8930X, Cortex-A8,
+    // 800 MHz, 512 KB L2), 930 mAh. From the 10B500 n81ap DeviceTree (pmu,d1815, i2c0 audio-control,cs42l59 with
+    // mic1-intmic, vxd,s5l8930x, clcd,s5l8930x) and kernelcache (AppleD1815PMUPowerSource, AppleCS42L59Audio,
+    // AppleVXD375). No baseband, GPS or compass.
+    {"n81ap", "N81AP", "iPod4,1", "N81AP", "N81DEV", "MC540", "B", "s5l8930x", "RELEASE_ARM_S5L8930X",
+     640, 960, 256, 524288, "AppleD1815PMUPowerSource", 930, nullptr,
+     "armv7", 9, 0x0f8fbc06, 800000000, "AppleCS42L59Audio", "AppleVXD375", nullptr, 1, "Codec", false,
+     "inpt=imic"},
     // iPad mini (Wi-Fi, iPad2,5), 16 GB black (iOS 6.1.3 bring-up). 768x1024 at scale 1, 512 MB, A5 (S5L8942X: 32 nm
     // dual Cortex-A9, armv7, 1 GHz, 1 MB L2). From the 10B329 p105ap DeviceTree (pmu,d1946, spi2/audio-codec
     // audio-control,cs42l81 with dmic1a-intmic 'imic', two cs35l19 speaker amps, vxd,s5l8940x) and kernelcache
@@ -166,7 +174,7 @@ static const Os kOses[] = {
     // as 6.1.3: its table and flags.
     {"ios6.1.4", "10B350", "6.1.4", "13.0.0", 199506, "xnu-2107.2.34~4", &kern::ios6_table,
      0, 0, 0, true, true, 0, false, false, 0xffff1000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging},
-    // iOS 6.1.6 (10B500), iPhone 3GS only (Apple's last 3GS update). Same kernel family and userland as 6.1.3: its
+    // iOS 6.1.6 (10B500), iPhone 3GS and iPod touch 4G (their last update). Same kernel family and userland as 6.1.3: its
     // table and flags.
     {"ios6.1.6", "10B500", "6.1.6", "13.0.0", 199506, "xnu-2107.2.34~4", &kern::ios6_table,
      0, 0, 0, true, true, 0, false, false, 0xffff1000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging},
@@ -373,7 +381,7 @@ bool select(const std::string& spec, const std::string& root, const std::string&
                 : !strcmp(o->build, "10B350") ? find_dev("n41ap")   // iOS 6.1.4 shipped for the iPhone 5 only
                 : !strcmp(o->build, "13G36") ? find_dev("n41ap")    // iOS 9.3.5: brought up on the iPhone 5
                 : !strcmp(o->build, "7B367") ? find_dev("k48ap")    // iOS 3.2: iPad only
-                : !strcmp(o->build, "10B500") && d3gs ? d3gs        // iOS 6.1.6: iPhone 3GS only
+                : !strcmp(o->build, "10B500") && d3gs ? d3gs        // iOS 6.1.6: iPhone 3GS (iPod touch 4G comes from its DeviceTree)
                 : &kDevices[0];
             if (!compat.empty()) fprintf(stderr, "ios-user: DeviceTree \"%s\" has no device profile; using %s\n", compat.c_str(), d->id);
         }

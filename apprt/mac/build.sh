@@ -72,6 +72,8 @@ cp "$ROOT/3d/hdri/studio.exr" "$R/studio.exr"
 cp "$ROOT/3d/ipadmini1_slate/ipadmini1_slate.usdz" "$R/ipadmini1_slate.usdz"
 cp "$ROOT/3d/ipadmini1_white/ipadmini1_white.usdz" "$R/ipadmini1_white.usdz"
 cp "$ROOT/3d/ipad1/ipad1.usdz" "$R/ipad1.usdz"
+cp "$ROOT/3d/ipodtouch4g_black/ipodtouch4g_black.usdz" "$R/ipodtouch4g_black.usdz"
+cp "$ROOT/3d/ipodtouch4g_white/ipodtouch4g_white.usdz" "$R/ipodtouch4g_white.usdz"
 cp "$ROOT/3d/ipodtouch5g_slate/ipodtouch5g_slate.usdz" "$R/ipodtouch5g_slate.usdz"
 cp "$ROOT/3d/ipodtouch5g_silver/ipodtouch5g_silver.usdz" "$R/ipodtouch5g_silver.usdz"
 cp "$ROOT/3d/ipodtouch5g_pink/ipodtouch5g_pink.usdz" "$R/ipodtouch5g_pink.usdz"
@@ -84,6 +86,7 @@ cp "$ROOT/native/tools/ios6/GSCapabilities-n94ap.plist" "$R/GSCapabilities-n94ap
 cp "$ROOT/native/tools/ios6/GSCapabilities-p105ap.plist" "$R/GSCapabilities-p105ap.plist"
 cp "$ROOT/native/tools/ios6/GSCapabilities-n88ap.plist" "$R/GSCapabilities-n88ap.plist"
 cp "$ROOT/native/tools/ios6/GSCapabilities-n78ap.plist" "$R/GSCapabilities-n78ap.plist"
+cp "$ROOT/native/tools/ios6/GSCapabilities-n81ap.plist" "$R/GSCapabilities-n81ap.plist"
 if [ -f "$GLES_OVERRIDE" ]; then cp "$GLES_OVERRIDE" "$R/OpenGLES.guest"
 else echo "warning: no guest OpenGLES override at $GLES_OVERRIDE: packages built by the app get no guest GL" >&2; fi
 if command -v ldid >/dev/null && "$ROOT/apprt/ios/guest/build.sh" "$GUEST"; then

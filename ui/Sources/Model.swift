@@ -462,6 +462,12 @@ final class EmuModel: ObservableObject {
                                    FirmwareDef(os: "9.3.5", profile: "ios9.3.5:n41ap", beta: true)],
                   colors: [DeviceColor(name: "Black & Slate", model: "iphone5_slate", swatch: 0x3a3f45, front: 0x0a0a0a),
                            DeviceColor(name: "White & Silver", model: "iphone5_white", swatch: 0xd6d8d9, front: 0xf4f4f5)]),
+        // iPod touch 4th generation (iPod4,1): iOS 6.1.6 (bring-up). Black and white fronts (3d/ipodtouch4g_*; built by
+        // 3d/3d-gather/ipod-touch-4g-a1367/model/build.py).
+        DeviceDef(id: "n81ap", name: "iPod touch 4G", os: "6.1.6", model: "ipodtouch4g_black", profile: "ios6.1.6:n81ap",
+                  spec: .ipodtouch4g, beta: true,
+                  colors: [DeviceColor(name: "Black", model: "ipodtouch4g_black", swatch: 0x1a1a1a, front: 0x0a0a0a),
+                           DeviceColor(name: "White", model: "ipodtouch4g_white", swatch: 0xe6e6e6, front: 0xf4f4f4)]),
         // iPod touch 5th generation (iPod5,1): iOS 6.1.3 (bring-up). Six colourways (3d/ipodtouch5g_*; built by
         // 3d/3d-gather/ipod-touch-5g-a1421/model/build.py).
         DeviceDef(id: "n78ap", name: "iPod touch 5G", os: "6.1.3", model: "ipodtouch5g_slate", profile: "ios6.1.3:n78ap",

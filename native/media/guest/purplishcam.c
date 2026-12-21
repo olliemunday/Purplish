@@ -252,6 +252,8 @@ static const Fmt kBack4S[] = {{3264, 2448, 20}, {2592, 1936, 20}, {2048, 1536, 2
 static const Fmt kFront4S[] = {{640, 480, 30}, {480, 360, 30}, {352, 288, 30}, {320, 240, 30}};
 // iPod touch 5G (MediaToolbox N78/AVCaptureSession.plist): 5 MP back, the iPhone 5's front camera.
 static const Fmt kBackIpod5[] = {{2592, 1936, 24}, {1920, 1080, 30}, {1280, 720, 30}, {960, 540, 30}, {640, 480, 30}, {480, 360, 30}};
+// iPod touch 4G (MediaToolbox N81/AVCaptureSession.plist): 720p back (960x720 stills); the front is the iPhone 4's.
+static const Fmt kBackIpod4[] = {{960, 720, 30}, {1280, 720, 30}, {960, 540, 30}, {640, 480, 30}, {352, 288, 30}, {320, 240, 30}};
 // iPhone 6s (MediaToolbox N71/AVCaptureSession.plist, subset).
 // One entry per ISP mode, in the order the real H6ISP plugin lists them; matches the FigCaptureStreamFormats of N71/AVCaptureSession.plist
 // ({w, h, fps, binned, sensor w, sensor h}; the sensor size is given where the output is a front-end-scaler crop).
@@ -897,7 +899,7 @@ static CFTypeRef make_stream(CFTypeRef alloc, int front, u32 conn) {
     memset(s, 0, sizeof *s);
     s->self = obj;
     s->front = front;
-    u32 in = 0, board = 0;   // 5 = iPhone 5, 41 = iPhone 4S (iPhone4,1), 78 = iPod touch 5G, else iPhone 4
+    u32 in = 0, board = 0;   // 5 = iPhone 5, 41 = iPhone 4S (iPhone4,1), 78 = iPod touch 5G, 81 = 4G, else iPhone 4
     size_t boardSize = sizeof board;
     if (F.IOConnectCallStructMethod(conn, 4, &in, sizeof in, &board, &boardSize)) board = 4;
     // Sensor IDs as in each board's CameraSetup.plist (the 4S keeps the iPhone 4's, as before).
@@ -913,6 +915,10 @@ static CFTypeRef make_stream(CFTypeRef alloc, int front, u32 conn) {
         s->fmts = front ? kFront5 : kBackIpod5;
         s->nfmt = front ? COUNT(kFront5) : COUNT(kBackIpod5);
         s->sensor = front ? 0x9760 : 0x5690;
+    } else if (board == 81) {
+        s->fmts = front ? kFront : kBackIpod4;
+        s->nfmt = front ? COUNT(kFront) : COUNT(kBackIpod4);
+        s->sensor = front ? 0x7738 : 0x9726;
     } else if (board == 41) {
         s->fmts = front ? kFront4S : kBack4S;
         s->nfmt = front ? COUNT(kFront4S) : COUNT(kBack4S);

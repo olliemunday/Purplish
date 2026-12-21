@@ -124,6 +124,13 @@ struct PhoneSpec: Hashable {
                                        screenW: 49.9, screenH: 74.9, screenTop: 18.05, homeD: 10.0, homeY: 101.2,
                                        earY: 0, earW: 0, earH: 0, camDX: 0, camDY: 0, camD: 0, band: 0.75,
                                        screenPx: CGSize(width: 320, height: 480), bodyUnits: 4.6835, bodyMidY: 0)
+    /// iPod touch 4th generation: Apple dimensional drawing, as built in 3d/3d-gather/ipod-touch-4g-a1367/model
+    /// (model-brief.md; 1 unit = 23.70 mm): body 58.8 x 110.9, display 49.9 x 74.9 centred (18.0 from the top), Home 10.2
+    /// at 101.6, no earpiece, front camera 2.6 at 9.0 from the top.
+    static let ipodtouch4g = PhoneSpec(bodyW: 58.8, bodyH: 110.9, corner: 9.0,
+                                       screenW: 49.9, screenH: 74.9, screenTop: 18.0, homeD: 10.2, homeY: 101.6,
+                                       earY: 9.0, earW: 0, earH: 0, camDX: 0, camDY: 0, camD: 2.6, band: 0.75,
+                                       screenPx: CGSize(width: 640, height: 960), bodyUnits: 4.6793, bodyMidY: 0)
     /// iPod touch 5th generation: Apple dimensional drawing, as built in 3d/3d-gather/ipod-touch-5g-a1421/model (NOTES.md;
     /// 1 unit = 23.70 mm): body 58.57 x 123.40, display 49.92 x 88.61 centred (17.395 from the top), Home 10.20 at 114.36,
     /// no earpiece, front camera 1.95 at 7.89 from the top.

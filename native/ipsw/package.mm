@@ -71,7 +71,7 @@ static const Firmware kFirmware[] = {
      "1ab23a9c9e6c04f64cb817f3340e34bfba08f1d600c95cf568c8af0d97e9f8d25dabd066",
      "2654f2831d53b29305f058aa6b10c56d89746f40c9aeb49e5b98d8babd405011",
      "808ad8f82e5c0fa986dc52fd1c0e1b01"},
-    // iOS 6.1.6 on the iPhone 3GS; 6.1.6 shipped for the 3GS only. Keys "BrightonMaps_10B500_(iPhone2,1)" from
+    // iOS 6.1.6 on the iPhone 3GS. Keys "BrightonMaps_10B500_(iPhone2,1)" from
     // api.ipsw.me/v4/keys/ipsw/iPhone2,1/10B500 (RootFS 048-2955-001.dmg); URL, size, SHA-1
     // (eb7f495760a500bb284b07f11492a4fadf687802) from api.ipsw.me/v4/ipsw/iPhone2,1/10B500.
     {"ios6.1.6", "iPhone2,1", "6.1.6", "10B500", "n88ap",
@@ -80,6 +80,15 @@ static const Firmware kFirmware[] = {
      "7ab6f9149d78ade9b6900740a8312d6f81bf75be6688e72d9048fdf1ec0f231e1e6c3705",
      "2da1c0226ba06b05404523810a5c65b0960b0c2a7f08f34f2ec6b41f4ec755ea",
      "a16a5ccd5caf61d6d6531fcd1cca939c"},
+    // iOS 6.1.6 on the iPod touch 4th generation. Keys "BrightonMaps_10B500_(iPod4,1)" from
+    // api.ipsw.me/v4/keys/ipsw/iPod4,1/10B500 (RootFS 058-2543-001.dmg); URL, size, SHA-1
+    // (693bb78c8f6baf4186f7797bf3a0ef7d3b18255e) from api.ipsw.me/v4/ipsw/iPod4,1/10B500.
+    {"ios6.1.6", "iPod4,1", "6.1.6", "10B500", "n81ap",
+     "https://secure-appldnld.apple.com/iOS6.1/031-3211.20140221.Placef/iPod4,1_6.1.6_10B500_Restore.ipsw",
+     "iPod4,1_6.1.6_10B500_Restore.ipsw", 888894104ull,
+     "7fc7156c452e9c6d05983c5286c2ffd51a305c4bd61a7a5161a567b3b5ef88e1ff786ee9",
+     "fd12079909ae24b2f8140720854608d12c066def4dc07b66f142259d2970426c",
+     "830c518baddc2e82ad27de186a56e451"},
     // iOS 9.3.5 on the iPhone 5 (GSM). Keys "Eagle_13G36_(iPhone5,1)"; URL, size, SHA-1
     // (37ed8a2f652dd7d46dfd20268c2a259703a46d6e) from api.ipsw.me/v4/ipsw/iPhone5,1/13G36. Needs GL.
     {"ios9.3.5", "iPhone5,1", "9.3.5", "13G36", "n41ap",

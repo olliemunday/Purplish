@@ -67,7 +67,7 @@ struct CameraClient : UserClient {
         if (sel == 2) { stop(); return kIOReturnSuccess; }
         if (sel == 4 && o && outMax >= 4) {
             const std::string id = profile::dev().id;   // board for the guest's format table (purplishcam.c)
-            o[0] = id == "n41ap" ? 5 : id == "n94ap" ? 41 : id == "n78ap" ? 78 : id == "n71ap" ? 71 : 4;
+            o[0] = id == "n41ap" ? 5 : id == "n94ap" ? 41 : id == "n78ap" ? 78 : id == "n81ap" ? 81 : id == "n71ap" ? 71 : 4;
             *soutSize = 4;
             return kIOReturnSuccess;
         }
