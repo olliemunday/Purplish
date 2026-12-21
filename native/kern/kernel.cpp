@@ -1257,6 +1257,10 @@ void Kernel::patch_layerkit1(mem::GuestMem& m, uint32_t lo, uint32_t hi) {
     put(bl(a, Unlock));
     put(0xEA000000u | (((kDone - (a + 8)) >> 2) & 0xFFFFFFu));   // b done
     for (int k = 0; k < 28; k++) m.w32(kAt + 4 * k, c[k]);
+    // The branch is picked by the render mode (r8: 0 MBX2D, 1 OGL, 2 software) and mode 2 draws nothing. 1.1 is in
+    // mode 2 here (1.0 stays at 0), so its snapshots were black: every mode takes the software render.
+    uint32_t sel = 0;
+    if (m.read(kAt - 0x10, &sel, 4) && sel == 0x0A000002u) m.w32(kAt - 0x10, 0xEA000002u);   // beq kAt -> b kAt
 
     // The snapshot reaches SpringBoard's layer tree as CoreSurface contents (LKRenderSurface, object type 16:
     // +4 width, +8 height, +0x10 surface id), which only the MBX2D / GL renderers draw: _bitmap_render_layer
