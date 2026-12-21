@@ -18,6 +18,15 @@ void* host_alias(void* src, size_t len) {
     return (void*)d;
 }
 
+bool host_alias_at(void* dst, void* src, size_t len) {
+    vm_address_t d = (vm_address_t)dst;
+    vm_prot_t cur, max;
+    kern_return_t kr = vm_remap(mach_task_self(), &d, (vm_size_t)len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                                (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) fprintf(stderr, "[mem] host_alias_at(%p, %p, 0x%zx) failed: %d\n", dst, src, len, kr);
+    return kr == KERN_SUCCESS;
+}
+
 void* host_alloc(size_t len) {
     vm_address_t d = 0;
     return vm_allocate(mach_task_self(), &d, (vm_size_t)len, VM_FLAGS_ANYWHERE) == KERN_SUCCESS ? (void*)d : nullptr;

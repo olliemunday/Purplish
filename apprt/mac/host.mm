@@ -813,6 +813,8 @@ extern "C" int ios_user_guest_event(const char* name) {
 extern "C" void purplish_jailbreak(void) {
     int s = g_jb_state.load();
     if (s == JB_DOWNLOADING || s == JB_PENDING || s == JB_INSTALLING) return;
+    // On 1.1 Installer unpacks but SpringBoard shows no icon for it; cause not found (native/README.md, ios1.1:n45ap).
+    if (profile_name().rfind("ios1.1", 0) == 0) { jb_fail("iPhone OS 1.1 can't be jailbroken yet"); return; }
     g_jb_state = JB_DOWNLOADING;
     g_jb_progress = 0;
     std::thread([] {

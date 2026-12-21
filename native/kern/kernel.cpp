@@ -359,6 +359,14 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
         m.w32(0xa0a8, 0x059f5344u);
         if (trace) fprintf(stderr, "[kern] lockdownd 1A543a: no activation record -> Activated\n");
     }
+    // iPhone OS 1.1 (3A101a) lockdownd: the same state function at 0xc6cc. With no record (r4 = 0) it takes
+    // `ldr r2, =Unactivated; mov r1, #1` (r1: the brick state) -> `ldr r2, =Activated; mov r1, #0`.
+    if (!strcmp(profile::os().build, "3A101a") && guest == "/usr/libexec/lockdownd" && !getenv("IOSUSER_NO_HACTIVATE") &&
+        m.r32(0xc74c) == 0xe59f2520u && m.r32(0xc750) == 0xe3a01001u && m.r32(0xc754) == 0xe58d100cu && m.r32(0xc7f4) == 0x059f3488u) {
+        m.w32(0xc74c, 0xe59f2530u);
+        m.w32(0xc750, 0xe3a01000u);
+        if (trace) fprintf(stderr, "[kern] lockdownd 3A101a: no activation record -> Activated\n");
+    }
     // iPhone OS 2.2.1 (5H11) lockdownd: no hw.model DEV short-cut and no activation record, so its state function
     // answers "Unactivated" (lock screen "Connect to iTunes"). Its literal pool at 0xc908 holds the CFString
     // pointer of "Unactivated" (0x90700); the neighbour 0xc90c is "FactoryActivated" (0x90a70), which SpringBoard
@@ -1187,16 +1195,34 @@ void Kernel::patch_mis_file(mem::GuestMem& m, int hfd, uint32_t at, uint64_t fil
 //   cs = LKDisplayBufferGetCSBuffer(buffer); lock(cs, 3); bm = LKRenderBitmapNew(1);
 //   LKRenderBitmapRender(bm, update, base(cs), bytesPerRow(cs), 32); LKRenderBitmapDestroy(bm); unlock(cs, 3)
 void Kernel::patch_layerkit1(mem::GuestMem& m, uint32_t lo, uint32_t hi) {
-    constexpr uint32_t kAt = 0x30b07b00, kDone = 0x30b07bd0;
+    // The 3A101a (iPhone OS 1.1) functions are instruction for instruction those of 1A543a at other addresses.
+    struct Sites {
+        const char* build;
+        uint32_t at, done, chk1, chk2;                                     // render-client branch, its two bl words
+        uint32_t getcs, lock, base, bpr, unlock, bm_new, bm_render, bm_destroy;
+        uint32_t hook, skip, help, lookup, cfrel, heap_calloc;             // _bitmap_render_layer type check
+    };
+    static const Sites kSites[] = {
+        {"1A543a", 0x30b07b00, 0x30b07bd0, 0xEB000A48u, 0xEB0017C5u,
+         0x30b00a48, 0x30b17880, 0x30b17bf0, 0x30b17c40, 0x30b17970, 0x30ad4384, 0x30ad53d8, 0x30ad43a4,
+         0x30ad4e74, 0x30ad532c, 0x30b0a450, 0x30b17c20, 0x30b16500, 0x30b0f160},
+        {"3A101a", 0x30bf2edc, 0x30bf2fac, 0xEB0008AEu, 0xEB00162Eu,
+         0x30beb400, 0x30c02884, 0x30c02c04, 0x30c02c64, 0x30c02974, 0x30bbeb68, 0x30bbfbbc, 0x30bbeb88,
+         0x30bbf658, 0x30bbfb10, 0x30bf51c4, 0x30c02c44, 0x30c014f4, 0x30bfa0c0},
+    };
+    const Sites* st = nullptr;
+    for (const Sites& s : kSites) if (!strcmp(s.build, profile::os().build)) st = &s;
+    if (!st) return;
+    const uint32_t kAt = st->at, kDone = st->done;
     if (kAt < lo || kAt + 28 * 4 > hi) return;
     uint32_t chk[3] = {};
     if (!m.read(kAt, &chk[0], 4) || !m.read(kAt + 0x28, &chk[1], 4) || !m.read(kAt + 0x68, &chk[2], 4)) return;
-    // ldr r8,[pc,#0x120]; bl _LKRenderMBX2DNew; bl _LKRenderMBX2DRenderBuffer (1A543a only)
-    if (chk[0] != 0xE59F8120u || chk[1] != 0xEB000A48u || chk[2] != 0xEB0017C5u) return;
+    // ldr r8,[pc,#0x120]; bl _LKRenderMBX2DNew; bl _LKRenderMBX2DRenderBuffer
+    if (chk[0] != 0xE59F8120u || chk[1] != st->chk1 || chk[2] != st->chk2) return;
     auto bl = [](uint32_t pc, uint32_t to) { return 0xEB000000u | (((to - (pc + 8)) >> 2) & 0xFFFFFFu); };
     auto b = [](uint32_t pc, uint32_t to, uint32_t cond) { return cond | 0x0A000000u | (((to - (pc + 8)) >> 2) & 0xFFFFFFu); };
-    const uint32_t GetCS = 0x30b00a48, Lock = 0x30b17880, Base = 0x30b17bf0, Bpr = 0x30b17c40, Unlock = 0x30b17970;
-    const uint32_t BmNew = 0x30ad4384, BmRender = 0x30ad53d8, BmDestroy = 0x30ad43a4;
+    const uint32_t GetCS = st->getcs, Lock = st->lock, Base = st->base, Bpr = st->bpr, Unlock = st->unlock;
+    const uint32_t BmNew = st->bm_new, BmRender = st->bm_render, BmDestroy = st->bm_destroy;
     uint32_t c[28];
     uint32_t a = kAt;
     int i = 0;
@@ -1238,12 +1264,12 @@ void Kernel::patch_layerkit1(mem::GuestMem& m, uint32_t lo, uint32_t hi) {
     // Its type check (0x30ad4e74) calls a helper placed over _LKRenderMBX2DNew (dead code here: its callers
     // need mbx2DInitialize): type 3 draws as before; type 16 becomes a type-3 BGRA image (format 2) in the
     // render pass's heap whose pixels are the surface's own memory (lookup, lock, base, bytes per row).
-    constexpr uint32_t kHook = 0x30ad4e74, kSkip = 0x30ad532c, kHelp = 0x30b0a450;
+    const uint32_t kHook = st->hook, kSkip = st->skip, kHelp = st->help;
     uint32_t h[5] = {};
     if (!m.read(kHook, h, 16) || !m.read(kHelp, &h[4], 4)) return;
     // ldr r3,[r4]; and r3,r3,#0x1f0000; cmp r3,#0x30000; bne skip; (helper) ldr r3,[pc,#0x11c]
     if (h[0] != 0xE5943000u || h[1] != 0xE203381Fu || h[2] != 0xE3530803u || h[3] != 0x1A000129u || h[4] != 0xE59F311Cu) return;
-    const uint32_t Lookup = 0x30b17c20, CFRel = 0x30b16500, HeapCalloc = 0x30b0f160;
+    const uint32_t Lookup = st->lookup, CFRel = st->cfrel, HeapCalloc = st->heap_calloc;
     uint32_t q[47];
     a = kHelp;
     i = 0;
@@ -1301,7 +1327,7 @@ void Kernel::patch_layerkit1(mem::GuestMem& m, uint32_t lo, uint32_t hi) {
     m.w32(kHook + 4, 0xE3500000u);       // cmp r0, #0
     m.w32(kHook + 8, b(kHook + 8, kSkip, 0));   // beq skip
     m.w32(kHook + 12, 0xE1A00000u);      // nop
-    if (trace) fprintf(stderr, "[kern] LayerKit 1A543a: software render-client fallback, surface contents in the bitmap renderer\n");
+    if (trace) fprintf(stderr, "[kern] LayerKit %s: software render-client fallback, surface contents in the bitmap renderer\n", st->build);
 }
 // iPhone OS 2.x (5A347, 5H11) QuartzCore draws with the software renderer here (CA_ENABLE_MBX2D=0, kern/proc.cpp). When
 // an app closes, UIKit renders its window into a CoreSurface (CARenderServerRenderClient) and shows that as layer

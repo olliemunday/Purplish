@@ -66,7 +66,9 @@ static void seed_disks(const std::string& overlay) {
 // in Settings stays on a reused overlay. If the host zone is not in the 2010 zoneinfo, the
 // host's current UTC offset as Etc/GMT-N is used.
 static void seed_timezone(const std::string& root, const std::string& overlay) {
-    std::string link = overlay + "/private/var/db/timezone/localtime";
+    // iPhone OS 1.x: /var/db/localtime (its libSystem and CoreFoundation read that; the rootfs has it as US/Pacific).
+    const bool v1 = profile::os().version[0] == '1' && profile::os().version[1] == '.';
+    std::string link = overlay + (v1 ? "/private/var/db/localtime" : "/private/var/db/timezone/localtime");
     struct stat st;
     if (lstat(link.c_str(), &st) == 0) return;
     std::string name;
@@ -425,18 +427,20 @@ static void seed_ios1_lockdown(const std::string& overlay) {
         if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) ark = (CFMutableDictionaryRef)pl;
         else if (pl) CFRelease(pl);
     }
+    const bool brick = v == '2' || !strcmp(profile::os().build, "3A101a");
     const CFStringRef kAct = CFSTR("com.apple.mobile.lockdown_cache-ActivationState");
     if (ark && CFDictionaryGetValue(ark, CFSTR("-SBLockdownEverRegisteredKey")) == kCFBooleanTrue) {
         CFTypeRef a = CFDictionaryGetValue(ark, kAct);
         CFTypeRef b = CFDictionaryGetValue(ark, CFSTR("-BrickState"));
-        // 2.x lockdownd's first boot writes -BrickState true, and SpringBoard then shows "Connect to iTunes".
-        bool brick_ok = v != '2' || (b && CFGetTypeID(b) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)b));
+        // 2.x lockdownd's first boot writes -BrickState true, and SpringBoard then shows "Connect to iTunes". So does 1.1's
+        // on the iPod touch (no baseband: its state function leaves the key to iTunes, which clears it at first sync).
+        bool brick_ok = !brick || (b && CFGetTypeID(b) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)b));
         if (a && CFEqual(a, CFSTR("Activated")) && brick_ok) { CFRelease(ark); return; }
     }   // false (a first boot's SpringBoard writes it) is put right too
     if (!ark) ark = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFDictionarySetValue(ark, CFSTR("-SBLockdownEverRegisteredKey"), kCFBooleanTrue);
     CFDictionarySetValue(ark, kAct, CFSTR("Activated"));
-    if (v == '2') CFDictionarySetValue(ark, CFSTR("-BrickState"), kCFBooleanFalse);
+    if (brick) CFDictionarySetValue(ark, CFSTR("-BrickState"), kCFBooleanFalse);
     if (CFDataRef out = CFPropertyListCreateData(nullptr, ark, kCFPropertyListXMLFormat_v1_0, 0, nullptr)) {
         for (const char* d : {"/private", "/private/var", "/private/var/root", "/private/var/root/Library"}) mkdir((overlay + d).c_str(), 0755);
         mkdir(dir.c_str(), 0755);

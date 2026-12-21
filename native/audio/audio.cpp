@@ -45,6 +45,7 @@
 
 #include "audio/host_out.h"
 #include "kern/host_time.h"
+#include "kern/host_vm.h"
 #include "kern/iokit/registry.h"
 #include "kern/iokit/user_client.h"
 
@@ -307,15 +308,28 @@ struct CodecClient : UserClient {
     void* block(uint32_t t) {
         std::lock_guard<std::mutex> g(blocks_mu);
         void*& b = blocks[t];
-        if (!b) b = aligned_alloc(16384, block_size(t)), memset(b, 0, block_size(t));
+        if (!b && mirrored(t)) b = mirrored_ring();
+        if (!b) b = aligned_alloc(16384, map_size(t)), memset(b, 0, map_size(t));
         return b;
+    }
+    // iPhone OS 1.x's HAL hands an IOProc the address in the ring itself (IOA2_Stream::GetHWBuffer) and never splits a
+    // buffer at the ring's end: with the 32-frame safety offset the last 1024-frame buffer runs 32 frames past it (1.1
+    // MeCCA's memset faulted there and killed mediaserverd). The guest gets the ring twice in a row, both halves the same
+    // host memory, so what runs past the end lands at the start.
+    static bool mirrored(uint32_t t) { return t != 0 && profile::os().version[0] == '1' && profile::os().version[1] == '.'; }
+    static uint32_t map_size(uint32_t t) { return block_size(t) * (mirrored(t) ? 2 : 1); }
+    static void* mirrored_ring() {
+        void* p = kern::host_alloc(2 * kRingBytes);
+        if (p && !kern::host_alias_at((uint8_t*)p + kRingBytes, p, kRingBytes))
+            fprintf(stderr, "[audio] no ring mirror: 32 frames of each lap are lost\n");
+        return p;
     }
     int mapMemory(uint32_t t, uint32_t* addr, uint32_t* size) override {
         if (t != 0 && t != (0x10000000 | kOutStream) && t != (0x10000000 | kInStream)) {
             fprintf(stderr, "[audio] %s: unsupported memory type 0x%x\n", cls.c_str(), t);
             return kern::iokit::kIOReturnUnsupported;
         }
-        uint32_t a = host ? host->map_shared(block(t), block_size(t)) : 0;
+        uint32_t a = host ? host->map_shared(block(t), map_size(t)) : 0;
         if (g_trace) fprintf(stderr, "[audio] map type 0x%x -> 0x%x\n", t, a);
         if (!a) return kern::iokit::kIOReturnUnsupported;
         *addr = a;

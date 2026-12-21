@@ -55,6 +55,14 @@ static const Device kDevices[] = {
      // speaker/receiver routes go through "Baseband Output" / "Baseband Input" CoreAudio devices.
      "armv6", 6, 0x8ff620d8, 412000000, "AppleWM8758Audio", nullptr,
      "AppleBasebandOutput:Baseband Output;AppleBasebandInput:Baseband Input", 1, "WM8758 Output Device audio0"},
+    // iPod touch 1st generation (iPod1,1), 8 GB (iPhone OS 1.1 bring-up). The 2G's SoC, PMU, codec and display: 3A101a DeviceTree
+    // N45AP: pmu,pcf50635, audio-control,wm8758, clcd,s5l8900x, mbx,s5l8900x, multi-touch,z2; class names and the
+    // kernel config are in the 3A101a kernelcache. No baseband, so no AppleBaseband* audio devices (MeCCA then reads the
+    // iPod routing tables). 580 mAh.
+    {"n45ap", "N45AP", "iPod1,1", "N45AP", "N45DEV", "MA623", "B", "s5l8900x", "RELEASE_ARM_S5L8900XRB",
+     320, 480, 128, 262144, "ApplePCF50635PMUPowerSource", 580, "AppleH1CLCD",
+     "armv6", 6, 0x8ff620d8, 412000000, "AppleWM8758Audio", nullptr,
+     nullptr, 1, "WM8758 Output Device audio0"},
     // iPhone 3G (iPhone OS 2.0 bring-up, branch ios-versions), 8 GB black. Same S5L8900 SoC as the 2G (ARM1176JZF-S,
     // ARMv6, 412 MHz), 128 MB, 320x480; adds 3G baseband and GPS. 5A347 DeviceTree: compatible N82AP, pmu,pcf50635,
     // audio-control,wm8991 (AppleWM8991Audio in the kernelcache), clcd,s5l8900x (AppleH1CLCD), baseband,n82.
@@ -277,6 +285,10 @@ static const Os kOses[] = {
     // 3.1); armv6 binaries. The xnu string is a guess until a kernel from the IPSW is read.
     {"ios1.0", "1A543a", "1.0", "9.0.0d1", 199506, "xnu-933.0.0.203~4", &kern::ios1_table,
      0, 0, 0, true, false, 0, true, true, 0x40000000, false, false, true},
+    // iPhone OS 1.1 (build 3A101a, iPod touch 1G only). The 1.0 row: the libSystem syscall and Mach trap stubs (221) are
+    // the same as 1A543a's. Kernel strings from the 3A101a kernelcache.
+    {"ios1.1", "3A101a", "1.1", "9.0.0d1", 199506, "xnu-933.0.0.203~6", &kern::ios1_table,
+     0, 0, 0, true, false, 0, true, true, 0x40000000, false, false, true},
     // iPhone OS 2.0 (build 5A347), bring-up on branch ios-versions (iPhone 3G). Starts from the 1.0 row: armv6, no dyld
     // shared cache (it came with 3.0). Kernel string from the 5A347 kernelcache ("Darwin Kernel Version 9.3.1").
     {"ios2.0", "5A347", "2.0", "9.3.1", 199506, "xnu-1228.6.76~45", &kern::ios2_table,
@@ -376,6 +388,7 @@ bool select(const std::string& spec, const std::string& root, const std::string&
             const Device* d2g = find_dev("m68ap");   // iPhone OS 1.0 was brought up on the iPhone 2G
             const Device* d3g = find_dev("n82ap");   // iPhone OS 2.0 was brought up on the iPhone 3G
             d = (!strcmp(o->build, "7E18") || !strcmp(o->build, "7A341")) && d3gs ? d3gs : !strcmp(o->build, "1A543a") && d2g ? d2g
+                : !strcmp(o->build, "3A101a") ? find_dev("n45ap")   // iPhone OS 1.1: iPod touch 1G only
                 : (!strcmp(o->build, "5A347") || !strcmp(o->build, "5H11")) && d3g ? d3g
                 : !strcmp(build.c_str(), "5H11a") ? find_dev("n72ap")   // iPod touch 2G (iPod2,1) 2.2.1
                 : !strcmp(o->build, "10B350") ? find_dev("n41ap")   // iOS 6.1.4 shipped for the iPhone 5 only

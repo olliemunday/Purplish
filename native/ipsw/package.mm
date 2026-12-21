@@ -291,6 +291,13 @@ static const Firmware kFirmware[] = {
      "https://secure-appldnld.apple.com/iPhone/061-3538.20070629.B7vXa/iPhone1,1_1.0_1A543a_Restore.ipsw",
      "iPhone1,1_1.0_1A543a_Restore.ipsw", 95604348ull,
      "28c909fc6d322fa18940f03279d70880e59a4507998347c70d5b8ca7ef090ecccc15e82d", "", ""},
+    // iPhone OS 1.1 on the iPod touch 1st generation (iPod1,1, n45ap), bring-up: the OS it shipped with. Rootfs key
+    // (022-3601-4.dmg) from api.ipsw.me/v4/keys/ipsw/iPod1,1/3A101a; DeviceTree as for 1.0 (no per-build key). URL, size,
+    // SHA-1 (9b0d83c7f8b4328174a3f31e0e93f60e591ae143, checked on the download) from api.ipsw.me/v4/ipsw/iPod1,1/3A101a.
+    {"ios1.1", "iPod1,1", "1.1", "3A101a", "n45ap",
+     "https://secure-appldnld.apple.com/iPod/SBML/osx/bundles/061-3882.20070910.N8uyT/iPod1,1_1.1_3A101a_Restore.ipsw",
+     "iPod1,1_1.1_3A101a_Restore.ipsw", 157890186ull,
+     "6f021b478cc21ff77f775850c0efc2e66fd015f6a6894be079ee1351dce9af069f915f3d", "", ""},
     // iPhone OS 2.0 on the iPhone 3G, bring-up (branch ios-versions). Keys from api.ipsw.me/v4/keys/ipsw/iPhone1,2/5A347
     // (RootFS 018-3782-2.dmg; DeviceTree.n82ap.img3 AES-128); URL, size, SHA-1 (af9506ca0034e462674f9f59c5406f159eaf9fc1)
     // from api.ipsw.me/v4/ipsw/iPhone1,2/5A347.
