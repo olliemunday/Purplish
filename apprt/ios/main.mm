@@ -1532,6 +1532,10 @@ static void* boot_thread(void*) {
                 "--png-dir", g_docs + "/png", "--png-every", env_or("PURPLISH_PNG_EVERY", "0")};   // debug frames off by default: a PNG encode every 10 s is CPU and flash for nothing
         std::string script = env_or("PURPLISH_SCRIPT", "");
         if (!script.empty()) { args.push_back("--script"); args.push_back(g_docs + "/" + script); }
+        // PURPLISH_KEEP_AWAKE=1 (tools/phonebench.sh): no auto-lock while this launch lives, so unattended bench runs
+        // keep the app active (guest GL stops when it is not) and the device unlocked for the next devicectl launch.
+        if (env_or("PURPLISH_KEEP_AWAKE", "0") == "1")
+            dispatch_async(dispatch_get_main_queue(), ^{ UIApplication.sharedApplication.idleTimerDisabled = YES; });
         args.push_back("/sbin/launchd");
         if (prime && atof(env_or("PURPLISH_PRIME_S", "0").c_str()) <= 0) {
             close(open(primed_stamp().c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644));   // new install: straight to Setup.app
