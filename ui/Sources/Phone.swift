@@ -117,6 +117,12 @@ struct PhoneSpec: Hashable {
                                     screenW: 49.87, screenH: 74.79, screenTop: 19.69, homeD: 10.5, homeY: 104.2,
                                     earY: 11.0, earW: 11.0, earH: 1.7, camDX: 0, camDY: 0, camD: 0, band: 0.75,
                                     screenPx: CGSize(width: 320, height: 480), bodyUnits: 4.8523, bodyMidY: 0)
+    /// iPod touch 1st generation: Apple dimensional drawing, as built in 3d/ipodtouch1g/scripts/build.py (1 unit = 23.70 mm):
+    /// body 61.8 x 110.0, display 49.9 x 74.9 centred (17.55 from the top), Home 9.6 at 100.3. No earpiece, no front camera.
+    static let ipodtouch1g = PhoneSpec(bodyW: 61.8, bodyH: 110.0, corner: 10.0,
+                                       screenW: 49.9, screenH: 74.9, screenTop: 17.55, homeD: 9.6, homeY: 100.3,
+                                       earY: 0, earW: 0, earH: 0, camDX: 0, camDY: 0, camD: 0, band: 0.75,
+                                       screenPx: CGSize(width: 320, height: 480), bodyUnits: 4.6414, bodyMidY: 0)
     /// iPod touch 2nd generation: Apple dimensional drawing, as built in 3d/ipodtouch2g/scripts/build.py (1 unit = 23.70 mm):
     /// body 61.9 x 111.0, display 49.9 x 74.9 centred (18.05 from the top), Home 10.0 at 9.8 above the bottom edge (101.2
     /// from the top). No earpiece, no front camera.

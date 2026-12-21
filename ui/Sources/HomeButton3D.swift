@@ -21,6 +21,7 @@ enum HomeButton3D {
         "iphone3g":  Fit(cx: 0,       cz: -1.9599, r: 0.2320, rimY: -0.2574, lip: 0.2385),   // hole r 0.2363
         "iphone3gs": Fit(cx: 0,       cz: -1.9599, r: 0.2320, rimY: -0.2574, lip: 0.2385),
         "iphone5":   Fit(cx: -0.0014, cz: -2.2289, r: 0.2325, rimY: -0.1589),
+        "ipodtouch1g": Fit(cx: 0,     cz: -1.9114, r: 0.2017, rimY: -0.1646),   // build.py
         "ipodtouch2g": Fit(cx: 0,     cz: -1.9283, r: 0.2097, rimY: -0.1751),   // hole r 0.2127 (5.04 mm), build.py
     ]
 

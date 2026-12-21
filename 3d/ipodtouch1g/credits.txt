@@ -1,0 +1,13 @@
+iPod touch (1st generation, A1213) model: built from scratch for Purplish (scripts/build.py). No third-party 3D model was used; the Home button mesh is reused from Purplish's own iPhone 3G model (3d/iphone3g).
+Outlines and curves were traced from Apple's published dimensional drawing for accessory makers, and dimensions were read from it; the drawing itself is not included, and no photo textures are used.
+Positions and sizes of the engraving on the back were measured from a perspective-corrected photo, "Back of iPod Touch First Generation 32GB.jpg", Wikimedia Commons; the photo itself is not included.
+"Apple logo black.svg" (https://commons.wikimedia.org/wiki/File:Apple_logo_black.svg), Wikimedia Commons, public domain (simple geometry; trademark of Apple Inc.). Used for the engraved Apple logo on the back.
+"IPodTouchLogo.svg" (https://commons.wikimedia.org/wiki/File:IPodTouchLogo.svg), Wikimedia Commons, public domain (text logo; trademark of Apple Inc.). The "iPod" letters are used for the engraved wordmark on the back.
+Inter typeface (https://rsms.me/inter/), Copyright (c) The Inter Project Authors, SIL Open Font License 1.1. Used for the capacity and the small text on the back; the build reads the copy that ships inside Blender, and only the resulting outlines are in the model. The real device uses Apple's Myriad.
+"FCC-Symbol.svg" (https://commons.wikimedia.org/wiki/File:FCC-Symbol.svg), Wikimedia Commons, public domain (work of the US Federal Communications Commission). Used for the engraved FCC mark on the back.
+"WEEE symbol vectors.svg" (https://commons.wikimedia.org/wiki/File:WEEE_symbol_vectors.svg), Wikimedia Commons, public domain (European Union symbol from Directive 2002/96/EC; vector by Mateozlatar). Used for the engraved crossed-out bin, without the bar.
+"Conformité Européenne (logo).svg" (https://commons.wikimedia.org/wiki/File:Conformit%C3%A9_Europ%C3%A9enne_(logo).svg), Wikimedia Commons, public domain (simple geometry; by MatthiasDD). Used for the engraved CE mark.
+"Exclamation encircled.svg" (https://commons.wikimedia.org/wiki/File:Exclamation_encircled.svg), Wikimedia Commons, public domain (by Sarang). Used for the engraved alert sign.
+The C-tick mark on the back is drawn by hand in build.py.
+Unverified stand-ins: the small print and the regulatory marks on the back are too faint to read in any reference photo. The two lines of text are stand-in wording (no serial number, FCC ID or IC ID); the choice, shapes and order of the marks, the C-tick in particular, are a guess from their faint outlines.
+Apple, the Apple logo and iPod touch are trademarks of Apple Inc. The logos are shown only to depict the real device.
