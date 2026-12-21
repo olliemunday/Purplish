@@ -275,7 +275,10 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
                 if (th->hthread) hostio::interrupt(th->hthread);
 #endif
             }
-        k.ipc.cv.notify_all();
+        // XNU exec: the other threads are terminated (thread_abort -> clear_wait each); no other task waits on
+        // them. IOSUSER_TARGETED_WAKE=0: broadcast.
+        if (ipc::targeted_wake(ipc::kSiteExec)) k.ipc.cv.notify_owner(nullptr, &t, ipc::kWakeTaskAll, ipc::kSiteExec);
+        else k.ipc.cv.notify_all(ipc::kSiteExec);
 #ifdef IOS_USER_COOPERATIVE
         lk.unlock();
         k.join_threads(t);   // S7: the others are at slice boundaries, end them now
@@ -1358,7 +1361,11 @@ void Kernel::task_died(Task& t) {
         if ((pa.flags & kSA_NOCLDWAIT) || pa.handler == 1) t.reaped = true;
     }
     else t.reaped = t.ppid != 0 ? true : t.reaped;   // nobody to wait for it (the root task stays for main)
-    ipc.cv.notify_all();
+    // Who waits on a task's death: wait4 in the parent, the host's zombie waits (main.cpp, proc.cpp kill-wait), all
+    // unkeyed; port and port-set waiters were woken by destroy_port / drop_entry above; the parent's SIGCHLD went
+    // through kick. XNU proc_exit wakes the parent only. IOSUSER_TARGETED_WAKE=0: broadcast.
+    if (ipc::targeted_wake(ipc::kSiteTaskDied)) ipc.cv.notify_owner(nullptr, &t, ipc::kWakeTaskAll | ipc::kWakeUnkeyed, ipc::kSiteTaskDied);
+    else ipc.cv.notify_all(ipc::kSiteTaskDied);
     kq_wake_all();
 }
 

@@ -262,12 +262,15 @@ void Ipc::destroy_port(const PortRef& pr) {
     // Wake the threads that wait on this port: a receive on it (MACH_RCV_PORT_DIED), a send blocked on its queue
     // limit, a receive on a set it was in. A broadcast here woke every blocked guest thread of every task for each
     // port death (reply ports die all the time): ~1000 threads during iOS 8 Setup, each then contending for Ipc::mu.
-    // Kernel-object ports (on_destroy) still broadcast: their cleanup may end other waits.
+    // Kernel-object ports (on_destroy) wake the same keys: the one cleanup (mk_timer: TimerService drops its timer)
+    // ends no hub wait (the timer thread waits on its own cv), as XNU ipc_mqueue_destroy wakes only that mqueue.
+    // Plus the unkeyed waiters, cheaply. IOSUSER_TARGETED_WAKE=0: the old broadcast for them.
     const bool kobj_cleanup = (bool)p->on_destroy;
     if (p->on_destroy) { auto f = std::move(p->on_destroy); f(); }
-    if (kobj_cleanup) {
-        cv.notify_all();
+    if (kobj_cleanup && !targeted_wake(kSiteKobj)) {
+        cv.notify_all(kSiteKobj);
     } else {
+        if (kobj_cleanup) cv.notify_unkeyed(kSiteKobj);
         cv.notify_key(p.get());
         for (PortSet* s : sets0) cv.notify_key(s);
     }

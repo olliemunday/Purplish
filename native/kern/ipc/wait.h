@@ -3,8 +3,8 @@
 // It has the std::condition_variable interface the kernel already uses (wait, wait_until,
 // wait_for, notify_all: broadcast to every waiter), plus keyed waits: a thread blocked in
 // mach_msg receive, a semaphore wait or a workqueue park waits on a key (Port*, PortSet*,
-// Semaphore*, Task*) and is woken by notify_key(key) or by any notify_all (exit, kick, port
-// death...). Without keys, every queued message woke every blocked guest thread of every
+// Semaphore*, Task*) and is woken by notify_key(key), by a targeted wake of its thread or task
+// (notify_owner: kick, exit, exec, as XNU clear_wait), or by a notify_all. Without keys, every queued message woke every blocked guest thread of every
 // task: ~130 threads at ~5000 messages/s burned 6-8 host cores in futex wakeups alone.
 //
 // Each waiter has its own condition variable on its stack, linked into the hub while it waits.
@@ -12,8 +12,8 @@
 // notifiers may or may not hold it, so the list has its own small lock (order: the waiter's lock,
 // then list_mu_). Keyed waits wake only on a notify or their deadline, as in XNU. Debug backstop:
 // IOSUSER_KEYED_RECHECK_MS=<ms> (default 0 = none) wakes them that often to re-check their condition;
-// IOSUSER_KEYED_RESCUE_LOG=1 (backstop 500 ms if unset) logs each backstop wake that ended a wait,
-// i.e. a state change with no notify: an emulator bug to fix at the notifier.
+// IOSUSER_KEYED_RESCUE_LOG=1 (backstop 500 ms if unset; then unkeyed waits get it too) logs each backstop wake
+// that ended a wait, i.e. a state change with no notify: an emulator bug to fix at the notifier.
 //
 // Scheduler seam: WaitHub is the one place a guest thread blocks in the kernel ("until condition
 // or timeout, woken by notify or kick"). Every blocking call site passes a WaitPoint saying which
@@ -51,6 +51,33 @@ enum class WaitPoint : uint8_t {
 
 // Debug: kernel sets this to describe the calling guest thread ("pid N tid T pc lr"). Used by WaitHub::dump.
 inline void (*g_wait_describe)(char* buf, size_t n) = nullptr;
+// Kernel sets this (kernel.cpp): the calling guest thread's Thread* and Task*, both null on a host thread.
+// Each waiter records them so notify_owner can wake one thread's or one task's waiters.
+inline void (*g_wait_owner)(const void*& thread, const void*& task) = nullptr;
+// Notifier sites, counted by a diagnostic build (-DIOS_USER_WAKE_STATS: calls/nodes woken/keyed nodes woken per site,
+// cumulative, printed every 10 s as [wakestat]).
+enum WakeSite : uint8_t { kSiteOther, kSiteThreadExit, kSiteExitTask, kSiteTaskDied, kSiteExec, kSiteKick, kSiteKobj,
+                          kSiteKey, kSiteKeyOne, kSiteCount };
+// Targeted wakes instead of broadcasts, per notifier site (bit 1 << WakeSite). Default 0x52: thread exit, exec,
+// kernel-object port death. Task exit and task death still broadcast: with them targeted too (0x7e), launchd
+// crashed in libdispatch (_dispatch_kevent_merge on a stale udata) ~50 ms after a child's death in 3 of 8 Settings
+// launch/quit runs on iOS 9 (0 of 7 with the broadcasts): an emulator bug the death broadcasts hide, not found yet
+// (start at the knotes that hand a udata back after a child dies, EVFILT_PROC kq_post_proc / soft_ready). Kick
+// still broadcasts only because no tested workload kicks (0 calls in boots). PERF-PLAN R6c.
+// IOSUSER_TARGETED_WAKE=0: every old broadcast (A/B); =<mask>: the sites to target (0x7e: all).
+inline bool targeted_wake(unsigned site) {
+    static const unsigned mask = [] {
+        const char* e = getenv("IOSUSER_TARGETED_WAKE");
+        return e ? (unsigned)strtoul(e, nullptr, 0) : (1u << kSiteThreadExit) | (1u << kSiteExec) | (1u << kSiteKobj);
+    }();
+    return (mask >> site) & 1;
+}
+// notify_owner flags.
+enum : unsigned {
+    kWakeTaskAll = 1,      // every waiter of the task (any key)
+    kWakeTaskUnkeyed = 2,  // the task's unkeyed waiters (drains, wait4, sigsuspend, __sigwait)
+    kWakeUnkeyed = 4,      // every unkeyed waiter of every task (wait4 parents, zombie waits)
+};
 inline double g_wait_long_ms = 0;   // IOSUSER_WAITLONG=<ms>: log each keyed wait at least this long with its guest backtrace (kernel.cpp)
 
 // Keyed-wait backstop (0 = none) and rescue logger, read once (header comment).
@@ -86,9 +113,10 @@ public:
     bool parked() const { return false; }
 
     // --- condition_variable-compatible broadcast interface ---
-    void notify_all() {
+    void notify_all(uint8_t site = 0) {
         std::lock_guard<std::mutex> g(list_mu_);
-        for (Node* n = head_.next; n != &head_; n = n->next) n->cv.notify_one();
+        stat_call(site);
+        for (Node* n = head_.next; n != &head_; n = n->next) { n->diag_woken = true; n->cv.notify_one(); stat_node(site, n); }
     }
     void wait(std::unique_lock<std::mutex>& lk, WaitPoint wp = WaitPoint::Other) { wait_key(lk, nullptr, wp); }
     template <class Pred> void wait(std::unique_lock<std::mutex>& lk, Pred pred, WaitPoint wp = WaitPoint::Other) {
@@ -111,9 +139,26 @@ public:
 
     // Wakes every waiter with no key (arbitrary-condition waits: thread drains, wait4, sigsuspend); keyed
     // waiters have their own notify_key.
-    void notify_unkeyed() {
+    void notify_unkeyed(uint8_t site = 0) {
         std::lock_guard<std::mutex> g(list_mu_);
-        for (Node* n = head_.next; n != &head_; n = n->next) if (!n->key) n->cv.notify_one();
+        stat_call(site);
+        for (Node* n = head_.next; n != &head_; n = n->next) if (!n->key) { n->diag_woken = true; n->cv.notify_one(); stat_node(site, n); }
+    }
+
+    // Targeted wake, as XNU clear_wait_internal on one thread (thread_abort) or on each thread of a task
+    // (task_terminate, exec): wakes every waiter of guest thread `thread` (any key), the waiters of `task` that
+    // `how` selects (kWakeTaskAll / kWakeTaskUnkeyed), every unkeyed waiter if kWakeUnkeyed, and every waiter that
+    // is no guest thread's (host threads, rare: their conditions are unknown here). Does not set `woken` (as
+    // notify_all): notify_key_one's pool choice must not skip a thread a kick woke.
+    void notify_owner(const void* thread, const void* task, unsigned how, uint8_t site = 0) {
+        std::lock_guard<std::mutex> g(list_mu_);
+        stat_call(site);
+        for (Node* n = head_.next; n != &head_; n = n->next) {
+            const bool w = !n->owner_thread || (thread && n->owner_thread == thread)
+                || (task && n->owner_task == task && ((how & kWakeTaskAll) || ((how & kWakeTaskUnkeyed) && !n->key)))
+                || ((how & kWakeUnkeyed) && !n->key);
+            if (w) { n->diag_woken = true; n->cv.notify_one(); stat_node(site, n); }
+        }
     }
 
     // --- keyed waits ---
@@ -128,7 +173,8 @@ public:
         std::lock_guard<std::mutex> g(list_mu_);
         auto it = by_key_.find(key);
         if (it == by_key_.end()) return;
-        for (Node* n = it->second; n; n = n->knext) { n->woken = true; n->cv.notify_one(); }
+        stat_call(kSiteKeyStat);
+        for (Node* n = it->second; n; n = n->knext) { n->woken = n->diag_woken = true; n->cv.notify_one(); stat_node(kSiteKeyStat, n); }
     }
     // Wakes one waiter on `key` that no earlier notify has woken yet (a waiter stays linked until it gets
     // Ipc::mu back, so a second call before then must pick another). For pools of equivalent waiters (idle
@@ -141,7 +187,7 @@ public:
         auto it = by_key_.find(key);
         if (it == by_key_.end()) return false;
         for (Node* n = it->second; n; n = n->knext)
-            if (!n->woken) { n->woken = true; n->cv.notify_one(); return true; }
+            if (!n->woken) { n->woken = n->diag_woken = true; n->cv.notify_one(); stat_call(kSiteKeyOneStat); stat_node(kSiteKeyOneStat, n); return true; }
         return false;
     }
     // Callers loop on their own condition: wakeups may be spurious.
@@ -154,7 +200,7 @@ public:
         uint64_t pt = perf::wait_begin((uint32_t)wp);
         yield::block_begin();
         const auto rc = keyed_recheck();
-        if (key && rc.count() > 0) { if (n.cv.wait_for(lk, rc) == std::cv_status::timeout) rescue_note(n); }
+        if (rc.count() > 0 && (key || keyed_rescue_log())) { if (n.cv.wait_for(lk, rc) == std::cv_status::timeout) rescue_note(n); }
         else n.cv.wait(lk);
         yield::block_end();
         perf::wait_end(pt);
@@ -170,7 +216,7 @@ public:
         yield::block_begin();
         std::cv_status st;
         const auto rc = keyed_recheck();
-        if (key && rc.count() > 0 && tp - C::now() > rc) {
+        if (rc.count() > 0 && (key || keyed_rescue_log()) && tp - C::now() > rc) {
             if (n.cv.wait_for(lk, rc) == std::cv_status::timeout && C::now() + std::chrono::milliseconds(5) < tp) rescue_note(n);   // not at the deadline
             st = std::cv_status::no_timeout;   // backstop wakeup: the caller re-checks
         } else {
@@ -192,18 +238,21 @@ public:
     }
 private:
     struct Node;
+    // Rescue logger: unkeyed waits (backstopped only with IOSUSER_KEYED_RESCUE_LOG) are tracked under a sentinel key.
+    static const void* rescue_key(const void* key) { return key ? key : (const void*)&t_rescue; }
     static void rescue_enter(const void* key) {
-        if (t_rescue.key == key) t_rescue.key = nullptr;   // waiting again: the backstop found nothing
+        if (t_rescue.key == rescue_key(key)) t_rescue.key = nullptr;   // waiting again: the backstop found nothing
         else rescue_flush("wait");
     }
     void rescue_note(const Node& n) {
         if (!keyed_rescue_log()) return;
         std::lock_guard<std::mutex> g(list_mu_);
-        if (n.woken) return;
+        if (n.woken || n.diag_woken) return;
         // Another waiter on the key already notified (a pool: it beat that one to the item): a race, not a rescue.
-        if (auto it = by_key_.find(n.key); it != by_key_.end())
-            for (Node* o = it->second; o; o = o->knext) if (o->woken) return;
-        t_rescue.key = n.key;
+        if (n.key)
+            if (auto it = by_key_.find(n.key); it != by_key_.end())
+                for (Node* o = it->second; o; o = o->knext) if (o->woken) return;
+        t_rescue.key = rescue_key(n.key);
         t_rescue.wp = (uint8_t)n.wp;
         t_rescue.at = std::chrono::steady_clock::now();
         snprintf(t_rescue.tag, sizeof t_rescue.tag, "%s", n.tag);
@@ -217,11 +266,15 @@ private:
         explicit Node(const void* k = nullptr, WaitPoint w = WaitPoint::Other) : key(k), wp(w) {
             tag[0] = 0;
             if (g_wait_describe) g_wait_describe(tag, sizeof tag);   // set only with IOSUSER_WAITDUMP (kernel.cpp)
+            if (g_wait_owner) g_wait_owner(owner_thread, owner_task);
         }
         std::condition_variable cv;
         const void* key;
         WaitPoint wp;
-        bool woken = false;   // a notify reached it (under list_mu_)
+        bool woken = false;        // a notify_key / notify_key_one reached it (under list_mu_)
+        bool diag_woken = false;   // any notify reached it (rescue logger only)
+        const void* owner_thread = nullptr;   // guest Thread* / Task* that waits (null: a host thread)
+        const void* owner_task = nullptr;
         char tag[320];
         Node *prev = this, *next = this;
         Node *kprev = nullptr, *knext = nullptr;   // waiters on the same key (by_key_)
@@ -250,6 +303,26 @@ private:
             else by_key_.erase(n.key);
         }
     }
+#ifdef IOS_USER_WAKE_STATS
+    static constexpr uint8_t kSiteKeyStat = kSiteKey, kSiteKeyOneStat = kSiteKeyOne;
+    uint64_t st_calls_[kSiteCount] = {}, st_nodes_[kSiteCount] = {}, st_keyed_[kSiteCount] = {};
+    Clock::time_point st_next_ = Clock::now() + std::chrono::seconds(10);
+    void stat_call(uint8_t site) {
+        st_calls_[site]++;
+        if (Clock::now() < st_next_) return;
+        st_next_ += std::chrono::seconds(10);
+        static const char* nm[kSiteCount] = {"other", "threxit", "exittask", "taskdied", "exec", "kick", "kobj", "key", "keyone"};
+        char b[1024]; int o = snprintf(b, sizeof b, "[wakestat] t=%.0f", perf::t_s());
+        for (int i = 0; i < kSiteCount && o < (int)sizeof b; i++)
+            o += snprintf(b + o, sizeof b - o, " %s=%llu/%llu/%llu", nm[i], (unsigned long long)st_calls_[i], (unsigned long long)st_nodes_[i], (unsigned long long)st_keyed_[i]);
+        fprintf(stderr, "%s\n", b);
+    }
+    void stat_node(uint8_t site, const Node* n) { st_nodes_[site]++; st_keyed_[site] += n->key != nullptr; }
+#else
+    static constexpr uint8_t kSiteKeyStat = 0, kSiteKeyOneStat = 0;
+    static void stat_call(uint8_t) {}
+    static void stat_node(uint8_t, const Node*) {}
+#endif
     std::mutex list_mu_;
     Node head_;
     std::unordered_map<const void*, Node*> by_key_;   // first waiter per key
@@ -267,8 +340,9 @@ namespace kern::ipc {
 class WaitHub {
 public:
     using Clock = std::chrono::steady_clock;
-    void notify_all() { coop::notify_all(); }
-    void notify_unkeyed() { coop::notify_all(); }
+    void notify_all(uint8_t = 0) { coop::notify_all(); }
+    void notify_unkeyed(uint8_t = 0) { coop::notify_all(); }
+    void notify_owner(const void*, const void*, unsigned, uint8_t = 0) { coop::notify_all(); }
     void notify_key(const void* key) { if (key) coop::notify_key(key); }
     bool notify_key_one(const void* key) { if (key) coop::notify_key(key); return key != nullptr; }
     bool parked() const { return parked_; }

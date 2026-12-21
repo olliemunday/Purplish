@@ -141,6 +141,12 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
             }
         }).detach();
     }
+    // Each waiter's guest thread and task, for targeted wakes (WaitHub::notify_owner).
+    ipc::g_wait_owner = [](const void*& th, const void*& task) {
+        Thread* t = g_cur;
+        th = t;
+        task = t ? t->task : nullptr;
+    };
     // Each blocked waiter's description for IOSUSER_WAITDUMP / WAITLONG / KEYED_RESCUE_LOG only (a 16-frame guest walk + snprintf on every wait).
     if (const char* wl = getenv("IOSUSER_WAITLONG")) ipc::g_wait_long_ms = atof(wl);   // ms: log each wait this long
     if (getenv("IOSUSER_WAITDUMP") || ipc::g_wait_long_ms > 0 || ipc::keyed_rescue_log()) ipc::g_wait_describe = [](char* b, size_t n) {
@@ -807,10 +813,16 @@ void Kernel::thread_exit(Thread& th) {
     // wake-ups a minute, each re-taking Ipc::mu), which convoyed on the lock and delayed launchd's XPC replies by
     // tens of ms (cfprefsd then piled up ~200 workqueue threads). Only waiters on an arbitrary condition (exec /
     // exit thread drains, wait4, sigsuspend) care that a thread left; keyed waits have their own notify_key.
-    // IOSUSER_THREXIT_BROADCAST=1: the old broadcast.
+    // Those drains (exec, join_threads) are this task's own threads; wait4 and the host's zombie waits end in
+    // task_died, which wakes them itself. So: this task's unkeyed waiters; while the task exits, all of its waiters
+    // (a thread may block again after exit_task_locked's wake). XNU thread_terminate wakes no other thread.
+    // IOSUSER_THREXIT_BROADCAST=1: the old broadcast; IOSUSER_TARGETED_WAKE=0: the R6a wakes (broadcast while the
+    // task exits, else every unkeyed waiter).
     static const bool bc = getenv("IOSUSER_THREXIT_BROADCAST") != nullptr;
-    if (bc || t.exiting || t.zombie) ipc.cv.notify_all();
-    else ipc.cv.notify_unkeyed();
+    const bool ending = t.exiting || t.zombie;
+    if (bc || (ending && !ipc::targeted_wake(ipc::kSiteThreadExit))) ipc.cv.notify_all(ipc::kSiteThreadExit);
+    else if (!ipc::targeted_wake(ipc::kSiteThreadExit)) ipc.cv.notify_unkeyed(ipc::kSiteThreadExit);
+    else ipc.cv.notify_owner(nullptr, &t, ending ? ipc::kWakeTaskAll : ipc::kWakeTaskUnkeyed, ipc::kSiteThreadExit);
 }
 
 void Kernel::exit_task(Task& t, int code, bool set_status) {
@@ -832,9 +844,12 @@ void Kernel::exit_task_locked(Task& t, int code, bool set_status) {
 #endif
     }
     // A parking workqueue thread checks `exiting` under wq_mu, not Ipc::mu (kern/workq.cpp): taking it once
-    // here means it either saw the flag or is already linked in the hub when notify_all runs.
+    // here means it either saw the flag or is already linked in the hub when the wake runs.
     { std::lock_guard<std::mutex> g(t.wq_mu); }
-    ipc.cv.notify_all();
+    // XNU task_terminate_internal: thread_terminate_internal (thread_abort -> clear_wait) on each of the task's
+    // threads only. Plus every unkeyed waiter (cheap; wait4 parents re-check). IOSUSER_TARGETED_WAKE=0: broadcast.
+    if (ipc::targeted_wake(ipc::kSiteExitTask)) ipc.cv.notify_owner(nullptr, &t, ipc::kWakeTaskAll | ipc::kWakeUnkeyed, ipc::kSiteExitTask);
+    else ipc.cv.notify_all(ipc::kSiteExitTask);
     if (ipc.on_enqueue) ipc.on_enqueue(nullptr);
 }
 
@@ -949,7 +964,11 @@ void Kernel::kick(Thread& th) {
 #else
     if (&th != current() && th.hthread) hostio::interrupt(th.hthread);
 #endif
-    ipc.cv.notify_all();
+    // XNU thread_abort -> clear_wait_internal(thread): only that thread's wait. Plus its task's unkeyed waiters:
+    // post_signal marks the signal pending on the task and kicks one target, and a sibling in sigsuspend /
+    // __sigwait (unkeyed) may be the one to take it. IOSUSER_TARGETED_WAKE=0: broadcast.
+    if (ipc::targeted_wake(ipc::kSiteKick)) ipc.cv.notify_owner(&th, th.task, ipc::kWakeTaskUnkeyed, ipc::kSiteKick);
+    else ipc.cv.notify_all(ipc::kSiteKick);
 }
 
 void Kernel::join_threads(Task& t) {
