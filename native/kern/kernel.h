@@ -58,6 +58,7 @@ const SyscallTable& ios6_table();   // ios4_table + xnu-2107 deltas (kern/syscal
 const SyscallTable& ios7_table();   // ios6_table + xnu-2423 deltas (kern/syscalls_ios7.cpp)
 const SyscallTable& ios8_table();   // ios7_table + xnu-2782 deltas (kern/syscalls_ios8.cpp)
 const SyscallTable& ios9_table();   // ios8_table + xnu-3248 deltas (kern/syscalls_ios9.cpp)
+const SyscallTable& ios10_table();   // ios9_table + xnu-3789 deltas (kern/syscalls_ios10.cpp)
 
 namespace iokit { class Registry; }
 class Bootstrap;
@@ -258,11 +259,23 @@ void psynch_forget_task(Kernel& k, Task& t);  // kern/psynch.cpp: exec in place 
 // sysctl kern.proc (KERN_PROC_ALL / KERN_PROC_PID): kinfo_proc records (kern/proc.cpp); false if not that mib.
 bool kern_proc_sysctl(Kernel& k, const int* mib, uint32_t namelen, std::vector<uint8_t>& out);   // kern/bsd_extra.cpp: reboot, POSIX semaphores, xattrs, misc
 void kqueue_closed(int fd);
+// kevent workqueue (iOS 10; bsd_kqueue.cpp, workq.cpp)
+int64_t kq_workq_changes(Kernel& k, uint32_t changes, uint32_t nchanges, uint32_t events, uint32_t nevents, uint32_t qflags, unsigned* touched);
+// timeout_ns >= 0: give up after that long with 0 events (an idle kevent thread retires, workq.cpp kev_return).
+int64_t kq_workq_wait(Kernel& k, int which, uint32_t buf, uint32_t max, uint32_t data, uint32_t dsize, int64_t timeout_ns = -1);
+void kq_workq_poke(Kernel& k, int which);
+bool kq_workq_watch(Kernel& k, Task& t, int which);   // no kevent thread left on that queue: wake one when it has events
+void workq_stats_line(const char* label);   // [wqstat]: workqueue spawn counts (script `threads`)
+void workq_kev_ensure(Kernel& k, unsigned which_mask, bool watch = false);   // a kqueue took a change: make sure a thread serves it
+void workq_kev_wakeup(Kernel& k, Task& t, int which, bool now = false);   // Ipc::mu held
+void kq_watch_forget(Kernel& k);   // kernel teardown: the kevent queue watch drops it (bsd_kqueue.cpp)
+void workq_forget(Kernel& k);   // kernel teardown: drop owed workqueue threads (workq.cpp spawn retry)
 Ret sys_kevent64_ios6(Kernel& k, const uint32_t* a);
 Ret sys_kevent_qos(Kernel& k, const uint32_t* a);   // iOS 9 (kern/bsd_kqueue.cpp)
 Ret sys_fsgetpath(Kernel& k, const uint32_t* a);    // iOS 9 (kern/bsd_file.cpp)
 void reset_data_mounted();   // Kernel ctor: unmounted again for the next boot
 void set_data_mounted();   // mount(hfs, /private/var): the data partition appears (iOS 9 boot order, kern/bsd_file.cpp)
+void kq_dump_ring(int pid);   // debug: IOSUSER_KQ_RING
 void kq_fd_closed(FdTable* fdt, int gfd, int hostfd);   // guest fd closed: drop its host knotes
 // Host fd now names a new host file (dup2 over it, net::network_resume): register the guest's knotes on it again.
 int kq_host_fd_replaced(int hostfd);

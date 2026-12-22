@@ -208,7 +208,7 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
     timers = std::make_unique<TimerService>(*this);
 }
 
-Kernel::~Kernel() { timers.reset(); }
+Kernel::~Kernel() { kq_watch_forget(*this); workq_forget(*this); timers.reset(); }
 
 const char* Kernel::mig_name(int id) const {
     auto it = table.mig_names.find(id);
@@ -535,6 +535,7 @@ void Kernel::wire_cpu(Thread* raw, cpu::Cpu* c) {
         fprintf(stderr, "ios-user: [%d %s] guest fault (%s) at pc=0x%08x addr=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x lr=%08x tid=%llu\n", task().pid,
                 task().exe.c_str(), what, pc, cp->fault_addr, cp->reg(0), cp->reg(1), cp->reg(2), cp->reg(3), cp->reg(13), cp->reg(14),
                 (unsigned long long)current()->tid);
+        kq_dump_ring(task().pid);
         if (cp->is64()) {
             fprintf(stderr, "[regs64]");
             for (int i = 0; i < 29; i++) fprintf(stderr, " x%d=%llx", i, (unsigned long long)cp->xreg(i));

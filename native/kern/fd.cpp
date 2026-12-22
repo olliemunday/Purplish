@@ -233,7 +233,7 @@ void FdTable::copy_from(FdTable& o, bool fork) {
     std::lock_guard<std::mutex> g3(mu);
     for (auto& e : v) {
         if (!e.f) continue;
-        if ((fork && e.f->kqueue) || (!fork && (e.cloexec || e.f->kqueue))) e = Ent{};
+        if ((fork && (e.f->kqueue || e.f->necp)) || (!fork && (e.cloexec || e.f->kqueue))) e = Ent{};
     }
 }
 

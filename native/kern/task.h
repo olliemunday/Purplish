@@ -52,6 +52,7 @@ struct HostFile {
     std::shared_ptr<void> net;  // net/: emulated PF_ROUTE / PF_SYSTEM socket state (peer end), dropped with the file
     std::shared_ptr<void> fsev; // /dev/fsevents clone (kern/bsd_file.cpp): owns the pipe write end, closed with the file
     std::shared_ptr<struct PtyEnd> pty;   // pty master or slave (kern/pty.cpp)
+    std::shared_ptr<void> necp; // iOS 10 necp_open client fd (kern/syscalls_ios10.cpp): clients + pipe write end; fork-close
     explicit HostFile(int f, bool k = false) : fd(f), keep(k) {}
     ~HostFile();
 };
@@ -171,6 +172,10 @@ struct Task {
     bool wq_open = false;
     std::deque<std::pair<uint32_t, int>> wq_items;   // (item, prio)
     int wq_idle = 0, wq_threads = 0;
+    // kevent workqueue (iOS 10, kern/workq.cpp): two hidden kqueues, [0] default QoS, [1] event manager, and the
+    // kernel-run threads parked in them (a thread waits in THREAD_KEVENT_RETURN). Counts under wq_mu.
+    struct WqKq { int fd[2] = {-1, -1}; void release(); ~WqKq() { release(); } } wq_kq;
+    int wq_kev_threads[2] = {0, 0}, wq_kev_parked[2] = {0, 0};
     // Jit of an exited thread per exclusive-monitor slot, reused by the next thread created on
     // that slot (same address space only): a fresh Jit costs a 128 MB code-cache icache flush
     // plus recompiling everything the thread runs. Under Kernel::threads_mu.
@@ -225,6 +230,7 @@ struct Thread {
     bool main = false;
     bool wq = false;                         // workqueue thread
     uint32_t wq_self = 0, wq_stack = 0, wq_kport = 0;
+    int wq_kev = -1;   // kevent workqueue thread: which hidden kqueue it serves (0 default, 1 manager)
     struct ExcHandler { ipc::PortRef port; uint32_t behavior = 0, flavor = 0; };
     ExcHandler exc[14];                      // thread_set_exception_ports (xnu: zeroed exc_actions until set)
     bool port_dies = false;                  // thread_terminate (Mach): destroy the thread port at exit (holders get dead names)

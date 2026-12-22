@@ -75,7 +75,7 @@ static_assert(sizeof(gflock) == 24 && sizeof(gfstore) == 32 && sizeof(glog2phys)
 // A vnode-backed fd (xnu fp_getfvp): not a socket, pipe-less psem/net object or kqueue. Fills `st`.
 bool is_vnode(HostFile& f, struct stat* st = nullptr) {
     struct stat tmp;
-    if (f.fd < 0 || f.net || f.psem || f.kqueue) return false;
+    if (f.fd < 0 || f.net || f.psem || f.kqueue || f.necp) return false;
     if (hostio::fstat(f.fd, st ? st : &tmp) < 0) return false;
     return !S_ISSOCK((st ? st : &tmp)->st_mode);
 }

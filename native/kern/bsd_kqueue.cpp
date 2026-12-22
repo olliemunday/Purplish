@@ -20,6 +20,7 @@
 #include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "kern/hostio.h"
+#include "kern/timerq.h"
 
 namespace kern {
 namespace {
@@ -56,7 +57,7 @@ struct GKevent {
 constexpr uint32_t kMachRcvMsg = 0x2, kMachRcvLarge = 0x4, kMachRcvTimeout = 0x100;
 constexpr uint32_t kMachRcvOptMask = kMachRcvMsg | kMachRcvLarge | 0xff000000u;   // + trailer type/elements
 
-struct MachKnote { uint32_t name; uint16_t flags; uint32_t fflags; uint64_t udata; bool enabled = true; uint64_t ext0 = 0, ext1 = 0; bool direct = false; };
+struct MachKnote { uint32_t name; uint16_t flags; uint32_t fflags; uint64_t udata; bool enabled = true; uint64_t ext0 = 0, ext1 = 0; bool direct = false; const void* obj = nullptr; bool uspec = false; bool deferdel = false; };   // obj: the port / port set the name denoted when first seen
 // EVFILT_SIGNAL / EVFILT_PROC: guest signals and pids are not host ones, so these are kept here
 // and fired by the kernel's signal and exit paths. EVFILT_VM (libdispatch DISPATCH_SOURCE_TYPE_VM, UIKit's
 // memory warning) too: guest memory pressure is the host app's, fired by kq_post_vm_pressure.
@@ -66,11 +67,25 @@ struct SoftKnote {
     int16_t filter; uint64_t ident; uint16_t flags; uint32_t fflags; uint64_t udata; bool enabled = true;
     uint32_t pend_fflags = 0; int64_t data = 0; bool pending = false;
     bool uspec = false;   // EV_UDATA_SPECIFIC: one knote per (ident, filter, udata)
+    bool deferdel = false;   // KN_DEFERDELETE (see kDispatch2)
 };
 // xnu-3248 kevent_register: an EV_UDATA_SPECIFIC change names the knote with the same ident, filter and
 // udata (libdispatch sources: launchd keeps two EVFILT_PROC sources on one pid, its job's and xpcproxy's
 // exec watch; matching on ident alone let the second replace the first, so the job never saw NOTE_EXIT).
 constexpr uint16_t kEV_UDATA_SPECIFIC = 0x0100;
+// xnu-3789 EV_DISPATCH2 deferred delete (kevent_register / knote_process). An EV_DELETE without EV_ENABLE on a
+// DISPATCH2 knote that is disabled (its event was handed out and not re-armed) does not drop it: the change fails
+// with EINPROGRESS and the knote is marked deferred-delete; a later EV_ENABLE makes it deliver one last fake event
+// (EV_DELETE|EV_DISPATCH2|EV_ONESHOT, same udata), and then it is dropped. A delivered DISPATCH2 EV_ONESHOT event
+// enters the same state instead of dropping the knote. libdispatch 703 frees a source's dispatch_kevent_t as soon
+// as its delete returns 0, so an immediate drop while another thread still held the event let that thread walk
+// the freed dk_sources list (_dispatch_kevent_merge: random libdispatch crashes in daemons).
+// The error/receipt event of a change is the change itself with EV_ERROR added (xnu-3789 kevent_internal
+// kev.flags |= EV_ERROR; xnu-2050 replaced the flags): libdispatch 703 _dispatch_kevent_error only takes an
+// EINPROGRESS as a deferred delete when the event still has EV_DELETE|EV_UDATA_SPECIFIC.
+constexpr uint16_t kDispatch2 = EV_DISPATCH | kEV_UDATA_SPECIFIC;
+constexpr uint16_t kDelFake = EV_DELETE | kDispatch2 | EV_ONESHOT;
+inline bool xnu3789() { return profile::ios10plus(); }
 // A guest kqueue is two host kqueues: G (the guest-visible fd: guest fd filters, timers, plus a
 // "ready" EVFILT_USER fired only when a Mach or soft knote has an event, so select()/poll() on
 // the kqueue fd reports readable exactly when kevent() would return something) and W, private,
@@ -94,6 +109,7 @@ inline bool fd_filter(int16_t f) { return f == EVFILT_READ || f == EVFILT_WRITE 
 struct Kq {
     Task* owner = nullptr; FdTable* fdt = nullptr; int w = -1;
     std::vector<MachKnote> mach; std::vector<SoftKnote> soft; std::vector<FdReg> regs;
+    int poke = 0;   // pending workq_poke wakeups (kevent workqueue threads)
 };
 constexpr uintptr_t kReadyIdent = 0x10c0df;
 
@@ -123,6 +139,7 @@ bool mach_any(Kq& kq) {
     if (!kq.owner || kq.owner->zombie) return false;
     for (auto& kn : kq.mach) {
         if (!kn.enabled) continue;
+        if (kn.deferdel) return true;   // its fake EV_DELETE is due
         ipc::Entry* e = kq.owner->space.find(kn.name);
         if (!e) continue;
         if ((e->type & ipc::TYPE_RECEIVE) && e->port && !e->port->queue.empty()) return true;
@@ -140,6 +157,7 @@ bool mach_any(Kq& kq) {
 // only be watched from the space with its receive right, so only the receiver's kqueues can have become
 // ready (xnu keeps the knotes on the port's klist for the same reason). Others are not scanned.
 thread_local bool t_in_ready = false, t_deferred = false;
+Kernel* g_kern = nullptr;   // the Kernel whose Ipc::on_enqueue is armed
 void on_enqueue_locked(ipc::Port* port = nullptr) {
     static const bool all = getenv("IOSUSER_KQ_SCAN_ALL") != nullptr;   // debug: the old scan of every kqueue
     Task* only = port && !all ? port->receiver : nullptr;
@@ -147,6 +165,10 @@ void on_enqueue_locked(ipc::Port* port = nullptr) {
     for (auto& [fd, kq] : g_kqs) {
         if (only && kq.owner != only) continue;
         if (mach_any(kq)) trigger(fd, kReadyIdent);
+        if (mach_any(kq) && g_kern && kq.owner) {
+            const int which = kq.owner->wq_kq.fd[0] == fd ? 0 : kq.owner->wq_kq.fd[1] == fd ? 1 : -1;
+            if (which >= 0) workq_kev_wakeup(*g_kern, *kq.owner, which);
+        }
         if (kq.owner && kq.owner->exiting) trigger(kq.w, kWakeIdent);
     }
 }
@@ -161,9 +183,10 @@ void wake_all() {
     for (auto& [fd, kq] : g_kqs) trigger(kq.w, kWakeIdent);
 }
 
-Ret sys_kqueue(Kernel& k, const uint32_t*) {
+// A host kqueue pair (G, W) registered in g_kqs for `t`; the host fd of G, or -1.
+int make_kq(Kernel& k, Task& t) {
     int fd = hostio::kqueue();
-    if (fd < 0) return Ret::fail(errno);
+    if (fd < 0) return -1;
     int w = hostio::kqueue();
     struct kevent ev[2];
     EV_SET(&ev[0], kReadyIdent, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
@@ -174,8 +197,8 @@ Ret sys_kqueue(Kernel& k, const uint32_t*) {
     {
         std::lock_guard<std::mutex> g(g_mu);
         Kq q;
-        q.owner = &k.task();
-        q.fdt = &k.task().fds;
+        q.owner = &t;
+        q.fdt = &t.fds;
         q.w = w;
         g_kqs[fd] = q;
     }
@@ -183,14 +206,24 @@ Ret sys_kqueue(Kernel& k, const uint32_t*) {
     static std::atomic<void*> armed{nullptr};
     if (armed.load() != &k.ipc) {
         std::lock_guard<std::mutex> g(g_mu);
-        if (armed.load() != &k.ipc) { k.ipc.on_enqueue = on_enqueue; armed = &k.ipc; }
+        if (armed.load() != &k.ipc) { k.ipc.on_enqueue = on_enqueue; g_kern = &k; armed = &k.ipc; }
     }
+    return fd;
+}
+
+Ret sys_kqueue(Kernel& k, const uint32_t*) {
+    int fd = make_kq(k, k.task());
+    if (fd < 0) return Ret::fail(errno);
     return Ret::ok(k.new_fd(fd, false, true));
 }
 
 // Pending soft events (g_mu held).
 void soft_ready(Kq& kq, std::vector<GKevent>& out, size_t max) {
     for (auto& kn : kq.soft) {
+        if (kn.deferdel) {   // deferred delete: one fake EV_DELETE once re-enabled, then dropped
+            if (kn.enabled && out.size() < max) { out.push_back(GKevent{kn.ident, kn.filter, kDelFake, 0, 0, kn.udata}); kn.enabled = false; kn.flags = EV_ONESHOT; kn.deferdel = false; kn.pending = false; }
+            continue;
+        }
         if (!kn.enabled || !kn.pending || out.size() >= max) continue;
         uint16_t fl = kn.flags;
         if (kn.filter == EVFILT_PROC && (kn.pend_fflags & NOTE_EXIT)) fl |= EV_EOF;
@@ -201,16 +234,39 @@ void soft_ready(Kq& kq, std::vector<GKevent>& out, size_t max) {
         kn.pend_fflags = 0;
         kn.data = 0;
         if (kn.flags & (EV_ONESHOT | EV_DISPATCH)) kn.enabled = false;
+        if ((kn.flags & EV_ONESHOT) && (kn.flags & kDispatch2) == kDispatch2 && xnu3789()) kn.deferdel = true;   // knote_process: defer the drop
     }
-    kq.soft.erase(std::remove_if(kq.soft.begin(), kq.soft.end(), [](const SoftKnote& n) { return (n.flags & EV_ONESHOT) && !n.enabled; }), kq.soft.end());
+    kq.soft.erase(std::remove_if(kq.soft.begin(), kq.soft.end(), [](const SoftKnote& n) { return (n.flags & EV_ONESHOT) && !n.enabled && !n.deferdel; }), kq.soft.end());
 }
+
+// The data area of a kevent_qos call (a[5] data_out, a[6] data_available), where iOS 10's direct Mach receives land when
+// the knote gives no buffer (xnu-3789 kevent_qos: process_data fp_data_out / fp_data_resid).
+thread_local uint32_t t_data_out = 0, t_data_avail = 0;
+// kq_workq_wait's timeout for the kevent_qos wait it makes (kevent_qos itself has none): -1 = forever.
+thread_local int64_t t_wq_timeout_ns = -1;
 
 // Pending EVFILT_MACHPORT events (Ipc::mu held, via lk).
 void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::unique_lock<std::mutex>& lk) {
     Task& t = *kq.owner;
-    for (auto& kn : kq.mach) {
-        if (!kn.enabled || out.size() >= max) continue;
+    for (size_t ki = 0; ki < kq.mach.size(); ki++) {
+        MachKnote& kn = kq.mach[ki];
+        if (kn.deferdel) {   // deferred delete: one fake EV_DELETE once re-enabled (no receive), then dropped
+            if (kn.enabled && out.size() < max) {
+                out.push_back(GKevent{kn.name, kFiltMachPort, kDelFake, 0, 0, kn.udata});
+                kq.mach.erase(kq.mach.begin() + ki); ki--;
+            }
+            continue;
+        }
         ipc::Entry* e = t.space.find(kn.name);
+        // xnu hangs a machport knote on the port object, so it dies with the port. Here knotes go by name: one whose name now
+        // denotes another port (or none) is dropped, or its freed libdispatch udata would be delivered for the new port.
+        const void* cur = !e ? nullptr : (e->type & ipc::TYPE_PORT_SET) ? (const void*)e->pset.get() : (e->type & ipc::TYPE_RECEIVE) ? (const void*)e->port.get() : nullptr;
+        if (kn.obj && cur != kn.obj) {
+            if (k.trace) fprintf(stderr, "[kq] stale machport knote name 0x%x udata 0x%llx dropped\n", kn.name, (unsigned long long)kn.udata);
+            kq.mach.erase(kq.mach.begin() + ki); ki--; continue;
+        }
+        if (cur && !kn.obj) kn.obj = cur;
+        if (!kn.enabled || out.size() >= max) continue;
         if (!e) continue;
         ipc::Port* ready = nullptr;
         if (e->type & ipc::TYPE_RECEIVE) { if (!e->port->queue.empty()) ready = e->port.get(); }
@@ -228,14 +284,26 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
             // Direct receive (xnu-2050 filt_machport). Never waits; on MACH_RCV_TOO_LARGE with
             // MACH_RCV_LARGE the message stays queued and data/ext[1] give its port and size.
             uint32_t opt = (kn.fflags & kMachRcvOptMask) | kMachRcvTimeout;
-            int32_t kr = k.ipc.receive(t, (uint32_t)kn.ext0, opt, (uint32_t)kn.ext1, rname, 0, lk);
+            // No buffer in the knote: the call's data area, handed out in turn (kevent_qos, iOS 10).
+            const bool kbuf = !kn.ext0 && t_data_out;
+            const uint32_t buf = kbuf ? t_data_out : (uint32_t)kn.ext0;
+            const uint32_t bsz = kbuf ? t_data_avail : (uint32_t)kn.ext1;
+            if (kbuf && bsz < 64) continue;   // no room left for a message: it stays queued for the next call
+            int32_t kr = k.ipc.receive(t, buf, opt, bsz, rname, 0, lk);
             if (kr == ipc::RCV_TIMED_OUT) continue;
             ev.fflags = (uint32_t)kr;
             ev.data = 0;
-            if (kr == ipc::KERN_SUCCESS) ev.ext1 = t.mem->r32((uint32_t)kn.ext0 + 4);
-            else if (kr == ipc::RCV_TOO_LARGE && (kn.fflags & kMachRcvLarge)) { ev.data = (int64_t)(uint32_t)rname; ev.ext1 = t.mem->r32((uint32_t)kn.ext0 + 4); }
+            if (kbuf) ev.ext0 = buf;
+            // xnu-3789 thread->ith_msize = msgh_size + the requested trailer: libdispatch 703 copies ext[1] bytes and then
+            // reads the context from the trailer of the copy (libxpc: a short copy gave it heap garbage as the connection).
+            static const uint32_t kTrailer[16] = {8, 12, 20, 52, 60, 64, 64, 64, 68, 68, 68, 68, 68, 68, 68, 68};
+            const uint32_t tsz = profile::ios10plus() ? kTrailer[(kn.fflags >> 24) & 0xf] : 0;
+            if (kr == ipc::KERN_SUCCESS) {
+                ev.ext1 = t.mem->r32(buf + 4) + tsz;
+                if (kbuf) { uint32_t used = (uint32_t)((ev.ext1 + 7) & ~7u); t_data_out += used; t_data_avail -= std::min(used, t_data_avail); }
+            } else if (kr == ipc::RCV_TOO_LARGE && (kn.fflags & kMachRcvLarge)) { ev.data = (int64_t)(uint32_t)rname; ev.ext1 = t.mem->r32(buf + 4) + tsz; }
             if (k.trace) {
-                uint32_t h[6] = {}, b = (uint32_t)kn.ext0;
+                uint32_t h[6] = {}, b = buf;
                 t.mem->read(b, h, 24);
                 uint32_t tb = b + ((h[1] + 3) & ~3u), tr[15] = {};
                 if (kr == ipc::KERN_SUCCESS) t.mem->read(tb, tr, 60);
@@ -253,6 +321,7 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
         out.push_back(ev);
         if (kn.flags & EV_ONESHOT) kn.enabled = false;
         if (kn.flags & EV_DISPATCH) kn.enabled = false;
+        if ((kn.flags & EV_ONESHOT) && (kn.flags & kDispatch2) == kDispatch2 && xnu3789()) kn.deferdel = true;   // knote_process: defer the drop
     }
 }
 
@@ -294,7 +363,12 @@ bool kev_read(Kernel& k, int lay, uint32_t addr, uint32_t i, GKevent& c) {
     memcpy(&c.ext0, b + 32, 8); memcpy(&c.ext1, b + 40, 8);
     return true;
 }
+// Debug ring (IOSUSER_KQ_RING=1): the last events handed to guests, printed with a guest fault.
+struct RingEv { int pid; uint64_t tid; int16_t filter; uint64_t ident; uint16_t flags; uint32_t fflags; uint64_t udata, data, ext0, ext1; };
+static RingEv g_ring[512]; static std::atomic<uint64_t> g_ring_n{0};
+static const bool g_ring_on = getenv("IOSUSER_KQ_RING") != nullptr;
 void kev_write(Kernel& k, int lay, uint32_t addr, uint32_t i, const GKevent& e) {
+    if (g_ring_on) { uint64_t n = g_ring_n.fetch_add(1); g_ring[n % 512] = RingEv{k.task().pid, k.thread().tid, e.filter, e.ident, e.flags, e.fflags, e.udata, (uint64_t)e.data, e.ext0, e.ext1}; }
     const bool k64 = lay != kLayLegacy;
     if (lay == kLayQos) {   // qos, xflags and ext[2..3] out as 0
         uint8_t b[72] = {};
@@ -328,7 +402,26 @@ void kev_write(Kernel& k, int lay, uint32_t addr, uint32_t i, const GKevent& e) 
 // kevent_qos KEVENT_FLAG_* (xnu-3248 sys/event.h).
 constexpr uint32_t kKevImmediate = 0x01, kKevErrorEvents = 0x02, kKevStackEvents = 0x04, kKevWorkq = 0x20;
 
+// trace: the port a Mach knote names
+std::string machdesc(Kernel& k, uint32_t name) {
+    std::lock_guard<std::mutex> g(k.ipc.mu);
+    ipc::Entry* e = k.task().space.find(name);
+    if (!e) return " (no entry)";
+    char b[96];
+    if (e->type & ipc::TYPE_PORT_SET) { snprintf(b, sizeof b, " (set of %zu)", e->pset->members.size()); return b; }
+    if (e->port) { snprintf(b, sizeof b, " (%s#%llu queue %zu)", e->port->label.c_str(), (unsigned long long)e->port->serial, e->port->queue.size()); return b; }
+    return " (?)";
+}
+
+constexpr uint32_t kKevPoke = 0x1000;   // internal: a kqueue poke (workq_poke) ends the wait with no events
+Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags);
 Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
+    FileRef kqf = k.task().fds.get((int)a[0]);
+    if (!kqf || !kqf->kqueue) return Ret::fail(EBADF);
+    return kevent_on(k, kqf->fd, a, lay, qflags);
+}
+
+Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
     // a[5] (kevent64 `flags`) is ignored, as in xnu 2107 (kevent_internal: __unused flags; the iOS 6 SDK has
     // no KEVENT_FLAG_*). The timeout is checked first (itimerfix: negative or >= 1e9 ns is EINVAL).
     // kevent_qos (lay kLayQos) has no timeout: it waits forever unless qflags has KEVENT_FLAG_IMMEDIATE;
@@ -342,19 +435,22 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
         if (!abi64::read_tvs(k.mem(), tsaddr, tsv, 1)) return Ret::fail(EFAULT);
         if (tsv[0] < 0 || tsv[1] < 0 || tsv[1] >= 1000000000) return Ret::fail(EINVAL);
     }
-    FileRef kqf = k.task().fds.get((int)a[0]);
-    if (!kqf || !kqf->kqueue) return Ret::fail(EBADF);
-    int kqfd = kqf->fd;
     {
         std::lock_guard<std::mutex> g(g_mu);
         if (!g_kqs.count(kqfd)) return Ret::fail(EBADF);
     }
+    if (lay == kLayQos) { t_data_out = a[5]; t_data_avail = a[5] ? a[6] : 0; } else { t_data_out = 0; t_data_avail = 0; }
     std::vector<GKevent> out;
     const uint32_t max = a[4];
     auto slot = [&](size_t i) { return (uint32_t)((qflags & kKevStackEvents) ? max - 1 - i : i); };
     // xnu kevent_internal: an error or EV_RECEIPT takes an output slot (data = errno). With no slot left
     // an error ends the call and is returned as the errno (nevents == 0: the first error).
     int32_t fatal = 0;
+    // The error/receipt event for change c (see kDispatch2).
+    auto errev = [&](const GKevent& c, int32_t err) {
+        if (!xnu3789()) return GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, err, c.udata};
+        GKevent e = c; e.flags = (uint16_t)((c.flags & ~EV_SYSFLAGS) | EV_ERROR); e.data = err; return e;
+    };
     auto emit = [&](const GKevent& ev, int32_t err) {
         if (out.size() < max) { out.push_back(ev); return true; }
         if (err) fatal = err;
@@ -364,30 +460,47 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
     for (uint32_t i = 0; i < a[2] && !fatal; i++) {
         GKevent c;
         if (!kev_read(k, lay, a[1], i, c)) return Ret::fail(EFAULT);
-        if (k.trace) fprintf(stderr, "[kq] t%llu change ident %llu filter %d flags 0x%x fflags 0x%x udata 0x%llx\n", (unsigned long long)k.thread().tid, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, (unsigned long long)c.udata);
+        if (k.trace) fprintf(stderr, "[kq] t%llu kq%d change ident %llu filter %d flags 0x%x fflags 0x%x udata 0x%llx%s\n", (unsigned long long)k.thread().tid, kqfd, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, (unsigned long long)c.udata, c.filter == kFiltMachPort ? machdesc(k, (uint32_t)c.ident).c_str() : "");
         if (c.filter == kFiltMachPort) {
             int32_t err = 0;
             {
                 std::lock_guard<std::mutex> g(g_mu);
                 auto& v = g_kqs[kqfd].mach;
-                auto it = std::find_if(v.begin(), v.end(), [&](const MachKnote& n) { return n.name == c.ident; });
-                if (c.flags & EV_DELETE) { if (it != v.end()) v.erase(it); else err = ENOENT; }
-                else {
+                // xnu-3789: with EV_UDATA_SPECIFIC the knote's identity is (ident, filter, udata): libdispatch registers a new
+                // unote for a port name while the old one's delete may still follow, and the two must not be mixed up.
+                const bool us = (c.flags & kEV_UDATA_SPECIFIC) != 0;
+                // xnu-3789 knote_fdfind: a udata-specific change names only the udata-specific knote with its udata, any
+                // other change only a knote that is not udata-specific.
+                auto it = xnu3789() ? std::find_if(v.begin(), v.end(), [&](const MachKnote& n) { return n.name == c.ident && (us ? n.uspec && n.udata == c.udata : !n.uspec); })
+                                    : std::find_if(v.begin(), v.end(), [&](const MachKnote& n) { return n.name == c.ident && (!us || !(n.flags & kEV_UDATA_SPECIFIC) || n.udata == c.udata); });
+                if (c.flags & EV_DELETE) {
+                    if (it == v.end()) err = ENOENT;
+                    else if (xnu3789() && !(c.flags & EV_ENABLE) && (it->flags & kDispatch2) == kDispatch2 && !it->enabled) { it->deferdel = true; err = EINPROGRESS; }
+                    else v.erase(it);
+                } else if (it != v.end() && it->deferdel) {
+                    if (c.flags & EV_ENABLE) it->enabled = true;   // re-enabling a deferred-delete knote: its last event is the fake EV_DELETE
+                } else {
                     if (it == v.end()) {
                         if (!(c.flags & EV_ADD)) err = ENOENT;
-                        else { v.push_back(MachKnote{(uint32_t)c.ident, c.flags, c.fflags, c.udata, true}); it = v.end() - 1; }
+                        else { v.push_back(MachKnote{(uint32_t)c.ident, c.flags, c.fflags, c.udata, true}); it = v.end() - 1; it->uspec = us; }
                     }
                     if (!err) {
                         it->udata = c.udata;
                         it->direct = k64 && (c.fflags & kMachRcvMsg);   // only kevent64 (iOS 6) asks for it
                         if (k64) { it->fflags = c.fflags; it->ext0 = c.ext0; it->ext1 = c.ext1; }
-                        it->flags = c.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH);
+                        // EV_UDATA_SPECIFIC stays in the knote's flags and comes back in every event, as in
+                        // xnu-3789 (kn_kevent keeps it): libdispatch 703 _dispatch_mach_kevent_merge treats a
+                        // machport event without it as an error (data = the port name, "enable: Unknown error").
+                        it->flags = c.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH | kEV_UDATA_SPECIFIC);
                         if (c.flags & EV_DISABLE) it->enabled = false;
                         if (c.flags & (EV_ENABLE | EV_ADD)) it->enabled = !(c.flags & EV_DISABLE);
+                        // libdispatch 703 re-arms a delivered EV_DISPATCH machport knote with a plain update
+                        // (EV_DISPATCH|EV_UDATA_SPECIFIC, no EV_ENABLE): a non-disabling update re-enables it.
+                        else if ((c.flags & kEV_UDATA_SPECIFIC) && (c.flags & EV_DISPATCH) && !(c.flags & EV_DISABLE)) it->enabled = true;
                     }
                 }
             }
-            if ((err || (c.flags & EV_RECEIPT)) && !emit(GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, err, c.udata}, err)) break;
+            if ((err || (c.flags & EV_RECEIPT)) && !emit(errev(c, err), err)) break;
             continue;
         }
         if (c.filter == EVFILT_PROC || c.filter == EVFILT_SIGNAL || c.filter == kEVFILT_VM) {
@@ -404,11 +517,16 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
                 auto it = std::find_if(v.begin(), v.end(), [&](const SoftKnote& n) {
                     return n.filter == c.filter && n.ident == c.ident && n.uspec == us && (!us || n.udata == c.udata);
                 });
-                if (c.flags & EV_DELETE) { if (it != v.end()) v.erase(it); else err = ENOENT; }
-                else {
+                if (c.flags & EV_DELETE) {
+                    if (it == v.end()) err = ENOENT;
+                    else if (xnu3789() && !(c.flags & EV_ENABLE) && (it->flags & kDispatch2) == kDispatch2 && !it->enabled) { it->deferdel = true; err = EINPROGRESS; }
+                    else v.erase(it);
+                } else if (it != v.end() && it->deferdel) {
+                    if (c.flags & EV_ENABLE) { it->enabled = true; wake_one(kqfd); }   // its last event is the fake EV_DELETE
+                } else {
                     if (it == v.end() && (c.flags & EV_ADD)) { v.push_back(SoftKnote{c.filter, c.ident}); it = v.end() - 1; it->uspec = us; }
                     if (it != v.end()) {
-                        it->flags = c.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH);
+                        it->flags = c.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH | kEV_UDATA_SPECIFIC);
                         if (c.filter == kEVFILT_VM) it->flags |= EV_CLEAR;   // xnu filt_vmattach
                         it->fflags = c.fflags;
                         it->udata = c.udata;
@@ -418,13 +536,13 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
                 }
             }
             if (k.trace) fprintf(stderr, "[kq] %d soft knote %s %llu flags 0x%x fflags 0x%x -> %d\n", k.task().pid, c.filter == EVFILT_PROC ? "proc" : c.filter == kEVFILT_VM ? "vm" : "signal", (unsigned long long)c.ident, c.flags, c.fflags, err);
-            if ((err || (c.flags & EV_RECEIPT)) && !emit(GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, err, c.udata}, err)) break;
+            if ((err || (c.flags & EV_RECEIPT)) && !emit(errev(c, err), err)) break;
             continue;
         }
         uintptr_t ident = c.ident;
         if (fd_filter(c.filter)) {
             int h = (c.ident >> 32) ? -1 : k.hfd((uint32_t)c.ident);
-            if (h < 0) { if (!emit(GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, EBADF, c.udata}, EBADF)) break; continue; }
+            if (h < 0) { if (!emit(errev(c, EBADF), EBADF)) break; continue; }
             ident = (uintptr_t)h;
         }
         struct kevent hc;
@@ -438,7 +556,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
             std::lock_guard<std::mutex> g(g_mu);
             auto& regs = g_kqs[kqfd].regs;
             auto it = std::find_if(regs.begin(), regs.end(), [&](const FdReg& r) { return r.gfd == (int)(uint32_t)c.ident && r.filter == c.filter; });
-            if (c.flags & EV_DELETE) { if (it != regs.end()) regs.erase(it); }
+            if (c.flags & EV_DELETE) { if (it != regs.end() && err != EINPROGRESS) regs.erase(it); }   // EINPROGRESS: the host defers it (kDispatch2)
             else if (!err) {
                 if (it == regs.end() && (c.flags & EV_ADD)) { regs.push_back(FdReg{(int)(uint32_t)c.ident, c.filter, (int)ident}); it = regs.end() - 1; }
                 if (it != regs.end()) {
@@ -452,7 +570,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
                 }
             }
         }
-        if ((err || (c.flags & EV_RECEIPT)) && !emit(GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, err, c.udata}, err)) break;
+        if ((err || (c.flags & EV_RECEIPT)) && !emit(errev(c, err), err)) break;
     }
     if (fatal) {
         for (size_t i = 0; i < out.size(); i++) kev_write(k, lay, a[3], slot(i), out[i]);
@@ -468,12 +586,14 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
         for (size_t i = 0; i < out.size(); i++) kev_write(k, lay, a[3], slot(i), out[i]);
         return Ret::ok((int64_t)out.size());
     }
-    bool has_timeout = tsaddr != 0 || immediate;
+    const bool wq_timeout = lay == kLayQos && !immediate && t_wq_timeout_ns >= 0;
+    bool has_timeout = tsaddr != 0 || immediate || wq_timeout;
     struct timespec deadline_ts{};
     struct timeval start;
     gettimeofday(&start, nullptr);
     int64_t limit_ns = 0;
-    if (has_timeout) {
+    if (wq_timeout) limit_ns = t_wq_timeout_ns;
+    else if (has_timeout) {
         limit_ns = (int64_t)tsv[0] * 1000000000 + tsv[1];
     }
     Task& t = k.task();
@@ -531,13 +651,14 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
                     auto it = std::find_if(regs.begin(), regs.end(), [&](const FdReg& r) { return r.hfd == (int)hev[i].ident && r.filter == hev[i].filter; });
                     if (it != regs.end()) {
                         g = it->gfd;
-                        if (hev[i].flags & EV_ONESHOT) regs.erase(it);   // the host dropped it
+                        // the host dropped it (a DISPATCH2 one-shot is only dropped with its fake EV_DELETE, see kDispatch2)
+                        if ((hev[i].flags & EV_ONESHOT) && ((hev[i].flags & EV_DELETE) || (hev[i].flags & kDispatch2) != kDispatch2)) regs.erase(it);
                     }
                 }
                 if (g < 0) {
                     // No guest fd owns this host knote any more (missed close path): never hand the
                     // guest a stale udata. Delete it so a level-triggered EOF stops waking us.
-                    fprintf(stderr, "[kq] pid %d: dropping stale host knote fd %d filter %d udata 0x%x\n", t.pid, (int)hev[i].ident, hev[i].filter, (uint32_t)(uintptr_t)hev[i].udata);
+                    fprintf(stderr, "[kq] pid %d: dropping stale host knote fd %d filter %d flags 0x%x udata 0x%x\n", t.pid, (int)hev[i].ident, hev[i].filter, hev[i].flags, (uint32_t)(uintptr_t)hev[i].udata);
                     struct kevent d;
                     EV_SET(&d, hev[i].ident, hev[i].filter, EV_DELETE, 0, 0, nullptr);
                     hostio::kevent(kqfd, &d, 1, nullptr, 0, nullptr);
@@ -554,6 +675,10 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
         }
         // kReadyIdent was consumed with nothing to show: a message may have been queued after
         // mach_ready ran (its trigger is now gone). Look again instead of blocking on W.
+        if (out.empty() && (qflags & kKevPoke)) {
+            std::lock_guard<std::mutex> g(g_mu);
+            if (g_kqs[kqfd].poke > 0) { g_kqs[kqfd].poke--; break; }
+        }
         if (out.empty() && ate_ready && !t.exiting && !k.thread().kicked) continue;
         struct timespec* tp = &zero;
         if (out.empty() && !t.exiting && !k.thread().kicked) {
@@ -591,7 +716,7 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, int lay, uint32_t qflags = 0) {
         Kq& q = g_kqs[kqfd];
         if (from_ipc && !ate_ready) reset_ready(kqfd);
         bool more = mach_any(q);
-        for (auto& kn : q.soft) more |= kn.enabled && kn.pending;
+        for (auto& kn : q.soft) more |= kn.enabled && (kn.pending || kn.deferdel);
         if (more) trigger(kqfd, kReadyIdent);
     }
     for (size_t i = 0; i < out.size(); i++) kev_write(k, lay, a[3], slot(i), out[i]);
@@ -612,14 +737,193 @@ Ret sys_kevent64(Kernel& k, const uint32_t* a) { uint32_t v[8] = {}; for (int i 
 Ret kevent_qos_impl(Kernel& k, const uint32_t* a) {
     uint32_t v[8] = {}; for (int i = 0; i < 8; i++) v[i] = a[i];
     if (k.trace) fprintf(stderr, "[kq] kevent_qos(fd %d, nchanges %u, nevents %u, data_out 0x%x, avail 0x%x, flags 0x%x)\n", (int)v[0], v[2], v[4], v[5], v[6], v[7]);
-    if (v[7] & kKevWorkq) return Ret::fail(EINVAL);
+    if (v[7] & kKevWorkq) {   // KEVENT_FLAG_WORKQ (iOS 10): the task's workqueue kqueues
+        unsigned touched = 0;
+        int64_t n = kq_workq_changes(k, v[1], v[2], v[3], v[4], v[7], &touched);
+        if (n < 0) return Ret::fail((int)-n);
+        if (touched) workq_kev_ensure(k, touched, true);
+        return Ret::ok(n);
+    }
     return sys_kevent_impl(k, v, kLayQos, v[7] & 0x2f);
 }
 
 }  // namespace
 
+void kq_dump_ring(int pid) {
+    if (!g_ring_on) return;
+    const uint64_t n = g_ring_n.load();
+    int shown = 0;
+    for (uint64_t i = n; i > 0 && n - i < 512 && shown < 30; i--) {
+        const RingEv& r = g_ring[(i - 1) % 512];
+        if (r.pid != pid) continue;
+        fprintf(stderr, "[kqring] #%llu t%llu filter %d ident %llu flags 0x%x fflags 0x%x udata 0x%llx data 0x%llx ext0 0x%llx ext1 0x%llx\n", (unsigned long long)(i - 1), (unsigned long long)r.tid, r.filter,
+                (unsigned long long)r.ident, r.flags, r.fflags, (unsigned long long)r.udata, (unsigned long long)r.data, (unsigned long long)r.ext0, (unsigned long long)r.ext1);
+        shown++;
+    }
+}
+
 Ret sys_kevent64_ios6(Kernel& k, const uint32_t* a) { return sys_kevent64(k, a); }
 Ret sys_kevent_qos(Kernel& k, const uint32_t* a) { return kevent_qos_impl(k, a); }
+
+// ---- kevent workqueue (iOS 10): the task's two hidden kqueues, [0] default QoS and [1] event manager ----
+void Task::WqKq::release() {
+    for (int& f : fd) {
+        if (f < 0) continue;
+        kqueue_closed(f);
+        hostio::close(f);
+        f = -1;
+    }
+}
+
+namespace {
+int wq_kq_fd(Kernel& k, Task& t, int which) {
+    {
+        std::lock_guard<std::mutex> g(g_mu);
+        if (t.wq_kq.fd[which] >= 0) return t.wq_kq.fd[which];
+    }
+    int fd = make_kq(k, t);
+    std::lock_guard<std::mutex> g(g_mu);
+    if (t.wq_kq.fd[which] >= 0) {   // lost a race: drop ours
+        if (fd >= 0) { auto it = g_kqs.find(fd); if (it != g_kqs.end()) { hostio::close(it->second.w); g_kqs.erase(it); } hostio::close(fd); }
+        return t.wq_kq.fd[which];
+    }
+    t.wq_kq.fd[which] = fd;
+    return fd;
+}
+constexpr int32_t kQosEventManager = 0x02000000;   // _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG
+}  // namespace
+
+// kevent_qos(-1, changes, n, events, nevents, ..., KEVENT_FLAG_WORKQ): the changes go to the default or the manager
+// kqueue by their qos field; only receipts/errors come back (the events are for workqueue threads). `touched`
+// gets bit 0/1 for each queue that took a change. Returns the number of events written (errors), or -errno.
+int64_t kq_workq_changes(Kernel& k, uint32_t changes, uint32_t nchanges, uint32_t events, uint32_t nevents, uint32_t qflags, unsigned* touched) {
+    // xnu has one workq kqueue: a change without EV_ADD names a knote added with any qos. Here a knote lives in the
+    // kqueue its qos picked, so a change that finds nothing (ENOENT) is tried on the other one. Each change is
+    // copied below the stack pointer first: the error receipt is written over the change when the lists overlap.
+    const uint32_t sp = k.cpu().is64() ? (uint32_t)k.cpu().xreg(31) : k.cpu().reg(13);
+    const uint32_t tmp = (sp - 512 - 72) & ~15u;
+    int nout = 0;
+    for (uint32_t i = 0; i < nchanges; i++) {
+        uint8_t raw[72];
+        if (!k.mem().read(changes + i * 72, raw, sizeof raw) || !k.mem().write(tmp, raw, sizeof raw)) return -EFAULT;
+        int32_t qos; memcpy(&qos, raw + 12, 4);
+        uint16_t cflags; memcpy(&cflags, raw + 10, 2);
+        const int first = (qos & kQosEventManager) ? 1 : 0;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            const int which = attempt ? 1 - first : first;
+            int fd = wq_kq_fd(k, k.task(), which);
+            if (fd < 0) return -EMFILE;
+            uint32_t v[8] = {0, tmp, 1, events + nout * 72, nevents - (uint32_t)nout, 0, 0, 0};
+            Ret r = kevent_on(k, fd, v, kLayQos, (qflags & kKevStackEvents) | kKevImmediate | kKevErrorEvents);
+            if (r.err == ENOENT && !(cflags & EV_ADD) && !attempt) continue;   // no event slot: the error is the errno
+            if (r.err) return -(int64_t)r.err;
+            if (r.val == 1 && !(cflags & EV_ADD) && !attempt) {
+                int64_t data = 0;
+                k.mem().read(events + nout * 72 + 32, &data, 8);
+                if ((int32_t)data == ENOENT) continue;
+            }
+            nout += (int)r.val;
+            if (touched) *touched |= 1u << which;
+            break;
+        }
+    }
+    return nout;
+}
+
+// Wait on a hidden kqueue for up to `max` events into the guest buffer (or a poke): the event count.
+int64_t kq_workq_wait(Kernel& k, int which, uint32_t buf, uint32_t max, uint32_t data, uint32_t dsize, int64_t timeout_ns) {
+    int fd = wq_kq_fd(k, k.task(), which);
+    if (fd < 0) return -EMFILE;
+    uint32_t v[8] = {0, 0, 0, buf, max, data, dsize, 0};
+    t_wq_timeout_ns = timeout_ns;
+    Ret r = kevent_on(k, fd, v, kLayQos, kKevPoke);
+    t_wq_timeout_ns = -1;
+    if (r.err) return -(int64_t)r.err;
+    return r.val;
+}
+
+void kq_workq_poke(Kernel& k, int which) {
+    int fd = wq_kq_fd(k, k.task(), which);
+    if (fd < 0) return;
+    std::lock_guard<std::mutex> g(g_mu);
+    auto it = g_kqs.find(fd);
+    if (it == g_kqs.end()) return;
+    it->second.poke++;
+    trigger(it->second.w, kWakeIdent);
+}
+
+// ---- idle kevent workqueue watch (iOS 10) ----
+// xnu-3789 keeps no thread for an idle kevent workqueue: a knote that activates files a thread request and the pool
+// makes or wakes a thread; idle ones are reaped. Here the thread that waits on a hidden kqueue is what notices host
+// knotes (fd, timer, proc, user) firing, so the last one of each queue stayed parked forever: 2 host threads per
+// process, ~280 of ~550 at the end of an iOS 10 first boot. Now the last one may retire too once its queue is
+// handed to this watch: one host thread with one host kqueue holding a one-shot EVFILT_READ on each idle queue's G
+// fd (G is readable exactly while it has a host event or the kReadyIdent trigger that Mach and soft knotes post).
+// When it fires the task gets a kevent thread again (workq_kev_wakeup: only if none is parked). Mach messages
+// still spawn at once through on_enqueue_locked.
+namespace {
+std::mutex g_watch_mu;   // held for a pass (kq_watch_forget takes it: a pass never outlives its Kernel)
+int g_watch_kq = -1;
+Kernel* g_watch_kern = nullptr;   // the Kernel whose queues are watched (g_watch_mu)
+#ifndef IOS_USER_COOPERATIVE
+void kev_watch_loop(int xq) {
+    for (;;) {
+        struct kevent ev[16];
+        const int n = hostio::kevent(xq, nullptr, 0, ev, 16, nullptr);
+        if (n <= 0) continue;
+        std::lock_guard<std::mutex> wg(g_watch_mu);
+        Kernel* k = g_watch_kern;
+        if (!k) continue;
+        std::lock_guard<std::mutex> lk(k->ipc.mu);
+        for (int i = 0; i < n; i++) {
+            if (ev[i].flags & EV_ERROR) continue;
+            const int fd = (int)ev[i].ident;
+            const uintptr_t u = (uintptr_t)ev[i].udata;
+            const int pid = (int)(u >> 1), which = (int)(u & 1);
+            Task* t = nullptr;
+            for (auto& tp : k->tasks)
+                if (tp && tp->pid == pid && !tp->zombie && !tp->exiting) { t = tp.get(); break; }
+            if (!t) continue;
+            { std::lock_guard<std::mutex> g(g_mu); if (t->wq_kq.fd[which] != fd) continue; }   // closed, fd reused
+            workq_kev_wakeup(*k, *t, which);
+        }
+    }
+}
+#endif
+}  // namespace
+
+void kq_watch_forget(Kernel& k) {
+    std::lock_guard<std::mutex> g(g_watch_mu);
+    if (g_watch_kern == &k) g_watch_kern = nullptr;
+}
+
+bool kq_workq_watch(Kernel& k, Task& t, int which) {
+#ifdef IOS_USER_COOPERATIVE
+    (void)k; (void)t; (void)which;
+    return false;
+#else
+    int xq;
+    {
+        std::lock_guard<std::mutex> g(g_watch_mu);
+        g_watch_kern = &k;
+        if (g_watch_kq < 0) {   // started by the first retiring thread, long before any host thread cap
+            int q = hostio::kqueue();
+            if (q >= 0) {
+                try { timerq::service("kev watch", [q] { kev_watch_loop(q); }).detach(); g_watch_kq = q; }
+                catch (const std::exception&) { hostio::close(q); }
+            }
+        }
+        xq = g_watch_kq;
+    }
+    if (xq < 0) return false;
+    int fd;
+    { std::lock_guard<std::mutex> g(g_mu); fd = t.wq_kq.fd[which]; }
+    if (fd < 0) return false;
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, (void*)(uintptr_t)(((uintptr_t)t.pid << 1) | (uintptr_t)which));
+    return hostio::kevent(xq, &ev, 1, nullptr, 0, nullptr) == 0;
+#endif
+}
 
 void kqueue_closed(int fd) {
     std::lock_guard<std::mutex> g(g_mu);

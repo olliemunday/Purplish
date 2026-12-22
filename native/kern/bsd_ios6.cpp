@@ -211,14 +211,16 @@ Ret sys_fileport_makefd(Kernel& k, const uint32_t* a) {
 //   5 sandbox_extension_issue_*: args {class, 0, u64 pid?, path, 0, flags, 0, char* token(2048)}:
 //     write a token string (only a consume ever reads it, and that is accepted too).
 //   6/7/8 extension consume/release/update: accepted.
-// Others (13, ...) still fail: a 0 there would read as a verdict on an untouched result field.
+//   13 / 15 (iOS 10): see below.
+// Others (16 sandbox_inspect, ...) still fail: a 0 there would read as a verdict on an untouched result field.
 Ret sys_mac_syscall_log(Kernel& k, const uint32_t* a) {
-    static std::atomic<int> n{0};
+    static std::atomic<int> n_by_call[32];
     std::string pol = k.str(a[0]);
     bool ok = false;
     if (pol == "Sandbox") {
         switch (a[1]) {
         case 0: case 1: ok = true; break;
+        case 0x16: ok = profile::ios10plus(); break;   // iOS 10 sandbox_apply by name (tccd falls back to compiling com.apple.tccd.sb and aborts)
         case 2: {
             uint32_t res = k.mem().r32(a[2]);
             uint32_t z[2] = {0, 0};
@@ -249,10 +251,18 @@ Ret sys_mac_syscall_log(Kernel& k, const uint32_t* a) {
             break;
         }
         case 6: case 7: case 8: ok = true; break;
+        // iOS 10, input-only calls a permissive kernel just records: 13 sandbox_set_container_path_for_signing_id /
+        // _for_application_group {u64 id, u64 path, u64 flag} (lsd, once per app and group: hundreds per boot),
+        // 15 sandbox_user_state_item_buffer_send {u64 buf, u64 len} (containermanagerd).
+        case 13: case 15: ok = profile::ios10plus(); break;
         default: break;
         }
     }
-    if (a[1] != 2 && n++ < 60) fprintf(stderr, "[bsd] [%d] __mac_syscall(\"%s\", %u, 0x%x) -> %s\n", k.task().pid, pol.c_str(), a[1], a[2], ok ? "ok" : "ENOSYS");
+    // Log the first few calls of each number, then the running count at powers of two.
+    const int cnt = ++n_by_call[a[1] & 31];
+    if (a[1] != 2 && (cnt <= 8 || !(cnt & (cnt - 1))))
+        fprintf(stderr, "[bsd] [%d] __mac_syscall(\"%s\", %u, 0x%x) lr=0x%08x #%d -> %s\n", k.task().pid, pol.c_str(), a[1], a[2],
+                k.cpu().reg(14), cnt, ok ? "ok" : "ENOSYS");
     return ok ? Ret::ok(0) : Ret::fail(78);
 }
 // fsctl: no filesystem controls here.

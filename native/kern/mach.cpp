@@ -193,6 +193,14 @@ void cpu_ticks(uint32_t t[4]) {   // user, system, idle, nice (100 Hz, from the 
 }
 
 // A send right made from a kernel-held port (like ipc_port_make_send).
+static std::string rcvdesc(Kernel& k, uint32_t name) {   // trace: what a receive name is
+    ipc::Entry* e = k.task().space.find(name);   // Ipc::mu held by the mach_msg trap
+    if (!e) return "(no entry)";
+    char b[96];
+    if (e->type & ipc::TYPE_PORT_SET) { snprintf(b, sizeof b, "set of %zu", e->pset->members.size()); return b; }
+    if (e->port) { snprintf(b, sizeof b, "%s#%llu queue %zu", e->port->label.c_str(), (unsigned long long)e->port->serial, e->port->queue.size()); return b; }
+    return "(?)";
+}
 Right send_right(const PortRef& p) {
     if (!p || p->dead) return Right{};
     p->srights++;
@@ -367,7 +375,7 @@ void Kernel::mach_trap(int num) {
 #ifdef IOS_USER_COOPERATIVE
         if ((option & 1) && ret == KERN_SUCCESS) thread().restart.set(sched::RestartState::kSendDone);
 #endif
-        if (trace && (option & 2)) fprintf(stderr, "[mach] t%llu mach_msg receive on 0x%x (timeout %s%u)\n", (unsigned long long)thread().tid, c.reg(4), (option & 0x100) ? "" : "none/", c.reg(5));
+        if (trace && (option & 2)) fprintf(stderr, "[mach] t%llu mach_msg receive on 0x%x (timeout %s%u)%s\n", (unsigned long long)thread().tid, c.reg(4), (option & 0x100) ? "" : "none/", c.reg(5), rcvdesc(*this, c.reg(4)).c_str());
         uint32_t rcvbuf = (num == -32 && c.reg(8)) ? c.reg(8) : r0;
         if (num == -32 && trace) fprintf(stderr, "[mach] overwrite msg 0x%x opt 0x%x r8 0x%x\n", r0, option, c.reg(8));
         if (ret == KERN_SUCCESS && (option & 2)) ret = ipc.receive(t, rcvbuf, option, c.reg(3), c.reg(4), c.reg(5), lk);
@@ -418,6 +426,21 @@ void Kernel::mach_trap(int num) {
         mach_timebase_info(&tb);
         uint64_t ns = (dl - now) * tb.numer / tb.denom;
         ret = trap_sleep_until(*this, lk, std::chrono::steady_clock::now() + std::chrono::nanoseconds(ns));
+        break;
+    }
+    case -70: {  // host_create_mach_voucher_trap(host, recipes, recipes_size, *voucher) (iOS 10 libdispatch voucher_create)
+        if (!c.reg(3)) { ret = 4; break; }
+        uint32_t name = give_send(*this, task(), new_voucher(*this));
+        mem().write(c.reg(3), &name, 4);
+        break;
+    }
+    case -43: {  // mach_generate_activity_id(task, count, uint64_t* activity_id) (xnu-3248+; iOS 10 libdispatch
+                 // _voucher_activity_id_allocate crashes on failure): count ids from one counter, the first one out
+        static std::atomic<uint64_t> next_aid{1};
+        const int32_t count = (int32_t)c.reg(1);
+        if (count <= 0) { ret = 4; break; }   // KERN_INVALID_ARGUMENT
+        uint64_t aid = next_aid.fetch_add((uint64_t)count);
+        if (!mem().write(c.reg(2), &aid, 8)) ret = 1;   // KERN_INVALID_ADDRESS
         break;
     }
     case -62: {  // clock_sleep_trap(clock, sleep_type, sec, nsec, mach_timespec* wakeup)
@@ -532,6 +555,45 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     }
     // iOS 6 libsystem_kernel sends the 64-bit mach_vm_* forms (mach_vm_address_t / mach_vm_size_t as
     // two words each) where iOS 4 sent 32-bit ones; those get their own handlers (id + 100000).
+    // xnu-3789 routines iOS 10 sends that need no state here.
+    if (profile::ios10plus()) {
+        int32_t kr = -1;
+        switch (m.id) {
+        // task_register / unregister_dyld_image_infos (dyld): kdebug_trace_dyld discards the OOL array and returns
+        // KERN_SUCCESS while kdebug tracing is off (osfmk/kern/task.c).
+        case 3444: case 3445: kr = KERN_SUCCESS; break;
+        case 3446: case 3448: case 3449: kr = KERN_NOT_SUPPORTED; break;   // get_dyld_image_infos, set_dyld_state, get_process_state
+        case 3447: kr = &tt == &sender ? KERN_SUCCESS : KERN_INVALID_TASK; break;   // register_dyld_shared_cache_image_info
+        case 225: kr = KERN_SUCCESS; break;   // host_set_atm_diagnostic_flag: CONFIG_ATM, atm_set_diagnostic_config
+        case 425: {
+            // kext_request(host_priv, log_spec, request OOL) -> response OOL, log OOL, op_result (libkern/OSKextLib.cpp).
+            // logd asks "Get Loaded Kext Info" / "... By UUID" for log symbolication. No kexts are loaded here, so
+            // OSKext::handleRequest's answer is an empty serialized dictionary (text with its NUL) and op_result
+            // kOSReturnSuccess; an empty request is op_result KERN_INVALID_ARGUMENT. The routine itself returns
+            // KERN_SUCCESS either way.
+            Desc* d = q.desc(0);
+            const bool have = d && !d->ool.empty();
+            std::vector<uint8_t> resp;
+            if (have) { static const char e[] = "<dict></dict>"; resp.assign(e, e + sizeof e); }
+            const uint32_t n = (uint32_t)resp.size();
+            Reply r(m); r.ool(std::move(resp)); r.ool({}); r.ndr(); r.u32(n); r.u32(0); r.u32(have ? 0 : KERN_INVALID_ARGUMENT);
+            rep = r.build();
+            if (trace) fprintf(stderr, "[mig] kext_request from %d -> empty dict\n", sender.pid);
+            if (rep && rep->dest) ipc.deliver(std::move(rep));
+            else if (rep) ipc.destroy_message(std::move(rep));
+            ipc.destroy_message(std::move(mp));
+            return;
+        }
+        default: break;
+        }
+        if (kr >= 0) {
+            simple(kr);
+            if (rep && rep->dest) ipc.deliver(std::move(rep));
+            else if (rep) ipc.destroy_message(std::move(rep));
+            ipc.destroy_message(std::move(mp));
+            return;
+        }
+    }
     int mid = m.id;
     // 4811 (map), 4813 (remap), 4817 (make_memory_entry) pick the layout themselves.
     if (profile::mig64() &&
@@ -1594,7 +1656,9 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             // (odd): copying from it as given shifted the trampoline page by a byte.
             if (const uint32_t soff = saddr & mem::kPageMask) {
                 saddr -= soff;
-                size = (size + soff + mem::kPageMask) & ~mem::kPageMask;
+                // xnu vm_map_remap_extract: end = round_page(trunc_page(src) + size), so the length stays `size`
+                // (an odd Thumb address must not grow the target past libobjc's 2-page trampoline allocation).
+                size = (size + mem::kPageMask) & ~mem::kPageMask;
                 taddr &= ~mem::kPageMask;
             }
             std::vector<uint8_t> buf(size);
@@ -1635,7 +1699,10 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             if (where) st->mem->note_exported(saddr, size);   // source unmaps must not zero the shared pages (mem/guest_mem.h)
 #endif
         }
-        if (!where) { simple(KERN_NO_SPACE); break; }
+        if (!where) {
+            if (getenv("IOSUSER_REMAP_TRACE")) fprintf(stderr, "[remap] FAILED pid %d src pid %d saddr 0x%x taddr 0x%x size 0x%x flags 0x%x copy %u err %d\n", tt.pid, st->pid, saddr, taddr, size, flags, copy, err);
+            simple(KERN_NO_SPACE); break;
+        }
         Reply r(m); r.ndr(); r.u32(0); if (w64) r.u64(abi64::out(*tt.mem, where)); else r.u32(where); r.u32(3); r.u32(7);
         rep = r.build();
         if (trace) fprintf(stderr, "[mig]   vm_remap(src pid %d 0x%x, 0x%x, copy %u, flags 0x%x) = 0x%x\n", st->pid, saddr, size, copy, flags, where);
@@ -1728,8 +1795,22 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         uint32_t control = q.arg(w ? 2 : 1);
         if (control > 1) { simple(KERN_INVALID_ARGUMENT); break; }   // SET_STATE / GET_STATE
         if (!range_mapped(tt, addr, 1)) { simple(KERN_INVALID_ADDRESS); break; }
-        // Nothing is ever purged, so the state stays VM_PURGABLE_NONVOLATILE (0), old and new.
-        Reply r(m); r.ndr(); r.u32(0); r.u32(0);
+        // Nothing is ever purged: an object is VOLATILE (1) from SET_STATE(VOLATILE) until SET_STATE(NONVOLATILE), never EMPTY.
+        // SET_STATE and GET_STATE both return the previous/current state (libsqlite3's purgeable pcache loops on it).
+        static std::mutex pmu;
+        static std::map<std::pair<const void*, uint64_t>, uint32_t> pstate;
+        const auto key = std::make_pair((const void*)&tt, addr);
+        uint32_t old = 0;
+        {
+            std::lock_guard<std::mutex> lk(pmu);
+            auto it = pstate.find(key);
+            if (it != pstate.end()) old = it->second;
+            if (control == 0) {
+                const uint32_t ns = q.arg(w ? 3 : 2) & 3;   // VM_PURGABLE_STATE_MASK low bits: 0 non-volatile, 1 volatile
+                if (ns == 1) pstate[key] = 1; else if (it != pstate.end()) pstate.erase(it);
+            }
+        }
+        Reply r(m); r.ndr(); r.u32(0); r.u32(old);
         rep = r.build();
         break;
     }
@@ -1898,7 +1979,12 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         uint32_t type = q.arg(0);
         Desc* d = q.desc(0);
         Right nr = d ? std::move(d->right) : Right{};
-        if (type != 0) { ipc.release(nr); simple(KERN_INVALID_ARGUMENT); break; }   // HOST_NOTIFY_CALENDAR_CHANGE only
+        // HOST_NOTIFY_CALENDAR_CHANGE 0; xnu-3789 also HOST_NOTIFY_CALENDAR_SET 1 (HOST_NOTIFY_TYPE_MAX 1). iOS 10
+        // UserEventAgent asks for type 1: refused, the released send-once right notified it at once, it re-asked
+        // (~600 times in 50 s, each with an ASL message to syslogd): two guest processes spun from boot on.
+        const uint32_t type_max = profile::ios10plus() ? 1 : 0;
+        if (trace) fprintf(stderr, "[mig] host_request_notification type %u\n", type);
+        if (type > type_max) { ipc.release(nr); simple(KERN_INVALID_ARGUMENT); break; }
         static std::mutex hn_mu;
         static std::vector<Right>* hn = new std::vector<Right>;   // never destroyed
         {

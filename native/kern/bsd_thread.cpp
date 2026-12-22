@@ -46,7 +46,8 @@ Ret sys_bsdthread_register(Kernel& k, const uint32_t* a) {
         t.wq_fineprio = true;
         if (k.trace) fprintf(stderr, "[thr] bsdthread_register(threadstart 0x%x, wqthread 0x%x, pthsize %u) iOS 8\n", a[0], a[1], a[2]);
         // DISPATCHFUNC | FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | QOS_DEFAULT (PTHREAD_FEATURE_SUPPORTED)
-        return Ret::ok(0x4000001f);
+        // iOS 10 adds PTHREAD_FEATURE_KEVENT (0x40): libdispatch requires the kevent workqueue (kern/workq.cpp).
+        return Ret::ok(profile::ios10plus() ? 0x4000005f : 0x4000001f);
     }
     t.targconc = a[4];
     t.dispatchqueue_offset = a[5];

@@ -409,11 +409,13 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         t.csflags = 1;
         t.threadstart = t.wqthread = t.pthsize = 0;
         t.wq_fineprio = false;
+        t.wq_kq.release();
         t.targconc = t.dispatchqueue_offset = 0;
         {
             std::lock_guard<std::mutex> g(t.wq_mu);
             t.wq_open = false;
             t.wq_items.clear();
+            t.wq_kev_threads[0] = t.wq_kev_threads[1] = t.wq_kev_parked[0] = t.wq_kev_parked[1] = 0;
         }
         t.mmap_hint = 0x00100000;
     }
@@ -949,7 +951,14 @@ Ret sys_kill(Kernel& k, const uint32_t* a) {
             if (pid == -1 ? (!posix && t == &me) : t->pgid != pgid) continue;
             targets.push_back(t);
         }
-        if (targets.empty()) return Ret::fail(posix ? EPERM : ESRCH);
+        if (targets.empty()) {
+            // xnu killpg1: members found (zombies count) but nothing to signal is success; only an empty group is ESRCH,
+            // and EPERM is for members the caller may not signal (launchd 14G60 asserts on EPERM here).
+            if (pid != -1)
+                for (auto& tp : k.tasks)
+                    if (!tp->reaped && tp->pid > 1 && tp->pgid == pgid) return Ret::ok(0);
+            return Ret::fail(posix && pid == -1 ? EPERM : ESRCH);
+        }
     }
     if (k.trace || sig) fprintf(stderr, "[sig] %d: kill(%d, %d) -> %zu task(s)\n", me.pid, pid, sig, targets.size());
     // Debug: a task SIGKILLing itself (CoreMedia RPCTimeout terminate, abort paths): every task's threads.
@@ -1888,6 +1897,7 @@ Ret proc_listfds(Kernel& k, Task& t, uint32_t buf, uint32_t size) {
             uint32_t ty = 1;   // PROX_FDTYPE_VNODE
             if (f->kqueue) ty = 5;
             else if (f->psem) ty = 4;
+            else if (f->necp) ty = 9;   // PROX_FDTYPE_NETPOLICY
 #ifndef IOS_USER_VFS_EXTERN
             else if (f->fd >= 0) {
                 struct stat st;
@@ -1925,6 +1935,12 @@ Ret proc_pidinfo(Kernel& k, int pid, uint32_t flavor, uint64_t arg, uint32_t buf
         if (!profile::ios8plus()) return Ret::fail(EINVAL);
         need = 32;
         break;
+    case 24: case 25:                      // PIDLISTUPTRS / PIDLISTDYNKQUEUES (xnu-3789): launchd lists them per job; none here
+        if (!profile::ios10plus()) return Ret::fail(EINVAL);
+        return k.find_task(pid) ? Ret::ok(0) : Ret::fail(ESRCH);
+    case 28: case 29:                      // PIDEXITREASONINFO / BASICINFO (xnu-3789): nothing here exits with a reason (os_reason),
+        if (!profile::ios10plus()) return Ret::fail(EINVAL);   // and xnu answers ENOENT for a process without one
+        return Ret::fail(k.find_task(pid) ? ENOENT : ESRCH);
     default: return Ret::fail(EINVAL);
     }
     if (size < need && flavor != 11) return Ret::fail(ENOMEM);
@@ -2135,6 +2151,10 @@ Ret sys_proc_info(Kernel& k, const uint32_t* a) {
         }
         uint32_t pc = a[3];
         bool self = t == &me;
+        if (a[2] == 4) {   // CLEAR (xnu-3789 proc_clear_dirty; the dirty bit it clears is not modelled beyond p_dirty)
+            if (!(t->p_dirty & TRACK)) return Ret::fail(EINVAL);
+            return Ret::ok(0);
+        }
         if (a[2] == 1) {
             if ((pc & (TRACK | IDLE)) == IDLE || (t->p_dirty & TERM)) return Ret::fail(EINVAL);
             t->p_dirty |= pc & (TRACK | IDLE);   // cumulative

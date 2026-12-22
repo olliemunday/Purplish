@@ -172,6 +172,7 @@ int32_t Ipc::copyin(Task& t, uint32_t name, uint8_t disp, Right& out) {
         port_set_leave_all(p.get());
         e->type &= ~TYPE_RECEIVE;
         p->receiver = nullptr;
+        if (trace) fprintf(stderr, "[ipc] move receive %s#%llu queue %zu\n", p->label.c_str(), (unsigned long long)p->serial, p->queue.size());
         cv.notify_key(p.get());   // a blocked receive gets MACH_RCV_PORT_CHANGED
         if (!(e->type & ~TYPE_DNREQUEST)) {
             if (e->dnrequest) send_port_deleted(std::move(e->dnrequest), name);
@@ -586,8 +587,9 @@ int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, u
             else snprintf(b, sizeof b, " ool:%zu", d.ool.size());
             ds += b;
         }
-        fprintf(stderr, "[ipc] send id %d size %u to %s#%llu reply %s%s%s\n", m->id, send_size, m->dest.port->label.c_str(),
-                (unsigned long long)m->dest.port->serial, m->reply ? m->reply.port->label.c_str() : "-", ds.empty() ? "" : " descs", ds.c_str());
+        fprintf(stderr, "[ipc] send id %d size %u to %s#%llu reply %s#%llu%s%s\n", m->id, send_size, m->dest.port->label.c_str(),
+                (unsigned long long)m->dest.port->serial, m->reply ? m->reply.port->label.c_str() : "-", (unsigned long long)(m->reply ? m->reply.port->serial : 0), ds.empty() ? "" : " descs", ds.c_str());
+        if (m->dest.port->receiver) fprintf(stderr, "[ipc]   -> receiver pid %d queue %zu sets %zu\n", m->dest.port->receiver->pid, m->dest.port->queue.size(), m->dest.port->sets.size());
     }
     {   // debug: IOSUSER_MSG_DUMP=<dir> [IOSUSER_MSG_DUMP_AFTER=<s>] saves every message (inline body + each OOL) at send time
         static const char* dd = getenv("IOSUSER_MSG_DUMP");
