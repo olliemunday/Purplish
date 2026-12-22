@@ -215,6 +215,7 @@ public:
     // arm64 dyld's text (the same file at the same address in every 64-bit task): translated once for all tasks too,
     // in the same cross-task space (kern/kernel.cpp load_image64), so a store into it also sets sc_private.
     static inline std::atomic<uint32_t> dl_text_lo{0}, dl_text_hi{0};
+    static inline std::atomic<uint32_t> sc64_text_lo{0}, sc64_text_hi{0};   // the arm64 cache's text (window offsets): a hook there
     // armv7 dyld's text, the same for 32-bit tasks (kern/kernel.cpp load_image): shared like dl_text_*.
     static inline std::atomic<uint32_t> dl32_text_lo{0}, dl32_text_hi{0};
     // Pool frames this task's page table holds (soft build; shared frames count for each holder). Kept at frame

@@ -90,6 +90,7 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
     sysctl_new_boot();
     mem::GuestMem::sc_text_lo = 0; mem::GuestMem::sc_text_hi = 0;      // widen-only ranges of the previous boot's cache
     mem::GuestMem::dl_text_lo = 0; mem::GuestMem::dl_text_hi = 0;
+    mem::GuestMem::sc64_text_lo = 0; mem::GuestMem::sc64_text_hi = 0;
     mem::GuestMem::dl32_text_lo = 0; mem::GuestMem::dl32_text_hi = 0;
     g_perf_kernel = this;
     perf::set_call_namer(perf_key_name);

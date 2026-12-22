@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -50,6 +51,8 @@ uint64_t g_dl64_lo = 0, g_dl64_hi = 0;   // dyld's text: translated in the same 
 std::mutex g_sc64_mu;
 std::unique_ptr<A64::Jit> g_sc64_jit;      // the cross-task shared code space (dropped per boot)
 std::atomic<uint32_t> g_sc64_gen{0};     // bumped per boot's cache mapping: the shared space is rebuilt
+extern "C" size_t dynarmic_jit_reclaim(size_t want);
+
 class DynarmicA64;
 thread_local DynarmicA64* t_cur64 = nullptr;   // the Jit running on this host thread (shared-space callbacks)
 
@@ -111,7 +114,11 @@ public:
 #endif
         jit_ = std::make_unique<A64::Jit>(cfg);
 #ifdef OAKNUT_DUAL_MAP
-        if (A64::Jit* sc = shared_jit(cfg); sc && !m.sc_private.load()) jit_->SetSharedCodeRange(*sc, g_sc64_lo, g_sc64_hi, g_dl64_lo, g_dl64_hi);
+        if (A64::Jit* sc = shared_jit(cfg); sc && !m.sc_private.load()) {
+            jit_->SetSharedCodeRange(*sc, g_sc64_lo, g_sc64_hi, g_dl64_lo, g_dl64_hi);
+            sc_space_ = sc;
+            sc_on_ = true;
+        }
         base_cfg_ = cfg;
         bind_task_space(false);
 #endif
@@ -122,6 +129,17 @@ public:
 #endif
     }
     static A64::Jit* shared_jit(const A64::UserConfig& base);
+    // The task stored into shared-cache code (a Substrate hook): the shared space still holds the unpatched
+    // translation, so from here this task translates everything itself. Own thread only.
+    void leave_shared_space() {
+        sc_on_ = false;
+        jit_->SetSharedCodeRange(*sc_space_, 0, 0, 0, 0);
+        bind_task_space(false);
+        jit_->ClearCache();   // this thread's blocks may link into shared ones
+    }
+    void drop_shared_code() override {
+        if (sc_on_.load() && mem_.sc_private.load()) jit_->HaltExecution(HaltReason::UserDefined3);
+    }
     static std::shared_ptr<A64::Jit> task_jit(mem::GuestMem& m, const A64::UserConfig& base, bool fresh);
     // Threads of one task share one code space (dual-map JIT only; IOSUSER_JIT_TASK64=0: one space per thread).
     // fresh: exec replaced the image, so start a new space (the old one holds the previous image's code).
@@ -131,8 +149,19 @@ public:
     }
     void bind_task_space(bool fresh) {
         if (!task64_on()) return;
-        task_owner_ = task_jit(mem_, base_cfg_, fresh);
-        jit_->SetTaskSpace(task_owner_.get());
+        std::shared_ptr<A64::Jit> owner;
+        // A full pool (exec, or a new thread of a new task): reclaim and retry, then run in this thread's own space.
+        // Uncaught, the bad_alloc ended the whole app.
+        for (int n = 0; n < 50 && !owner; n++) {
+            try {
+                owner = task_jit(mem_, base_cfg_, fresh);
+            } catch (const std::bad_alloc&) {
+                dynarmic_jit_reclaim(16u << 20);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+        jit_->SetTaskSpace(owner.get());
+        task_owner_ = std::move(owner);
     }
     static size_t cur_slot() { return t_cur64 ? t_cur64->slot_ : 0; }
     ~DynarmicA64() override {
@@ -148,6 +177,9 @@ public:
         while (!stop_) {
             in_run_ = true;
             t_cur64 = this;
+#ifdef OAKNUT_DUAL_MAP
+            if (sc_on_.load(std::memory_order_relaxed) && mem_.sc_private.load(std::memory_order_relaxed)) leave_shared_space();
+#endif
 #ifdef IOSUSER_SOFTMEM
             mem::GuestMem::jit_enter(presence_);
             HaltReason hr = jit_->Run();
@@ -456,6 +488,8 @@ private:
     int64_t cmw_since_ = 0;
     const char* pending_fault_ = nullptr;
     uint64_t sample_tid_ = 0;
+    A64::Jit* sc_space_ = nullptr;
+    std::atomic<bool> sc_on_{false};
     std::shared_ptr<A64::Jit> task_owner_;   // the task's code space (declared before jit_: outlives it)
     std::unique_ptr<A64::Jit> jit_;
     A64::UserConfig base_cfg_{};
@@ -519,12 +553,14 @@ A64::Jit* DynarmicA64::shared_jit(const A64::UserConfig& base) {
 
 std::shared_ptr<A64::Jit> DynarmicA64::task_jit(mem::GuestMem& m, const A64::UserConfig& base, bool fresh) {
     static std::mutex mu;
-    static std::unordered_map<mem::GuestMem*, std::weak_ptr<A64::Jit>> tasks;
+    // Keyed by the address space and whether it has left the shared space: the private one starts empty (no links into
+    // shared blocks), and the task's threads move to it one by one.
+    static std::map<std::pair<mem::GuestMem*, bool>, std::weak_ptr<A64::Jit>> tasks;
     static Router64 router(false);
     std::lock_guard<std::mutex> g(mu);
     for (auto it = tasks.begin(); it != tasks.end();) it = it->second.expired() ? tasks.erase(it) : std::next(it);
     if (!fresh) {
-        auto it = tasks.find(&m);
+        auto it = tasks.find({&m, m.sc_private.load()});
         if (it != tasks.end())
             if (auto j = it->second.lock()) return j;
     }
@@ -535,7 +571,7 @@ std::shared_ptr<A64::Jit> DynarmicA64::task_jit(mem::GuestMem& m, const A64::Use
     c.tpidrro_el0 = nullptr;
     c.code_cache_size = 256u << 10;
     auto j = std::make_shared<A64::Jit>(c);
-    tasks[&m] = j;
+    tasks[{&m, m.sc_private.load()}] = j;
     return j;
 }
 

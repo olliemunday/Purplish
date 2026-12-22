@@ -650,8 +650,11 @@ bool GuestMem::write_fault(uint32_t a) {
     if (!e) return false;
     if (!(e & F_NOWRITE)) return true;
     pf.hit = true;
-    const bool in_sc = a >= sc_text_lo.load(std::memory_order_relaxed) && a < sc_text_hi.load(std::memory_order_relaxed);
-    if (!host_loading && in_sc && !is64 && sc_perpage_on() && !sc_private.load(std::memory_order_relaxed)) {
+    // The range is the 32-bit cache's (or shared region's): a 64-bit task's address there is something else, its own dyld's
+    // data for one. Counting it took every arm64 process off the shared JIT space once any 32-bit process had run
+    // (jailbreak on iOS 8/9: the Cydia tools), and the private copies filled the pool.
+    const bool in_sc = !is64 && a >= sc_text_lo.load(std::memory_order_relaxed) && a < sc_text_hi.load(std::memory_order_relaxed);
+    if (!host_loading && in_sc && sc_perpage_on() && !sc_private.load(std::memory_order_relaxed)) {
         // 32-bit task, shared-cache text: only this page leaves the shared JIT space for this task.
         const uint32_t i = (a - sc_text_lo.load(std::memory_order_relaxed)) >> 12;
         std::atomic<uint64_t>* b = sc_page_bits.load();
@@ -670,7 +673,8 @@ bool GuestMem::write_fault(uint32_t a) {
         // Before the store lands (our caller writes after we return): the cross-task space stops reaching into the page.
         if (auto hook = sc_page_hook) hook(a);
     } else if (!host_loading && (in_sc ||
-         (is64 ? (a >= dl_text_lo.load(std::memory_order_relaxed) && a < dl_text_hi.load(std::memory_order_relaxed))
+         (is64 ? (a >= dl_text_lo.load(std::memory_order_relaxed) && a < dl_text_hi.load(std::memory_order_relaxed)) ||
+                 (a >= sc64_text_lo.load(std::memory_order_relaxed) && a < sc64_text_hi.load(std::memory_order_relaxed))
                : (a >= dl32_text_lo.load(std::memory_order_relaxed) && a < dl32_text_hi.load(std::memory_order_relaxed)))) &&
         !sc_private.exchange(true))
         fprintf(stderr, "[jit] tag %llx: store into shared-cache code at 0x%08x: this task leaves the shared JIT space\n",

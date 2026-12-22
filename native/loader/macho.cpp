@@ -234,7 +234,15 @@ static bool load_macho64(mem::GuestMem& m, const uint8_t* h, size_t size, Image&
 
 // Executable cache mappings: GuestMem::sc_text_lo/hi (one contiguous text range on iOS 6).
 static void note_sc_text(uint64_t addr, uint64_t sz, uint32_t initprot) {
-    if (!(initprot & 4) || !sz || addr + sz > 0xffffffffull) return;
+    if (!(initprot & 4) || !sz) return;
+    if (addr >= 0x100000000ull && addr + sz <= 0x200000000ull) {   // arm64 cache: window offsets (addr - 4 GB)
+        uint32_t lo = mem::GuestMem::sc64_text_lo.load(), hi = mem::GuestMem::sc64_text_hi.load();
+        const uint32_t a = (uint32_t)addr, e = (uint32_t)(addr + sz);
+        if (!hi || a < lo) mem::GuestMem::sc64_text_lo = a;
+        if (e > hi) mem::GuestMem::sc64_text_hi = e;
+        return;
+    }
+    if (addr + sz > 0xffffffffull) return;
     uint32_t lo = mem::GuestMem::sc_text_lo.load(), hi = mem::GuestMem::sc_text_hi.load();
     if (!hi || addr < lo) mem::GuestMem::sc_text_lo = (uint32_t)addr;
     if (addr + sz > hi) mem::GuestMem::sc_text_hi = (uint32_t)(addr + sz);
@@ -323,6 +331,7 @@ uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string
                 if (got != (ssize_t)sz) { err = "short cache read"; close(fd); return 0; }
             }
             m.protect(o, (uint32_t)sz, vmprot(le32(e + 28)));
+            note_sc_text(addr, sz, le32(e + 28));
         }
         if (hi && (uint32_t)(hi64 - kWin) > *hi) *hi = (uint32_t)(hi64 - kWin);
         close(fd);
