@@ -540,7 +540,7 @@ final class EmuModel: ObservableObject {
             guard device.hasOS else { PhoneSpec.current = device.spec; return }
             if !backend.setProfile(profile) { deviceIndex = oldValue; firmwareIndex = fw; return }
             PhoneSpec.current = device.spec
-            PhoneSpec.setFirmware(profile)
+            PhoneSpec.setFirmware(profile); applyBootLook()
             saveProfile()
             applyPrecompile()
         }
@@ -567,7 +567,7 @@ final class EmuModel: ObservableObject {
         let old = firmwareIndex
         firmwareIndex = i
         if !backend.setProfile(profile) { firmwareIndex = old; return }
-        PhoneSpec.setFirmware(profile)
+        PhoneSpec.setFirmware(profile); applyBootLook()
         UserDefaults.standard.set(i, forKey: "firmware." + device.id)
         saveProfile()
         applyPrecompile()
@@ -588,6 +588,19 @@ final class EmuModel: ObservableObject {
         guard i >= 0, i < d.colors.count, i != colorIndex(d) else { return }
         colorChoice[d.id] = i
         UserDefaults.standard.set(i, forKey: "color." + d.id)
+        if d.id == device.id { applyBootLook() }
+    }
+    /// Boot screen look for the picked device's colour (PhoneSpec.whiteBoot: white front glass).
+    func applyBootLook() {
+        PhoneSpec.whiteFront = EmuModel.whiteFront(device, colorIndex(device))
+        EmuModel.setColorPolicy()
+    }
+    /// iOS draws its own boot logo from the DeviceTree's device-color-policy (native/kern/iokit/registry.cpp): 1 = white.
+    static func setColorPolicy() { setenv("IOSUSER_DEVICE_COLOR_POLICY", PhoneSpec.whiteBoot ? "1" : "0", 1) }
+    static func whiteFront(_ d: DeviceDef, _ i: Int) -> Bool {
+        guard !d.colors.isEmpty else { return false }
+        let f = d.colors[min(max(i, 0), d.colors.count - 1)].front
+        return (f >> 16 & 0xff) > 0x80 && (f >> 8 & 0xff) > 0x80 && (f & 0xff) > 0x80
     }
     /// The 3D model to show for `d`: its picked colourway, else its one model.
     func model(for d: DeviceDef) -> String { d.colors.isEmpty ? d.model : d.colors[colorIndex(d)].model }
@@ -683,6 +696,8 @@ final class EmuModel: ObservableObject {
             _firmwareIndex = Published(initialValue: devices[i].firmwares.firstIndex { $0.profile == want } ?? 0)
             PhoneSpec.current = devices[i].spec
             PhoneSpec.setFirmware(want)
+            PhoneSpec.whiteFront = EmuModel.whiteFront(devices[i], UserDefaults.standard.integer(forKey: "color." + devices[i].id))
+            EmuModel.setColorPolicy()
         }
         applyUpscale()   // didSet does not run for the saved values
         applyPrecompile()

@@ -196,8 +196,19 @@ struct PhoneSpec: Hashable {
     static var current = PhoneSpec.iphone4
     /// iOS 7+ firmware picked: the flat Apple logo (ui/boot7.png) and the thin iOS 7 restore bar. Set with the profile.
     static var flatBoot = false
+    /// iPhone 5 and newer with a white front on iOS 7+: the boot screen inverted, black logo on white (as the
+    /// white / silver / gold phones show it; black-front ones keep white on black).
+    static var whiteBoot: Bool { flatBoot && iphone5Up.contains(board) && whiteFront }
+    /// The picked colourway has a white front glass (EmuModel.applyBootLook).
+    static var whiteFront = false
+    private static var board = "n90ap"
+    /// iPhone 5 and newer boards (5, 5c, 5s, 6, 6 Plus, 6s, 6s Plus, SE, 7, 7 Plus).
+    private static let iphone5Up: Set<String> = ["n41ap", "n42ap", "n48ap", "n49ap", "n51ap", "n53ap", "n61ap", "n56ap",
+                                                 "n71ap", "n71map", "n66ap", "n66map", "n69ap", "n69uap",
+                                                 "d10ap", "d11ap", "d101ap", "d111ap"]
     static func setFirmware(_ profile: String) {   // "ios7.1.2:n41ap" -> 7
         flatBoot = (Int(profile.dropFirst(3).prefix { $0.isNumber }) ?? 0) >= 7
+        board = profile.split(separator: ":").dropFirst().first.map(String.init) ?? "n90ap"
     }
 }
 
@@ -488,7 +499,7 @@ struct PhoneView: View {
                 if let img = PhoneView.bootLogo() {
                     // The 3D stage's boot screen (Phone3DController.restoreImage): the 640x960 logo picture in the
                     // middle of the screen at its point size (iPhone 5: 88 px lower; iPad mini: much smaller).
-                    ZStack { Color.black; Image(decorative: img, scale: 1).resizable().interpolation(.high).scaledToFit() }
+                    ZStack { PhoneSpec.whiteBoot ? Color.white : Color.black; Image(decorative: img, scale: 1).resizable().interpolation(.high).scaledToFit() }
                 } else { Color.black }
             case .failed:
                 ZStack {
@@ -510,7 +521,7 @@ struct PhoneView: View {
     /// The boot screen at the current device's size (cached per screen and logo).
     private static var logoCache: (key: String, img: CGImage)?
     static func bootLogo() -> CGImage? {
-        let key = "\(PhoneSpec.current.screenPx) \(PhoneSpec.flatBoot)"
+        let key = "\(PhoneSpec.current.screenPx) \(PhoneSpec.flatBoot) \(PhoneSpec.whiteBoot)"
         if let c = logoCache, c.key == key { return c.img }
         guard let img = Phone3DController.restoreImage(nil) else { return nil }
         logoCache = (key, img)

@@ -144,6 +144,7 @@ inline bool ios7plus() { const char* v = os().version; return v[0] >= '7' && v[0
 // iOS 8 or later (xnu-2782+): Mach message vouchers, ...
 inline bool ios8plus() { const char* v = os().version; return v[0] >= '8' && v[0] <= '9' ? v[1] == '.' : v[0] == '1' && v[1] >= '0' && v[1] <= '9'; }
 // iOS 9 or later (xnu-3248+).
+inline bool ios10plus() { const char* v = os().version; return v[0] == '1' && v[1] == '0' && v[2] == '.'; }
 inline bool ios9plus() { const char* v = os().version; return v[0] == '9' ? v[1] == '.' : v[0] == '1' && v[1] >= '0' && v[1] <= '9'; }
 // iPhone OS 1.x-3.x: VideoToolbox loads decoders from /System/Library/VideoDecoders (media/guest plugin + PurplishVideoDecoder).
 inline bool vt_plugins() { const char* v = os().version; return v[0] >= '1' && v[0] <= '3' && v[1] == '.'; }

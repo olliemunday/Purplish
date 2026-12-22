@@ -1584,6 +1584,7 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
     /// Taller screens (iPhone 5, 640 x 1136): the same, centred. p nil = the boot logo alone.
     /// iOS 7+ (PhoneSpec.flatBoot): the flat logo and iOS 7's bar, a 378 x 6 dark grey track at y 592 with a white
     /// fill, round ends (measured on the frame iOS 7.1.2 draws itself: 1136 tall it sits 88 px lower, i.e. centred).
+    /// PhoneSpec.whiteBoot: all of it inverted.
     private static let bootCG: CGImage? = PhoneView.bootImage(flat: false).flatMap(cg)
     private static let bootFlatCG: CGImage? = PhoneView.bootImage(flat: true).flatMap(cg)
     static func restoreImage(_ p: Double?) -> CGImage? {
@@ -1601,7 +1602,17 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
         ctx.setFillColor(CGColor(gray: 0, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         if let b = flat ? bootFlatCG ?? bootCG : bootCG { ctx.draw(b, in: CGRect(x: dx, y: dy, width: 640, height: 960)) }
-        guard let p else { return ctx.makeImage() }
+        // iPhone 5+ on iOS 7+: the whole screen inverted (white, black logo; light track, black fill).
+        func done() -> CGImage? {
+            if PhoneSpec.whiteBoot {
+                ctx.setBlendMode(.difference)
+                ctx.setFillColor(CGColor(colorSpace: ctx.colorSpace ?? CGColorSpaceCreateDeviceRGB(), components: [1, 1, 1, 1])!)
+                ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                ctx.setBlendMode(.normal)
+            }
+            return ctx.makeImage()
+        }
+        guard let p else { return done() }
         if flat {
             // CG is y-up: top 592 from the top is 960 - 592 - 6 from the bottom.
             let bar = CGRect(x: dx + 131, y: CGFloat(h) - dy - 592 - 6, width: 378, height: 6)
@@ -1619,7 +1630,7 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
                 ctx.setFillColor(CGColor(colorSpace: rgb, components: [1, 1, 1, 1])!)
                 ctx.fillPath()
             }
-            return ctx.makeImage()
+            return done()
         }
         // CG is y-up: the bar's top at 580 from the top is 960 - 580 - 26 from the bottom.
         // iPad mini: the same bar, 72 pt in from each side (measured on its restore screen: x 72-695 of 768).

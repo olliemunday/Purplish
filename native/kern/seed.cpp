@@ -970,10 +970,17 @@ static void seed_activation_identity(const std::string& overlay) {
 // (base64 of MD5("MGCopyAnswer" + name), first 22 characters). The cache is MobileGestalt's to build and validate
 // (version, UUID, data checksum), so the answer is added once it exists: the priming boot writes it, every later boot
 // starts activated. IOSUSER_NO_HACTIVATE=1 skips it (an answer added before stays).
+// The cache file: iOS 10 moved it into MobileGestalt's system group container (the priming boot makes it).
+static std::string mg_cache_path(const std::string& overlay) {
+    if (profile::ios10plus())
+        return overlay + "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
+                         "com.apple.MobileGestalt.plist";
+    return overlay + "/private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist";
+}
 static void seed_ios9_hactivate(const std::string& overlay) {
     if (!profile::ios9plus()) return;
     if (const char* v = getenv("IOSUSER_NO_HACTIVATE"); v && !strcmp(v, "1")) return;
-    const std::string path = overlay + "/private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist";
+    const std::string path = mg_cache_path(overlay);
     std::string buf;
     if (FILE* f = fopen(path.c_str(), "rb")) {
         char tmp[16384];
@@ -994,6 +1001,51 @@ static void seed_ios9_hactivate(const std::string& overlay) {
             if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
             CFRelease(out);
             fprintf(stderr, "[seed] MobileGestalt: ShouldHactivate cached\n");
+        }
+    }
+    CFRelease(pl);
+}
+
+// iOS 7+ boot logo colour: ProgressUI asks MobileGestalt DeviceColorMapPolicy (1 = black logo on white, the
+// white/silver/gold phones), which MobileGestalt reads from the DeviceTree's product/device-color-policy
+// (iokit/registry.cpp, IOSUSER_DEVICE_COLOR_POLICY from the app's colour pick). The answer is cached in the overlay's
+// MobileGestalt cache on the first boot, so a later colour change kept the old screen (a CacheExtra answer does not
+// win for this key). The policy the cache was built with is kept in CacheExtra (obfuscated key, as
+// seed_ios9_hactivate); when it differs, CacheData goes and MobileGestalt rebuilds it from the DeviceTree.
+static void seed_device_color(const std::string& overlay) {
+    if (!profile::ios7plus()) return;
+    const char* e = getenv("IOSUSER_DEVICE_COLOR_POLICY");
+    if (!e || !*e) return;
+    const int want = (int)strtol(e, nullptr, 0);
+    const std::string path = mg_cache_path(overlay);
+    std::string buf;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char tmp[16384];
+        for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
+        fclose(f);
+    }
+    if (buf.empty()) return;   // no cache yet: MobileGestalt reads the DeviceTree
+    CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
+    CFPropertyListFormat fmt = kCFPropertyListBinaryFormat_v1_0;
+    CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, &fmt, nullptr);
+    CFRelease(in);
+    if (!pl) return;
+    const CFStringRef kKey = CFSTR("87sSAh2rboMI2TDvFBimkg");   // DeviceColorMapPolicy
+    CFTypeRef extra = CFGetTypeID(pl) == CFDictionaryGetTypeID() ? CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("CacheExtra")) : nullptr;
+    if (extra && CFGetTypeID(extra) == CFDictionaryGetTypeID()) {
+        CFTypeRef cur = CFDictionaryGetValue((CFDictionaryRef)extra, kKey);
+        int have = -1;
+        if (cur && CFGetTypeID(cur) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)cur, kCFNumberIntType, &have);
+        if (have != want) {
+            CFNumberRef n = CFNumberCreate(nullptr, kCFNumberIntType, &want);
+            CFDictionarySetValue((CFMutableDictionaryRef)extra, kKey, n);
+            CFRelease(n);
+            CFDictionaryRemoveValue((CFMutableDictionaryRef)pl, CFSTR("CacheData"));
+            if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, fmt, 0, nullptr)) {
+                if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+                CFRelease(out);
+                fprintf(stderr, "[seed] MobileGestalt: DeviceColorMapPolicy %d -> %d (cache data dropped)\n", have, want);
+            }
         }
     }
     CFRelease(pl);
@@ -1069,6 +1121,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_truststore(overlay);
     seed_activation_identity(overlay);
     seed_ios9_hactivate(overlay);
+    seed_device_color(overlay);
 }
 
 }  // namespace kern
