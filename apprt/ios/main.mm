@@ -1900,13 +1900,14 @@ static void try_self_jit(void) {
 // pages count again only while they hold code. How much may be resident is the JIT memory governor's job
 // (native/cpu/dual_map.cpp: os_proc_available_memory, refuses new code memory before jetsam would act), so
 // the size is set by address space (RX + RW alias = 2x; ~7 GB free VA on an 8 GB phone) and RAM tier only.
-static int auto_pool_mb(bool is64) {
+static int auto_pool_mb() {
     uint64_t ram = 0; size_t n = sizeof ram;
     sysctlbyname("hw.memsize", &ram, &n, nullptr, 0);
     const int gb = (int)((ram + (512ull << 20)) >> 30);
     // hw.memsize is below the marketed size (8 GB iPhone 16 Pro: ~7.4 GiB), so tiers start at marketed - 1.
-    // 64-bit guests (A7 profiles, iOS 7/8): ~90 tasks and a 156 MB shared-cache space at Home.
-    if (is64) return gb >= 7 ? 1024 : gb >= 6 ? 512 : gb >= 4 ? 384 : 192;
+    // 64-bit guests (A7 profiles, iOS 7/8) get the same size since 2026-12-16 (was 1024 MB on 8 GB, from 12-06 when
+    // thread spaces were 64 KB). A 1 GB pool doubled the iOS 26+ launch prepare and its first pages could be
+    // compressed before the pool check; A7 measured ~180-200 MB of code at Home.
     // 2026-12-16 retune: with the merged block table, alias drop, SC cap and the suspended-app kill, an 8 GB 16 Pro
     // rarely holds more than ~300 MB of code (Epic Citadel, iOS 6), so 768 only made the iOS 26+ launch prepare (the
     // debugger dirties the whole pool) and the address-space spread (far links) bigger. 3-4 GB phones were short at
@@ -2019,7 +2020,7 @@ __attribute__((constructor(101))) static void early_ctor(void) {
     sysctlbyname("hw.memsize", &ram, &rn, nullptr, 0);
     const char* src = pm == saved ? "Settings" : pm && *pm ? "launch env" : "Automatic";
     if (pm && *pm && atoi(pm) > 0) strlcpy(g_pool_mb, pm, sizeof g_pool_mb);
-    else snprintf(g_pool_mb, sizeof g_pool_mb, "%d", auto_pool_mb(strstr(prof, "n51ap") || strstr(prof, "n53ap")));
+    else snprintf(g_pool_mb, sizeof g_pool_mb, "%d", auto_pool_mb());
     snprintf(g_pool_why, sizeof g_pool_why, "JIT cache %s MB (%s; RAM %.1f GB, app may use %ld MB)", g_pool_mb, src,
              ram / 1073741824.0, (long)(os_proc_available_memory() >> 20));
     setenv("IOSUSER_JIT_POOL_MB", g_pool_mb, 1);

@@ -1,0 +1,51 @@
+From 01d6c210acc38ea0b8db0caa4a2e88894c9aa391 Mon Sep 17 00:00:00 2001
+From: Ollie Munday <olliemunday@gmail.com>
+Date: Wed, 16 Dec 2026 23:48:19 +0000
+Subject: [PATCH] universal.js: x0 = 0 when the bless was refused; 64-bit
+ register values
+
+---
+ Scripts/universal.js | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/Scripts/universal.js b/Scripts/universal.js
+index 9bca8f6..fa939ea 100644
+--- a/Scripts/universal.js
++++ b/Scripts/universal.js
+@@ -199,10 +199,13 @@ function JIT26PrepareRegion(brkResponse) {
+         log(`Allocated JIT page at address: 0x${jitPageAddress.toString(16)}`);
+     }
+ 
+-    let prepareJITPageResponse = prepare_memory_region(jitPageAddress, x1);
++    let prepareJITPageResponse = prepare_memory_region(Number(jitPageAddress), Number(x1));
+     log(`prepareJITPageResponse = ${prepareJITPageResponse}`);
+ 
+-    let putX0Response = send_command(`P0=${numberToLittleEndianHexString(jitPageAddress)};thread:${tid};`);
++    // Purplish: x0 = 0 when debugserver refused pages (prepareMemoryRegion returned nil -> ""), so the app knows
++    // the region is not fully blessed; the address otherwise, as before.
++    let result = prepareJITPageResponse === "OK" ? jitPageAddress : 0n;
++    let putX0Response = send_command(`P0=${numberToLittleEndianHexString(result)};thread:${tid};`);
+     log(`putX0Response = ${putX0Response}`);
+ }
+ 
+@@ -213,7 +216,7 @@ function littleEndianHexStringToNumber(hexStr) {
+         bytes.push(parseInt(hexStr.substr(i, 2), 16));
+     }
+     let num = 0n;
+-    for (let i = 4; i >= 0; i--) {
++    for (let i = 7; i >= 0; i--) {
+         num = (num << 8n) | BigInt(bytes[i]);
+     }
+     return num;
+@@ -221,7 +224,7 @@ function littleEndianHexStringToNumber(hexStr) {
+ 
+ function numberToLittleEndianHexString(num) {
+     const bytes = [];
+-    for (let i = 0; i < 5; i++) {
++    for (let i = 0; i < 8; i++) {
+         bytes.push(Number(num & 0xFFn));
+         num >>= 8n;
+     }
+-- 
+2.54.0 (Apple Git-157)
+

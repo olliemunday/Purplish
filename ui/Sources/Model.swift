@@ -840,6 +840,7 @@ enum JitCache {
         return 0
         #endif
     }
+    /// As auto_pool_mb in apprt/ios/main.mm; the same for 32- and 64-bit guests.
     static var auto: Int { ramGB >= 6 ? 512 : ramGB >= 3 ? 384 : ramGB >= 2 ? 256 : 128 }
     /// A fixed size whose reservation may not fit the address space (more than twice Automatic).
     static func risky(_ mb: Int) -> Bool { mb > 2 * auto }
