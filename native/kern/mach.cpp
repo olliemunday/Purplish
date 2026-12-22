@@ -228,6 +228,35 @@ uint32_t map_fixed_if_free(Kernel& k, Task& tt, uint32_t addr, uint32_t size, in
     return where;
 }
 
+// mach_vm_map of fresh anonymous memory (no memory object): MIG vm_map / mach_vm_map and _kernelrpc_mach_vm_map_trap.
+// err set: KERN_NO_SPACE (returns 0).
+uint32_t vm_map_anon(Kernel& k, Task& tt, uint32_t addr, uint32_t size, uint32_t mask, uint32_t flags, int& err) {
+    err = 0;
+    uint32_t where = 0;
+    if (flags & 1) {  // VM_FLAGS_ANYWHERE (honour the alignment mask)
+        std::lock_guard<std::recursive_mutex> g(tt.mem->mu);
+        // 64-bit task: 16K VM granule (xnu rounds the size and aligns the address to its map page).
+        const uint32_t gpm = tt.mem->is64 ? 0x3fffu : mem::kPageMask;
+        uint32_t align = mask + 1 > gpm + 1 ? mask + 1 : gpm + 1;
+        const uint64_t len64 = ((uint64_t)size + gpm) & ~(uint64_t)gpm;
+        uint32_t len = (uint32_t)len64;
+        // xnu vm_map_enter: a size that rounds past the map (here a 32-bit task's 4 GB) fails. Truncated to 32
+        // bits it was a zero-length "success" (libmalloc asked for 0xfffffff4 and then wrote through it).
+        if (len64 > 0xffffffffull - align) err = 1;
+        else where = tt.mem->find_free(len + align, tt.mmap_hint);
+        if (err) where = 0;
+        else if (where) { where = (where + align - 1) & ~(align - 1); tt.mem->map(where, len, 3); }
+        else err = 1;
+    } else if (addr == 0) {  // fixed at page zero: refused like XNU (map minimum is above 0)
+        err = 1;
+    } else if (!(flags & 0x4000)) {
+        where = map_fixed_if_free(k, tt, addr, size, err);
+    } else {
+        where = k.do_mmap(tt, addr, size, 3, 0x1012, -1, 0, err);
+    }
+    return err ? 0 : where;
+}
+
 }  // namespace
 
 std::shared_ptr<KObject> make_host_kobject(Kernel&, bool priv) { return std::make_shared<HostObj>(priv); }
@@ -464,8 +493,62 @@ void Kernel::mach_trap(int num) {
     case -92: ret = ipc.mod_refs(t, r0, RIGHT_RECEIVE, -1); break;                                          // mk_timer_destroy
     case -93: ret = timers->arm(t, r0, c.is64() ? c.xreg(1) : ((uint64_t)c.reg(1) | ((uint64_t)c.reg(2) << 32))); break;   // mk_timer_arm(name, u64; A64: in x1)
     case -94: ret = timers->cancel(t, r0, c.reg(1)); break;                                                 // mk_timer_cancel(name, *u64)
-    case -10: case -12: case -14: case -16: case -17: case -18: case -19: case -20: case -21: case -22: case -23:
-    case -15: case -24: case -25: case -41: case -42: case -11: case -13:
+    case -10: case -12: case -15:
+        // iOS 7+ (xnu-2422 .. xnu-3789) _kernelrpc_mach_vm_allocate / _deallocate / _map traps on the caller's own task,
+        // as the kernel does them (osfmk/vm/vm_user.c / mach_kernelrpc.c): no message, so no reply port. With the MIG
+        // fallback, libmalloc's mach_vm_map ran a MIG call on the thread's reply port while libxpc's pipe reply from
+        // launchd was due there (UserEventAgent xpc_event_stream_check_in grows its receive buffer in between):
+        // MACH_RCV_TOO_LARGE consumed the reply, check-in returned NULL and UserEventAgent os_crash'ed (10.3.3 and 9.3.5,
+        // every few seconds after an app or Setup exits). Another task, a 64-bit caller or iOS 5/6 (-15 is
+        // vm_protect on iOS 5): the MIG fallback as before.
+        if (profile::ios7plus() && !c.is64()) {
+            Entry* e = t.space.find(r0);
+            TaskObj* to = (e && e->port) ? dynamic_cast<TaskObj*>(e->port->kobj.get()) : nullptr;
+            if (to && to->t == &t && !t.zombie && t.mem) {
+                int err = 0;
+                if (num == -12) {
+                    // (target, u64 address = r1:r2, u64 size = r3:r4; Apple's armv7 ABI does not pair-align 64-bit
+                    // arguments). As MIG 104801: vm_map_remove(trunc_page(addr), round_page(addr + size)) in 64 bits.
+                    const uint64_t a64 = (uint64_t)c.reg(2) << 32 | c.reg(1), sz64 = (uint64_t)c.reg(4) << 32 | c.reg(3);
+                    uint32_t addr = 0, size = 0;
+                    if (sz64) {
+                        const uint64_t s0 = a64 & ~(uint64_t)mem::kPageMask, e0 = (a64 + sz64 + mem::kPageMask) & ~(uint64_t)mem::kPageMask;
+                        if (e0 > s0 && e0 <= 0x100000000ull) { addr = (uint32_t)s0; size = (uint32_t)(e0 - s0); }
+                    }
+                    if (size) { check_stack_unmap(t, addr, size, "vm_deallocate"); t.mem->unmap(addr, size); invalidate(t, addr, size, Inval::VmDealloc); }
+                    ret = KERN_SUCCESS;
+                    break;
+                }
+                // -10 (target, u64* address, u64 size = r2:r3, flags = r4); -15 (target, u64* address, u64 size = r2:r3,
+                // u64 mask = r4:r5, flags = r6, cur_protection = r8; max VM_PROT_ALL, no object).
+                uint64_t a64 = 0;
+                if (!mem().read(c.reg(1), &a64, 8)) { ret = KERN_INVALID_ARGUMENT; break; }
+                // VM_FLAGS_ANYWHERE ignores the passed address (callers leave junk there, high word included).
+                const uint32_t vflags = num == -10 ? c.reg(4) : c.reg(6);
+                if ((!(vflags & 1) && a64 >> 32) || ((uint64_t)c.reg(3) << 32 | c.reg(2)) > 0xfffff000ull) { ret = KERN_NO_SPACE; break; }
+                const uint32_t size = c.reg(2);
+                uint32_t addr = (uint32_t)a64, where = 0;
+                if (num == -10) {   // as MIG mach_vm_allocate (4800)
+                    const uint32_t flags = c.reg(4);
+                    if (flags & 1) addr = 0; else addr &= ~0xfffu;
+                    if (size == 0) {}
+                    else if (!(flags & 1) && addr == 0) err = 1;
+                    else if (!(flags & 1) && !(flags & 0x4000)) where = map_fixed_if_free(*this, t, addr, size, err);
+                    else where = do_mmap(t, addr, size, 3, (flags & 1) ? 0x1002 : 0x1012, -1, 0, err);
+                } else {            // as MIG mach_vm_map (4811) without a memory object
+                    where = vm_map_anon(*this, t, addr, size, c.reg(4), c.reg(6), err);
+                }
+                if (err) { ret = KERN_NO_SPACE; break; }
+                const uint64_t out = where;
+                ret = mem().write(c.reg(1), &out, 8) ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
+                if (trace) fprintf(stderr, "[mach] trap %d vm_%s(0x%x, 0x%x, flags 0x%x) = 0x%x\n", num, num == -10 ? "allocate" : "map", addr, size, vflags, where);
+                break;
+            }
+        }
+        ret = (int32_t)0x10000003;
+        break;
+    case -14: case -16: case -17: case -18: case -19: case -20: case -21: case -22: case -23:
+    case -24: case -25: case -41: case -42: case -11: case -13:
         // iOS 6 _kernelrpc_mach_vm_* / mach_port_* traps: libsystem_kernel falls back to the MIG call
         // on MACH_SEND_INVALID_DEST (the 8C148 libSystem never issues these). iOS 7 (xnu-2423) adds
         // vm_map (-15), port_construct/destruct (-24/-25), port_guard/unguard (-41/-42), same fallback.
@@ -1763,24 +1846,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             }
         }
         int err = 0;
-        uint32_t where;
-        if (flags & 1) {  // VM_FLAGS_ANYWHERE (honour the alignment mask)
-            std::lock_guard<std::recursive_mutex> g(tt.mem->mu);
-            // 64-bit task: 16K VM granule (xnu rounds the size and aligns the address to its map page).
-            const uint32_t gpm = tt.mem->is64 ? 0x3fffu : mem::kPageMask;
-            uint32_t align = mask + 1 > gpm + 1 ? mask + 1 : gpm + 1;
-            uint32_t len = (uint32_t)(((uint64_t)size + gpm) & ~(uint64_t)gpm);
-            where = tt.mem->find_free(len + align, tt.mmap_hint);
-            if (where) { where = (where + align - 1) & ~(align - 1); tt.mem->map(where, len, 3); }
-            else err = 1;
-        } else if (addr == 0) {  // fixed at page zero: refused like XNU (map minimum is above 0)
-            where = 0;
-            err = 1;
-        } else if (!(flags & 0x4000)) {
-            where = map_fixed_if_free(*this, tt, addr, size, err);
-        } else {
-            where = do_mmap(tt, addr, size, 3, 0x1012, -1, 0, err);
-        }
+        uint32_t where = vm_map_anon(*this, tt, addr, size, mask, flags, err);
         if (!err && where && copy_src) { tt.mem->write(where, copy_src, size); invalidate(tt, where, size, Inval::VmMap); }
         Reply r(m); r.ndr(); r.u32(err ? KERN_NO_SPACE : 0); if (w64) r.u64(abi64::out(*tt.mem, where)); else r.u32(where);
         rep = r.build();
