@@ -40,6 +40,13 @@ cp "$HERE/../3d/ipodtouch5g_pink/ipodtouch5g_pink.usdz" "$APP/ipodtouch5g_pink.u
 cp "$HERE/../3d/ipodtouch5g_yellow/ipodtouch5g_yellow.usdz" "$APP/ipodtouch5g_yellow.usdz"
 cp "$HERE/../3d/ipodtouch5g_blue/ipodtouch5g_blue.usdz" "$APP/ipodtouch5g_blue.usdz"
 cp "$HERE/../3d/ipodtouch5g_red/ipodtouch5g_red.usdz" "$APP/ipodtouch5g_red.usdz"
+cp "$HERE/../3d/iphone6_spacegray/iphone6_spacegray.usdz" "$APP/iphone6_spacegray.usdz"
+cp "$HERE/../3d/iphone6_silver/iphone6_silver.usdz" "$APP/iphone6_silver.usdz"
+cp "$HERE/../3d/iphone6_gold/iphone6_gold.usdz" "$APP/iphone6_gold.usdz"
+cp "$HERE/../3d/iphone6s_spacegray/iphone6s_spacegray.usdz" "$APP/iphone6s_spacegray.usdz"
+cp "$HERE/../3d/iphone6s_silver/iphone6s_silver.usdz" "$APP/iphone6s_silver.usdz"
+cp "$HERE/../3d/iphone6s_gold/iphone6s_gold.usdz" "$APP/iphone6s_gold.usdz"
+cp "$HERE/../3d/iphone6s_rosegold/iphone6s_rosegold.usdz" "$APP/iphone6s_rosegold.usdz"
 codesign --force --sign - "$APP"
 echo "built $APP"
 if [ "${1:-}" = run ]; then

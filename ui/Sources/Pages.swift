@@ -87,11 +87,11 @@ struct DeviceStatusSection: View {
     var body: some View {
         Section {
             LabeledContent {
-                Text("iOS \(m.osVersion)")
+                Text(m.device.hasOS ? "iOS \(m.osVersion)" : "No iOS yet")
             } label: {
                 Label(m.deviceName, systemImage: m.deviceSymbol)
             }
-            if m.phase == .needRootfs {
+            if m.phase == .needRootfs && m.device.hasOS {
                 Button { m.buildRootfs() } label: { Label("Restore iOS \(m.osVersion)", systemImage: "arrow.down.circle") }
             }
             if m.phase == .installing || m.phase == .priming {
@@ -182,6 +182,7 @@ extension EmuModel {
     }
 
     var startupFooter: String? {
+        guard device.hasOS else { return "Purplish can't run iOS on the \(deviceName) yet. You can look at it in 3D." }
         switch phase {
         case .needRootfs:
             return "Purplish builds iOS \(osVersion) from Apple's restore file. It downloads about \(osVersion.hasPrefix("7") ? "1.2 GB" : "940 MB") and needs 3 GB free. " + PlatformInfo.ipswHint
@@ -353,7 +354,7 @@ struct DeviceOptionsSection: View {
                     }
                 }
             }
-            if m.backend.guestFiles(m.profile) != nil {
+            if m.device.hasOS, m.backend.guestFiles(m.profile) != nil {
                 NavigationLink {
                     FilesEntry(profile: m.profile, name: m.deviceName)
                 } label: {
@@ -481,7 +482,7 @@ extension DeviceOptionsSection {
                 Text("Clicking Home is a known finger on Touch ID. Off: an unknown finger. Option-click presses Home with no finger.")
             }
         }
-        if let open = FilesWindow.open, m.backend.guestFiles(m.profile) != nil {
+        if let open = FilesWindow.open, m.device.hasOS, m.backend.guestFiles(m.profile) != nil {
             LabeledContent {
                 Button("Open…") { open(m.profile, "\(m.deviceName) \(m.firmware(of: m.device).title)") }.disabled(wipeBusy)
             } label: {
@@ -560,7 +561,7 @@ let ipaTypes: [UTType] = [UTType("com.apple.itunes.ipa"), UTType(filenameExtensi
         var seen = Set<String>()
         let fm = FileManager.default
         for d in m.devices {
-            for f in d.firmwares.sorted(by: { $0.os.compare($1.os, options: .numeric) == .orderedAscending }) {
+            for f in d.firmwares.filter({ !$0.profile.isEmpty }).sorted(by: { $0.os.compare($1.os, options: .numeric) == .orderedAscending }) {
                 guard let u = m.backend.packageDir(f.profile), !seen.contains(u.path),
                       fm.fileExists(atPath: u.appendingPathComponent(".purplish-package").path)
                         || fm.fileExists(atPath: u.appendingPathComponent("rootfs").path) else { continue }

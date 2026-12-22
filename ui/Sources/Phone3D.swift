@@ -322,6 +322,9 @@ struct DevicePickerPanel: View {
     private func wide(_ title: String) -> some View { Text(title).fontWeight(.semibold).frame(maxWidth: .infinity) }
 
     @ViewBuilder private var action: some View {
+        if !m.panelDevice.hasOS {
+            Button {} label: { wide("No iOS Yet") }.primaryAction().disabled(true)
+        } else {
         switch m.phase {
         case .needRootfs:
             Button { m.buildRootfs() } label: { wide("Restore iOS \(m.osVersion)") }.primaryAction()
@@ -342,6 +345,7 @@ struct DevicePickerPanel: View {
                 Text("Starting…").font(.subheadline).foregroundStyle(.secondary)
             }
         }
+        }
     }
 }
 
@@ -360,7 +364,7 @@ private struct VersionChip: View {
                     .disabled(!m.canSwitchDevice && i != m.firmwareIndex)
             }
         } label: {
-            Text("iOS \(m.panelFirmware.os)").font(.subheadline.weight(.semibold)).lineLimit(1)   // "(beta)" only in the menu
+            Text(m.panelFirmware.os.isEmpty ? "No iOS" : "iOS \(m.panelFirmware.os)").font(.subheadline.weight(.semibold)).lineLimit(1)   // "(beta)" only in the menu
         }
         .menuStyle(.button)
         .buttonStyle(.bordered).buttonBorderShape(.capsule)
@@ -373,7 +377,7 @@ private struct VersionChip: View {
 #else
         Button { show = true } label: {
             HStack(spacing: 4) {
-                Text(m.panelFirmware.os).lineLimit(1)   // just the number; the sheet shows the full title
+                Text(m.panelFirmware.os.isEmpty ? "No iOS" : m.panelFirmware.os).lineLimit(1)   // just the number; the sheet shows the full title
                     .contentTransition(.opacity).animation(.easeOut(duration: 0.15), value: m.panelFirmware)
                 Image(systemName: "chevron.down").font(.caption2.weight(.bold))
             }
@@ -1588,7 +1592,8 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
         // it at 640x960, scaled down when shown; the iPad mini (768x1024 at scale 1) gets 1536x2048 with the logo and bar
         // at the same point size as on a phone, as iOS draws them there.
         let px = PhoneSpec.current.screenPx
-        let k: CGFloat = px.width == 640 ? 1 : 2
+        // Scale-2 phones (640 and 750 wide) are drawn 1:1; 320-wide and the scale-1 iPad mini get 2x.
+        let k: CGFloat = px.width >= 640 && px.width != 768 ? 1 : 2
         let w = Int(px.width * k), h = Int(px.height * k)
         let dx = CGFloat(w - 640) / 2, dy = CGFloat(h - 960) / 2
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,

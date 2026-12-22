@@ -39,6 +39,8 @@ struct DeviceDef: Identifiable, Hashable {
     let spec: PhoneSpec     // sizes (ui/Sources/Phone.swift)
     /// "iPhone", "iPad" or "iPod", for text about the emulated device.
     var kind: String { name.hasPrefix("iPad") ? "iPad" : name.hasPrefix("iPod") ? "iPod" : "iPhone" }
+    /// false: no iOS for it yet (empty os/profile): shown in the picker with its 3D model, never booted.
+    var hasOS: Bool { !profile.isEmpty }
     var extraFirmwares: [FirmwareDef] = []
     var beta = false        // the default firmware is in bring-up too (shown as beta)
     /// Colourways (3D model per colour; the first is the default). Empty: one look, `model`. Picked per device
@@ -59,7 +61,7 @@ struct FirmwareDef: Hashable {
     let os: String
     let profile: String
     var beta = false
-    var title: String { "iOS \(os)" + (beta ? " (beta)" : "") }
+    var title: String { os.isEmpty ? "No iOS yet" : "iOS \(os)" + (beta ? " (beta)" : "") }
 }
 enum Tab: Hashable { case devices, settings }
 
@@ -489,6 +491,17 @@ final class EmuModel: ObservableObject {
                   colors: [DeviceColor(name: "Space Gray", model: "iphone5s_spacegray", swatch: 0x86878b, front: 0x0a0a0a),
                            DeviceColor(name: "Silver", model: "iphone5s_silver", swatch: 0xd8d9d8, front: 0xf4f4f5),
                            DeviceColor(name: "Gold", model: "iphone5s_gold", swatch: 0xdcc6aa, front: 0xf4f4f5)]),
+        // iPhone 6 and 6s: no iOS yet (hasOS false: 3D model and colours only, boot off). Models built by
+        // 3d/3d-gather/iphone-6-6s/model/build.py (3d/iphone6_*, 3d/iphone6s_*).
+        DeviceDef(id: "n61ap", name: "iPhone 6", os: "8.0", model: "iphone6_spacegray", profile: "ios8.0:n61ap", spec: .iphone6,
+                  colors: [DeviceColor(name: "Space Gray", model: "iphone6_spacegray", swatch: 0xa6a7ac, front: 0x0a0a0a),
+                           DeviceColor(name: "Silver", model: "iphone6_silver", swatch: 0xe2e3e4, front: 0xf4f4f5),
+                           DeviceColor(name: "Gold", model: "iphone6_gold", swatch: 0xe3ccb4, front: 0xf4f4f5)]),
+        DeviceDef(id: "n71ap", name: "iPhone 6s", os: "9.3.5", model: "iphone6s_spacegray", profile: "ios9.3.5:n71ap", spec: .iphone6s,
+                  colors: [DeviceColor(name: "Space Gray", model: "iphone6s_spacegray", swatch: 0xb5b6bb, front: 0x0a0a0a),
+                           DeviceColor(name: "Silver", model: "iphone6s_silver", swatch: 0xe1e2e3, front: 0xf4f4f5),
+                           DeviceColor(name: "Gold", model: "iphone6s_gold", swatch: 0xe2cab2, front: 0xf4f4f5),
+                           DeviceColor(name: "Rose Gold", model: "iphone6s_rosegold", swatch: 0xebc2bc, front: 0xf4f4f5)]),
         // iPad mini (1st gen, Wi-Fi): iOS 6.1.3 (bring-up). Two colourways (3d/3d-gather/ipad-mini-1-wifi/model/ipadmini1_*.usdz).
         DeviceDef(id: "p105ap", name: "iPad mini", os: "6.1.3", model: "ipadmini1_slate", profile: "ios6.1.3:p105ap", spec: .ipadmini,
                   beta: true,
@@ -509,6 +522,8 @@ final class EmuModel: ObservableObject {
             // swiping away and back fell to its first version (another iOS, another overlay).
             UserDefaults.standard.set(fw, forKey: "firmware." + devices[oldValue].id)
             firmwareIndex = min(EmuModel.savedFirmware(device.id), device.firmwares.count - 1)
+            // No iOS yet: only the model and sizes change; the host keeps the last real profile (start() refuses).
+            guard device.hasOS else { PhoneSpec.current = device.spec; return }
             if !backend.setProfile(profile) { deviceIndex = oldValue; firmwareIndex = fw; return }
             PhoneSpec.current = device.spec
             PhoneSpec.setFirmware(profile)
@@ -774,7 +789,7 @@ final class EmuModel: ObservableObject {
 
     /// Device picked in the startup list while .ready: boot iOS and show the phone (boot logo).
     func start() {
-        guard phase == .ready || phase == .off else { return }
+        guard device.hasOS, phase == .ready || phase == .off else { return }
         phase = .booting
         eraseQueued = false   // a queued erase happens in this boot
         erased = false
@@ -784,7 +799,7 @@ final class EmuModel: ObservableObject {
 
     /// Restore tapped while .needRootfs.
     func buildRootfs() {
-        guard phase == .needRootfs else { return }
+        guard device.hasOS, phase == .needRootfs else { return }
         showSettings = false      // the restore plays on the 3D phone
         rootfsProgress = 0
         phase = .installing

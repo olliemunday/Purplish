@@ -172,11 +172,11 @@ struct DeviceCommands: Commands {
             Divider()
             Button("Files…") { FilesWindow.open?(m.profile, "\(m.deviceName) \(m.firmware(of: m.device).title)") }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
-                .disabled(m.phase == .installing || m.phase == .priming || m.phase == .needRootfs)
+                .disabled(!m.device.hasOS || m.phase == .installing || m.phase == .priming || m.phase == .needRootfs)
             Divider()
             Button("Power On \(m.deviceName)") { m.start() }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(!(m.phase == .ready || m.phase == .off))
+                .disabled(!m.device.hasOS || !(m.phase == .ready || m.phase == .off))
             // As the corner menu: iOS shuts down itself, or the host ends it at once (pulling the battery).
             Button("Shut Down") { _ = m.backend.shutDown(force: false) }.disabled(m.phase != .running)
             Button("Force Shut Down") { _ = m.backend.shutDown(force: true) }

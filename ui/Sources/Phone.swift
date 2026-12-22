@@ -144,6 +144,18 @@ struct PhoneSpec: Hashable {
                                        screenW: 49.92, screenH: 88.61, screenTop: 17.395, homeD: 10.20, homeY: 114.36,
                                        earY: 7.89, earW: 0, earH: 0, camDX: 0, camDY: 0, camD: 1.95, band: 0.75,
                                        screenPx: CGSize(width: 640, height: 1136), bodyUnits: 5.2068, bodyMidY: 0)
+    /// iPhone 6s and 6: Apple ADG drawings (Fig 16-7 / 16-9), as built in 3d/iphone6s_* / iphone6_*
+    /// (3d/3d-gather/iphone-6-6s/model/NOTES.md; 1 unit = 23.70 mm): body 67.12 x 138.29 (6: 66.97 x 138.14), corner
+    /// ~R10 (superellipse), display 58.49 x 104.05 at 17.12 from the top, Home 10.90 at 129.11, receiver 10.70 x 1.20 at
+    /// 9.08, front camera 2.3 at 10.64 left of it. band: glass seam 1.66 in from the edge.
+    static let iphone6s = PhoneSpec(bodyW: 67.12, bodyH: 138.29, corner: 10.2,
+                                    screenW: 58.49, screenH: 104.05, screenTop: 17.12, homeD: 10.90, homeY: 129.11,
+                                    earY: 9.08, earW: 10.70, earH: 1.20, camDX: -10.64, camDY: 0, camD: 2.3, band: 1.66,
+                                    screenPx: CGSize(width: 750, height: 1334), bodyUnits: 5.8350, bodyMidY: 0)
+    static let iphone6 = PhoneSpec(bodyW: 66.97, bodyH: 138.14, corner: 9.9,
+                                   screenW: 58.49, screenH: 104.05, screenTop: 17.05, homeD: 10.90, homeY: 129.04,
+                                   earY: 9.01, earW: 10.70, earH: 1.20, camDX: -10.64, camDY: 0, camD: 2.3, band: 1.66,
+                                   screenPx: CGSize(width: 750, height: 1334), bodyUnits: 5.8287, bodyMidY: 0)
     /// iPad mini (1st gen, Wi-Fi): Apple dimensional drawing, as built in 3d/3d-gather/ipad-mini-1-wifi/model (NOTES.md;
     /// 1 unit = 23.71 mm): body 134.7 x 200.1, display window 121.3 x 161.2 at 19.5 from the top (the display quad),
     /// Home 10.0 at 190.5, no earpiece, front camera 2.4 at 10.7 from the top. band: 0.85 front chamfer.
