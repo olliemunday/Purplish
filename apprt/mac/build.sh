@@ -109,6 +109,7 @@ if command -v ldid >/dev/null && "$ROOT/apprt/ios/guest/build.sh" "$GUEST"; then
   cp "$GUEST/cydiaui.dylib" "$R/cydiaui.guest"                  # Cydia's pre-iOS 7 button, iOS 3-6
   if [ -f "$GUEST/tlsshim.dylib" ]; then cp "$GUEST/tlsshim.dylib" "$R/tlsshim.guest"; else rm -f "$R/tlsshim.guest"; fi
   if [ -f "$GUEST/tlsshim.armv6.dylib" ]; then cp "$GUEST/tlsshim.armv6.dylib" "$R/tlsshim-armv6.guest"; else rm -f "$R/tlsshim-armv6.guest"; fi
+  if [ -f "$GUEST/tlsshim.ios7.dylib" ]; then cp "$GUEST/tlsshim.ios7.dylib" "$R/tlsshim-ios7.guest"; else rm -f "$R/tlsshim-ios7.guest"; fi
 else
   echo "warning: guest helpers not built (needs ldid): the app is built without IPA installs" >&2
 fi

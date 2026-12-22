@@ -83,8 +83,25 @@ if [ -f "$mb/library/ssl_tls.c" ]; then
     -install_name /usr/lib/purplish/tlsshim.dylib "$to6/tlsshim.o.main" "$to6"/*.o -L"$here" -lSystem -lgcc_s.1 \
     -o "$out/tlsshim.armv6.dylib"
   python3 "$here/armv6fix.py" bin "$out/tlsshim.armv6.dylib"
+  # tlsshim.ios7.dylib: iOS 7+ on A7 (5s): arm64 slice for the 64-bit system apps + the armv7 slice above for 32-bit apps.
+  # Linked against an arm64 copy of the stub libSystem (same exports; no libgcc_s helpers on arm64).
+  to64="$out/tlsobj64"; mkdir -p "$to64"
+  # bzero (libsystem_c) and __udivti3 (libcompiler_rt) only arm64 code calls; both are in iOS 7's libSystem.
+  sed -e 's/armv7-ios/arm64-ios/g' -e 's/symbols: \[ dyld_stub_binder,/symbols: [ dyld_stub_binder, _bzero, ___udivti3,/' \
+    "$here/libSystem.tbd" > "$to64/libSystem.tbd"
+  tcc64() { xcrun -sdk iphoneos clang -target arm64-apple-ios7.0 -isysroot "$sdk" -O2 -w -fno-stack-protector \
+    -fno-stack-check -D_FORTIFY_SOURCE=0 -I"$mb/include" -I"$to" -DMBEDTLS_CONFIG_FILE="\"$here/tls/mbedtls_config.h\"" "$@"; }
+  for c in "$mb"/library/*.c; do
+    o="$to64/$(basename "$c" .c).o"
+    [ "$o" -nt "$c" ] && [ "$o" -nt "$here/tls/mbedtls_config.h" ] || tcc64 -c "$c" -o "$o"
+  done
+  tcc64 -c "$here/tls/tlsshim.c" -o "$to64/tlsshim.o.main"
+  xcrun -sdk iphoneos clang -target arm64-apple-ios7.0 -isysroot /dev/null -nostdlib -dynamiclib -Wl,-dead_strip \
+    -install_name /usr/lib/purplish/tlsshim.dylib "$to64/tlsshim.o.main" "$to64"/*.o -L"$to64" -lSystem \
+    -o "$to64/tlsshim.arm64.dylib"
+  lipo -create "$out/tlsshim.dylib" "$to64/tlsshim.arm64.dylib" -output "$out/tlsshim.ios7.dylib"
 else
-  rm -f "$out/tlsshim.dylib" "$out/tlsshim.armv6.dylib"
+  rm -f "$out/tlsshim.dylib" "$out/tlsshim.armv6.dylib" "$out/tlsshim.ios7.dylib"
   echo "build.sh: warning: no $mb (tools/fetch-external-sources.sh): no tlsshim.dylib, iOS 4 HTTPS stays TLS 1.0" >&2
 fi
 command -v ldid >/dev/null || { echo "build.sh: ldid not found (brew install ldid): appinstalld needs its entitlement" >&2; exit 1; }

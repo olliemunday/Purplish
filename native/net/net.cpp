@@ -170,6 +170,7 @@ struct Emu {
     int peer;
     uint32_t kev[3] = {0, 0, 0};   // PF_SYSTEM: SIOCSKEVFILT {vendor, class, subclass}, 0 = any
     bool connected = false;        // kCtl: connect() to a kernel control done
+    uint32_t ctl_id = 0;           // kCtl: which control connect() reached (kNstatId / kNetsrcId)
     uint32_t watching = 0;         // kCtl nstat: providers added with ADD_ALL_SRCS (bit per provider id)
     ~Emu();
 };
@@ -178,6 +179,8 @@ std::vector<std::weak_ptr<Emu>> g_kev_socks;   // live PF_SYSTEM sockets (post_k
 
 std::atomic<int> g_emulated{0};
 const char kNstatName[] = "com.apple.network.statistics";
+const char kNetsrcName[] = "com.apple.netsrc";
+const uint32_t kNetsrcId = 0x11;
 const uint32_t kNstatId = 0x10;   // ctl_id: any non-zero value, ids are handed out at ctl_register
 const uint8_t kRouterMac[6] = {0x00, 0x26, 0x08, 0x5a, 0x10, 0xfe};
 
@@ -249,6 +252,21 @@ void nstat_send(Emu* e, const uint8_t* p, size_t n) {
     (void)!send(e->peer, out, outn, MSG_DONTWAIT);
 }
 
+// com.apple.netsrc (xnu bsd/net/netsrc.c, v1): {u32 ver; u32 ifscope; sockaddr dst} -> {sockaddr src; u16 flags,
+// label, precedence, dstlabel, dstprecedence}. IPv4 only: the source is our address, label/precedence of the
+// ::ffff:0:0/96 policy row (4, 35). Other families: EHOSTUNREACH is not reported, the send just fails.
+void netsrc_send(Emu* e, const uint8_t* p, size_t n) {
+    if (n < 8 + 16) return;
+    uint32_t ver; memcpy(&ver, p, 4);
+    if (ver != 1 || p[9] != AF_INET) return;
+    uint8_t rep[40] = {};
+    rep[0] = 16; rep[1] = AF_INET;
+    uint32_t a = htonl(config().addr);
+    memcpy(rep + 4, &a, 4);
+    uint16_t v[5] = {0, 4, 35, 4, 35};
+    memcpy(rep + 28, v, 10);
+    (void)!send(e->peer, rep, sizeof rep, MSG_DONTWAIT);
+}
 Emu::~Emu() {
     close(peer);
     g_emulated--;
@@ -591,6 +609,11 @@ bool ioctl_hook(kern::Kernel& k, kern::HostFile& f, uint32_t req, uint32_t arg, 
         if (req != 0xc0644e03 || !arg) { r = kern::Ret::fail(EINVAL); return true; }
         char name[97] = {};
         k.mem().read(arg + 4, name, 96);
+        if (profile::ios7plus() && strcmp(name, kNetsrcName) == 0) {
+            k.mem().w32(arg, kNetsrcId);   // iOS 7+ getaddrinfo sorts through it; without it lookups fail
+            r = kern::Ret::ok(0);
+            return true;
+        }
         if (strcmp(name, kNstatName) != 0) {
             // Logged once per name. com.apple.netsrc (libsystem_info address sorting) is not in
             // xnu-2050; clients fall back without it.
@@ -745,7 +768,8 @@ bool connect_hook(kern::Kernel& k, uint32_t gfd, const void* sa, unsigned len, k
     if (len < 12 || p[1] != 32) { r = kern::Ret::fail(EINVAL); return true; }
     memcpy(&id, p + 4, 4);
     if (e->connected) { r = kern::Ret::fail(EISCONN); return true; }
-    if (id != kNstatId) { r = kern::Ret::fail(ENOENT); return true; }
+    if (id != kNstatId && !(id == kNetsrcId && profile::ios7plus())) { r = kern::Ret::fail(ENOENT); return true; }
+    e->ctl_id = id;
     e->connected = true;
     if (config().trace) fprintf(stderr, "[net] %d connect %s\n", k.task().pid, kNstatName);
     r = kern::Ret::ok(0);
@@ -775,7 +799,8 @@ bool write_hook(kern::Kernel& k, uint32_t gfd, uint32_t buf, uint32_t len, kern:
         if (!e->connected) { r = kern::Ret::fail(ENOTCONN); return true; }
         std::vector<uint8_t> req(len);
         if (len) k.mem().read(buf, req.data(), len);
-        nstat_send(e, req.data(), len);
+        if (e->ctl_id == kNetsrcId) netsrc_send(e, req.data(), len);
+        else nstat_send(e, req.data(), len);
     }
     r = kern::Ret::ok(len);
     return true;

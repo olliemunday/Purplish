@@ -57,13 +57,14 @@ endif()
 set(GUEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/guest")
 set(GUEST_OUT "${CMAKE_CURRENT_BINARY_DIR}/guest")
 find_program(LDID ldid)
-# tlsshim.dylib (TLS 1.3/1.2 for iOS 4/6; tlsshim-armv6 for iOS 3.1.x) only with the mbedtls checkout (tools/fetch-external-sources.sh).
+# tlsshim.dylib (TLS 1.3/1.2 for iOS 4/6; tlsshim-armv6 for iOS 3.1.x; tlsshim-ios7, arm64 + armv7, for iOS 7) only with the mbedtls checkout (tools/fetch-external-sources.sh).
 set(TLS_OUT "")
 set(TLS_WRAP "")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../external-sources/mbedtls/library/ssl_tls.c")
-    set(TLS_OUT "${GUEST_OUT}/tlsshim.guest" "${GUEST_OUT}/tlsshim-armv6.guest")
+    set(TLS_OUT "${GUEST_OUT}/tlsshim.guest" "${GUEST_OUT}/tlsshim-armv6.guest" "${GUEST_OUT}/tlsshim-ios7.guest")
     set(TLS_WRAP COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/tlsshim.dylib" "${GUEST_OUT}/tlsshim.guest"
-                 COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/tlsshim.armv6.dylib" "${GUEST_OUT}/tlsshim-armv6.guest")
+                 COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/tlsshim.armv6.dylib" "${GUEST_OUT}/tlsshim-armv6.guest"
+                 COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/tlsshim.ios7.dylib" "${GUEST_OUT}/tlsshim-ios7.guest")
 else()
     message(WARNING "no external-sources/mbedtls: the app is built without tlsshim.dylib (iOS 4 HTTPS stays TLS 1.0)")
 endif()

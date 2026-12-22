@@ -39,7 +39,7 @@ namespace kern {
 // ARM commpage (iOS 4 / 32-bit): fixed at 0x40000000 (dyld's __commpage_gettimeofday reads 0x40000040). Not mapped as guest memory: reads are
 // served from here through the unmapped-read callback and each new offset is logged once.
 static uint32_t kCommBase = 0x40000000;   // profile::os().comm_base, set in the Kernel constructor
-static bool kArg8OnStack = false;          // iOS 9+: a syscall's 8th argument is on the user stack (Kernel constructor)
+static bool kArg8OnStack = false;          // iOS 7+: a syscall's 8th argument is on the user stack (Kernel constructor)
 static uint8_t g_commpage[0x1000];
 static constexpr size_t kMaxThreads = 512;
 
@@ -105,7 +105,10 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
         return ((uint64_t)th->tid << 32) | (uint32_t)what;
     };
     kCommBase = profile::os().comm_base;
-    kArg8OnStack = profile::os().version[0] == '9' && profile::os().version[1] == '.';
+    // libsystem_kernel's 8-argument stubs (connectx, psynch_cvwait) load r4-r6 only and leave the 8th on the stack; the
+    // 7.1.2 / 8.0 armv7s caches have the same stubs as iOS 9 (32-bit Cydia apt: connectx cid -> EFAULT with r8).
+    // iOS 6 caches too, but iOS 6 is the A/B baseline: unchanged for now.
+    kArg8OnStack = profile::ios7plus();
     // Known xnu (arm) commpage fields. CPU count from the profile (A4: 1, A6: 2); kUP (0x8000) never set.
     const uint8_t ncpu = (uint8_t)profile::ncpu();
     auto w16 = [](uint32_t off, uint16_t val) { memcpy(g_commpage + off, &val, 2); };

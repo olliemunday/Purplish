@@ -89,8 +89,8 @@ struct FdReg {
     uint16_t flags = 0; uint32_t fflags = 0; int64_t data = 0; uint64_t udata = 0; bool enabled = true;
 };
 // Filters whose ident is a file descriptor (translated guest <-> host). EVFILT_SOCK (-13): socket state
-// (connected, reset, closed...); iOS 8 CFNetwork arms it on every TCP socket and drops the connection if it fails.
-inline bool fd_filter(int16_t f) { return f == EVFILT_READ || f == EVFILT_WRITE || f == EVFILT_VNODE || (f == -13 && profile::ios8plus()); }
+// (connected, reset, closed...); iOS 7+ CFNetwork arms it on every TCP socket and drops the connection if it fails.
+inline bool fd_filter(int16_t f) { return f == EVFILT_READ || f == EVFILT_WRITE || f == EVFILT_VNODE || (f == -13 && profile::ios7plus()); }
 struct Kq {
     Task* owner = nullptr; FdTable* fdt = nullptr; int w = -1;
     std::vector<MachKnote> mach; std::vector<SoftKnote> soft; std::vector<FdReg> regs;

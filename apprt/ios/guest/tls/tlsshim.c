@@ -1,5 +1,5 @@
 // tlsshim.dylib: TLS 1.3 / 1.2 for old iOS guests. iOS 4.x SecureTransport stops at TLS 1.0, which most servers now refuse;
-// iOS 6 has TLS 1.2 but old ciphers and roots. iOS 6 CFNetwork creates and configures its contexts with Security's private
+// iOS 6 and 7 have TLS 1.2 but old ciphers and roots (iOS 7 on the 5s: arm64 build, fat with armv7). iOS 6 CFNetwork creates and configures its contexts with Security's private
 // "_SSL*" functions (Mach-O "__SSLNewContext"), so those are hooked too.
 // Inserted into apps (DYLD_INSERT_LIBRARIES via IOSUSER_EXEC_ENV). Its constructor rebinds CFNetwork's lazy/non-lazy
 // pointers to Security's SSL* functions (and SecTrustEvaluate) to the ones below, which run mbedTLS over CFNetwork's
@@ -79,7 +79,8 @@ static OSStatus (*p_SecTrustCreateWithCertificates)(CFTypeRef, CFTypeRef, SecTru
 static OSStatus (*p_SecTrustEvaluate)(SecTrustRef, SecTrustResultType*);
 static CFStringRef (*p_CFStringCreateWithBytes)(CFAllocatorRef, const uint8_t*, CFIndex, uint32_t, Boolean);
 // Contexts are CF objects, as iOS 5+ SecureTransport's are, so a caller may CFRetain/CFRelease one.
-typedef struct { uintptr_t isa; uint8_t info[4]; } CFRuntimeBase;
+// LP64 CoreFoundation: {isa; u8 info[4]; u32 rc} (16 bytes); 32-bit: {isa; u8 info[4]}.
+typedef struct { uintptr_t isa; uint8_t info[sizeof(void*) == 8 ? 8 : 4]; } CFRuntimeBase;
 typedef struct {
     CFIndex version;
     const char* className;
@@ -224,6 +225,15 @@ static OSStatus my_SSLNewContext(Boolean isServer, SSLContextRef* out) {
     return noErr;
 }
 
+// iOS 5+ SSLCreateContext(alloc, kSSLClientSide 1 / kSSLServerSide 0, kSSLStreamType 0 / kSSLDatagramType 1): iOS 7 CFNetwork's
+// way in (it no longer calls SSLNewContext).
+static SSLContextRef my_SSLCreateContext(CFAllocatorRef a, int side, int type) {
+    (void)a;
+    if (side != 1 || type != 0) return NULL;
+    SSLContextRef c = NULL;
+    return my_SSLNewContext(0, &c) == noErr ? c : NULL;
+}
+
 static void ctx_finalize(CFTypeRef cf) {
     SSLContextRef c = (SSLContextRef)cf;
     mbedtls_ssl_free(&c->ssl);
@@ -301,6 +311,30 @@ static OSStatus my_SSLGetNegotiatedProtocolVersion(SSLContextRef c, int* p) {
 }
 static OSStatus my_SSLSetProtocolVersionMin(SSLContextRef c, int p) { (void)p; return ctx_ok(c) ? noErr : paramErr; }
 static OSStatus my_SSLSetProtocolVersionMax(SSLContextRef c, int p) { (void)p; return ctx_ok(c) ? noErr : paramErr; }
+static OSStatus my_SSLGetProtocolVersionMin(SSLContextRef c, int* p) {
+    if (!ctx_ok(c) || !p) return paramErr;
+    *p = kTLSProtocol1;
+    return noErr;
+}
+static OSStatus my_SSLGetProtocolVersionMax(SSLContextRef c, int* p) {
+    if (!ctx_ok(c) || !p) return paramErr;
+    *p = NEWEST;
+    return noErr;
+}
+// Cipher choice and PSK (iOS 7 CFNetwork sets them on every context; PSK is only for streams that ask for it): mbedTLS
+// picks its own suites, PSK is not offered.
+static OSStatus my_SSLSetEnabledCiphers(SSLContextRef c, const void* ciphers, size_t n) {
+    (void)ciphers; (void)n;
+    return ctx_ok(c) ? noErr : paramErr;
+}
+static OSStatus my_SSLSetPSKSharedSecret(SSLContextRef c, const void* s, size_t n) {
+    (void)s; (void)n;
+    return ctx_ok(c) ? noErr : paramErr;
+}
+static OSStatus my_SSLSetPSKIdentity(SSLContextRef c, const void* s, size_t n) {
+    (void)s; (void)n;
+    return ctx_ok(c) ? noErr : paramErr;
+}
 static OSStatus my_SSLSetDiffieHellmanParams(SSLContextRef c, const void* p, size_t len) {
     (void)p; (void)len;
     return ctx_ok(c) ? noErr : paramErr;
@@ -578,16 +612,32 @@ static struct Hook g_hooks[] = {
     HP(SSLNewContext), HP(SSLDisposeContext), HP(SSLCopyPeerCertificates), HP(SSLSetEnableCertVerify),
     HP(SSLSetAllowsAnyRoot), HP(SSLSetAllowsExpiredCerts), HP(SSLSetAllowsExpiredRoots), HP(SSLGetProtocolVersion),
     HP(SSLGetProtocolVersionEnabled), HP(SSLSetDiffieHellmanParams), HP(SSLGetDiffieHellmanParams),
+    // iOS 7 CFNetwork (arm64 and armv7s)
+    H(SSLCreateContext), H(SSLGetProtocolVersionMin), H(SSLGetProtocolVersionMax), H(SSLSetEnabledCiphers),
+    H(SSLSetPSKSharedSecret), H(SSLSetPSKIdentity),
 };
 
 struct mach_header { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags; };
 struct load_command { uint32_t cmd, cmdsize; };
+#if __LP64__
+#define LC_SEG 0x19   // LC_SEGMENT_64; the header has one more u32 (reserved)
+struct segment_command {
+    uint32_t cmd, cmdsize; char segname[16]; uint64_t vmaddr, vmsize, fileoff, filesize; uint32_t maxprot, initprot, nsects, flags;
+};
+struct section {
+    char sectname[16], segname[16]; uint64_t addr, size; uint32_t offset, align, reloff, nreloc, flags, reserved1, reserved2, reserved3;
+};
+#define MH_SIZE 32
+#else
+#define LC_SEG 1      // LC_SEGMENT
 struct segment_command {
     uint32_t cmd, cmdsize; char segname[16]; uint32_t vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, flags;
 };
 struct section {
     char sectname[16], segname[16]; uint32_t addr, size, offset, align, reloff, nreloc, flags, reserved1, reserved2;
 };
+#define MH_SIZE 28
+#endif
 uint32_t _dyld_image_count(void);
 const struct mach_header* _dyld_get_image_header(uint32_t);
 intptr_t _dyld_get_image_vmaddr_slide(uint32_t);
@@ -618,6 +668,8 @@ static const char* const kAllSsl[] = {
     "SSLGetMaxDatagramRecordSize", "SSLGetNumberOfSignatureAlgorithms", "SSLGetProtocolVersionMax",
     "SSLGetProtocolVersionMin", "SSLGetSignatureAlgorithms", "SSLSetDatagramHelloCookie", "SSLSetMaxDatagramRecordSize",
     "SSLSetProtocolVersionMax", "SSLSetProtocolVersionMin", "SSLSetRecordContext",
+    "SSLSetPSKSharedSecret", "SSLSetPSKIdentity", "SSLGetPSKIdentity", "SSLSetSessionTicketsEnabled",
+    "SSLSetSessionStrengthPolicy",   // iOS 7
     // private (iOS 6)
     "_SSLCopyPeerCertificates", "_SSLDisposeContext", "_SSLGetAllowsAnyRoot", "_SSLGetAllowsExpiredCerts",
     "_SSLGetAllowsExpiredRoots", "_SSLGetDiffieHellmanParams", "_SSLGetEnableCertVerify", "_SSLGetPeerCertificates",
@@ -631,16 +683,16 @@ static void* g_unhooked[sizeof kAllSsl / sizeof kAllSsl[0]];
 // apply 0: count pointers to SSL functions the shim does not replace; apply 1: rebind the hooked ones.
 static int rebind_image(const struct mach_header* mh, intptr_t slide, int apply) {
     int n = 0;
-    const uint8_t* p = (const uint8_t*)(mh + 1);
+    const uint8_t* p = (const uint8_t*)mh + MH_SIZE;
     for (uint32_t i = 0; i < mh->ncmds; i++, p += ((const struct load_command*)p)->cmdsize) {
         const struct segment_command* sg = (const struct segment_command*)p;
-        if (sg->cmd != 1 /* LC_SEGMENT */ || strncmp(sg->segname, "__DATA", 16)) continue;
+        if (sg->cmd != LC_SEG || strncmp(sg->segname, "__DATA", 16)) continue;
         const struct section* s = (const struct section*)(sg + 1);
         for (uint32_t k = 0; k < sg->nsects; k++, s++) {
             uint32_t type = s->flags & 0xff;
             if (type != 6 /* S_NON_LAZY_SYMBOL_POINTERS */ && type != 7 /* S_LAZY_SYMBOL_POINTERS */) continue;
             void** ptr = (void**)(s->addr + slide);
-            for (uint32_t j = 0; j < s->size / 4; j++) {
+            for (size_t j = 0; j < s->size / sizeof(void*); j++) {
                 if (!apply) {
                     for (size_t u = 0; u < sizeof g_unhooked / sizeof g_unhooked[0]; u++)
                         if (g_unhooked[u] && ptr[j] == g_unhooked[u]) {

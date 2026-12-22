@@ -345,8 +345,11 @@ static void set_exec_rule(const std::string& rule, bool on) {
 static void set_app_compat_env(bool on) {
     set_exec_rule("/mobile/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/appcompat.dylib", on);
 }
-// TLS 1.3/1.2 for iOS 3.1.x (tlsshim-armv6), 4.x and 6.x (apprt/ios/guest/tls/tlsshim.c), as on the iPhone (apprt/ios/main.mm seed_tls_shim).
+// TLS 1.3/1.2 for iOS 3.1.x (tlsshim-armv6), 4.x, 6.x and 7.x (tlsshim-ios7) (apprt/ios/guest/tls/tlsshim.c), as on the iPhone (apprt/ios/main.mm seed_tls_shim).
 static const char* const kTlsShimRule = "/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/tlsshim.dylib";
+// Cydia's apt methods (32-bit, CFNetwork): launched through Cydia's setuid helper, so dyld drops an inherited
+// DYLD_INSERT_LIBRARIES; inserted by path instead. iOS 7 (the fat tlsshim-ios7 has the armv7 slice).
+static const char* const kTlsShimAptRule = "/usr/lib/apt/methods/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/tlsshim.dylib";
 static void seed_tls_shim(const std::string& ov, NSString* res = @"tlsshim") {
     NSString* dylib = [NSBundle.mainBundle pathForResource:res ofType:@"guest"];
     if (!dylib) { LOG("no tlsshim.dylib in this build: HTTPS stays with the OS's own TLS"); return; }
@@ -433,6 +436,7 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     // The per-app fixes are iOS 6 only (apprt/ios/guest/appcompat.c), as on the iPhone.
     set_app_compat_env(false);
     set_exec_rule(kTlsShimRule, false);
+    set_exec_rule(kTlsShimAptRule, false);
     set_exec_rule(kJbmeRule, false);
     set_exec_rule(kJbmeSbRule, false);
     set_exec_rule(kCydiaUiRule, false);
@@ -456,6 +460,8 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
         seed_app_compat(ov);
         seed_tls_shim(ov);
     }
+    if (const ipsw::Firmware* f7 = ipsw::known_firmware(profile_name()); f7 && f7->version[0] == '7' && f7->version[1] == '.')
+        { seed_tls_shim(ov, @"tlsshim-ios7"); set_exec_rule(kTlsShimAptRule, true); }   // fat arm64 (5s system apps) + armv7
     NSBundle* b = NSBundle.mainBundle;
     // armv6 guests: the armv6 builds (apprt/ios/guest/armv6fix.py). iPhone OS 1/2 always are.
     const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
