@@ -137,6 +137,10 @@ bool select(const std::string& spec, const std::string& root, const std::string&
 const Profile& current();
 inline const Os& os() { return *current().os; }
 inline const Device& dev() { return *current().dev; }
+// iOS 6 only: change the panel size while running (the caller resizes display, HID and gfx and restarts the UI).
+// stock_screen = the selected device's own panel.
+bool set_screen(unsigned w, unsigned h);
+void stock_screen(unsigned& w, unsigned& h);
 // iPhone OS 1.x or 2.x: armv6, no dyld shared cache, the 1.x CoreSurface protocol (gfx v1), no GL override.
 inline bool pre3() { const char* v = os().version; return (v[0] == '1' || v[0] == '2') && v[1] == '.'; }
 // iOS 7 or later (xnu-2422+).

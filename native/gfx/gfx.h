@@ -164,6 +164,9 @@ public:
     // Warm reboot, every guest task gone: framebuffer (id 1) pixels to black, layers off, screen black, as the
     // boot loader leaves a device. Else the next boot's first swap shows the last boot's screen.
     void resetForBoot();
+    // iOS 6 live panel switch (main.cpp "screen"): the framebuffer, the screen copy and surface 1 take the new size;
+    // surface 1 gets a fresh backing at its next lookup. The caller has ended every task that mapped the old one.
+    void setSize(uint32_t w, uint32_t h);
     std::mutex screenMu;          // guards screen and serialises present()
     std::vector<uint32_t> screen;  // last composed frame
     std::vector<uint32_t> composeSpare_;  // (screenMu) the frame before it: composeLayers reuses its memory

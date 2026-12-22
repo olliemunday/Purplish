@@ -207,6 +207,26 @@ static double cpu_seconds() {
 }
 // Start of the current boot (a warm reboot starts another): the first-frame line also gives the time and CPU since it.
 static std::atomic<double> g_boot_t0{0}, g_boot_cpu0{0};
+static std::atomic<uint32_t> g_disp_w{0};   // width of the frames the display takes (changes with the iOS 6 live panel switch)
+static std::function<bool(unsigned, unsigned)> g_set_screen;   // set once the boot has built its parts
+// Host apps: switch the iOS 6 panel size (pixels) now. False when refused or an old task did not end.
+extern "C" int ios_user_set_screen(int w, int h) { return g_set_screen && g_set_screen((unsigned)w, (unsigned)h); }
+extern "C" int purplish_screen_mode(unsigned* w, unsigned* h);   // profile/profile.cpp
+extern "C" bool purplish_adaptive_exchange(bool on);
+// The host UI's Adaptive Screen changed (PURPLISH_SCREEN_ADAPTIVE set, iOS 6): the panel follows, live. Before the
+// guest is up it only records the state, which the next boot's panel size reads.
+extern "C" void purplish_set_adaptive(bool on) {
+    if (purplish_adaptive_exchange(on) == on || !g_set_screen) return;
+    unsigned w = 0, h = 0, sw = 0, sh = 0;
+    if (!purplish_screen_mode(&w, &h)) return;
+    profile::stock_screen(sw, sh);
+    if (!sw) return;
+    static std::mutex mu;   // one switch at a time, in toggle order
+    std::thread([on, w, h, sw, sh] {
+        std::lock_guard<std::mutex> lk(mu);
+        if (g_set_screen) g_set_screen(on ? w : sw, on ? h : sh);
+    }).detach();
+}
 
 #ifdef IOS_USER_GLES
 // GL guest service: one renderer per process, called on the trapping guest thread.
@@ -801,7 +821,9 @@ int main(int argc, char** argv) {
 #endif
         gc.width = pdev.screen_w;
         gc.height = pdev.screen_h;
+        g_disp_w = pdev.screen_w;
         gc.present = [disp, &first_frame, &spinning](const uint32_t* px, uint32_t w, uint32_t) {
+            if (w != g_disp_w.load(std::memory_order_relaxed)) return;   // a frame of the size before a live panel switch
             spinning.store(false, std::memory_order_relaxed);
             disp->present(px, (int)w);
             if (!first_frame.exchange(true))
@@ -1155,6 +1177,54 @@ int main(int argc, char** argv) {
         if (down && t.exe.size() >= 11 && t.exe.compare(t.exe.size() - 11, 11, "/backboardd") == 0) start_spinner();
     };
     std::atomic<kern::Task*> root_task{task};
+    // Live panel switch (iOS 6, "screen WxH" script command, ios_user_set_screen): the profile, GSCapabilities and the
+    // apps' full-screen rule take the new size, then backboardd and every app end and launchd starts them again at
+    // that size (a respring). The display, HID and gfx resize once the old tasks are gone: they hold the old surface 1.
+    // Needs the full-screen rule in IOSUSER_EXEC_ENV (set with PURPLISH_SCREEN at boot) for apps to fill the new size.
+    g_set_screen = [&, disp, hidDev, gfxDev](unsigned w, unsigned h) -> bool {
+        if (!profile::set_screen(w, h)) { fprintf(stderr, "ios-user: screen %ux%u refused (iOS 6, even, 640+ wide, portrait)\n", w, h); return false; }
+        double t0 = since_start();
+        unsigned sw0 = 0, sh0 = 0;
+        profile::stock_screen(sw0, sh0);
+        char spec[48];
+        snprintf(spec, sizeof spec, "PURPLISH_FS_PT=%ux%u", (w == sw0 && h == sh0) ? 0u : w / 2, (w == sw0 && h == sh0) ? 0u : h / 2);
+        if (const char* cur = getenv("IOSUSER_EXEC_ENV")) {
+            std::string v = cur;
+            if (size_t p = v.find("PURPLISH_FS_PT="); p != std::string::npos) {
+                size_t e = v.find_first_of(",;", p);
+                v.replace(p, (e == std::string::npos ? v.size() : e) - p, spec);
+                setenv("IOSUSER_EXEC_ENV", v.c_str(), 1);
+            }
+        }
+        if (!overlay.empty()) kern::seed_screen_dims(overlay);
+        std::vector<kern::Task*> doomed;
+        {
+            std::lock_guard<std::mutex> lk(k.ipc.mu);
+            for (auto& t : k.tasks) {
+                if (t->zombie || t->exiting) continue;
+                const std::string& e = t->exe;
+                if ((e.size() >= 11 && e.compare(e.size() - 11, 11, "/backboardd") == 0) || e.find(".app/") != std::string::npos) {
+                    doomed.push_back(t.get());
+                    k.post_signal(*t, 9);   // SIGKILL: launchd sees a crash and restarts it (exit 0 would read as a shutdown)
+                }
+            }
+        }
+        size_t left = 0;
+        {
+            std::unique_lock<std::mutex> lk(k.ipc.mu);
+            k.ipc.cv.wait_for(lk, std::chrono::seconds(10), [&] {
+                left = 0;
+                for (kern::Task* t : doomed) left += !t->zombie;
+                return left == 0;
+            }, kern::ipc::WaitPoint::HostMain);
+        }
+        gfxDev->setSize(w, h);
+        hidDev->setSize((int)w, (int)h);
+        disp->resize((int)w, (int)h);
+        g_disp_w = w;
+        fprintf(stderr, "ios-user: screen -> %ux%u (%zu tasks ended, %zu left) in %.2f s\n", w, h, doomed.size(), left, since_start() - t0);
+        return left == 0;
+    };
     std::atomic<bool> rebooting{false};
     auto warm_reboot = [&](int howto) {
         double t0 = since_start();
@@ -1478,6 +1548,9 @@ int main(int argc, char** argv) {
                     const double t = since_start(), c = cpu_seconds();
                     fprintf(stderr, "[glue] cpu %s: %.2f s wall, %.1f s cpu; boot +%.2f s, cpu +%.1f s\n", w.size() > 1 ? w[1].c_str() : "-", t, c,
                             t - g_boot_t0.load(), c - g_boot_cpu0.load());
+                } else if (w[0] == "screen" && w.size() > 1) {   // screen 640x1136 (pixels, iOS 6): respring at that size
+                    unsigned sw = 0, sh = 0;
+                    if (sscanf(w[1].c_str(), "%ux%u", &sw, &sh) == 2 && g_set_screen) g_set_screen(sw, sh);
                 } else if (w[0] == "quit") {
                     finish(0, "script quit");
                 }

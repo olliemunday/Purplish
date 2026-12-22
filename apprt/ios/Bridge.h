@@ -16,6 +16,7 @@ CGImageRef purplish_copy_frame_image(void) CF_RETURNS_RETAINED; // latest frame 
 bool purplish_frame_to_texture(void* tex, uint64_t* serial); // latest frame into an id<MTLTexture> (BGRA8, frame size) if newer
 bool purplish_frame_size(int* w, int* h);       // guest screen size in pixels; false before a display
 void purplish_set_screen_shown(bool on);        // false: 2D screen view hidden under the 3D phone, not drawn
+void purplish_set_adaptive(bool on);               // Adaptive Screen on/off: iOS 6 panel follows when PURPLISH_SCREEN_ADAPTIVE is set
 bool purplish_package_dir(const char* profile, char* buf, int n);   // a profile's iOS package dir (may not exist)
 int purplish_delete_package(const char* profile, bool user_only);   // another (not picked) iOS: user data or all; 1 = done
 // Settings > Storage > Files: a profile's guest rootfs and overlay dirs (the running iOS's when it is the picked one);

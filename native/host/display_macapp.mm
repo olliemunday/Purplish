@@ -94,6 +94,13 @@ public:
         return img;
     }
 
+    void resize(int ww, int hh) override {   // iOS 6 live panel switch
+        std::lock_guard<std::mutex> lk(mu);
+        w = ww;
+        h = hh;
+        frame.assign((size_t)ww * hh, 0xff000000u);
+        lit.store(false, std::memory_order_relaxed);   // the boot logo covers the screen until the new size's first lit frame
+    }
     void present(const uint32_t* px, int stride) override {
         {
             std::lock_guard<std::mutex> lk(mu);

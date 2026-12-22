@@ -53,6 +53,8 @@ public:
     virtual ~Display() = default;
 
     // Copy a frame (0xAARRGGBB words, B,G,R,A in memory, `stridePixels` per row). Any thread.
+    // The guest panel changed size (iOS 6 live switch): later present() calls carry frames of the new size.
+    virtual void resize(int width, int height) {}
     virtual void present(const uint32_t* pixels, int stridePixels) = 0;
     // Write the latest frame as PNG. Any thread. Returns false on failure.
     virtual bool savePNG(const std::string& path) = 0;

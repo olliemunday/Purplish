@@ -6,5 +6,6 @@ current-version: 228
 exports:
   - targets: [ armv7-ios ]
     symbols: [ _objc_getClass, _sel_registerName, _class_getInstanceMethod, _class_getClassMethod, _method_getImplementation,
-               _method_setImplementation, _objc_msgSend, _objc_autoreleasePoolPush, _objc_autoreleasePoolPop ]
+               _method_setImplementation, _objc_msgSend, _objc_autoreleasePoolPush, _objc_autoreleasePoolPop,
+               _objc_msgSend_stret, _object_getClass, _class_getName, _class_replaceMethod, _method_getTypeEncoding ]
 ...

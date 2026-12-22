@@ -1,4 +1,5 @@
 // Profile tables and selection (profile/profile.h, profile/README.md).
+#include <atomic>
 #include "profile/profile.h"
 
 #include <sys/mount.h>
@@ -300,6 +301,40 @@ static const Os kOses[] = {
 };
 
 static Profile g_cur;
+// Panel size override (PURPLISH_SCREEN at boot, set_screen() while running): a copy of the device with another screen.
+static Device g_screen_dev;
+static std::atomic<bool> g_adaptive_ui{false};   // the host UI's Adaptive Screen is on
+static bool parse_panel(const char* s, unsigned& w, unsigned& h) {
+    return s && sscanf(s, "%ux%u", &w, &h) == 2 && w >= 640 && h >= w && w <= 2048 && h <= 4096 && !(w & 1) && !(h & 1);
+}
+// Hidden iOS 6 custom panel (see select()): PURPLISH_SCREEN=<w>x<h> pixels always, or PURPLISH_SCREEN_ADAPTIVE=<w>x<h>
+// only while the host UI's Adaptive Screen is on (purplish_set_adaptive; the toggle switches it live).
+// Returns 0 off, 1 custom panel now (w, h), 2 capable but stock now (w, h = the adaptive size).
+extern "C" int purplish_screen_mode(unsigned* w, unsigned* h) {
+    unsigned aw = 0, ah = 0;
+    const char* ae = getenv("PURPLISH_SCREEN_ADAPTIVE");
+    if (ae && *ae && parse_panel(ae, aw, ah)) {
+        *w = aw; *h = ah;
+        return g_adaptive_ui.load() ? 1 : 2;
+    }
+    if (const char* e = getenv("PURPLISH_SCREEN"); e && *e) {
+        if (parse_panel(e, *w, *h)) return 1;
+        fprintf(stderr, "ios-user: PURPLISH_SCREEN=%s ignored (want <w>x<h> pixels, even, 640+ wide, portrait)\n", e);
+    }
+    return 0;
+}
+extern "C" bool purplish_adaptive_exchange(bool on) { return g_adaptive_ui.exchange(on); }
+static uint32_t g_stock_w = 0, g_stock_h = 0;
+bool set_screen(unsigned w, unsigned h) {
+    if (!g_cur.dev || !g_cur.os || g_cur.os->version[0] != '6' || g_cur.os->version[1] != '.') return false;   // iOS 6 only
+    if (w < 640 || h < w || w > 2048 || h > 4096 || (w & 1) || (h & 1)) return false;
+    if (g_cur.dev != &g_screen_dev) g_screen_dev = *g_cur.dev;
+    g_screen_dev.screen_w = w;
+    g_screen_dev.screen_h = h;
+    g_cur.dev = &g_screen_dev;
+    return true;
+}
+void stock_screen(unsigned& w, unsigned& h) { w = g_stock_w; h = g_stock_h; }
 
 std::string Profile::name() const {
     return std::string(os ? os->id : "?") + ":" + (dev ? dev->id : "?");
@@ -405,18 +440,14 @@ bool select(const std::string& spec, const std::string& root, const std::string&
     // 375x667-point screen. Scale stays 2 (even, 640+ wide): everything that sizes the screen (display, HID, IOMFB
     // GetDisplaySize, DT display-scale) reads screen_w/h, so SpringBoard draws the whole panel. Apps still letterbox
     // to 480/568 points until the guest full-screen dylib (apprt/ios/guest/fullscreen.c) tells UIKit the new size.
-    static Device screen_dev;
-    if (const char* s = getenv("PURPLISH_SCREEN"); s && *s && o->version[0] == '6' && o->version[1] == '.') {   // iOS 6 only
-        unsigned w = 0, h = 0;
-        if (sscanf(s, "%ux%u", &w, &h) == 2 && w >= 640 && h >= w && w <= 2048 && h <= 4096 && !(w & 1) && !(h & 1)) {
-            screen_dev = *d;
-            screen_dev.screen_w = w;
-            screen_dev.screen_h = h;
-            d = &screen_dev;
-            fprintf(stderr, "ios-user: PURPLISH_SCREEN: %ux%u pixels (%ux%u points)\n", w, h, w / 2, h / 2);
-        } else {
-            fprintf(stderr, "ios-user: PURPLISH_SCREEN=%s ignored (want <w>x<h> pixels, even, 640+ wide, portrait)\n", s);
-        }
+    g_stock_w = d->screen_w;   // set_screen() can go back to the panel the device really has
+    g_stock_h = d->screen_h;
+    if (unsigned w = 0, h = 0; o->version[0] == '6' && o->version[1] == '.' && purplish_screen_mode(&w, &h) == 1) {   // iOS 6 only
+        g_screen_dev = *d;
+        g_screen_dev.screen_w = w;
+        g_screen_dev.screen_h = h;
+        d = &g_screen_dev;
+        fprintf(stderr, "ios-user: custom panel: %ux%u pixels (%ux%u points)\n", w, h, w / 2, h / 2);
     }
     g_cur.os = o;
     g_cur.dev = d;

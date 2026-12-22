@@ -534,6 +534,34 @@ void Gfx::resetForBoot() {
     std::fill(screen.begin(), screen.end(), 0xff000000u);
 }
 
+void Gfx::setSize(uint32_t w, uint32_t h) {
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (auto s = find(1)) {
+            s->width = w;
+            s->height = h;
+            s->bytesPerRow = w * 4;
+            s->allocSize = w * h * 4;
+            s->hostMem.reset();
+#ifdef IOS_USER_SOFT_MMU
+            s->memObj.reset();
+#endif
+            s->hostSize = s->stateOff = 0;
+            s->maps.clear();
+            s->views.clear();
+            s->owner = nullptr;
+            s->address = s->statePtr = 0;
+        }
+    }
+    std::lock_guard<std::mutex> lk(screenMu);
+    cfg.width = w;
+    cfg.height = h;
+    for (auto& L : layers) L = Layer{};
+    bgColor = 0xff000000u;
+    screen.assign((size_t)w * h, 0xff000000u);
+    composeSpare_.clear();
+}
+
 uint32_t paceSerial(const Surface& s) {
     if (uint32_t t = perf::pace_tag_get(s.id)) return t;
     for (auto& [h, va] : s.maps)

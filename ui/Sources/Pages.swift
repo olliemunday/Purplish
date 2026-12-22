@@ -870,6 +870,12 @@ struct GraphicsPage: View {
             }
             Section {
                 Toggle("120Hz Refresh", isOn: $m.hz120)
+                Toggle(isOn: $m.hiRes6) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("iOS 6 High Resolution")
+                        Text("iPhone 6 size screen while Adaptive Screen is on. Takes effect at the next iOS start.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 if m.hz120 {
                     Toggle(isOn: $m.hz120FrameGen) {
                         VStack(alignment: .leading, spacing: 2) {

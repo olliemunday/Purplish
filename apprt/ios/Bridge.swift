@@ -18,6 +18,7 @@ final class DeviceBackend: EmulatorBackend {
         return purplish_frame_size(&w, &h) ? CGSize(width: Int(w), height: Int(h)) : nil
     }
     func setScreenShown(_ on: Bool) { purplish_set_screen_shown(on) }
+    func setAdaptiveScreen(_ on: Bool) { purplish_set_adaptive(on) }
     func packageDir(_ profile: String) -> URL? {
         var buf = [CChar](repeating: 0, count: 1024)
         return purplish_package_dir(profile, &buf, Int32(buf.count)) ? URL(fileURLWithPath: String(cString: buf)) : nil

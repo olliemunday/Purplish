@@ -150,6 +150,7 @@ public:
         st_->v6 = cfg_.v6;
     }
 
+    void setSize(int w, int h) override { cfg_.width = w; cfg_.height = h; }
     void touch(Phase ph, int x, int y) override { touches({Contact{0, ph, (float)x, (float)y}}); }
 
     void touchNormalized(Phase ph, float x, float y) override { touchesNormalized({Contact{0, ph, x, y}}); }

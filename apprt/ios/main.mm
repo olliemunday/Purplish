@@ -689,13 +689,14 @@ static void seed_cydia_ui(const std::string& ov) {
 // PURPLISH_SCREEN=<w>x<h> test switch (purplish.env; native/profile/profile.cpp sizes the panel): fullscreen.dylib
 // (apprt/ios/guest/fullscreen.c) tells every app's UIKit the panel's point size, so apps fill it instead of the
 // 480-point letterbox. iOS 6 only. The rule carries the size, so the one set last boot is remembered to clear it.
+extern "C" int purplish_screen_mode(unsigned* w, unsigned* h);   // native/profile/profile.cpp
 static std::string g_fullscreen_rule;
 static void seed_fullscreen(const std::string& ov, bool on) {
     if (!g_fullscreen_rule.empty()) set_exec_rule(g_fullscreen_rule, false);
     g_fullscreen_rule.clear();
     unsigned w = 0, h = 0;
-    const char* s = getenv("PURPLISH_SCREEN");
-    if (!on || !s || sscanf(s, "%ux%u", &w, &h) != 2 || w < 640 || h < w || (w & 1) || (h & 1)) return;
+    const int mode = purplish_screen_mode(&w, &h);   // 0 off, 1 custom panel now, 2 PURPLISH_SCREEN_ADAPTIVE with Adaptive off
+    if (!on || !mode) return;
     std::string dylib = guest_resource(@"fullscreen");
     if (dylib.empty()) { LOG("no fullscreen.dylib in this build: PURPLISH_SCREEN apps stay letterboxed"); return; }
     namespace fs = std::filesystem;
@@ -705,10 +706,10 @@ static void seed_fullscreen(const std::string& ov, bool on) {
         LOG("fullscreen: seed failed (%s)", ec.message().c_str());
         return;
     }
-    g_fullscreen_rule = "/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/fullscreen.dylib,PURPLISH_FS_PT=" +
-                        std::to_string(w / 2) + "x" + std::to_string(h / 2);
+    g_fullscreen_rule = ".app/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/fullscreen.dylib,PURPLISH_FS_PT=" +
+                        (mode == 1 ? std::to_string(w / 2) + "x" + std::to_string(h / 2) : std::string("0x0"));   // 0x0: apps stay stock until a live switch
     set_exec_rule(g_fullscreen_rule, true);
-    LOG("fullscreen: apps at %ux%u points", w / 2, h / 2);
+    LOG("fullscreen: apps at %ux%u points%s", w / 2, h / 2, mode == 1 ? "" : " (when Adaptive)");
 }
 
 static bool seed_app_installer(const std::string& pkg, const std::string& ov) {

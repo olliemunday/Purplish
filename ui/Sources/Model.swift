@@ -147,6 +147,7 @@ protocol EmulatorBackend: AnyObject {
     func frameToTexture(_ tex: MTLTexture, serial: inout UInt64) -> Bool
     func frameSize() -> CGSize?
     func setScreenShown(_ on: Bool)
+    func setAdaptiveScreen(_ on: Bool)
     func frameCounts() -> (screen: UInt64, gl: UInt64)
     func perfUsage() -> PerfUsage?
     func packageDir(_ profile: String) -> URL?
@@ -159,6 +160,8 @@ extension EmulatorBackend {
     func frameSize() -> CGSize? { nil }
     /// false while the 3D phone covers the 2D screen view: it is not drawn then.
     func setScreenShown(_ on: Bool) {}
+    /// Adaptive Screen on/off: the iOS 6 panel switches to the hidden PURPLISH_SCREEN_ADAPTIVE size and back.
+    func setAdaptiveScreen(_ on: Bool) {}
     /// Show FPS: frames presented to the screen and guest GL frames presented, since start.
     func frameCounts() -> (screen: UInt64, gl: UInt64) { (0, 0) }
     /// Performance Monitor: app memory and JIT cache use. nil = not available.
@@ -303,6 +306,16 @@ final class EmuModel: ObservableObject {
             if hz120 { setenv("PURPLISH_VSYNC_HZ", "120", 1) } else { unsetenv("PURPLISH_VSYNC_HZ") }
         }
     }
+    /// Settings > Graphics > Experimental > iOS 6 High Resolution: the iOS 6 panel is 750x1334 (375x667 points, iPhone 6
+    /// size) while Adaptive Screen is on, and fullscreen.dylib is injected so apps fill it. Off: nothing is injected and
+    /// the device's own panel is used. PURPLISH_SCREEN_ADAPTIVE (native/profile/profile.cpp), from the next iOS start.
+    static let hiRes6Size = "750x1334"
+    @Published var hiRes6: Bool {
+        didSet {
+            writeEnv("PURPLISH_SCREEN_ADAPTIVE", hiRes6 ? EmuModel.hiRes6Size : nil)
+            if hiRes6 { setenv("PURPLISH_SCREEN_ADAPTIVE", EmuModel.hiRes6Size, 1) } else { unsetenv("PURPLISH_SCREEN_ADAPTIVE") }
+        }
+    }
     /// 120 Hz > Frame Generation (experimental, off): VideoToolbox makes a frame between each two frames of a game
     /// held to 60 Hz (PURPLISH_FRAMEGEN, native/host/framegen.mm). Applies within a second.
     @Published var hz120FrameGen: Bool {
@@ -420,7 +433,10 @@ final class EmuModel: ObservableObject {
     /// Adaptive screen: the iOS screen fills the width, only the Home button below; off = iPhone 4 drawn at real size.
     /// A UI choice, applies at once (UserDefaults, not purplish.env).
     @Published var displayMode: DisplayMode = EmuModel.savedDisplayMode() {
-        didSet { UserDefaults.standard.set(displayMode.rawValue, forKey: "displayMode") }
+        didSet {
+            UserDefaults.standard.set(displayMode.rawValue, forKey: "displayMode")
+            if (displayMode == .adaptive) != (oldValue == .adaptive) { backend.setAdaptiveScreen(displayMode == .adaptive) }
+        }
     }
     /// The 2D adaptive layout (PhoneView). Also when the 3D model is missing from the bundle: then PhoneView draws
     /// the phone for Real Size and Free too.
@@ -678,11 +694,14 @@ final class EmuModel: ObservableObject {
 
     init(backend: EmulatorBackend) {
         self.backend = backend
+        backend.setAdaptiveScreen(EmuModel.savedDisplayMode() == .adaptive)   // before the first boot reads the panel size
         envURL = PlatformInfo.documentsURL.appendingPathComponent("purplish.env")
         let env = EmuModel.readEnv(envURL)
         perfLog = (Int(env["PURPLISH_PERF"] ?? "0") ?? 0) != 0
         hz120 = env["PURPLISH_VSYNC_HZ"] == "120"
         hz120FrameGen = env["PURPLISH_FRAMEGEN"] == "1"
+        hiRes6 = env["PURPLISH_SCREEN_ADAPTIVE"] != nil
+        if let v = env["PURPLISH_SCREEN_ADAPTIVE"] { setenv("PURPLISH_SCREEN_ADAPTIVE", v, 0) }
         jitCacheMB = Int(env["PURPLISH_POOL_MB"] ?? "") ?? 0
         precompileDefault = UserDefaults.standard.bool(forKey: "pcacheDefault")
         precompileOverride = UserDefaults.standard.dictionary(forKey: "pcacheOverride") as? [String: Bool] ?? [:]

@@ -92,6 +92,8 @@ public:
     static std::shared_ptr<Hid> create(Config cfg);
     virtual ~Hid() = default;
     // Pixel coordinates (0..width-1, 0..height-1), as host::Display delivers them. Thread safe.
+    // The panel changed size (iOS 6 live switch): touch() coordinates are in the new pixel space from now on.
+    virtual void setSize(int w, int h) = 0;
     virtual void touch(Phase phase, int x, int y) = 0;
     virtual void touchNormalized(Phase phase, float x, float y) = 0;
     // Multitouch: one digitizer event per call carrying every finger that is down (changed fingers with

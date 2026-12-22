@@ -243,7 +243,7 @@ static void seed_ios40_gscap(const std::string& overlay) {
 // UIKit processes launched before that (and SpringBoard itself) read the copy mkoverlay or the last boot left. When
 // the panel size differs from it (PURPLISH_SCREEN, profile.cpp), set main-screen-width/height to the panel pixels.
 // A file that already matches is left byte-identical.
-static void seed_screen_dims(const std::string& overlay) {
+void seed_screen_dims(const std::string& overlay) {
     std::string path = overlay + "/private/var/shm/GSCapabilities";
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return;
@@ -1111,7 +1111,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_no_telephony(root, overlay);
     seed_no_legal_text(overlay);
     seed_ios40_gscap(overlay);
-    if (getenv("PURPLISH_SCREEN") && !strncmp(profile::os().version, "6.", 2)) seed_screen_dims(overlay);
+    if ((getenv("PURPLISH_SCREEN") || getenv("PURPLISH_SCREEN_ADAPTIVE")) && !strncmp(profile::os().version, "6.", 2)) seed_screen_dims(overlay);
     seed_ios2_carrier_label(root, overlay);
     seed_video_decoders(overlay);
     seed_camera_plugin(root, overlay);
