@@ -549,11 +549,15 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
         EV_SET(&hc, ident, c.filter, c.flags | EV_RECEIPT, c.fflags, c.data, (void*)(uintptr_t)c.udata);   // 64-bit data/udata pass whole (host struct kevent)
         struct kevent res;
         struct timespec zero = {0, 0};
+        // g_mu across the host change and the regs update: a knote that is ready at once (a connection already waiting on
+        // a listening socket) can be fetched by another thread before this one records it. That thread took it for a
+        // stale knote and deleted it, so lockdownd never accepted again (boot stuck at the Apple logo).
+        std::unique_lock<std::mutex> reg_lk(g_mu, std::defer_lock);
+        if (fd_filter(c.filter)) reg_lk.lock();
         int n = hostio::kevent(kqfd, &hc, 1, &res, 1, &zero);
         int32_t err = (n == 1 && (res.flags & EV_ERROR)) ? (int32_t)res.data : (n < 0 ? errno : 0);
         if (err && k.trace) fprintf(stderr, "[kq] change ident %llu filter %d -> error %d\n", (unsigned long long)c.ident, c.filter, err);
         if (fd_filter(c.filter)) {
-            std::lock_guard<std::mutex> g(g_mu);
             auto& regs = g_kqs[kqfd].regs;
             auto it = std::find_if(regs.begin(), regs.end(), [&](const FdReg& r) { return r.gfd == (int)(uint32_t)c.ident && r.filter == c.filter; });
             if (c.flags & EV_DELETE) { if (it != regs.end() && err != EINPROGRESS) regs.erase(it); }   // EINPROGRESS: the host defers it (kDispatch2)
@@ -570,6 +574,7 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
                 }
             }
         }
+        if (reg_lk.owns_lock()) reg_lk.unlock();
         if ((err || (c.flags & EV_RECEIPT)) && !emit(errev(c, err), err)) break;
     }
     if (fatal) {
@@ -645,8 +650,8 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
             uint64_t ident = (uint32_t)hev[i].ident;
             if (fd_filter(hev[i].filter)) {
                 int g = -1;
+                std::unique_lock<std::mutex> gl(g_mu);   // held to the stale delete: the fd number must not be registered again between
                 {
-                    std::lock_guard<std::mutex> gl(g_mu);
                     auto& regs = g_kqs[kqfd].regs;
                     auto it = std::find_if(regs.begin(), regs.end(), [&](const FdReg& r) { return r.hfd == (int)hev[i].ident && r.filter == hev[i].filter; });
                     if (it != regs.end()) {
