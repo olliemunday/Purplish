@@ -12,6 +12,7 @@ void purplish_set_upscale(int mode, float stops); // native/host/upscale.mm: 0 s
 uint64_t purplish_frames_presented(void);
 void purplish_motion(float ax, float ay, float az); // accelerometer, g, device frame (portrait upright = 0,-1,0): Mac rotation
 uint64_t purplish_gl_frames(void);              // native/host/display_*.mm: guest GL frames presented (Show FPS)
+void purplish_perf_usage(uint64_t* memory, uint64_t* jit_used, uint64_t* jit_size); // native/host/perf.cpp (Performance Monitor)
 bool purplish_frame_lit(void);                  // first non-black frame presented
 CGImageRef purplish_copy_frame_image(void) CF_RETURNS_RETAINED; // latest frame (3D phone), NULL before a display
 bool purplish_frame_to_texture(void* tex, uint64_t* serial); // latest frame into an id<MTLTexture> (BGRA8, frame size) if newer

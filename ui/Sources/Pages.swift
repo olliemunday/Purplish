@@ -866,6 +866,7 @@ struct GraphicsPage: View {
             }
             Section("Debug") {
                 Toggle("Show FPS", isOn: $m.showFPS)
+                Toggle("Performance Monitor", isOn: $m.showPerf)
             }
             Section {
                 Toggle("120Hz Refresh", isOn: $m.hz120)

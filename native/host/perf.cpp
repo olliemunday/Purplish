@@ -54,6 +54,7 @@ void dynarmic_jit_pressure_stats(unsigned long long* reclaims, unsigned long lon
                                  unsigned long long* alloc_failures, unsigned long long* small_chunks,
                                  unsigned long long* bails);
 }
+extern "C" void dynarmic_jit_space_stats(size_t* sc_bytes, size_t* task_bytes, size_t* task_spaces, size_t* tails);
 
 #ifdef OAKNUT_DUAL_MAP
 extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t* size);   // cpu/dual_map.cpp
@@ -1572,4 +1573,24 @@ void host_tick_slow() {
 }  // namespace perf
 
 extern "C" double purplish_perf_t(void) { return perf::t_s(); }
+
+// Performance Monitor (host app): the app's phys_footprint and the JIT code cache in use. jit_size is the pool's size;
+// without a pool (Mac, no debugger) jit_used is the code space dynarmic has reserved (A32 + A64) and jit_size is 0.
+extern "C" void purplish_perf_usage(uint64_t* memory, uint64_t* jit_used, uint64_t* jit_size) {
+    task_vm_info_data_t ti;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    *memory = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&ti, &n) == KERN_SUCCESS ? ti.phys_footprint : 0;
+#ifdef OAKNUT_DUAL_MAP
+    size_t live = 0, hw = 0, size = 0;
+    if (purplish_jit_pool_usage(&live, &hw, &size)) {
+        *jit_used = live;
+        *jit_size = size;
+        return;
+    }
+#endif
+    size_t sc = 0, task = 0, spaces = 0, tails = 0;
+    dynarmic_jit_space_stats(&sc, &task, &spaces, &tails);
+    *jit_used = sc + task;
+    *jit_size = 0;
+}
 #endif  // !IOS_USER_COOPERATIVE

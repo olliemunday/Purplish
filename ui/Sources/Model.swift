@@ -104,6 +104,11 @@ enum Phase: Int {
 // with no finger (⌥-click on the Mac).
 enum HWButton: Int { case home = 0, power = 1, volUp = 2, volDown = 3, ringer = 4, homePress = 5 }
 
+/// Performance Monitor sample, in bytes. jitSize 0: no fixed cache size (no JIT pool).
+struct PerfUsage: Equatable {
+    var memory: UInt64 = 0, jitUsed: UInt64 = 0, jitSize: UInt64 = 0
+}
+
 /// The seam to the emulator. iPhone: apprt/ios/Bridge.swift. Mac: apprt/mac/MacApp.swift. Simulator: ui/Sim/SimApp.swift (mock).
 protocol EmulatorBackend: AnyObject {
     func screenView() -> PlatformView
@@ -143,6 +148,7 @@ protocol EmulatorBackend: AnyObject {
     func frameSize() -> CGSize?
     func setScreenShown(_ on: Bool)
     func frameCounts() -> (screen: UInt64, gl: UInt64)
+    func perfUsage() -> PerfUsage?
     func packageDir(_ profile: String) -> URL?
     func deletePackage(_ profile: String, userOnly: Bool) -> Bool
     func guestFiles(_ profile: String) -> GuestFiles?
@@ -155,6 +161,8 @@ extension EmulatorBackend {
     func setScreenShown(_ on: Bool) {}
     /// Show FPS: frames presented to the screen and guest GL frames presented, since start.
     func frameCounts() -> (screen: UInt64, gl: UInt64) { (0, 0) }
+    /// Performance Monitor: app memory and JIT cache use. nil = not available.
+    func perfUsage() -> PerfUsage? { nil }
     /// Settings > Storage: a profile's iOS package dir (may not exist); nil = unknown or not available.
     func packageDir(_ profile: String) -> URL? { nil }
     /// Another (not picked) iOS: deletes its user data (userOnly) or the whole package. false = refused.
@@ -318,6 +326,12 @@ final class EmuModel: ObservableObject {
     @Published var showFPS: Bool = UserDefaults.standard.bool(forKey: "showFPS") {
         didSet { UserDefaults.standard.set(showFPS, forKey: "showFPS"); fps = nil; fpsLast = nil }
     }
+    /// Settings > Graphics > Performance Monitor (debug, off by default): app memory and JIT cache use, under FPS.
+    @Published var showPerf: Bool = UserDefaults.standard.bool(forKey: "showPerf") {
+        didSet { UserDefaults.standard.set(showPerf, forKey: "showPerf"); perf = nil; perfLast = 0 }
+    }
+    @Published private(set) var perf: PerfUsage?
+    private var perfLast = 0.0
     /// Last whole second: guest GL frames and frames presented to the screen. nil while off or before a second.
     @Published private(set) var fps: (gl: Int, screen: Int)?
     private var fpsLast: (t: Double, screen: UInt64, gl: UInt64)?
@@ -704,11 +718,21 @@ final class EmuModel: ObservableObject {
         fpsLast = (t, c.screen, c.gl)
     }
 
+    /// Performance Monitor: once a second.
+    private func samplePerf() {
+        let t = ProcessInfo.processInfo.systemUptime
+        guard t - perfLast >= 0.95 else { return }
+        perfLast = t
+        let u = backend.perfUsage()
+        if u != perf { perf = u }
+    }
+
     private func tick() {
         let p = backend.poll()
         var ph = Phase(rawValue: p.phase) ?? .starting
         if p.frames > 0 && ph == .booting { ph = .running }   // only a boot in progress (no stale frames on the startup page)
         if showFPS { sampleFPS() }
+        if showPerf { samplePerf() }
         if ph == .off && phase != .off {   // powered off: back to the startup page; the next boot shows the phone again
             autoShown = false
             showSettings = false

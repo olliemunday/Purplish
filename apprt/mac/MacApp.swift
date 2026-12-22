@@ -69,6 +69,11 @@ final class MacBackend: EmulatorBackend {
         return (Int(s), p, String(cString: buf))
     }
     func frameCounts() -> (screen: UInt64, gl: UInt64) { (purplish_frames_presented(), purplish_gl_frames()) }
+    func perfUsage() -> PerfUsage? {
+        var u = PerfUsage()
+        purplish_perf_usage(&u.memory, &u.jitUsed, &u.jitSize)
+        return u
+    }
     func poll() -> (phase: Int, status: String, frames: UInt64) {
         var buf = [CChar](repeating: 0, count: 512)
         let ph = purplish_ui_poll(&buf, buf.count)

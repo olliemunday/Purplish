@@ -26,7 +26,14 @@ struct RootView: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            if m.showFPS && m.showPhone, let f = m.fps { FPSBadge(gl: f.gl, screen: f.screen) }
+            if m.showPhone {
+                VStack(alignment: .leading, spacing: 3) {
+                    if m.showFPS, let f = m.fps { FPSBadge(gl: f.gl, screen: f.screen) }
+                    if m.showPerf, let p = m.perf { PerfBadge(usage: p) }
+                }
+                .padding(6)
+                .allowsHitTesting(false)
+            }
         }
         .phoneChrome(hidden: m.showPhone)
         // The 2D screen view is only drawn while it is seen (Adaptive, or no 3D model): under the 3D phone it is not.
@@ -62,13 +69,29 @@ private struct FPSBadge: View {
     let gl: Int, screen: Int
     var body: some View {
         Text("GL \(gl)  Screen \(screen)")
-            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+            .badgeStyle()
+            .accessibilityLabel("\(gl) GL frames per second, \(screen) screen frames per second")
+    }
+}
+
+/// Settings > Graphics > Performance Monitor: app memory and JIT cache use, under the FPS badge.
+private struct PerfBadge: View {
+    let usage: PerfUsage
+    var body: some View {
+        let memory = "Memory \(usage.memory >> 20) MB"
+        let jit = "JIT \(usage.jitUsed >> 20)" + (usage.jitSize > 0 ? " / \(usage.jitSize >> 20)" : "") + " MB"
+        Text(memory + "\n" + jit)
+            .badgeStyle()
+            .accessibilityLabel(memory + ", " + jit)
+    }
+}
+
+private extension View {
+    func badgeStyle() -> some View {
+        font(.system(size: 12, weight: .semibold, design: .monospaced))
             .foregroundStyle(.white)
             .padding(.horizontal, 6).padding(.vertical, 3)
             .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
-            .padding(6)
-            .allowsHitTesting(false)
-            .accessibilityLabel("\(gl) GL frames per second, \(screen) screen frames per second")
     }
 }
 

@@ -138,6 +138,7 @@ private struct GraphicsSettingsTab: View {
             }
             Section("Debug") {
                 Toggle("Show FPS", isOn: $m.showFPS)
+                Toggle("Performance Monitor", isOn: $m.showPerf)
             }
         }
         .formStyle(.grouped)
