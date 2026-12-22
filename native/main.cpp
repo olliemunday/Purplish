@@ -725,6 +725,8 @@ int main(int argc, char** argv) {
         net::config().apple80211_v2 = true;
         net::config().airport_join_mode = true;
     }
+    if (profile::os().version[0] >= '1' && profile::os().version[0] <= '3')   // 1.x-3.x: same Apple80211 positive RSSI scale as 2.x (SpringBoard/AirPortSettings read RSSI, RSSI_UNIT); dBm gave 1 bar. 4+ take the dBm link event.
+        net::config().apple80211_v2 = true;
     net::setup(overlay, root, trace);
     host::DisplayCallbacks dcb;
     dcb.touch = [hidDev](host::TouchPhase p, int x, int y) {

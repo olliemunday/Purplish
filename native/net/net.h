@@ -36,7 +36,7 @@ struct Config {
     uint32_t mask = 0xffffff00;
     uint32_t router = 0xc0a80201;   // 192.168.2.1
     std::vector<std::string> dns;   // filled from the host's resolv.conf when empty
-    std::string ssid = "ios-user";
+    std::string ssid = "Purplish WiFi";
     bool known_network = false;     // iOS 3 Wi-Fi: seed it into com.apple.wifi.plist (WiFiManager joins only known networks),
                                     // and drive scan/associate through the status device (kWifiStatusDev)
     // SCPreferences folder in the rootfs. iPhone OS 1.x configd keeps it under root's home
@@ -59,6 +59,7 @@ inline bool enabled() { return config().enabled; }
 // net/prefs.cpp: Wi-Fi service in <overlay>/private/var/preferences/SystemConfiguration/preferences.plist
 // unless ours is already there (any other NetworkServices, e.g. configd's DHCP default, is replaced).
 void seed_preferences(const std::string& overlay);
+void seed_region(const std::string& overlay);   // Setup's guessed country from the host region
 // net/prefs.cpp: config().ssid as a known open network in com.apple.wifi.plist, unless the list exists.
 void seed_known_network(const std::string& overlay);
 

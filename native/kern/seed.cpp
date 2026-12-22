@@ -332,8 +332,8 @@ static void seed_no_telephony(const std::string& root, const std::string& overla
 // seed_no_telephony, and a cached MobileGestalt answer does not override it), so the status bar said "Searching…";
 // same keys, same fix. CommCenter itself idles (n41ap 13G36: ~4M guest instructions in 44 s after boot).
 static void seed_ios2_carrier_label(const std::string& root, const std::string& overlay) {
-    const bool ios2 = profile::os().version[0] == '2' && profile::os().version[1] == '.';
-    if (getenv("IOSUSER_TELEPHONY") || !(ios2 || profile::ios8plus())) return;
+    const bool ios123 = profile::os().version[0] >= '1' && profile::os().version[0] <= '3';   // 1.x-3.x: same SBStatusBarNoServiceView strings
+    if (getenv("IOSUSER_TELEPHONY") || !(ios123 || profile::ios7plus())) return;
     const std::string app = "/System/Library/CoreServices/SpringBoard.app";
     DIR* d = opendir((root + app).c_str());
     if (!d) return;

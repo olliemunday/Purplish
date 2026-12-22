@@ -471,9 +471,12 @@ void setup(const std::string& overlay, const std::string& root, bool trace) {
 }
 
 void reseed(const std::string& overlay) {
+    if (!overlay.empty()) seed_region(overlay);
     if (!config().enabled || overlay.empty()) return;
     seed_preferences(overlay);
-    if (config().known_network) seed_known_network(overlay);
+    // iOS 3 autojoins only known networks; iOS 7+ SpringBoard (SBWiFiManager) treats wifi as not primary, so draws no
+    // status bar icon, while the known list is empty ("primary is wifi but no networks known").
+    if (config().known_network || profile::ios7plus()) seed_known_network(overlay);
 }
 
 std::vector<uint8_t> route_sysctl(int af, int op, int arg) {
@@ -1026,7 +1029,10 @@ size_t dns_reply(int pid, uint8_t* p, size_t n, size_t cap, const void* from, un
     if (!q || q + 4 > n) return n;
     const uint16_t qtype = be16(p + q);
     const size_t qend = q + 4;
-    if (blk && is_update_host(name)) {
+    // iOS 7+ Setup (Apple ID Skip) calls setup.icloud.com synchronously and the UI froze ~20 s until the request failed
+    // (the iOS 7 TLS stack cannot talk to today's iCloud). Fail the lookup at once so Skip returns immediately.
+    const bool icloud_setup = profile::ios7plus() && name == "setup.icloud.com";
+    if ((blk && is_update_host(name)) || icloud_setup) {
         p[2] = (uint8_t)(0x80 | (p[2] & 0x79));   // QR, opcode and RD kept; AA, TC off
         p[3] = (uint8_t)((p[3] & 0x80) | 3);      // RA kept, RCODE 3 = NXDOMAIN
         memset(p + 6, 0, 6);                      // no answer, authority or additional records

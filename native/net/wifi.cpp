@@ -7,6 +7,7 @@
 // pointer moves from 0x8c to 0x90 (u64).
 // GET results go to `data` (up to len, len updated) and/or `val`. Struct layouts are the
 // version-prefixed apple80211_*_data records of IO80211Family (all fields 32-bit).
+#include <chrono>
 #include "profile/profile.h"
 #include "net/wifi.h"
 #include "kern/abi64.h"
@@ -46,11 +47,16 @@ struct WlanClient : kern::iokit::UserClient {
             if (!fw) fw = host->map_anywhere(kFwLen);
             if (!nv) nv = host->map_anywhere(kNvLen);
             if (!fw || !nv) { *sout = 0; return (int)0xe00002bd; }   // kIOReturnNoMemory
-            uint8_t m[36] = {};
-            const uint64_t f = fw, fl = kFwLen, n = nv, nl = kNvLen;
-            memcpy(m + 0, &f, 8); memcpy(m + 8, &fl, 8); memcpy(m + 20, &n, 8); memcpy(m + 28, &nl, 8);
-            memcpy(so, m, 36);
-            *sout = 36;
+            // A 64-bit loader (iOS 7 arm64) asks for a 40-byte, naturally aligned struct: NVRAM buffer at 24, its length at 32.
+            // Writing it at 20/28 handed it a garbage destination (0x0001000000000000) and it died in memcpy, which left wifid
+            // waiting ~30 s for the firmware before it showed the Wi-Fi icon.
+            const bool wide = *sout >= 40;
+            const size_t nvo = wide ? 24 : 20, total = wide ? 40 : 36;
+            uint8_t m[40] = {};
+            const uint64_t f = host->is64 ? kern::abi64::va_or_null(fw) : fw, fl = kFwLen, n = host->is64 ? kern::abi64::va_or_null(nv) : nv, nl = kNvLen;   // 64-bit task: window address (offset + 4 GB)
+            memcpy(m + 0, &f, 8); memcpy(m + 8, &fl, 8); memcpy(m + nvo, &n, 8); memcpy(m + nvo + 8, &nl, 8);
+            memcpy(so, m, total);
+            *sout = total;
             return kern::iokit::kIOReturnSuccess;
         }
         if (sout) *sout = 0;
@@ -245,6 +251,14 @@ void link_listener_added() {
     int32_t down = 0, rssi = kRssiMax;
     memcpy(ev + 16, &down, 4);
     memcpy(ev + 20, &rssi, 4);
+    // iOS 7 wifid showed no Wi-Fi icon for ~30 s, until its first scan: replay the whole association a driver posts
+    // (SSID, BSSID, ASSOC_DONE status 0, then link up) so wifid starts out associated with a signal.
+    if (profile::ios7plus()) {   // iOS 4-6 keep their existing behaviour: link up only
+        post_kev(1, 6, 1, 2, ev, 16);          // SSID_CHANGED
+        post_kev(1, 6, 1, 3, ev, 16);          // BSSID_CHANGED
+        uint8_t ad[48] = {'e', 'n', '0'};
+        post_kev(1, 6, 1, 9, ad, sizeof ad);   // ASSOC_DONE: status 0 at 16
+    }
     post_kev(1, 6, 1, 4, ev, sizeof ev);   // LINK_CHANGED: up, rssi at 20
 }
 
@@ -281,8 +295,8 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
         if (!config().known_network && (type == 22 || type == 20)) {
             uint8_t ev[48] = {'e', 'n', '0'};
             int32_t rssi = kRssiMax;
-            if (type == 22 && profile::ios9plus() && !g_user_join.load()) {
-                // iOS 9 wifid resets the radio once at start-up (DISASSOCIATE, no join after it: the boot association is
+            if (type == 22 && profile::ios7plus() && !g_user_join.load()) {
+                // iOS 7+ wifid resets the radio once at start-up (DISASSOCIATE, no join after it: the boot association is
                 // adopted). A real card keeps its association through that; posting link down here left wifid's link
                 // state (and so the status bar Wi-Fi bars) at the 1-bar floor until a later poll.
             } else if (type == 22) {
@@ -312,13 +326,24 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
     // value"); it computes SCALED_RSSI from it and SpringBoard draws ceil(3 * scaled) Wi-Fi bars.
     // en0 is associated from boot here, so no link event ever came and the bars sat at the 1-bar
     // floor. Post one link-up at the first current-network poll, as the driver does on association.
-    static std::atomic<bool> link_posted{false};
-    if ((type == 103 || type == 201) && !link_posted.exchange(true)) {
-        uint8_t ev[48] = {'e', 'n', '0'};
-        int32_t down = 0, rssi = kRssiMax;
-        memcpy(ev + 16, &down, 4);
-        memcpy(ev + 20, &rssi, 4);
-        post_kev(1, 6, 1, 4, ev, sizeof ev);
+    // The one-shot post is lost when wifid is not yet taking events (iOS 7/9 showed no Wi-Fi icon until some later poll
+    // ended up doing it), so repeat it, at most every 3 s, for the first 2 minutes after the first poll. A link-up
+    // event repeated while up is what a roaming driver posts anyway. Types: current network (103/201), scan list
+    // (11), RSSI (16).
+    if (!config().known_network && (type == 103 || type == 201 || type == 11 || type == 16)) {
+        using clk = std::chrono::steady_clock;
+        static std::atomic<int64_t> t0{0}, last{0};
+        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(clk::now().time_since_epoch()).count();
+        int64_t z = 0;
+        t0.compare_exchange_strong(z, now);
+        if (now - t0.load() < 120000 && now - last.load() >= 3000) {
+            last = now;
+            uint8_t ev[48] = {'e', 'n', '0'};
+            int32_t down = 0, rssi = kRssiMax;
+            memcpy(ev + 16, &down, 4);
+            memcpy(ev + 20, &rssi, 4);
+            post_kev(1, 6, 1, 4, ev, sizeof ev);
+        }
     }
     if (type == 11 || type == 201 || type == 103) {   // SCAN_RESULT: one apple80211_scan_result (140 bytes; ie_len/ie_data at 134/136 left 0) per call,
                         // then EIO ends the list (Apple80211 treats any other errno as a failed scan)
@@ -347,9 +372,20 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
         const uint8_t ssid_n = (uint8_t)std::min<size_t>(ssid.size(), 32);
         r[92] = ssid_n;
         memcpy(r + 93, ssid.data(), ssid_n);
-        // iOS 9 (144-byte record): the rate table has one more entry, so ssid_len is at 96 and the SSID at 97
+        // iOS 7+ (iOS 9: 144-byte record): the rate table has one more entry, so ssid_len is at 96 and the SSID at 97
         // (the 4-byte shift showed the Wi-Fi list "user" for "ios-user").
-        if (profile::ios9plus()) {   // scan list and current network (types 11/201/103)
+        if (profile::ios7plus()) {   // scan list and current network (types 11/201/103); iOS 7 asks for 152 bytes (iOS 6: 140), the shifted layout
+            // The same 4-byte shift sits before the rate table: the record gained an snr field (iOS 9 log: the old
+            // placement read noise = our rssi, snr = beacon, rssi = cap, and a garbage cap, so the network counted as
+            // ad hoc and Setup's list dropped it). iOS 7+: noise 18, snr 20, rssi 22, beacon 24, cap 26, bssid 28,
+            // rate count 34, rates 36.
+            const int16_t noise = -92, rssi = (int16_t)(config().apple80211_v2 ? 60 : kRssiMax);
+            memset(r + 16, 0, 92 - 16);
+            put16(18, noise); put16(20, (int16_t)(rssi - noise)); put16(22, rssi);
+            put16(24, 100); put16(26, 0x1);
+            memcpy(r + 28, kBssid, 6);
+            r[34] = 8;
+            memcpy(r + 36, rates, sizeof rates);
             memset(r + 92, 0, 5 + 32);
             r[96] = ssid_n;
             memcpy(r + 97, ssid.data(), ssid_n);
@@ -403,9 +439,12 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
     case 16:                                                                                  // RSSI (dBm)
         // 2.x: {version, num_radios, unit, rssi[4], aggregate, ext[4], ext aggregate}, positive scale
         if (config().apple80211_v2) w = {1, 1, 0, 60, 0, 0, 0, 60, 0, 0, 0, 0, 0};
+        else if (len >= 52)   // iOS 7+ asks for 52 bytes: the same 13-word record in dBm (the short form below left rssi[0] 0)
+            w = {1, 1, 0, (uint32_t)kRssiMax, 0, 0, 0, (uint32_t)kRssiMax, 0, 0, 0, 0, 0};
         else w = {1, 1, (uint32_t)kRssiMax, 0, 0, 0, (uint32_t)kRssiMax, 0};
         break;
-    case 17: w = {1, 1, (uint32_t)-92, 0, 0, 0, (uint32_t)-92, 0}; break;                     // NOISE
+    case 17: if (len >= 52) w = {1, 1, 0, (uint32_t)-92, 0, 0, 0, (uint32_t)-92, 0, 0, 0, 0, 0};
+             else w = {1, 1, (uint32_t)-92, 0, 0, 0, (uint32_t)-92, 0}; break;                     // NOISE
     case 19: oval = 1; w = {1, 1, 1, 0, 0, 0}; break;                                         // POWER: on
     case 27: {                                                                                // SUPPORTED_CHANNELS
         w = {1, 11};

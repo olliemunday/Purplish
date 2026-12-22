@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -149,9 +150,42 @@ void seed_known_network(const std::string& overlay) {
     if (!w) w = D();
     CFStringRef key = S("List of known networks");
     bool have = CFDictionaryContainsKey(w, key);
+    if (have && !config().known_network) {   // iOS 7+: wifid writes an empty list; an empty one counts as absent
+        CFTypeRef cur = CFDictionaryGetValue(w, key);
+        if (cur && CFGetTypeID(cur) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)cur) == 0) have = false;
+    }
     CFRelease(key);
-    if (have) { CFRelease(w); return; }
     const std::string& ssid = config().ssid;
+    if (have) {
+        // Existing setup: the seeded network was called "ios-user" before. iOS 3 autojoins only a known network it sees in
+        // the scan, so rename our own old entry to the current SSID (user-added networks are left alone).
+        key = S("List of known networks");
+        CFArrayRef old = (CFArrayRef)CFDictionaryGetValue(w, key);
+        CFRelease(key);
+        bool changed = false;
+        if (old && CFGetTypeID(old) == CFArrayGetTypeID()) {
+            CFStringRef legacy = S("ios-user");
+            for (CFIndex i = 0; i < CFArrayGetCount(old); i++) {
+                CFMutableDictionaryRef e = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(old, i);
+                if (!e || CFGetTypeID(e) != CFDictionaryGetTypeID()) continue;
+                CFStringRef cur = (CFStringRef)CFDictionaryGetValue(e, CFSTR("SSID_STR"));
+                if (!cur || CFGetTypeID(cur) != CFStringGetTypeID() || !CFEqual(cur, legacy) || ssid == "ios-user") continue;
+                put(e, "SSID_STR", S(ssid.c_str()));
+                put(e, "SSID", CFDataCreate(nullptr, (const UInt8*)ssid.data(), (CFIndex)ssid.size()));
+                changed = true;
+            }
+            CFRelease(legacy);
+        }
+        if (changed) {
+            if (CFDataRef out = CFPropertyListCreateData(nullptr, w, kCFPropertyListXMLFormat_v1_0, 0, nullptr)) {
+                if (FILE* f = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), f); fclose(f); }
+                CFRelease(out);
+            }
+            fprintf(stderr, "[net] renamed seeded known network ios-user -> \"%s\" in %s\n", ssid.c_str(), path.c_str());
+        }
+        CFRelease(w);
+        return;
+    }
     auto num = [](int v) { return CFNumberCreate(nullptr, kCFNumberIntType, &v); };
     CFMutableDictionaryRef net = D();
     put(net, "SSID_STR", S(ssid.c_str()));
@@ -161,7 +195,7 @@ void seed_known_network(const std::string& overlay) {
     put(net, "CHANNEL", num(6));
     put(net, "CAPABILITIES", num(1));
     put(net, "BEACON_INT", num(100));
-    put(net, "RSSI", num(-45));
+    put(net, "RSSI", num(-30));
     put(net, "NOISE", num(-92));
     put(net, "lastJoined", CFDateCreate(nullptr, CFAbsoluteTimeGetCurrent()));
     CFMutableArrayRef list = CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks);
@@ -175,6 +209,56 @@ void seed_known_network(const std::string& overlay) {
     }
     CFRelease(w);
     fprintf(stderr, "[net] seeded %s: known network \"%s\"\n", path.c_str(), ssid.c_str());
+}
+
+// Setup Assistant's "Select Your Country or Region" lists a guessed country first (on a real phone the SIM or the
+// sale region). Without one the list is all countries alphabetical. Seed purplebuddy's GuessedCountry from the host
+// region (PURPLISH_REGION=<ISO code> overrides) until Setup is done; Setup reads it at launch and ignores it once stale.
+void seed_region(const std::string& overlay) {
+    std::string cc;
+    if (const char* e = getenv("PURPLISH_REGION")) cc = e;
+    else if (CFLocaleRef loc = CFLocaleCopyCurrent()) {
+        if (CFStringRef c = (CFStringRef)CFLocaleGetValue(loc, kCFLocaleCountryCode)) {
+            char b[16];
+            if (CFStringGetCString(c, b, sizeof b, kCFStringEncodingUTF8)) cc = b;
+        }
+        CFRelease(loc);
+    }
+    if (cc.size() != 2) return;
+    for (auto& ch : cc) ch = (char)toupper((unsigned char)ch);
+    std::string dir = overlay + "/private/var/mobile/Library/Preferences";
+    std::string path = dir + "/com.apple.purplebuddy.plist";
+    CFMutableDictionaryRef pb = nullptr;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        std::string data;
+        char buf[8192];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) data.append(buf, n);
+        fclose(f);
+        CFDataRef cd = CFDataCreate(nullptr, (const UInt8*)data.data(), (CFIndex)data.size());
+        CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, cd, kCFPropertyListMutableContainersAndLeaves, nullptr, nullptr);
+        CFRelease(cd);
+        if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) pb = (CFMutableDictionaryRef)pl;
+        else if (pl) CFRelease(pl);
+    }
+    if (!pb) { pb = D(); }
+    CFStringRef sd = S("SetupDone");
+    CFTypeRef done = CFDictionaryGetValue(pb, sd);
+    CFRelease(sd);
+    if (done && CFGetTypeID(done) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)done)) { CFRelease(pb); return; }
+    CFMutableDictionaryRef g = D();
+    put(g, "countries", A({cc}));
+    put(g, "at", CFDateCreate(nullptr, CFAbsoluteTimeGetCurrent()));
+    put(pb, "GuessedCountry", g);
+    mkdir((overlay + "/private/var/mobile/Library").c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    CFDataRef out = CFPropertyListCreateData(nullptr, pb, kCFPropertyListXMLFormat_v1_0, 0, nullptr);
+    if (out) {
+        if (FILE* f = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), f); fclose(f); chmod(path.c_str(), 0600); }
+        CFRelease(out);
+    }
+    CFRelease(pb);
+    fprintf(stderr, "[net] seeded %s: GuessedCountry %s\n", path.c_str(), cc.c_str());
 }
 
 }  // namespace net
