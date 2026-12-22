@@ -46,6 +46,7 @@
 #include <crt_externs.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <execinfo.h>
 #include <os/proc.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -1690,6 +1691,14 @@ static void* footprint_thread(void*) {
             fclose(f);
         }
     }
+    // The last crash's stack (crash_note), once: then kept as crash.prev.log.
+    if (FILE* f = fopen((g_docs + "/crash.log").c_str(), "r")) {
+        LOG("The last launch crashed. Its stack:");
+        char ln[512];
+        while (fgets(ln, sizeof ln, f)) { ln[strcspn(ln, "\n")] = 0; LOG_QUIET("  last crash: %s", ln); }
+        fclose(f);
+        rename((g_docs + "/crash.log").c_str(), (g_docs + "/crash.prev.log").c_str());
+    }
     LOG("%s", g_selfjit);
     LOG("%s", g_pool_why);
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil
@@ -1791,6 +1800,7 @@ static void stage(const char* s) {
 // the app so the log can be shared. The launch after a safe start is a normal one again.
 static const char kStageTag[] = "stage v2";
 static char g_stage_path[1024];   // for the crash handler (no allocation there)
+static char g_crash_path[1024];   // Documents/crash.log: the last crash with its stack, kept across launches
 static struct sigaction g_old_crash[32];
 static void crash_note(int sig, siginfo_t* si, void* ctx) {
     // Async-signal-safe: hex by hand, one write.
@@ -1802,6 +1812,19 @@ static void crash_note(int sig, siginfo_t* si, void* ctx) {
     put(" addr "); hex((uint64_t)(si ? si->si_addr : nullptr));
     b[n++] = '\n';
     if (g_stage_path[0]) { int fd = open(g_stage_path, O_WRONLY | O_CREAT | O_APPEND, 0644); if (fd >= 0) { write(fd, b, n); close(fd); } }
+    // The crashing thread's stack, with symbols (the app binary is not stripped), in crash.log: stage.log is removed
+    // by the next normal launch. backtrace() is not on the async-signal-safe list but works from a crash handler on
+    // Darwin; it runs after the line above is out.
+    if (g_crash_path[0]) {
+        int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            write(fd, b, n);
+            void* f[64];
+            const int k = backtrace(f, 64);
+            backtrace_symbols_fd(f, k, fd);
+            close(fd);
+        }
+    }
     // Then whatever handled it before (default: the crash iOS reports).
     if (sig > 0 && sig < 32) sigaction(sig, &g_old_crash[sig], nullptr);
     if (sig == SIGABRT) raise(sig);
@@ -1810,6 +1833,7 @@ static void stage_start(const char* home) {
     if (!home) return;
     const std::string dir = std::string(home) + "/Documents/";
     snprintf(g_stage_path, sizeof g_stage_path, "%sstage.log", dir.c_str());
+    snprintf(g_crash_path, sizeof g_crash_path, "%scrash.log", dir.c_str());
     std::string prev;
     if (FILE* f = fopen(g_stage_path, "r")) {
         char ln[512];
