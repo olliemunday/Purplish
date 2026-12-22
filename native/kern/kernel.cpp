@@ -281,7 +281,7 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
     m.is64 = false;
     m.host_loading = true;   // the loader's writes of dyld's text are not a guest store into shared code
     const bool main_ok = loader::load_macho(m, vfs.resolve(guest), main_img, err);
-    const bool dyld_ok = main_ok && !main_img.dylinker.empty() && loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err);
+    const bool dyld_ok = main_ok && !main_img.dylinker.empty() && loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err, false, 0, profile::os().usrstack);
     m.host_loading = false;
     if (!main_ok) return false;
     if (main_img.dylinker.empty()) { err = "static executables not supported"; return false; }

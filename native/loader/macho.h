@@ -24,7 +24,8 @@ struct Image {
 // want64: take the arm64 slice of a fat file (64-bit device), and accept thin arm64 files.
 // slide64: added to an arm64 MH_PIE image (keeps the main executable off window offset 0, which the kernel reads as NULL).
 bool load_macho(mem::GuestMem& m, const std::string& host_path, Image& out, std::string& err, bool want64 = false,
-                uint32_t slide64 = 0);
+                uint32_t slide64 = 0, uint32_t slide32 = 0);
+// slide32: added to a 32-bit MH_DYLINKER linked at vmaddr 0 (iOS 10 dyld is slid by the kernel; older dylds sit at a fixed address).
 // Is this file (or a slice of it) arm64 only, i.e. has no 32-bit ARM slice?
 bool has_arm64_slice(const std::string& host_path, bool* has_arm32 = nullptr);
 

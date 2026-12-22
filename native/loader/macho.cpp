@@ -91,7 +91,7 @@ bool has_arm64_slice(const std::string& path, bool* has_arm32) {
     return le32(hdr) == MH_MAGIC_64 && le32(hdr + 4) == CPU_TYPE_ARM64;
 }
 
-bool load_macho(mem::GuestMem& m, const std::string& path, Image& out, std::string& err, bool want64, uint32_t slide64) {
+bool load_macho(mem::GuestMem& m, const std::string& path, Image& out, std::string& err, bool want64, uint32_t slide64, uint32_t slide32) {
     std::vector<uint8_t> f;
     if (!read_file(path, f) || f.size() < 28) { err = "cannot read " + path; return false; }
     size_t off = 0, size = f.size();
@@ -128,12 +128,20 @@ bool load_macho(mem::GuestMem& m, const std::string& path, Image& out, std::stri
     if (le32(h) != MH_MAGIC || le32(h + 4) != CPU_TYPE_ARM) { err = "not a 32-bit ARM Mach-O"; return false; }
     uint32_t ncmds = le32(h + 16);
     const uint8_t* lc = h + 28;
+    uint32_t slide = 0;
+    if (slide32 && le32(h + 12) == 7 /* MH_DYLINKER */) {
+        const uint8_t* l2 = h + 28;
+        for (uint32_t i = 0; i < ncmds; i++) {
+            if (le32(l2) == LC_SEGMENT && !strncmp((const char*)l2 + 8, "__TEXT", 16)) { if (le32(l2 + 24) == 0) slide = slide32; break; }
+            l2 += le32(l2 + 4);
+        }
+    }
     for (uint32_t i = 0; i < ncmds; i++) {
         uint32_t cmd = le32(lc), cmdsize = le32(lc + 4);
         if (cmd == LC_SEGMENT) {
             char name[17] = {};
             memcpy(name, lc + 8, 16);
-            uint32_t vmaddr = le32(lc + 24), vmsize = le32(lc + 28);
+            uint32_t vmaddr = le32(lc + 24) + slide, vmsize = le32(lc + 28);
             uint32_t fileoff = le32(lc + 32), filesize = le32(lc + 36);
             uint32_t initprot = le32(lc + 44);
             if (vmsize && initprot) {  // __PAGEZERO has prot 0: leave unmapped
@@ -150,12 +158,12 @@ bool load_macho(mem::GuestMem& m, const std::string& path, Image& out, std::stri
                 uint32_t nsects = le32(lc + 48);
                 for (uint32_t s = 0; s < nsects && 56 + (s + 1) * 68 <= cmdsize; s++) {
                     const uint8_t* sc = lc + 56 + s * 68;
-                    if (!strncmp((const char*)sc, "__all_image_info", 16)) { out.all_image_info = le32(sc + 32); out.all_image_info_size = le32(sc + 36); }
+                    if (!strncmp((const char*)sc, "__all_image_info", 16)) { out.all_image_info = le32(sc + 32) + slide; out.all_image_info_size = le32(sc + 36); }
                 }
             }
         } else if (cmd == LC_UNIXTHREAD || cmd == LC_THREAD) {
             // flavor, count, then ARM_THREAD_STATE: r0-r12, sp, lr, pc, cpsr
-            out.entry = le32(lc + 16 + 15 * 4);
+            out.entry = le32(lc + 16 + 15 * 4) + slide;
         } else if (cmd == LC_MAIN) {
             uint64_t entryoff;
             memcpy(&entryoff, lc + 8, 8);
@@ -232,6 +240,59 @@ static void note_sc_text(uint64_t addr, uint64_t sz, uint32_t initprot) {
     if (addr + sz > hi) mem::GuestMem::sc_text_hi = (uint32_t)(addr + sz);
 }
 
+// iOS 10 armv7 caches carry dyld_cache_slide_info2: the DATA mapping's pointers are stored encoded (a chain delta in the
+// high bits). The kernel's shared_region_map_and_slide_np decodes them (and adds the slide, 0 here); decode in place.
+static void apply_slide_v2(mem::GuestMem& m, int fd, const uint8_t* hdr) {
+    uint32_t mo = le32(hdr + 16), mc = le32(hdr + 20);
+    uint64_t so = le64(hdr + 0x38), ssz = le64(hdr + 0x40);
+    if (mc < 2 || le32(hdr + 0x14) == 0 || mo > 0x1d0 || (so == 0 || ssz < 40) || ssz > (64u << 20)) return;
+    // The header grew over the years: only caches whose header reaches the slide fields (offset >= 0x48) have them.
+    if (mo < 0x48) return;
+    std::vector<uint8_t> si(ssz);
+    if (pread(fd, si.data(), ssz, (off_t)so) != (ssize_t)ssz || le32(si.data()) != 2) return;
+    const uint32_t page_size = le32(&si[4]), ps_off = le32(&si[8]), ps_cnt = le32(&si[12]), ex_off = le32(&si[16]), ex_cnt = le32(&si[20]);
+    const uint64_t delta_mask = le64(&si[24]), value_add = le64(&si[32]);
+    if (!delta_mask || ps_off + 2ull * ps_cnt > ssz || ex_off + 2ull * ex_cnt > ssz) return;
+    // The mapping the slide info covers: the writable one holding ps_cnt pages.
+    uint32_t base = 0;
+    for (uint32_t i = 0; i < mc; i++) {
+        const uint8_t* e = hdr + mo + 32 * i;
+        if (le64(e + 8) == (uint64_t)ps_cnt * page_size && (le32(e + 28) & 2)) { base = (uint32_t)le64(e); break; }
+    }
+    if (!base) return;
+    const unsigned shift = __builtin_ctzll(delta_mask) - 2;
+    const uint32_t vmask = (uint32_t)~delta_mask;
+    auto h16 = [&](uint32_t off) { return (uint32_t)(si[off] | si[off + 1] << 8); };
+    const bool was = m.host_loading;
+    m.host_loading = true;
+    auto chain = [&](uint32_t page, uint32_t first) {
+        uint32_t loc = base + page * page_size + first;
+        for (;;) {
+            uint32_t raw = m.r32(loc);
+            uint32_t delta = (uint32_t)((raw & delta_mask) >> shift);
+            uint32_t v = raw & vmask;
+            if (v) v += (uint32_t)value_add;
+            m.w32(loc, v);
+            if (!delta) break;
+            loc += delta;
+        }
+    };
+    for (uint32_t p = 0; p < ps_cnt; p++) {
+        uint32_t ent = h16(ps_off + 2 * p);
+        if (ent == 0x4000) continue;   // DYLD_CACHE_SLIDE_PAGE_ATTR_NO_REBASE
+        if (ent & 0x8000) {             // ATTR_EXTRA: a list of chain starts, last one flagged 0x8000
+            for (uint32_t x = ent & 0x3fff; x < ex_cnt; x++) {
+                uint32_t xe = h16(ex_off + 2 * x);
+                chain(p, (xe & 0x3fff) * 4);
+                if (xe & 0x8000) break;
+            }
+        } else {
+            chain(p, ent * 4);
+        }
+    }
+    m.host_loading = was;
+}
+
 uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string& err, uint32_t* hi) {
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "cannot open " + path; return 0; }
@@ -295,6 +356,7 @@ uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string
                 if (addr + sz > top) top = (uint32_t)(addr + sz);
             }
             if (hi && top > *hi) *hi = top;
+            apply_slide_v2(m, fd, hdr);
             close(fd);
             return (uint32_t)a0;
         }
@@ -314,6 +376,7 @@ uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string
         if (i == 0) base = (uint32_t)addr;
         if (hi && addr + sz > *hi) *hi = (uint32_t)(addr + sz);
     }
+    apply_slide_v2(m, fd, hdr);
     close(fd);
     return base;
 }
