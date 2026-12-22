@@ -188,11 +188,15 @@ struct PendingStart {
     std::condition_variable cv;
     bool resumed = false;
     uint32_t st[17] = {};   // ARM_THREAD_STATE: r0-r12, sp, lr, pc, cpsr
+    // 64-bit task: ARM_THREAD_STATE64 x0-x28, fp, lr, sp, pc (u64), cpsr, pad (68 words). Cydia Substrate's
+    // cynject injects into 64-bit launchd with it (thread_create + thread_set_state + thread_resume).
+    uint32_t st64[68] = {};
 };
 
 struct Thread {
     Task* task = nullptr;
     std::shared_ptr<PendingStart> pending;   // set while created suspended (thread_create)
+    std::shared_ptr<PendingStart> started;   // after thread_resume, until it has its Jit (cpu): thread_get_state reads it
     uint64_t tid = 0;
     size_t slot = 0;                         // exclusive monitor slot
     bool own_slot = false;                   // slot not shared with another thread (Jit reusable)

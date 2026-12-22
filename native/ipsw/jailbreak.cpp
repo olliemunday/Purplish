@@ -4,6 +4,7 @@
 // one it installs for its iOS 6 jailbreaks. Pinned to a commit and checked by SHA-256.
 #include "ipsw.h"
 #include <CommonCrypto/CommonDigest.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -334,6 +335,15 @@ bool queue_substrate_safe_mode(const std::string& overlay) {
 }
 
 // Unpack one tar into the overlay. replace: a later package over the bootstrap (symlinks replace files).
+// ProductVersion of the system volume; "" if unreadable.
+static std::string firmware_version(const std::string& rootfs) {
+    std::ifstream in(rootfs + "/System/Library/CoreServices/SystemVersion.plist", std::ios::binary);
+    std::string vs((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    size_t p = vs.find("<key>ProductVersion</key>");
+    if (p == std::string::npos || (p = vs.find("<string>", p)) == std::string::npos) return "";
+    return vs.substr(p + 8, vs.find('<', p + 8) - p - 8);
+}
+
 static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, const JailbreakOptions& o, JailbreakResult& R,
                               bool replace, const std::function<void(uint64_t, uint64_t)>& progress) {
     std::vector<uint8_t> buf(1 << 20);
@@ -545,6 +555,27 @@ JailbreakResult install_bootstrap(const JailbreakOptions& o) {
         write_file(o.overlay + meta_dir + "/metadata.plist", (const uint8_t*)kSources, sizeof(kSources) - 1, 0644);
     // The Home screen icon comes from Cydia's own boot job (no /var/lib/cydia/firmware.ver yet: it runs uicache),
     // started by the syslogd wrapper (apprt/ios/guest/syslogd-wrap.c). installd's app cache is left alone.
+    // iOS 7: no startup hook runs there, so uicache never happens. Do what a first boot does instead: drop the cached
+    // app lists in the overlay; installd then rescans /Applications (which now holds Cydia.app). iOS 8+ must keep them
+    // (SpringBoard aborts on a LaunchServices store built without the system apps): the host app runs the boot job and
+    // our uicache there (apprt/shared/jb_boot.h).
+    {
+        if (firmware_version(o.rootfs).rfind("7.", 0) == 0) {
+            for (const char* dir : {"/private/var/mobile/Library/Caches", "/private/var/installd/Library/Caches",
+                                    "/private/var/mobile/Library/Caches/com.apple.LaunchServices"}) {
+                std::string d = o.overlay + dir;
+                DIR* dp = opendir(d.c_str());
+                if (!dp) continue;
+                while (struct dirent* e = readdir(dp)) {
+                    std::string n = e->d_name;
+                    if (n == "com.apple.mobile.installation.plist" || n.rfind("com.apple.LaunchServices", 0) == 0 ||
+                        n.rfind("com.apple.mobile.installation", 0) == 0)
+                        if (e->d_type != DT_DIR) unlink((d + "/" + n).c_str());
+                }
+                closedir(dp);
+            }
+        }
+    }
     R.ok = R.errors == 0;
     if (!R.ok) R.error = std::to_string(R.errors) + " bootstrap files could not be written";
     return R;

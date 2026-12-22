@@ -254,6 +254,31 @@ static std::string env_home(const std::vector<std::string>& env) {
     return "";
 }
 
+static void substrate_insert(Kernel& k, const std::string& parent_exe, std::vector<std::string>& env2) {
+    // Jailbroken iOS 7-9: Cydia Substrate's untether hook (cynject SubstrateLauncher into launchd at boot, /usr/libexec/substrate)
+    // makes launchd's posix_spawn add MobileSubstrate.dylib to every job. iOS 7 launchctl reads no launchd.conf and no
+    // jailbreak runs it here, so a job launchd starts gets the same insert while Substrate is installed. SubstrateLoader
+    // then picks tweaks by their filter plists, and handles safe mode itself.
+    // iOS 8 launchd starts xpcproxy, which posix_spawn(SETEXEC)s the job with its own environment; real Substrate hooks
+    // that spawn too, so the insert is added at both steps.
+    if ((parent_exe == "/sbin/launchd" || parent_exe == "/usr/libexec/xpcproxy") && (profile::os().version[0] == '7' || profile::os().version[0] == '8' || profile::os().version[0] == '9') && profile::os().version[1] == '.') {
+        static const char* const kMs = "/Library/MobileSubstrate/MobileSubstrate.dylib";
+        struct stat st;
+        const std::string h = k.vfs.resolve(kMs);
+        // MobileSubstrate.dylib is a symlink (absolute guest path) to SubstrateInjection.dylib: a host stat() cannot follow it.
+        if (!h.empty() && ::lstat(h.c_str(), &st) == 0 && (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))) {
+            static const std::string ins = "DYLD_INSERT_LIBRARIES=";
+            bool have = false;
+            for (auto& v : env2)
+                if (v.rfind(ins, 0) == 0) {
+                    have = true;
+                    if (v.find(kMs) == std::string::npos) v = ins + kMs + (v.size() > ins.size() ? ":" + v.substr(ins.size()) : "");
+                }
+            if (!have) env2.push_back(ins + kMs);
+        }
+    }
+}
+
 Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::string>& argv, const std::vector<std::string>& envp,
                   const char* how) {
     Task& t = k.task();
@@ -316,6 +341,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         for (auto& v : env2) set |= v.rfind("DYLD_VERSIONED_LIBRARY_PATH=", 0) == 0;
         if (!set) env2.push_back("DYLD_VERSIONED_LIBRARY_PATH=/System/Library/PurplishCam");
     }
+    if (t.pid != 1) substrate_insert(k, t.exe, env2);
     if (const char* ee = getenv("IOSUSER_EXEC_ENV")) {
         std::string spec = ee;
         size_t p = 0;
@@ -620,7 +646,9 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     if (flags & kPS_CLOEXEC_DEFAULT) for (auto& e : tmp.v) if (e.f) e.cloexec = true;
     if (int e = apply_file_actions(k, tmp, p.cwd, p.umask, ad[3], ad[2])) return Ret::fail(e);
     tmp.copy_from(tmp, false);   // exec: drop close-on-exec
-    if (!k.load_image(*m, path, argv, envp, ctx, err, &exe)) {
+    std::vector<std::string> envp2 = envp;
+    substrate_insert(k, p.exe, envp2);   // launchd's job (xpcproxy and the daemon it execs) gets MobileSubstrate
+    if (!k.load_image(*m, path, argv, envp2, ctx, err, &exe)) {
         fprintf(stderr, "[proc] %d: posix_spawn %s: %s\n", p.pid, path.c_str(), err.c_str());
         return Ret::fail(ENOEXEC);
     }

@@ -296,7 +296,11 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
             // 64-bit device: 32-bit processes use the armv7s cache next to the arm64 one.
             const char* arch = profile::dev().arm64 ? "armv7s" : profile::dev().cache_arch;
             std::string cache_path = vfs.resolve(std::string("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_") + arch);
+            // The loader's writes are not guest stores: on a 64-bit device the 32-bit cache range (GuestMem::sc_text_lo/hi)
+            // can already be set here, and each page written would be marked as leaving the shared JIT space.
+            cache_template->host_loading = true;
             uint32_t b = loader::map_shared_cache(*cache_template, cache_path, e2, &cache_hi);
+            cache_template->host_loading = false;
             if (!b) fprintf(stderr, "ios-user: shared cache not mapped (%s); dyld will load dylibs itself\n", e2.c_str());
             cache_lo = b;
             shared_cache_base = b;
@@ -422,6 +426,7 @@ bool Kernel::load_image64(mem::GuestMem& m, const std::string& guest, const std:
     m.host_loading = false;
     if (!dyld_ok) { err = "dyld: " + err; return false; }
     if (!dyld_img.is64) { err = "dyld: no arm64 slice"; return false; }
+    if (dyld_img.all_image_info) { dyld_info_addr64 = dyld_img.all_image_info; dyld_info_size64 = dyld_img.all_image_info_size; }
     {
         static std::mutex cmu;
         std::lock_guard<std::mutex> g(cmu);

@@ -1019,7 +1019,12 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             n = 8; info[0] = tt.uid; info[1] = tt.euid; info[2] = tt.egid; info[3] = tt.uid; info[4] = tt.gid; info[5] = (uint32_t)tt.pid; break;
         case 16: n = 4; break;   // TASK_AFFINITY_TAG_INFO
         case 17:          // TASK_DYLD_INFO: all_image_info_addr/size (u64), format (0 = 32-bit); legacy count 4 has no format
-            n = cnt == 4 ? 4 : 5; info[0] = dyld_info_addr; info[2] = dyld_info_size; break;
+            n = cnt == 4 ? 4 : 5;
+            if (tt.mem && tt.mem->is64) {   // the target's own dyld: 64-bit VA, TASK_DYLD_ALL_IMAGE_INFO_64 (cynject picks its payload by it)
+                const uint64_t a = abi64::va_or_null(dyld_info_addr64);
+                info[0] = (uint32_t)a; info[1] = (uint32_t)(a >> 32); info[2] = dyld_info_size64; info[4] = 1;
+            } else { info[0] = dyld_info_addr; info[2] = dyld_info_size; }
+            break;
         default: simple(KERN_INVALID_ARGUMENT); break;
         }
         if (!n) break;
@@ -1076,6 +1081,11 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         Thread* nt = create_thread(tt, true, [ps, owner](cpu::Cpu& c) {
             std::unique_lock<std::mutex> lk(ps->mu);
             while (!ps->resumed && !owner->exiting) ps->cv.wait_for(lk, std::chrono::milliseconds(100));
+            if (c.is64()) {   // ARM_THREAD_STATE64: full VAs (x29 fp, x30 lr, then sp, pc, cpsr)
+                for (int i = 0; i < 33; i++) { uint64_t v; memcpy(&v, ps->st64 + 2 * i, 8); c.set_xreg(i, v); }
+                c.set_cpsr(ps->st64[66]);
+                return;
+            }
             for (int i = 0; i < 15; i++) c.set_reg(i, ps->st[i]);
             uint32_t pc = ps->st[15];
             bool thumb = (ps->st[16] & 0x20) || (pc & 1);
@@ -1155,6 +1165,17 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         Thread* th = target_thread;
         uint32_t flavor = q.arg(0), cnt = q.arg(1);
         auto ps = th ? th->pending : nullptr;
+        if (ps && th->task->mem && th->task->mem->is64) {
+            // ARM_THREAD_STATE64 (6, 68 words) or ARM_THREAD_STATE (1) = arm_unified_thread_state {flavor, count, state}
+            int base = flavor == 6 && cnt >= 68 ? 2 : flavor == 1 && cnt >= 70 && q.arg(2) == 6 && q.arg(3) >= 68 ? 4 : -1;
+            if (base < 0) { simple(KERN_INVALID_ARGUMENT); break; }
+            std::lock_guard<std::mutex> lk(ps->mu);
+            for (int i = 0; i < 68; i++) ps->st64[i] = q.arg(base + i);
+            if (trace) fprintf(stderr, "[thr] thread_set_state64 tid %llu pc 0x%x%08x lr 0x%x%08x sp 0x%x%08x x0 0x%x%08x\n", (unsigned long long)th->tid,
+                               ps->st64[65], ps->st64[64], ps->st64[61], ps->st64[60], ps->st64[63], ps->st64[62], ps->st64[1], ps->st64[0]);
+            simple(0);
+            break;
+        }
         if (!ps || flavor != 1 || cnt < 17) { simple(th ? KERN_FAILURE : KERN_INVALID_ARGUMENT); break; }
         std::lock_guard<std::mutex> lk(ps->mu);
         for (int i = 0; i < 17; i++) ps->st[i] = q.arg(2 + i);
@@ -1167,6 +1188,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         if (th && th->pending) {
             auto ps = th->pending;
             th->pending.reset();
+            th->started = ps;
             { std::lock_guard<std::mutex> lk(ps->mu); ps->resumed = true; }
             ps->cv.notify_all();
             kr = KERN_SUCCESS;
@@ -1194,11 +1216,23 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         // (65); ARM_EXCEPTION_STATE (3): exception, fsr, far (3, zero); others zero.
         uint32_t flavor = q.arg(0), cnt = q.arg(1);
         uint32_t st[68] = {};
+        if (trace) fprintf(stderr, "[thr] thread_get_state flavor %u count %u\n", flavor, cnt);
         uint32_t n = 0;
         cpu::Context c;
         bool have = false;
         Thread* th = target_thread;
-        if (th && th->task->mem && th->task->mem->is64 && flavor == 6) {
+        if (th && th->task->mem && th->task->mem->is64 && (flavor == 6 || flavor == 1)) {
+            // ARM_THREAD_STATE (1) on a 64-bit thread: arm_unified_thread_state, {ARM_THREAD_STATE64, 68} then the state.
+            const uint32_t hdr = flavor == 1 ? 2 : 0, need = 68 + hdr;
+            if (auto ps = th->pending ? th->pending : th->cpu ? nullptr : th->started) {   // thread_create'd, not running yet: the state set
+                if (cnt < need) { simple(KERN_INVALID_ARGUMENT); break; }
+                Reply r(m); r.ndr(); r.u32(0); r.u32(need);
+                if (hdr) { r.u32(6); r.u32(68); }
+                std::lock_guard<std::mutex> lk(ps->mu);
+                for (uint32_t i = 0; i < 68; i++) r.u32(ps->st64[i]);
+                rep = r.build();
+                break;
+            }
             // ARM_THREAD_STATE64 (6): x0-x28, fp, lr, sp, pc (u64), cpsr, pad (68 words). xnu stops a running target
             // (thread_get_state -> thread_hold/thread_stop) so the state is current; objc's method-cache collector
             // depends on it (_collecting_in_critical: a stale or zero pc lets it free a cache another thread reads).
@@ -1217,14 +1251,19 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
                 if (stopped && th->cpu && !th->task->zombie) { th->cpu->save(c); have = true; }
             }
             if (th != current() && th->suspend_count > 0 && --th->suspend_count == 0) ipc.cv.notify_key(&th->suspend_count);
-            if (!have || cnt < 68) { simple(have ? KERN_INVALID_ARGUMENT : KERN_FAILURE); break; }
+            if (trace && !have) fprintf(stderr, "[thr] thread_get_state64 tid %llu: not stopped (in_guest %d in_sys %d)\n", (unsigned long long)th->tid,
+                                        th->cpu ? (int)th->cpu->in_guest() : -1, (int)th->in_sys.load());
+            if (!have || cnt < need) { simple(have ? KERN_INVALID_ARGUMENT : KERN_FAILURE); break; }
             memcpy(st, c.a64.x, 29 * 8);
             memcpy(st + 58, &c.a64.x[29], 8);
             memcpy(st + 60, &c.a64.x[30], 8);
             memcpy(st + 62, &c.a64.sp, 8);
             memcpy(st + 64, &c.a64.pc, 8);
             st[66] = c.a64.pstate;
-            Reply r(m); r.ndr(); r.u32(0); r.u32(68);
+            if (trace) fprintf(stderr, "[thr] thread_get_state64 tid %llu pc 0x%llx lr 0x%llx sp 0x%llx\n", (unsigned long long)th->tid,
+                               (unsigned long long)c.a64.pc, (unsigned long long)c.a64.x[30], (unsigned long long)c.a64.sp);
+            Reply r(m); r.ndr(); r.u32(0); r.u32(need);
+            if (hdr) { r.u32(6); r.u32(68); }
             for (uint32_t i = 0; i < 68; i++) r.u32(st[i]);
             rep = r.build();
             break;

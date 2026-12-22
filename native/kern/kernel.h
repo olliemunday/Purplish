@@ -87,6 +87,7 @@ public:
     // dyld's all_image_infos (load_image): dyld always loads at its preferred address, so one value for every task.
     // task_info TASK_DYLD_INFO returns it (xnu task_set_dyld_info at exec); cynject finds dyld in its target with it.
     std::atomic<uint32_t> dyld_info_addr{0}, dyld_info_size{0};
+    std::atomic<uint32_t> dyld_info_addr64{0}, dyld_info_size64{0};   // 64-bit tasks' dyld (window offset)
     // All threads of a task have left their Jits: release its resources, become a zombie,
     // notify the parent (SIGCHLD, EVFILT_PROC). Ipc::mu held.
     void task_died(Task& t);

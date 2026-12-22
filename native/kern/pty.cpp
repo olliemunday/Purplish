@@ -124,6 +124,17 @@ void signal_pgrp(Kernel& k, int pgrp, int sig) {
     }
 }
 
+// xnu: a session leader's exit takes the session off its controlling tty (t_session cleared), so another session
+// may claim it. Ours keeps the sid: one whose leader is gone counts as free. apt (Cydia) runs each dpkg step in a
+// new session on the same pty: TIOCSCTTY for the second one failed with EPERM and Cydia waited forever.
+static bool session_live(Kernel& k, int sid) {
+    if (sid <= 0) return false;
+    std::lock_guard<std::mutex> g(k.ipc.mu);
+    for (auto& tp : k.tasks)
+        if (tp->pid == sid && !tp->zombie && !tp->reaped) return true;
+    return false;
+}
+
 void write_all(int fd, const std::string& b) {
     size_t off = 0;
     while (off < b.size()) {
@@ -410,8 +421,11 @@ bool ioctl_hook(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, Ret& r) {
         Task& t = k.task();
         if (session_of(t) != t.pid) { r = Ret::fail(EPERM); return true; }   // session leaders only
         auto cur = ctty_of(t);
+        int held;
+        { std::lock_guard<std::mutex> g(p.mu); held = p.sid; }
+        const bool held_live = held && held != t.pid && session_live(k, held);
         std::lock_guard<std::mutex> g(p.mu);
-        if ((cur && cur.get() != &p) || (p.sid && p.sid != t.pid)) { r = Ret::fail(EPERM); return true; }
+        if ((cur && cur.get() != &p) || (p.sid && p.sid != t.pid && (p.sid != held || held_live))) { r = Ret::fail(EPERM); return true; }
         p.sid = t.pid;
         p.pgrp = pgrp_of(t);
         r = Ret::ok(0);

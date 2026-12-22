@@ -443,7 +443,11 @@ Node& build_tree() {
     lint(hw, 4, "byteorder", [] { return (int64_t)1234; });
     lint(hw, 5, "physmem", phys_bytes, F_RD | F_LOCKED | F_MASKED, "IU");
     lint(hw, 6, "usermem", user_bytes, F_RD | F_LOCKED | F_MASKED);
-    lint(hw, 7, "pagesize_compat", [] { return (int64_t)4096; }, F_RD | F_LOCKED | F_MASKED);
+    // xnu sysctl_hw_generic HW_PAGESIZE: vm_map_page_size of the caller's map (16K for a 64-bit task, as hw.pagesize).
+    // getpagesize() reads this one; arm64 libsystem mmap wants 16K-aligned offsets (Substrate's MSHookFunction maps
+    // its patched page at a getpagesize()-aligned offset: with 4K every C-function hook failed with EINVAL).
+    { Node& n = lint(hw, 7, "pagesize_compat", [] { return (int64_t)4096; }, F_RD | F_LOCKED | F_MASKED);
+      n.get = [](Ctx& c, Out& o) { pack_i32(o, c.k.mem().is64 ? 16384 : 4096); return 0; }; }
     lint(hw, 13, "vectorunit", [] { return (int64_t)1; }, F_RD | F_LOCKED | F_MASKED);                  // NEON
     lint(hw, 14, "busfrequency_compat", [] { return (int64_t)100000000; }, F_RD | F_LOCKED | F_MASKED);
     lint(hw, 15, "cpufrequency_compat", cpu_hz, F_RD | F_LOCKED | F_MASKED);
