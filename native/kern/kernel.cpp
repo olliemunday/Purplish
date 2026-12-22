@@ -432,6 +432,11 @@ bool Kernel::load_image64(mem::GuestMem& m, const std::string& guest, const std:
             if (!b) fprintf(stderr, "ios-user: arm64 shared cache not mapped (%s); dyld will load dylibs itself\n", e2.c_str());
             cache_lo64 = b;
             if (b) cpu::set_shared_code_range64(abi64::kBias | b, abi64::kBias | cache_hi64);
+            if (b && !getenv("IOSUSER_REAL_MIS") && !profile::ios9plus()) {
+                cache_template64->host_loading = true;   // host patch: not a guest store
+                patch_mis64(*cache_template64, vfs.resolve("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"));
+                cache_template64->host_loading = false;
+            }
             cache_template64->sc_private = false;
         }
     }
@@ -1151,6 +1156,74 @@ void Kernel::patch_mis(mem::GuestMem& m, const std::string& cache_path) {
         return;
     }
     if (trace) fprintf(stderr, "[kern] libmis MISValidateSignatureAndCopyInfo not stubbed (%s): installd checks signatures\n", profile::os().version);
+}
+// Address of an exported symbol of one image in an arm64 dyld shared cache file (pre-iOS 8 layout: LC_SYMTAB offsets are
+// cache file offsets), or 0. Same walk as cache_export with mach_header_64 and nlist_64.
+static uint64_t cache_export64(const std::string& path, const char* image, const char* sym) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return 0;
+    auto rd = [&](uint64_t off, void* p, size_t n) { return pread(fd, p, n, (off_t)off) == (ssize_t)n; };
+    uint64_t found = 0;
+    uint32_t hdr[4];
+    struct Map { uint64_t addr, size, fileoff; uint32_t maxp, initp; };
+    std::vector<Map> maps;
+    if (rd(16, hdr, 16) && hdr[1] > 0 && hdr[1] < 16) {
+        maps.resize(hdr[1]);
+        if (!rd(hdr[0], maps.data(), maps.size() * sizeof(Map))) maps.clear();
+    }
+    auto off = [&](uint64_t a) -> int64_t {
+        for (const Map& m : maps) if (a >= m.addr && a < m.addr + m.size) return (int64_t)(a - m.addr + m.fileoff);
+        return -1;
+    };
+    const size_t il = strlen(image), sl = strlen(sym);
+    for (uint32_t i = 0; !maps.empty() && !found && i < hdr[3] && i < 4096; i++) {
+        struct { uint64_t addr, mtime, inode; uint32_t pathoff, pad; } info;
+        char name[512] = {};
+        if (!rd(hdr[2] + 32ull * i, &info, sizeof info) || pread(fd, name, sizeof name - 1, info.pathoff) <= 0) break;
+        size_t nl = strlen(name);
+        if (nl < il || strcmp(name + nl - il, image) != 0) continue;
+        int64_t h = off(info.addr);
+        uint32_t mh[8];
+        if (h < 0 || !rd((uint64_t)h, mh, sizeof mh) || mh[0] != 0xfeedfacfu) break;
+        uint64_t p = (uint64_t)h + 32;
+        for (uint32_t c = 0; c < mh[4] && !found; c++) {
+            uint32_t lc[6];
+            if (!rd(p, lc, sizeof lc) || lc[1] < 8) break;
+            if (lc[0] == 2 /* LC_SYMTAB */ && lc[3] < 1000000) {
+                std::vector<uint8_t> nl_(lc[3] * 16ull);
+                if (!rd(lc[2], nl_.data(), nl_.size())) break;
+                for (uint32_t k = 0; k < lc[3] && !found; k++) {
+                    const uint8_t* e = &nl_[k * 16ull];
+                    uint32_t strx; uint64_t val; uint8_t type = e[4];
+                    memcpy(&strx, e, 4); memcpy(&val, e + 8, 8);
+                    if ((type & 0xe0) || (type & 0x0e) != 0x0e || !val) continue;
+                    char s[128] = {};
+                    if (pread(fd, s, std::min(sl + 1, sizeof s - 1), (off_t)lc[4] + strx) <= 0) continue;
+                    if (memcmp(s, sym, sl + 1) == 0) found = val;
+                }
+            }
+            p += lc[1];
+        }
+        break;
+    }
+    close(fd);
+    return found;
+}
+// arm64 twin of patch_mis (iOS 7 and 8 installd on A7/A8): `mov x0,#0; cbz x2,.+8; str xzr,[x2]; ret`.
+void Kernel::patch_mis64(mem::GuestMem& m, const std::string& cache_path) {
+    uint64_t a = cache_export64(cache_path, "/libmis.dylib", "_MISValidateSignatureAndCopyInfo");
+    uint32_t w[4];
+    // The template maps the cache at window offsets (guest address - abi64::kBias).
+    if (!a || a < abi64::kBias || a - abi64::kBias >= 0x100000000ull || !m.read((uint32_t)(a - abi64::kBias), w, 16)) {
+        if (trace) fprintf(stderr, "[kern] arm64 libmis MISValidateSignatureAndCopyInfo not found: installd checks signatures\n");
+        return;
+    }
+    uint32_t at = (uint32_t)(a - abi64::kBias);
+    m.w32(at, 0xD2800000u);        // mov x0, #0
+    m.w32(at + 4, 0xB4000042u);    // cbz x2, .+8
+    m.w32(at + 8, 0xF900005Fu);    // str xzr, [x2]
+    m.w32(at + 12, 0xD65F03C0u);   // ret
+    if (trace) fprintf(stderr, "[kern] arm64 libmis MISValidateSignatureAndCopyInfo stubbed at 0x%08x\n", at);
 }
 // No shared cache (iPhone OS 1/2: libmis.dylib is mapped from its file, and MobileInstallation checks signatures in
 // the installing process): the same stub, in Thumb-1 (armv6 has no cbz): movs r0,#0; cmp r2,#0; beq 1f; str r0,[r2];

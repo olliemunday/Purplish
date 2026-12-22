@@ -493,7 +493,8 @@ void handle(int fd) {
     if (size_t q = target.find('?'); q != std::string::npos) { query = target.substr(q + 1); target.resize(q); }
     std::string base;
     { std::lock_guard<std::mutex> lk(g_mu); base = g_base; }
-    if (target == "/bag.xml") {   // itunesstored's URL bag (ipa_server_seed_prefs points InitiateSessionURL here)
+    // iOS 7 appends "&os=7&locale=.." to the URL with no "?" before it, so match the prefix.
+    if (target == "/bag.xml" || target.compare(0, 9, "/bag.xml&") == 0) {   // itunesstored's URL bag (ipa_server_seed_prefs points InitiateSessionURL here)
         logf("%s %s", method.c_str(), target.c_str());
         reply(fd, 200, "OK", "text/xml", url_bag(base), head);
         close(fd);

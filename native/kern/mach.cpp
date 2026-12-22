@@ -172,6 +172,9 @@ Entry* translate_receive(Task& t, uint32_t name, int32_t& kr) {
 Right* host_special() { static Right* a = new Right[26]; return a; }
 // HOST_MAX_SPECIAL_PORT: 20 (HOST_TELEMETRY_PORT) before iOS 9; xnu-3248 adds ATM notification, coalition,
 // sysdiagnose, XPC exception and containerd (21..25). iOS 9 launchd asserts unless it can set the coalition port (22).
+// cpu_subtype host_info / processor_info report (libkern NXFindBestFatArch picks installed apps' slices by it). The A7+
+// rows have no subtype of their own: they run armv7s code, so 32-bit apps (armv7 / armv7s slices) are found.
+static uint32_t host_cpu_subtype() { return profile::dev().arm64 ? 11u : profile::dev().cpu_subtype; }
 static uint32_t host_max_special() { return profile::os().version[0] == '9' && profile::os().version[1] == '.' ? 25 : 20; }
 
 // Fake host statistics, scaled from the profile's memory (4 KB pages).
@@ -1736,7 +1739,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         if (flavor == 1) {  // HOST_BASIC_INFO: 5-word old form below 12 words (xnu: < 5 is KERN_FAILURE)
             uint64_t mm = (uint64_t)profile::physmem_mb() << 20;
             const uint32_t nc = profile::ncpu();   // max_cpus, avail_cpus, physical/logical (+_max)
-            info[0] = nc; info[1] = nc; info[2] = (uint32_t)std::min<uint64_t>(mm, 0x7fffffffu); info[3] = 12; info[4] = profile::dev().cpu_subtype; info[5] = 0;   // memory_size capped at 2 GB
+            info[0] = nc; info[1] = nc; info[2] = (uint32_t)std::min<uint64_t>(mm, 0x7fffffffu); info[3] = 12; info[4] = host_cpu_subtype(); info[5] = 0;   // memory_size capped at 2 GB
             info[6] = nc; info[7] = nc; info[8] = nc; info[9] = nc; memcpy(&info[10], &mm, 8);
             if (cnt < 5) kr = KERN_FAILURE; else n = cnt >= 12 ? 12 : 5;
         } else if (flavor == 3) {  // HOST_SCHED_INFO
@@ -1774,7 +1777,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         bool bad = false;
         for (uint32_t i = 0; i < nc && !bad; i++) {
             if (flavor == 1) {   // PROCESSOR_BASIC_INFO: cpu_type ARM, subtype (V7 / V7S), running, slot i, master = cpu 0
-                for (uint32_t w : {12u, profile::dev().cpu_subtype, 1u, i, i == 0 ? 1u : 0u}) v.push_back(w);
+                for (uint32_t w : {12u, host_cpu_subtype(), 1u, i, i == 0 ? 1u : 0u}) v.push_back(w);
             } else if (flavor == 2) {   // PROCESSOR_CPU_LOAD_INFO: the wall-clock ticks, same for each CPU
                 uint32_t t[4]; cpu_ticks(t); v.insert(v.end(), t, t + 4);
             } else bad = true;
