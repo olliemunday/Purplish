@@ -476,7 +476,7 @@ uint16_t start() {
         while (true) {
             int c = accept(s, nullptr, nullptr);
             if (c < 0) { if (errno == EINTR) continue; break; }
-            std::thread(serve, c).detach();
+            try { std::thread(serve, c).detach(); } catch (const std::exception&) { close(c); }   // no host thread (app cap)
         }
     }).detach();
     uint16_t port = ntohs(a.sin_port);

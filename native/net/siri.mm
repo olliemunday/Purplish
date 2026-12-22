@@ -1363,10 +1363,12 @@ uint16_t start() {
         while (true) {
             int c = accept(s, nullptr, nullptr);
             if (c < 0) { if (errno == EINTR) continue; break; }
-            std::thread([c] {
-                pthread_setname_np("siri conn");
-                @autoreleasepool { Conn(c).run(); }
-            }).detach();
+            try {
+                std::thread([c] {
+                    pthread_setname_np("siri conn");
+                    @autoreleasepool { Conn(c).run(); }
+                }).detach();
+            } catch (const std::exception&) { close(c); }   // no host thread (app cap)
         }
     }).detach();
     uint16_t port = ntohs(a.sin_port);

@@ -111,6 +111,8 @@ public:
     bool write_fault(uint32_t a);
     // Pages of the pool currently allocated (stats / tests).
     static size_t frames_in_use();
+    // Host VA census to stderr (regions by tag, ours by kind): the script command `vm` and allocation failures.
+    static void dump_host_va(const char* why);
 #endif
 
     bool map(uint32_t addr, uint32_t len, uint8_t prot);  // zero-filled

@@ -585,8 +585,17 @@ static std::atomic<int> g_host_threads{0};   // live guest host threads
 int Kernel::host_threads() { return g_host_threads.load(std::memory_order_relaxed); }
 std::shared_ptr<HostLaunch> Kernel::reserve_host_thread(Task& t) {
     // IOSUSER_MAX_HOST_THREADS=<n>: refuse past n live guest host threads (the iPhone's per-app cap, on a Mac).
+    // IOSUSER_MAX_HOST_THREADS_AFTER=<s>: only from that much emulator uptime on (a cap reached after boot).
+    // IOSUSER_MAX_HOST_THREADS_EAGAIN=1: refuse through the EAGAIN path below (its retries and pauses) as the iPhone does.
     static const int cap = [] { const char* e = getenv("IOSUSER_MAX_HOST_THREADS"); return e ? atoi(e) : 0; }();
-    if (cap > 0 && g_host_threads.load() >= cap) {
+    static const double cap_after = [] { const char* e = getenv("IOSUSER_MAX_HOST_THREADS_AFTER"); return e ? atof(e) : 0.0; }();
+    static const bool cap_eagain = getenv("IOSUSER_MAX_HOST_THREADS_EAGAIN") != nullptr;
+    static const auto t0 = std::chrono::steady_clock::now();
+    auto capped = [&] {
+        return cap > 0 && g_host_threads.load() >= cap &&
+               (cap_after <= 0 || std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() >= cap_after);
+    };
+    if (!cap_eagain && capped()) {
         fprintf(stderr, "[proc] pid %d (%s): no host thread (IOSUSER_MAX_HOST_THREADS %d): guest thread not created\n", t.pid, t.exe.c_str(), cap);
         return nullptr;
     }
@@ -625,24 +634,33 @@ std::shared_ptr<HostLaunch> Kernel::reserve_host_thread(Task& t) {
     pthread_attr_setstacksize(&attr, stack);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_t pt;
-    int rc = pthread_create(&pt, &attr, entry, hold);
+    int rc = cap_eagain && capped() ? EAGAIN : pthread_create(&pt, &attr, entry, hold);
+    // Refusals are logged at most once a second (with a count): at the cap they come in bursts.
+    static std::atomic<uint64_t> refused{0};
+    static std::atomic<int64_t> log_at{0};
+    auto log_due = [] {
+        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        int64_t at = log_at.load();
+        return now >= at && log_at.compare_exchange_strong(at, now + 1000);
+    };
     if (rc == EAGAIN && profile::ios8plus()) {
-        // Host VA or thread limit: retry with a smaller stack, then after a pause (exiting threads free theirs).
-        int maxth = 0; size_t sz = sizeof maxth;
-        sysctlbyname("kern.num_taskthreads", &maxth, &sz, nullptr, 0);   // XNU task_threadmax
-        fprintf(stderr, "[proc] pid %d (%s): host thread create failed (EAGAIN, %zu threads in task, %d guest host threads, host cap %d); retrying\n",
-                t.pid, t.exe.c_str(), t.threads.size(), g_host_threads.load(), maxth);
+        // Host VA or thread limit: retry once with a smaller stack (VA). No pause: the caller holds Ipc::mu, and the
+        // old 3 x 50 ms of sleeps per refusal froze the whole guest at the iPhone's thread cap (a lock press: hundreds
+        // of refusals, the screen never woke). A refused workqueue thread is owed and retried (workq.cpp).
         pthread_attr_setstacksize(&attr, (size_t)256 << 10);
-        for (int i = 0; i < 4 && rc == EAGAIN; i++) {
-            if (i) usleep(50000);
-            rc = pthread_create(&pt, &attr, entry, hold);
-        }
+        rc = cap_eagain && capped() ? EAGAIN : pthread_create(&pt, &attr, entry, hold);
     }
     pthread_attr_destroy(&attr);
     if (rc == 0) g_host_threads++;
     if (rc != 0) {
         delete hold;
-        fprintf(stderr, "[proc] pid %d (%s): no host thread (%s): guest thread not created\n", t.pid, t.exe.c_str(), strerror(rc));
+        const uint64_t n = ++refused;
+        if (log_due()) {
+            int maxth = 0; size_t sz = sizeof maxth;
+            sysctlbyname("kern.num_taskthreads", &maxth, &sz, nullptr, 0);   // XNU task_threadmax
+            fprintf(stderr, "[proc] pid %d (%s): no host thread (%s, %zu threads in task, %d guest host threads, host cap %d): guest thread not created (%llu refused so far)\n",
+                    t.pid, t.exe.c_str(), strerror(rc), t.threads.size(), g_host_threads.load(), maxth, (unsigned long long)n);
+        }
         return nullptr;
     }
     return launch;
@@ -659,6 +677,21 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
     std::shared_ptr<HostLaunch> launch = std::move(host);
     if (start && !launch && !(launch = reserve_host_thread(t))) return nullptr;
 #endif
+    // Each parked spare Jit (thread_exit) keeps its A32 exclusive-monitor processor id. Tasks that once ran many
+    // workqueue threads hoarded hundreds of them, and the iOS 10 boot burst of new daemons then ran the 2048 ids out
+    // (alloc_gslot aborts the emulator). When few are left, free the spares no thread is about to reuse (a slot a
+    // live thread holds may be taking its spare right now: setup() uses it outside threads_mu). ipc.mu is held.
+    std::vector<std::unique_ptr<cpu::Cpu>> drop;
+    if (start && cpu::free_monitor_slots() < 256) {
+        std::lock_guard<std::mutex> g(threads_mu);
+        for (auto& tp : tasks) {
+            if (!tp) continue;
+            for (size_t i = 0; i < tp->spare_cpu.size(); i++)
+                if (tp->spare_cpu[i].second && !(i < tp->slots.size() && tp->slots[i])) drop.push_back(std::move(tp->spare_cpu[i].second));
+        }
+        if (!drop.empty()) fprintf(stderr, "ios-user: exclusive-monitor ids low: %zu spare Jits freed\n", drop.size());
+    }
+    drop.clear();
     auto th = std::make_unique<Thread>();
     Thread* raw = th.get();
     raw->task = &t;
@@ -827,10 +860,16 @@ void Kernel::thread_exit(Thread& th) {
         // finished thread's Jit used to live on in all_threads forever.
         std::lock_guard<std::mutex> g2(threads_mu);
         std::unique_ptr<cpu::Cpu> c = std::move(th.cpu);
+        // At most kMaxSpare (2) spares per task: each holds its lookup cache, first code chunk and translation scratch, and
+        // a task kept one for every slot it ever used (an iOS 10 first boot hoarded ~1200; they were only freed once
+        // exclusive-monitor ids ran low). IOSUSER_SPARE_JITS=<n> (large = old).
+        static const size_t kMaxSpare = [] { const char* e = getenv("IOSUSER_SPARE_JITS"); return e ? (size_t)strtoul(e, nullptr, 0) : (size_t)2; }();
         if (c && th.own_slot && !t.exiting && t.mem) {
             if (t.spare_cpu.size() < t.slots.size()) t.spare_cpu.resize(t.slots.size());
+            size_t have = 0;
+            for (auto& s : t.spare_cpu) have += s.second != nullptr;
             auto& sp = t.spare_cpu[th.slot];
-            if (!sp.second) sp = {t.mem, std::move(c)};
+            if (!sp.second && have < kMaxSpare) sp = {t.mem, std::move(c)};
         }
         c.reset();
     }

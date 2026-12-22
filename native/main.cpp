@@ -1540,6 +1540,32 @@ int main(int argc, char** argv) {
                     }
                     std::sort(v.rbegin(), v.rend());
                     for (auto& [f, n] : v) fprintf(stderr, "[taskmem] %s %.1f MB %s\n", w.size() > 1 ? w[1].c_str() : "-", f * 4096 / 1048576.0, n.c_str());
+                } else if (w[0] == "vm") {   // vm <label>: host VA census (SOFTMEM builds)
+#ifdef IOSUSER_SOFTMEM
+                    mem::GuestMem::dump_host_va(w.size() > 1 ? w[1].c_str() : "-");
+#endif
+                } else if (w[0] == "threads") {   // threads <label>: guest threads per task (>= 4), with workqueue/kevent split
+                    std::vector<std::pair<int, std::string>> v;
+                    int total = 0, wq = 0, wqidle = 0, kev = 0, kevpark = 0;
+                    {
+                        std::lock_guard<std::mutex> g(k.ipc.mu);
+                        for (auto& tp : k.tasks) {
+                            if (tp->zombie) continue;
+                            std::lock_guard<std::mutex> q(tp->wq_mu);
+                            const int n = (int)tp->threads.size(), kv = tp->wq_kev_threads[0] + tp->wq_kev_threads[1],
+                                      kp = tp->wq_kev_parked[0] + tp->wq_kev_parked[1];
+                            total += n; wq += tp->wq_threads; wqidle += tp->wq_idle; kev += kv; kevpark += kp;
+                            if (n >= 4)
+                                v.push_back({n, std::to_string(tp->pid) + " " + tp->exe + " wq " + std::to_string(tp->wq_threads) + "/" +
+                                                    std::to_string(tp->wq_idle) + " idle, kev " + std::to_string(kv) + "/" + std::to_string(kp) + " parked"});
+                        }
+                    }
+                    std::sort(v.rbegin(), v.rend());
+                    const char* lb = w.size() > 1 ? w[1].c_str() : "-";
+                    fprintf(stderr, "[threads] %s total %d guest threads (%d host), wq %d (%d idle), kev %d (%d parked)\n", lb, total,
+                            kern::Kernel::host_threads(), wq, wqidle, kev, kevpark);
+                    for (auto& [n, s] : v) fprintf(stderr, "[threads] %s %d %s\n", lb, n, s.c_str());
+                    kern::workq_stats_line(lb);
                 } else if (w[0] == "memscan") {   // IOSUSER_STATS: physical page census (slow, holds ipc.mu)
                     if (stats::on) {
                         stats_line("mark", (w.size() > 1 ? w[1] : std::string("-")) + "-memscan", true);

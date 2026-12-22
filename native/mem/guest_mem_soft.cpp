@@ -36,15 +36,23 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <new>
 
 namespace mem {
 
-static void dump_host_vm(const char* why);
+static void dump_host_vm(const char* why, bool force = false);
 
 // Host address space held per kind (bytes), printed by dump_host_vm: who uses the host VA budget.
 enum VaKind { VA_PT, VA_POOL, VA_FILE_SH, VA_FILE_PRIV, VA_ANON_SH, VA_SHARE, VA_REMAP, VA_N };
 static std::atomic<int64_t> g_va[VA_N], g_va_n[VA_N];
 static inline void va_add(int k, int64_t b) { g_va[k] += b; g_va_n[k] += b > 0 ? 1 : -1; }
+
+// The first failed operator new (host VA out: iOS 10 first boot died in a dynarmic block-table rehash, 2026-12-20)
+// prints the host VA census once; the retry then throws as before.
+static const bool g_new_handler_set = [] {
+    std::set_new_handler([] { std::set_new_handler(nullptr); dump_host_vm("operator new"); });
+    return true;
+}();
 
 namespace {
 
@@ -692,9 +700,11 @@ uint8_t* GuestMem::page_ptr(uint32_t a, bool write) {
 }
 
 // First host mmap ENOMEM: prints the host address space (total, span, biggest regions, size by VM tag) once.
-static void dump_host_vm(const char* why) {
+void GuestMem::dump_host_va(const char* why) { dump_host_vm(why, true); }
+
+static void dump_host_vm(const char* why, bool force) {
     static std::atomic<bool> once{false};
-    if (once.exchange(true)) return;
+    if (!force && once.exchange(true)) return;   // a forced (script) dump leaves the one failure dump armed
     vm_address_t a = 0; vm_size_t sz = 0;
     uint64_t total = 0, hi = 0, nreg = 0, bytag[256] = {}, ntag[256] = {}, hist[8] = {}, big_a[12] = {}, big_s[12] = {}; int big_t[12] = {};
     for (;;) {
@@ -821,6 +831,7 @@ uint32_t GuestMem::map_shared(void* host_ptr, uint32_t size, uint8_t prot, uint3
                                 (vm_address_t)host_ptr, FALSE, &cur, &max, VM_INHERIT_NONE);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "[mem] map_shared(%p, 0x%llx) failed: %d\n", host_ptr, (unsigned long long)hlen, kr);
+        if (kr == KERN_NO_SPACE) dump_host_vm("vm_remap");
         return 0;
     }
     auto r = std::make_shared<Region>();
