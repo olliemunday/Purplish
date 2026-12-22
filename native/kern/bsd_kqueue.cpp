@@ -73,7 +73,7 @@ struct SoftKnote {
 // udata (libdispatch sources: launchd keeps two EVFILT_PROC sources on one pid, its job's and xpcproxy's
 // exec watch; matching on ident alone let the second replace the first, so the job never saw NOTE_EXIT).
 constexpr uint16_t kEV_UDATA_SPECIFIC = 0x0100;
-// xnu-3789 EV_DISPATCH2 deferred delete (kevent_register / knote_process). An EV_DELETE without EV_ENABLE on a
+// EV_DISPATCH2 deferred delete (kevent_register / knote_process; xnu-3248 = iOS 9 on). An EV_DELETE without EV_ENABLE on a
 // DISPATCH2 knote that is disabled (its event was handed out and not re-armed) does not drop it: the change fails
 // with EINPROGRESS and the knote is marked deferred-delete; a later EV_ENABLE makes it deliver one last fake event
 // (EV_DELETE|EV_DISPATCH2|EV_ONESHOT, same udata), and then it is dropped. A delivered DISPATCH2 EV_ONESHOT event
@@ -86,6 +86,10 @@ constexpr uint16_t kEV_UDATA_SPECIFIC = 0x0100;
 constexpr uint16_t kDispatch2 = EV_DISPATCH | kEV_UDATA_SPECIFIC;
 constexpr uint16_t kDelFake = EV_DELETE | kDispatch2 | EV_ONESHOT;
 inline bool xnu3789() { return profile::ios10plus(); }
+// Deferred delete is older than xnu-3789: xnu-3248 has it too. Without it iOS 9's libdispatch freed a source whose event
+// another thread still held (launchd / notifyd segfaults, launchd's stopping iOS). Its change-error receipt differs
+// (flags replaced by EV_ERROR, as before xnu-3789).
+inline bool xnu_deferdel() { return profile::ios9plus(); }
 // A guest kqueue is two host kqueues: G (the guest-visible fd: guest fd filters, timers, plus a
 // "ready" EVFILT_USER fired only when a Mach or soft knote has an event, so select()/poll() on
 // the kqueue fd reports readable exactly when kevent() would return something) and W, private,
@@ -234,7 +238,7 @@ void soft_ready(Kq& kq, std::vector<GKevent>& out, size_t max) {
         kn.pend_fflags = 0;
         kn.data = 0;
         if (kn.flags & (EV_ONESHOT | EV_DISPATCH)) kn.enabled = false;
-        if ((kn.flags & EV_ONESHOT) && (kn.flags & kDispatch2) == kDispatch2 && xnu3789()) kn.deferdel = true;   // knote_process: defer the drop
+        if ((kn.flags & EV_ONESHOT) && (kn.flags & kDispatch2) == kDispatch2 && xnu_deferdel()) kn.deferdel = true;   // knote_process: defer the drop
     }
     kq.soft.erase(std::remove_if(kq.soft.begin(), kq.soft.end(), [](const SoftKnote& n) { return (n.flags & EV_ONESHOT) && !n.enabled && !n.deferdel; }), kq.soft.end());
 }
@@ -321,7 +325,7 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
         out.push_back(ev);
         if (kn.flags & EV_ONESHOT) kn.enabled = false;
         if (kn.flags & EV_DISPATCH) kn.enabled = false;
-        if ((kn.flags & EV_ONESHOT) && (kn.flags & kDispatch2) == kDispatch2 && xnu3789()) kn.deferdel = true;   // knote_process: defer the drop
+        if ((kn.flags & EV_ONESHOT) && (kn.flags & kDispatch2) == kDispatch2 && xnu_deferdel()) kn.deferdel = true;   // knote_process: defer the drop
     }
 }
 
@@ -475,7 +479,7 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
                                     : std::find_if(v.begin(), v.end(), [&](const MachKnote& n) { return n.name == c.ident && (!us || !(n.flags & kEV_UDATA_SPECIFIC) || n.udata == c.udata); });
                 if (c.flags & EV_DELETE) {
                     if (it == v.end()) err = ENOENT;
-                    else if (xnu3789() && !(c.flags & EV_ENABLE) && (it->flags & kDispatch2) == kDispatch2 && !it->enabled) { it->deferdel = true; err = EINPROGRESS; }
+                    else if (xnu_deferdel() && !(c.flags & EV_ENABLE) && (it->flags & kDispatch2) == kDispatch2 && !it->enabled) { it->deferdel = true; err = EINPROGRESS; }
                     else v.erase(it);
                 } else if (it != v.end() && it->deferdel) {
                     if (c.flags & EV_ENABLE) it->enabled = true;   // re-enabling a deferred-delete knote: its last event is the fake EV_DELETE
@@ -519,7 +523,7 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
                 });
                 if (c.flags & EV_DELETE) {
                     if (it == v.end()) err = ENOENT;
-                    else if (xnu3789() && !(c.flags & EV_ENABLE) && (it->flags & kDispatch2) == kDispatch2 && !it->enabled) { it->deferdel = true; err = EINPROGRESS; }
+                    else if (xnu_deferdel() && !(c.flags & EV_ENABLE) && (it->flags & kDispatch2) == kDispatch2 && !it->enabled) { it->deferdel = true; err = EINPROGRESS; }
                     else v.erase(it);
                 } else if (it != v.end() && it->deferdel) {
                     if (c.flags & EV_ENABLE) { it->enabled = true; wake_one(kqfd); }   // its last event is the fake EV_DELETE
