@@ -13,19 +13,49 @@
 
 namespace net {
 namespace {
+const char* kServiceID = "6F1C55A4-1D2B-4E3A-9C77-105E7A0E0E00";
 // --- overlay seeding: SystemConfiguration preferences ---------------------------------------
 CFStringRef S(const char* s) { return CFStringCreateWithCString(nullptr, s, kCFStringEncodingUTF8); }
 CFMutableDictionaryRef D() { return CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); }
 void put(CFMutableDictionaryRef d, const char* k, CFTypeRef v) { CFStringRef ks = S(k); CFDictionarySetValue(d, ks, v); CFRelease(ks); CFRelease(v); }
+void write_plist(const std::string& path, CFPropertyListRef p) {
+    CFDataRef out = CFPropertyListCreateData(nullptr, p, kCFPropertyListXMLFormat_v1_0, 0, nullptr);
+    if (!out) return;
+    if (FILE* f = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), f); fclose(f); }
+    CFRelease(out);
+}
 CFArrayRef A(const std::vector<std::string>& xs) {
     CFMutableArrayRef a = CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks);
     for (auto& x : xs) { CFStringRef s = S(x.c_str()); CFArrayAppendValue(a, s); CFRelease(s); }
     return a;
 }
 std::string ip(uint32_t a) { char b[32]; snprintf(b, sizeof b, "%u.%u.%u.%u", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255); return b; }
+// Our seeded service keeps the host's DNS servers of the boot that wrote it. After a network change those no
+// longer answer, and they are not in this boot's list, so net.cpp does not redirect them either: every lookup
+// hangs. Refresh them, unless the user changed them in the guest's Settings (they differ from what was seeded).
+// Overlays seeded before the PurplishDNS key count as unchanged.
+bool follow_dns(CFDictionaryRef services) {
+    const std::vector<std::string>& want = config().dns;
+    CFStringRef id = S(kServiceID);
+    auto svc = (CFMutableDictionaryRef)CFDictionaryGetValue(services, id);
+    CFRelease(id);
+    if (want.empty() || !svc || CFGetTypeID(svc) != CFDictionaryGetTypeID()) return false;
+    auto dns = (CFMutableDictionaryRef)CFDictionaryGetValue(svc, CFSTR("DNS"));
+    if (!dns || CFGetTypeID(dns) != CFDictionaryGetTypeID()) return false;
+    CFTypeRef have = CFDictionaryGetValue(dns, CFSTR("ServerAddresses"));
+    CFTypeRef seeded = CFDictionaryGetValue(svc, CFSTR("PurplishDNS"));
+    if (seeded && have && !CFEqual(seeded, have)) return false;   // the user's own servers
+    CFArrayRef now = A(want);
+    bool changed = !have || !CFEqual(have, now);
+    CFRelease(now);
+    if (!changed && seeded) return false;   // no key yet (older overlay): write it, so a later change in Settings counts
+    put(dns, "ServerAddresses", A(want));
+    put(svc, "PurplishDNS", A(want));
+    fprintf(stderr, "[net] saved Wi-Fi DNS updated to %s\n", want[0].c_str());
+    return true;
+}
 }  // namespace
 
-const char* kServiceID = "6F1C55A4-1D2B-4E3A-9C77-105E7A0E0E00";
 const char* kSetID = "9B0E4D21-77A8-4F4E-8E52-105E7A0E0E01";
 
 void seed_preferences(const std::string& overlay) {
@@ -62,7 +92,11 @@ void seed_preferences(const std::string& overlay) {
         CFStringRef id = S(kServiceID);
         bool ours = CFDictionaryContainsKey(have_ns, id);
         CFRelease(id);
-        if (ours) { CFRelease(prefs); return; }
+        if (ours) {
+            if (follow_dns((CFDictionaryRef)have_ns)) write_plist(path, prefs);
+            CFRelease(prefs);
+            return;
+        }
     }
 
     const Config& c = config();
@@ -83,6 +117,7 @@ void seed_preferences(const std::string& overlay) {
         CFMutableDictionaryRef dns = D();
         put(dns, "ServerAddresses", A(c.dns));
         put(svc, "DNS", dns);
+        put(svc, "PurplishDNS", A(c.dns));   // what we seeded (follow_dns)
         CFMutableDictionaryRef px = D();
         put(px, "FTPPassive", CFRetain(kCFBooleanTrue));
         put(svc, "Proxies", px);
