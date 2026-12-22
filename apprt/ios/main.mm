@@ -1119,9 +1119,22 @@ static void perf_note_qos(const char* who) {
 
 // Ask StikDebug to attach to this pid (StikJIT INTEGRATION.md: stikdebug://enable-jit, attach by pid,
 // universal.js speaks the brk #0xf00d protocol dual_map.cpp uses). Also the UI's "Open StikDebug" button.
+// Inside LiveContainer mainBundle is the guest's (not installed, so StikDebug cannot bring it back), but the process,
+// pid and executable are LiveContainer's: StikDebug needs the host's real bundle id to return to the right app.
+static NSString* jit_bundle_id(void) {
+    if (getenv("LC_HOME_PATH")) {
+        char exe[1024]; uint32_t n = sizeof exe;
+        if (_NSGetExecutablePath(exe, &n) == 0) {
+            NSString* dir = [[NSString stringWithUTF8String:exe] stringByDeletingLastPathComponent];
+            NSString* id_ = [NSBundle bundleWithPath:dir].bundleIdentifier;
+            if (id_.length) return id_;
+        }
+    }
+    return NSBundle.mainBundle.bundleIdentifier;
+}
 extern "C" void purplish_open_jit_helper(void) {
     NSString* u = [NSString stringWithFormat:@"stikdebug://enable-jit?bundle-id=%@&pid=%d&script-name=universal.js",
-                   NSBundle.mainBundle.bundleIdentifier, getpid()];
+                   jit_bundle_id(), getpid()];
     dispatch_async(dispatch_get_main_queue(), ^{
         [UIApplication.sharedApplication openURL:[NSURL URLWithString:u] options:@{} completionHandler:^(BOOL ok) {
             LOG(ok ? "StikDebug opened; waiting for it to attach" : "could not open StikDebug (installed?): enable JIT for Purplish there by hand");

@@ -238,6 +238,8 @@ extern "C" bool purplish_jit_granted(void) {
     uint32_t f = 0;
     if (csops(getpid(), 0 /* CS_OPS_STATUS */, &f, sizeof f) != 0 || !(f & 0x10000000u /* CS_DEBUGGED */)) return false;
     char v[32] = {}; size_t vn = sizeof v - 1;
+    // Tried 2026-12-21 on iOS 27.0.1 (16 Pro, LiveContainer): flip with CS_DEBUGGED alone, no debugger: pool check
+    // signal -10, code does not run. iOS 26+ needs the debugger-blessed dual map.
     if (sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26) return false;
     // Pre-iOS 26, CS_DEBUGGED alone lets the pool run code: the RX + RW-alias dual map before TXM, a single-mapping pool
     // (flip / MAP_JIT) on TXM chips (Pool::setup). No MAP_JIT probe here: iOS allows one MAP_JIT region per process, the pool needs it.

@@ -143,5 +143,7 @@ enum BuiltInJIT {
 @_cdecl("purplish_builtin_jit_start")
 func purplish_builtin_jit_start() -> Int32 {
     if BuiltInJIT.alwaysStikDebug { return 1 }
+    // LiveContainer: no built-in helper possible; go straight to StikDebug at startup (no manual button press).
+    if getenv("LC_HOME_PATH") != nil { return 1 }
     return BuiltInJIT.start() ? 0 : 2
 }
