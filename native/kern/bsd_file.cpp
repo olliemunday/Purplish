@@ -2120,15 +2120,22 @@ Ret sys_fsgetpath(Kernel& k, const uint32_t* a) {
     (void)objid; (void)hostdir;
     return Ret::fail(ENOTSUP);
 #else
-    struct statfs hf{};
-    if (statfs(hostdir.c_str(), &hf) < 0) return Ret::fail(errno);
-    char hp[MAXPATHLEN];
-    ssize_t n = fsgetpath(hp, sizeof hp, &hf.f_fsid, objid);
-    if (n < 0) return Ret::fail(errno);
-    std::string h(hp), g;
-    // Only files inside the guest's tree: the rootfs or the overlay.
+    // Only files inside the guest's tree: the rootfs or the overlay. They can sit on different host volumes (a
+    // rootfs on an external disk), and both carry the fake mount's id: try the mount's own volume, then the other.
+    std::string h, g;
+    int err = ENOENT;
     auto under = [&](const std::string& d) { return !d.empty() && (h == d || h.rfind(d + "/", 0) == 0); };
-    if (!under(k.vfs.root) && !under(k.vfs.overlay)) return Ret::fail(ENOENT);
+    for (const std::string& d : {hostdir, k.vfs.overlay, k.vfs.root}) {
+        const std::string* dir = &d;
+        struct statfs hf{};
+        if (dir->empty() || statfs(dir->c_str(), &hf) < 0) continue;
+        char hp[MAXPATHLEN];
+        if (fsgetpath(hp, sizeof hp, &hf.f_fsid, objid) < 0) { err = errno; continue; }
+        h = hp;
+        if (under(k.vfs.root) || under(k.vfs.overlay)) break;
+        h.clear();
+    }
+    if (h.empty()) return Ret::fail(err);
     g = k.vfs.to_guest(h);
     if (g.size() + 1 > a[1]) return Ret::fail(ENOSPC);
     if (!k.mem().write(a[0], g.c_str(), g.size() + 1)) return Ret::fail(EFAULT);

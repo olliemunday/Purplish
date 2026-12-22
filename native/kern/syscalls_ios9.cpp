@@ -25,9 +25,11 @@ uint32_t scratch(Kernel& k, uint32_t size) {
 // otherwise *len reports 0 bytes sent and the caller writes it later.
 Ret sys_connectx(Kernel& k, const uint32_t* a) {
     const uint32_t s = a[0], epsp = a[1], iov = a[4], iovcnt = a[5], lenp = a[6], cidp = a[7];
-    uint32_t eps[5];
-    if (!epsp || !k.mem().read(epsp, eps, sizeof eps)) return Ret::fail(epsp ? EFAULT : EINVAL);
-    const uint32_t src = eps[1], srclen = eps[2], dst = eps[3], dstlen = eps[4];
+    // LP64: the two addresses are 8 bytes and aligned (40 bytes); their low words are the window offsets.
+    const bool lp64 = k.mem().is64;
+    uint32_t eps[10] = {};
+    if (!epsp || !k.mem().read(epsp, eps, lp64 ? 40 : 20)) return Ret::fail(epsp ? EFAULT : EINVAL);
+    const uint32_t src = eps[lp64 ? 2 : 1], srclen = eps[lp64 ? 4 : 2], dst = eps[lp64 ? 6 : 3], dstlen = eps[lp64 ? 8 : 4];
     if (!dst || !dstlen) return Ret::fail(EINVAL);
     if (src && srclen) {
         uint32_t b[8] = {s, src, srclen};
@@ -43,7 +45,8 @@ Ret sys_connectx(Kernel& k, const uint32_t* a) {
         Ret wr = call(k, 121, w);  // writev
         if (!wr.err) sent = (uint32_t)wr.val;
     }
-    if (lenp && !k.mem().write(lenp, &sent, 4)) return Ret::fail(EFAULT);
+    const uint64_t sent64 = sent;   // size_t
+    if (lenp && !k.mem().write(lenp, &sent64, lp64 ? 8 : 4)) return Ret::fail(EFAULT);
     const uint32_t one = 1;
     if (cidp && !k.mem().write(cidp, &one, 4)) return Ret::fail(EFAULT);
     return r;

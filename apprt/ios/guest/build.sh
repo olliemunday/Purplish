@@ -9,6 +9,10 @@ for t in appinstalld syslogd-wrap; do
   xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -fblocks \
     "$here/$t.c" "$here/start.s" -L"$here" -lSystem -lobjc -Wl,-e,start -o "$out/$t"
 done
+# uicache: the iOS 8+ jailbreak's (see uicache.c).
+xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -fblocks \
+  "$here/uicache.c" "$here/start.s" -L"$here" -lSystem -lobjc -Wl,-e,start -o "$out/uicache"
+ldid -S"$here/uicache.entitlements" "$out/uicache"
 # iPhone OS 1/2 (armv6, pre-LC_DYLD_INFO dyld): <name>.armv6. ld no longer links armv6, so armv6 objects are linked
 # as armv7 and fixed up after (armv6fix.py). r9 is reserved there (the thread pointer): -ffixed-r9.
 o6=$(mktemp -d)

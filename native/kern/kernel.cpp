@@ -126,7 +126,7 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
         *(g_commpage + 0x36) = ncpu;   // _COMM_PAGE_LOGICAL_CPUS
         w32(0x38, profile::physmem_mb() << 20);   // _COMM_PAGE_MEMORY_SIZE
     }
-    if (profile::ios8plus() && (!profile::dev().arm64 || profile::ios9plus())) {   // iOS 9 (the A7 iOS 8 path never read them)
+    if (profile::ios8plus()) {   // iOS 8 32-bit tasks (the iPhone 6 armv7s system, Cydia's armv6 tools) read them too
         // Page shifts (4 KB pages): iOS 9 libsyscall mach_init sets vm_page_size / vm_kernel_page_size from these
         // (zero gave vm_page_size 1, so _simple_salloc's buffers and every page-rounded size went wrong).
         *(g_commpage + 0x24) = 12;   // _COMM_PAGE_USER_PAGE_SHIFT_32

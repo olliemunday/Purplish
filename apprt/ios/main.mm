@@ -70,6 +70,7 @@
 #include <unistd.h>
 #include <vector>
 #include "ipsw.h"   // native/ipsw: IPSW -> package
+#include "../shared/jb_boot.h"
 #include "../shared/jbme_install.h"
 #include "../shared/ipa_server.h"   // apprt/shared: App Store-style IPA installs
 #include "../shared/store_server.h"   // apprt/shared: backend for the stock App Store app
@@ -1268,7 +1269,7 @@ static void jb_fail(const std::string& e) {
 }
 
 // Flag set, iOS down: unpack into the boot overlay. After erase_overlay_now() (an erase queued with it wins first).
-static void jailbreak_overlay_now(void) {
+static void jailbreak_install_now(void) {
     std::lock_guard<std::mutex> elk(g_erase_mu);
     const bool inst = installer_profile();
     if (!g_boot_ov.empty() && !rootfs_pushed() && !inst) ipsw::repair_setuid_marks(bootstrap_path(), g_boot_ov);
@@ -1294,6 +1295,12 @@ static void jailbreak_overlay_now(void) {
     g_jb_state = JB_DONE;
     LOG("Jailbroken in %.1f s: %llu files, %llu dirs, %llu symlinks (%llu skipped)", now_s() - t, (unsigned long long)r.files,
         (unsigned long long)r.dirs, (unsigned long long)r.symlinks, (unsigned long long)r.skipped);
+}
+static void jailbreak_overlay_now(void) {
+    jailbreak_install_now();
+    std::lock_guard<std::mutex> elk(g_erase_mu);
+    if (!g_boot_ov.empty() && jb::seed_boot(g_boot_ov, g_boot_pkg + "/rootfs", guest_resource(@"syslogd-wrap"), guest_resource(@"uicache")))
+        LOG("Jailbreak: boot job and uicache seeded (iOS 8/9)");
 }
 
 // The guest asked for something (kern/bsd_file.cpp /dev/purplish/jbme): JailbreakMe in Safari (iOS 3.1.x, 4.x). The install

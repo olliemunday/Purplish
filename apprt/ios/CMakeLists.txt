@@ -70,7 +70,7 @@ else()
 endif()
 if(LDID)
     add_custom_command(OUTPUT "${GUEST_OUT}/appinstalld.guest" "${GUEST_OUT}/syslogd-wrap.guest" "${GUEST_OUT}/appcompat.guest" "${GUEST_OUT}/fullscreen.guest" "${GUEST_OUT}/jbme.guest"
-                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest" "${GUEST_OUT}/jbme-armv6.guest" "${GUEST_OUT}/cydiaui.guest" ${TLS_OUT}
+                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest" "${GUEST_OUT}/jbme-armv6.guest" "${GUEST_OUT}/cydiaui.guest" "${GUEST_OUT}/uicache.guest" ${TLS_OUT}
         COMMAND "${GUEST_DIR}/build.sh" "${GUEST_OUT}"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/appinstalld.armv6" "${GUEST_OUT}/appinstalld-armv6.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/syslogd-wrap.armv6" "${GUEST_OUT}/syslogd-wrap-armv6.guest"
@@ -81,15 +81,16 @@ if(LDID)
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/jbme.dylib" "${GUEST_OUT}/jbme.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/jbme.armv6.dylib" "${GUEST_OUT}/jbme-armv6.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/cydiaui.dylib" "${GUEST_OUT}/cydiaui.guest"
+        COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/uicache" "${GUEST_OUT}/uicache.guest"
         ${TLS_WRAP}
         DEPENDS "${GUEST_DIR}/build.sh" "${GUEST_DIR}/wrap.sh" "${GUEST_DIR}/appinstalld.c" "${GUEST_DIR}/syslogd-wrap.c" "${GUEST_DIR}/start.s"
                 "${GUEST_DIR}/start6.s" "${GUEST_DIR}/armv6fix.py"
-                "${GUEST_DIR}/appcompat.c" "${GUEST_DIR}/fullscreen.c" "${GUEST_DIR}/jbme.c" "${GUEST_DIR}/cydiaui.c" "${GUEST_DIR}/libSystem.tbd" "${GUEST_DIR}/libobjc.tbd"
+                "${GUEST_DIR}/appcompat.c" "${GUEST_DIR}/fullscreen.c" "${GUEST_DIR}/jbme.c" "${GUEST_DIR}/cydiaui.c" "${GUEST_DIR}/uicache.c" "${GUEST_DIR}/uicache.entitlements" "${GUEST_DIR}/libSystem.tbd" "${GUEST_DIR}/libobjc.tbd"
                 "${GUEST_DIR}/appinstalld.entitlements" "${GUEST_DIR}/libgcc_s.1.tbd"
                 "${GUEST_DIR}/tls/tlsshim.c" "${GUEST_DIR}/tls/mbedtls_config.h"
         COMMENT "guest IPA installer (armv7 + armv6) + app compat and TLS shim dylibs (armv7)")
     list(APPEND PKG_RESOURCES "${GUEST_OUT}/appinstalld.guest" "${GUEST_OUT}/syslogd-wrap.guest" "${GUEST_OUT}/appcompat.guest" "${GUEST_OUT}/fullscreen.guest" "${GUEST_OUT}/jbme.guest"
-                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest" "${GUEST_OUT}/jbme-armv6.guest" "${GUEST_OUT}/cydiaui.guest" ${TLS_OUT})
+                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest" "${GUEST_OUT}/jbme-armv6.guest" "${GUEST_OUT}/cydiaui.guest" "${GUEST_OUT}/uicache.guest" ${TLS_OUT})
 else()
     message(WARNING "ldid not found (brew install ldid): the app is built without IPA installs")
 endif()

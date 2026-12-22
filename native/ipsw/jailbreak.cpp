@@ -346,6 +346,7 @@ static std::string firmware_version(const std::string& rootfs) {
 
 static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, const JailbreakOptions& o, JailbreakResult& R,
                               bool replace, const std::function<void(uint64_t, uint64_t)>& progress) {
+    const bool drop_patcyh = atof(firmware_version(o.rootfs).c_str()) < 8.3;
     std::vector<uint8_t> buf(1 << 20);
     std::string longname, longlink;
     size_t off = 0;
@@ -390,8 +391,8 @@ static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, 
         if (rel.empty()) continue;
         if (rel == "/dev" || rel.rfind("/dev/", 0) == 0) { R.skipped++; continue; }   // devfs is the emulator's
         // Patcyh needs firmware >= 8.3: on iOS 6 Cydia's first run asks to remove it. Legacy-iOS-Kit drops it below
-        // 8.3 too (its files, its dpkg/info, its status entry: below).
-        if (rel.find("patcyh") != std::string::npos) { R.skipped++; continue; }
+        // 8.3 too (its files, its dpkg/info, its status entry: below). From 8.3 uikittools depends on it.
+        if (drop_patcyh && rel.find("patcyh") != std::string::npos) { R.skipped++; continue; }
         size_t slash = rel.rfind('/');
         std::string parent, base = rel.substr(slash + 1);
         if (!resolve_dir(L, rel.substr(0, slash), &parent) || !mkdirs_ov(L, parent)) {
@@ -514,7 +515,7 @@ JailbreakResult install_bootstrap(const JailbreakOptions& o) {
                     set("\nInstalled-Size: 2028\n", "\nInstalled-Size: 1660\n");
                     set("\nVersion: 0.7.25.3-14\n", "\nVersion: 0.7.25.3-16\n");
                 }
-                if (st.rfind("Package: com.saurik.patcyh\n", 0) != 0) out += st;
+                if (atof(firmware_version(o.rootfs).c_str()) >= 8.3 || st.rfind("Package: com.saurik.patcyh\n", 0) != 0) out += st;
                 i = e;
             }
             if (in && out != s) { in.close(); write_file(path, (const uint8_t*)out.data(), out.size(), 0644); }

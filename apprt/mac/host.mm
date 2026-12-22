@@ -35,6 +35,7 @@
 #include <thread>
 #include <vector>
 #include "ipsw.h"   // native/ipsw: IPSW -> package
+#include "../shared/jb_boot.h"
 #include "../shared/jbme_install.h"
 #include "../shared/ipa_server.h"
 #include "../shared/store_server.h"   // apprt/shared: backend for the stock App Store app
@@ -781,7 +782,7 @@ static void jb_fail(const std::string& e) {
     LOG("Jailbreak failed: %s", e.c_str());
 }
 
-static void jailbreak_overlay_now(void) {
+static void jailbreak_install_now(void) {
     std::lock_guard<std::mutex> elk(g_erase_mu);
     const bool inst = installer_profile();
     if (!g_boot_ov.empty() && !inst) ipsw::repair_setuid_marks(bootstrap_path(), g_boot_ov);
@@ -806,6 +807,16 @@ static void jailbreak_overlay_now(void) {
     if (!r.ok) { jb_fail(r.error); return; }
     g_jb_state = JB_DONE;
     LOG("Jailbroken in %.1f s: %llu files", now_s() - t, (unsigned long long)r.files);
+}
+static void jailbreak_overlay_now(void) {
+    jailbreak_install_now();
+    std::lock_guard<std::mutex> elk(g_erase_mu);
+    auto res = [](NSString* n) -> std::string {
+        NSString* p = [NSBundle.mainBundle pathForResource:n ofType:@"guest"];
+        return p ? p.UTF8String : "";
+    };
+    if (!g_boot_ov.empty() && jb::seed_boot(g_boot_ov, g_boot_pkg + "/rootfs", res(@"syslogd-wrap"), res(@"uicache")))
+        LOG("Jailbreak: boot job and uicache seeded (iOS 8/9)");
 }
 
 // The guest asked for something (kern/bsd_file.cpp /dev/purplish/jbme): JailbreakMe in Safari (iOS 3.1.x, 4.x). The install
