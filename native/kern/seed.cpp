@@ -1051,6 +1051,38 @@ static void seed_device_color(const std::string& overlay) {
     CFRelease(pl);
 }
 
+// iOS 10: a MobileGestalt cache built while the DeviceTree still handed out iBoot templates as text (before
+// iokit/registry.cpp turned them into zero bytes) keeps their answers, among them no Wi-Fi capability (no Wi-Fi row in
+// Settings, no Wi-Fi bars). Such a cache shows the template in CacheExtra's RegulatoryModelNumber ("syscfg/RMd#/0x20");
+// then CacheData goes and MobileGestalt rebuilds the whole cache from the DeviceTree on the next query.
+static void seed_ios10_dt_templates(const std::string& overlay) {
+    if (!profile::ios10plus()) return;
+    const std::string path = mg_cache_path(overlay);
+    CFPropertyListRef pl = nullptr;
+    CFPropertyListFormat fmt = kCFPropertyListBinaryFormat_v1_0;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        std::string buf;
+        char tmp[16384];
+        for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
+        fclose(f);
+        CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
+        pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, &fmt, nullptr);
+        CFRelease(in);
+    }
+    if (!pl) return;
+    CFTypeRef extra = CFGetTypeID(pl) == CFDictionaryGetTypeID() ? CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("CacheExtra")) : nullptr;
+    CFTypeRef rmd = extra && CFGetTypeID(extra) == CFDictionaryGetTypeID() ? CFDictionaryGetValue((CFDictionaryRef)extra, CFSTR("97JDvERpVwO+GHtthIh7hA")) : nullptr;
+    if (rmd && CFGetTypeID(rmd) == CFStringGetTypeID() && CFStringHasPrefix((CFStringRef)rmd, CFSTR("syscfg/"))) {
+        CFDictionaryRemoveValue((CFMutableDictionaryRef)pl, CFSTR("CacheData"));
+        if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, fmt, 0, nullptr)) {
+            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
+            CFRelease(out);
+            fprintf(stderr, "[seed] MobileGestalt: cache built from DeviceTree templates (cache data dropped)\n");
+        }
+    }
+    CFRelease(pl);
+}
+
 // iOS 8+ lock screen: SpringBoard shows its internal-install legal notice (strings from a SpringBoard-Internal table
 // customer builds lack, so the raw INTERNAL_INSTALL_LEGAL_* keys scroll under "slide to unlock") when MobileGestalt
 // says apple-internal-install and the lock screen default SBShowLegalTextOnLockScreen is on (13G36 SpringBoard
@@ -1122,6 +1154,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_activation_identity(overlay);
     seed_ios9_hactivate(overlay);
     seed_device_color(overlay);
+    seed_ios10_dt_templates(overlay);
 }
 
 }  // namespace kern

@@ -48,6 +48,9 @@ constexpr Layout kV8{0x1c, 0x10, 0x18, 0x5c, 0x24, true, true};
 // iOS 9 (13G36 IOKit _IOHIDEventCreateDigitizerEvent 0x20b42eac, minimum sizes at 0x20b7e8d0): digitizer 0x68,
 // fields as iOS 8 plus three words at the end (0 here); motion (accelerometer, gyro, compass) 0x28. Header as 7.1.
 constexpr Layout kV9{0x1c, 0x10, 0x18, 0x68, 0x28, true, true};
+// iOS 10 (14G60 IOKit _IOHIDEventCreateKeyboardEvent 0x1b073e12): keyboard 0x20, two more words, the second's low byte
+// the press count (set to 1 there). A 0x18 keyboard event reached backboardd but no button press did anything.
+constexpr Layout kV10{0x1c, 0x10, 0x20, 0x68, 0x28, true, true};
 
 // iOS 5 (9A334 IOKit _IOHIDEventCreateWithData 0x34c92504): the iOS 4 header (0x18, count at +0x14, at least
 // 0x18 bytes), events at header + running offset with the iOS 6 depth byte but no trailing 8 bytes: base 0x18
@@ -62,7 +65,7 @@ const Layout& layout(bool v6) {
     const bool ios70 = strncmp(profile::os().version, "7.0", 3) == 0;
     // iOS 4.3 (8L1 IOKit _IOHIDEventCreateWithData 0x3050fe44) already parses the iOS 5 layout: depth at +0x14.
     if (atoi(profile::os().version) == 5 || !strncmp(profile::os().version, "4.3", 3)) return kV5;
-    return !v6 ? kV4 : ios70 ? kV70 : profile::ios9plus() ? kV9 : profile::ios8plus() ? kV8 : ios7 ? kV7 : kV6;
+    return !v6 ? kV4 : ios70 ? kV70 : profile::ios10plus() ? kV10 : profile::ios9plus() ? kV9 : profile::ios8plus() ? kV8 : ios7 ? kV7 : kV6;
 }
 
 void put32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
@@ -195,6 +198,7 @@ std::vector<uint8_t> encodeKeyboard(uint64_t ts, uint16_t usagePage, uint16_t us
     put16(p + L.base + 0x0, usagePage);
     put16(p + L.base + 0x2, usage);
     put32(p + L.base + 0x4, down ? 1 : 0);
+    if (L.keyboard - L.base > 0xc) p[L.base + 0xc] = 1;   // iOS 10 press count (kV10 only: the others end before it)
     return out;
 }
 

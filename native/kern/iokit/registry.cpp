@@ -802,6 +802,36 @@ struct KeyStoreClient : UserClient {
         // libaks returns kIOReturnError unless exactly 42 bytes come back (ProtectedCloudStorage 13G36 0x26e01e54).
         // MKBGetDeviceLockState reads the lock state at +4 (MobileKeyBag 0x21feb6b6). With the empty reply every
         // MobileKeyBag client logged "Unexpected AppleKeyStore error" and searchd/suggestd kept retrying their index.
+        // iOS 10 libaks asks with a 4096-byte buffer and parses a DER dictionary instead: SET { SEQUENCE { UTF8String
+        // key, INTEGER value } } with keys ss, sls (lock state, the old +4), sb, sfa, sgs, sas, sgpe, srcd, sr
+        // (MobileKeyBag 14G60 0x1c741bba). The 42-byte struct failed the parse, every field read 0 = "passcode set,
+        // unlocked", and SpringBoard showed the passcode lock screen on a device without one.
+        if (profile::ios10plus() && (sel == 17 || sel == 35) && sout_p && *sout >= 128) {
+            bool bio = false;
+            if (soft && sel == 35) { SoftAks& k = soft_aks(); std::lock_guard<std::mutex> g(k.mu); bio = k.bio; }
+            const uint8_t v = !passcode ? 3 : locked ? 1 : bio ? 7 : 0;
+            static const char* const keys[] = {"ss", "sls", "sb", "sfa", "sgs", "sas", "sgpe", "srcd", "sr"};
+            uint8_t body[120];
+            size_t n = 0;
+            for (const char* key : keys) {
+                const uint8_t kl = (uint8_t)strlen(key);
+                body[n++] = 0x30;                    // SEQUENCE
+                body[n++] = (uint8_t)(2 + kl + 3);
+                body[n++] = 0x0c;                    // UTF8String key
+                body[n++] = kl;
+                memcpy(body + n, key, kl);
+                n += kl;
+                body[n++] = 0x02;                    // INTEGER, one byte
+                body[n++] = 0x01;
+                body[n++] = strcmp(key, "sls") == 0 ? v : 0;
+            }
+            uint8_t* o = (uint8_t*)sout_p;
+            o[0] = 0x31;                             // SET
+            o[1] = (uint8_t)n;
+            memcpy(o + 2, body, n);
+            *sout = n + 2;
+            return kIOReturnSuccess;
+        }
         if (profile::ios9plus() && (sel == 17 || sel == 35) && sout_p && *sout >= 42) {
             bool bio = false;
             if (soft && sel == 35) { SoftAks& k = soft_aks(); std::lock_guard<std::mutex> g(k.mu); bio = k.bio; }
@@ -867,7 +897,6 @@ std::map<std::string, UserClientFactory>& factories() {
 
 void register_user_client(const std::string& service_class, UserClientFactory f) { factories()[service_class] = std::move(f); }
 void clear_services() { extra_services().clear(); }
-
 void register_service(const std::string& name, const std::vector<std::string>& classes, const std::string& props_xml,
                       const std::vector<std::string>& hidden_from) {
     extra_services().push_back({name, classes, props_xml, hidden_from});
@@ -1089,9 +1118,29 @@ void Registry::load_device_tree(const std::string& path) {
         for (uint32_t i = 0; i < np && pos + 36 <= buf.size(); i++) {
             std::string name(buf.data() + pos, strnlen(buf.data() + pos, 32));
             pos += 32;
-            uint32_t len = u32() & 0x7fffffff;
+            const uint32_t raw = u32(), len = raw & 0x7fffffff;
             if (pos + len > buf.size()) { pos = buf.size(); return; }
-            e->set(name, Value::d(buf.substr(pos, len)));
+            std::string val = buf.substr(pos, len);
+            // iOS 10 IPSW DeviceTrees ship iBoot templates (length bit 31 set) where iOS 9 images had zeros:
+            // "syscfg/WMac/6", "macaddr/wifiaddr,syscfg/WMac/6,zeroes/6", "syscfg/RMd#/0x20". iBoot fills them from
+            // syscfg; there is none here, so a template that names a size becomes that many zero bytes, as in the iOS 9
+            // images. Left as text, chosen/mac-address-wifi0 was a 31-byte string: MobileGestalt answered no Wi-Fi
+            // (Settings had no Wi-Fi row, SpringBoard no Wi-Fi bars). Templates without a size stay as they are.
+            if ((raw & 0x80000000u) && profile::ios10plus()) {
+                std::string t(val.c_str());
+                long size = -1;
+                for (size_t a = 0; a <= t.size();) {
+                    size_t b = t.find(',', a);
+                    if (b == std::string::npos) b = t.size();
+                    std::string alt = t.substr(a, b - a);
+                    size_t s1 = alt.find('/'), s2 = s1 == std::string::npos ? s1 : alt.find('/', s1 + 1);
+                    if (alt.compare(0, 7, "zeroes/") == 0) size = strtol(alt.c_str() + 7, nullptr, 0);
+                    else if (alt.compare(0, 7, "syscfg/") == 0 && s2 != std::string::npos && size < 0) size = strtol(alt.c_str() + s2 + 1, nullptr, 0);
+                    a = b + 1;
+                }
+                if (size > 0 && size <= 4096) val.assign((size_t)size, '\0');
+            }
+            e->set(name, Value::d(val));
             pos += (len + 3) & ~3u;
         }
         if (const Value* n = e->props.get("name")) {
@@ -1197,6 +1246,16 @@ void Registry::load_device_tree(const std::string& path) {
         if ((profile::os().gfx_v6 || profile::os().mfb_swap_v6) && ds && ds->str.size() >= 4 && !memcmp(ds->str.data(), "\0\0\0\0", 4)) {
             uint32_t sc = profile::dev().display_scale ? profile::dev().display_scale : profile::dev().screen_w >= 640 ? 2 : 1;
             c->set("display-scale", Value::d(std::string((const char*)&sc, 4)));
+        }
+        // iBoot also fills chosen/chip-id (u32 CPID, 0 in the image): s5l8950x -> 0x8950, t7000 -> 0x7000.
+        // iOS 10 MobileGestalt ChipID reads it; QuartzCore uses IOMFB vsync only for a known ChipID (0x8950, ...)
+        // and otherwise its own timer. Gated to iOS 10 so older boots stay byte-identical.
+        const Value* ci = c->props.get("chip-id");
+        const char* pn = profile::dev().platform_name;
+        if (profile::ios10plus() && ci && ci->str.size() >= 4 && !memcmp(ci->str.data(), "\0\0\0\0", 4) && pn) {
+            const char* h = !strncmp(pn, "s5l", 3) ? pn + 3 : pn + 1;
+            uint32_t id = (uint32_t)strtoul(std::string(h, strnlen(h, 4)).c_str(), nullptr, 16);
+            if (id) c->set("chip-id", Value::d(std::string((const char*)&id, 4)));
         }
     }
     // iBoot fills arm-io/clcd/dot-pitch (the panel's ppi; 0 in the image except on the 3GS). iOS 6 MobileGestalt
@@ -1858,7 +1917,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
             if (slot) { Right old{slot, PORT_SEND}; k_.ipc.release(old); }  // handlers run with Ipc::mu held
             slot = p;
         }
-        if (k_.trace) fprintf(stderr, "[iokit] set_notification_port(%s, type %u)\n", conn ? conn->service->name.c_str() : "?", type);
+        if (k_.trace || k_.task().pid == trace_pid) fprintf(stderr, "[iokit] set_notification_port(%s, type %u)\n", conn ? conn->service->name.c_str() : "?", type);
         if (conn && conn->client) conn->client->setNotificationPort(type, reference);
         simple(0);
         break;
@@ -2037,7 +2096,15 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         std::string name = q.cstr(nx, &nx2);
         uint32_t options = q.arg(nx2);
         const Value* v = nullptr;
-        if (target) {
+        // xnu-3789 (iOS 10): the name "IORegistryEntryPropertyKeys" returns the entry's property keys
+        // (copyPropertyKeys: an OSArray of the key symbols). MobileGestalt lists /chosen and /product with it;
+        // without the list it finds no chip-id (ChipID 0: QuartzCore drops IOMFB vsync for its timer).
+        Value keys;
+        if (target && profile::ios10plus() && name == "IORegistryEntryPropertyKeys") {
+            keys.kind = Value::Array;
+            for (auto& kv : target->props.dict) keys.array.push_back(Value::s(kv.first));
+            v = &keys;
+        } else if (target) {
             std::vector<Entry*> order;
             if (options & 1) {   // kIORegistryIterateRecursively
                 if (options & 2) for (Entry* e = target; e; e = e->parent) order.push_back(e);   // ...Parents

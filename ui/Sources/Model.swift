@@ -494,7 +494,8 @@ final class EmuModel: ObservableObject {
         DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5_slate", profile: "ios6.1.3:n41ap", spec: .iphone5,
                   extraFirmwares: [FirmwareDef(os: "6.1.4", profile: "ios6.1.4:n41ap"),
                                    FirmwareDef(os: "7.1.2", profile: "ios7.1.2:n41ap", beta: true),
-                                   FirmwareDef(os: "9.3.5", profile: "ios9.3.5:n41ap", beta: true)],
+                                   FirmwareDef(os: "9.3.5", profile: "ios9.3.5:n41ap", beta: true),
+                                   FirmwareDef(os: "10.3.3", profile: "ios10.3.3:n41ap", beta: true)],
                   colors: [DeviceColor(name: "Black & Slate", model: "iphone5_slate", swatch: 0x3a3f45, front: 0x0a0a0a),
                            DeviceColor(name: "White & Silver", model: "iphone5_white", swatch: 0xd6d8d9, front: 0xf4f4f5)]),
         // iPod touch 4th generation (iPod4,1): iOS 6.1.6 (bring-up). Black and white fronts (3d/ipodtouch4g_*; built by

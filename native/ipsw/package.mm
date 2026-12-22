@@ -97,6 +97,15 @@ static const Firmware kFirmware[] = {
      "9f95f128846a152e14a76fd032ec25aa68f18fcf2313515547b660e42e15d267983b8d8f",
      "61049386ed1c582110dafe9c0cfaa905644a7467495e713748ddf6143681017f",
      "efd0a7b735fa92685b91d9fdedf75c03"},
+    // iOS 10.3.3 on the iPhone 5 (GSM), bring-up. No keys: the 14G60 RootFS (058-74968-062.dmg) is a plain UDIF (not
+    // encrcdsa) and Firmware/all_flash/DeviceTree.n41ap.img3 carries an unencrypted payload (checked on the local IPSW;
+    // api.ipsw.me/v4/keys/ipsw/iPhone5,1/14G60 lists no keys either). URL, size, SHA-1
+    // (db8a4d22bda6b9a88b429eb439b5721ceb4e9fd3) from api.ipsw.me/v4/ipsw/iPhone5,1/14G60 (equal to the local file; the CDN
+    // file is named iPhone_4.0_32bit_..., the local name follows the other rows). Needs GL.
+    {"ios10.3.3", "iPhone5,1", "10.3.3", "14G60", "n41ap",
+     "https://secure-appldnld.apple.com/ios10.3.3/091-23384-20170719-CA966D80-6977-11E7-9F96-3E9100BA0AE3/iPhone_4.0_32bit_10.3.3_14G60_Restore.ipsw",
+     "iPhone5,1_10.3.3_14G60_Restore.ipsw", 2000885186ull,
+     "", "", ""},
     // iOS 9.3.5 on the iPhone 6s (iPhone8,1, n71ap, A9 s8000), bring-up. RootFS key (058-49357-036.dmg) from
     // api.ipsw.me/v4/keys/ipsw/iPhone8,1/13G36 and "Genoa_13G36_(iPhone8,1)" (theiphonewiki, archived copy); DeviceTree
     // key/IV (DeviceTree.n71ap.im4p) from the same wiki page. URL, size, SHA-1 (0f04c6e685a1ffc87b0bb3ff6bdf390b962cf95d)
