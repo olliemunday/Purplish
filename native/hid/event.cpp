@@ -14,7 +14,8 @@ constexpr uint32_t kTypeKeyboard = 3, kTypeTranslation = 4, kTypeGyro = 20, kTyp
 // iPhone OS 1.0 has one event type fewer below them (1A543a IOKit: IOHIDEventCreateDigitizerEvent type 10,
 // IOHIDEventCreateAccelerometerEvent type 12); SpringBoard reads fingers as type-10 children.
 // Read on every call, never cached: the app boots several profiles in one process.
-bool ios1() { return profile::os().version[0] == '1'; }
+// "1." only: iOS 10+ also starts with '1' (10.3.3 sent its fingers as type 10, which backboardd drops as an orientation event).
+bool ios1() { return profile::os().version[0] == '1' && profile::os().version[1] == '.'; }
 uint32_t typeDigitizer() { return ios1() ? 10 : 11; }
 uint32_t typeAccel() { return ios1() ? 12 : 13; }
 constexpr uint32_t kOptAbsolute = 0x1, kOptRange = 0x10000, kOptTouch = 0x20000;

@@ -368,7 +368,7 @@ bool Kernel::load_image(mem::GuestMem& m, const std::string& path, const std::ve
     // shows "Activate iPhone"). Point that one literal load at the neighbouring "Activated" literal instead:
     // 0xa0a8 `ldreq r5, [pc, #0x33c]` (-> 0xa3ec Unactivated) becomes `ldreq r5, [pc, #0x344]` (-> 0xa3f4 Activated,
     // the literal 0xa0e0 loads). Checked against the original words; IOSUSER_NO_HACTIVATE=1 turns it off.
-    if (profile::os().version[0] == '1' && guest == "/usr/libexec/lockdownd" && !getenv("IOSUSER_NO_HACTIVATE") &&
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.' && guest == "/usr/libexec/lockdownd" && !getenv("IOSUSER_NO_HACTIVATE") &&
         m.r32(0xa0a8) == 0x059f533cu && m.r32(0xa0e0) == 0xe59f530cu) {
         m.w32(0xa0a8, 0x059f5344u);
         if (trace) fprintf(stderr, "[kern] lockdownd 1A543a: no activation record -> Activated\n");

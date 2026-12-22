@@ -434,7 +434,7 @@ bool select(const std::string& spec, const std::string& root, const std::string&
             if (!compat.empty()) fprintf(stderr, "ios-user: DeviceTree \"%s\" has no device profile; using %s\n", compat.c_str(), d->id);
         }
     }
-    if (o->version[0] == '1' || o->version[0] == '2' || o->version[0] == '3' || o->version[0] == '4' || o->version[0] == '5')
+    if ((o->version[0] == '1' && o->version[1] == '.') || o->version[0] == '2' || o->version[0] == '3' || o->version[0] == '4' || o->version[0] == '5')
         fprintf(stderr, "ios-user: WARNING: profile %s is in bring-up and untested; iOS 6.1.3 is the supported target.\n", o->id);
     // PURPLISH_SCREEN=<w>x<h> (test switch): panel pixels (portrait) instead of the device's, e.g. 750x1334 for a
     // 375x667-point screen. Scale stays 2 (even, 640+ wide): everything that sizes the screen (display, HID, IOMFB

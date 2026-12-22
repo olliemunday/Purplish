@@ -1090,7 +1090,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     // remove()s every entry of /var/run, which keeps a directory that is not empty: on a phone the socket file left
     // by the previous boot keeps lockdown/. Seed that state (an empty stale localcomm, which launchctl unlinks before
     // bind); without it the check-in has no socket, lockdownd exits 1 and SpringBoard waits for it forever.
-    if (profile::os().version[0] == '1') {
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') {
         mkdir((overlay + "/private").c_str(), 0755);
         mkdir((overlay + "/private/var").c_str(), 0755);
         mkdir((overlay + "/private/var/run").c_str(), 0775);

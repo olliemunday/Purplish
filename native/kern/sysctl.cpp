@@ -313,7 +313,7 @@ Node& build_tree() {
         // "outside" path, which walks sNextAltLoadAddress across the whole VA and runs out (WebKit). Only iOS 1.
         Node& n = kn.add(54, "shreg_private", T_INT | F_RD | F_LOCKED, "I");
         n.get = [](Ctx&, Out& o) {
-            if (profile::os().version[0] != '1') return ENOENT;
+            if (profile::os().version[0] != '1' || profile::os().version[1] != '.') return ENOENT;
             pack_i32(o, 1);
             return 0;
         };

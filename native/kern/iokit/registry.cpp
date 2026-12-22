@@ -1338,7 +1338,7 @@ void Registry::load_device_tree(const std::string& path) {
     apply_battery(false);   // host state, if the app already sent one (else full on external power)
     // iPhone OS 1.x lockdownd sets the serial number on IOIpodUSBDevice and opens AppleUSBDeviceMux (usbmux) at
     // start; with either missing it logs and exits 1, and SpringBoard waits on its localcomm socket forever.
-    if (profile::os().version[0] == '1') {
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') {
         for (const char* cls : {"IOIpodUSBDevice", "AppleUSBDeviceMux"}) {
             auto u = std::make_unique<Entry>();
             u->parent = pe;
