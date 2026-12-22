@@ -880,7 +880,7 @@ struct GraphicsPage: View {
             } header: {
                 Text("Experimental")
             } footer: {
-                Text("iOS 6 only")
+                Text("iOS 6, 7 and 8")
             }
         }
         .formStyle(.grouped)

@@ -228,7 +228,7 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
     const bool first = !headless && !hooked;
     if (first) hooked = true;
     // 60 Hz locked: iOS 6 backboardd/CoreAnimation assume a 60 Hz panel (period in the vsync message).
-    // Experimental 120 Hz (cb.vsyncHz from PURPLISH_VSYNC_HZ, main.cpp; iOS 6 only): the guest panel and this
+    // Experimental 120 Hz (cb.vsyncHz from PURPLISH_VSYNC_HZ, main.cpp; iOS 6-8): the guest panel and this
     // link move together. Set at each display (each iOS start), so the setting applies without relaunching the app.
     // The link runs on its own user-interactive thread, not the main run loop: main-thread work (SwiftUI, the 3D
     // view's SceneKit, touch handling) delayed or skipped ticks, and with them the guest's vsync. iPhone 16 Pro, Real

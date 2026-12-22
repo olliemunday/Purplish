@@ -747,9 +747,10 @@ int main(int argc, char** argv) {
         }
         hidDev->button(map[(int)b], down);
     };
-    // Experimental 120 Hz (Settings > Graphics, PURPLISH_VSYNC_HZ=30..240): iOS 6 only for now; tried there only.
+    // Experimental 120 Hz (Settings > Graphics, PURPLISH_VSYNC_HZ=30..240): iOS 6, 7 and 8 (A7 arm64 too).
     double vsync_hz = 60;
-    if (const char* e = getenv("PURPLISH_VSYNC_HZ"); e && atoi(profile::os().version) == 6) {
+    const int os_major = atoi(profile::os().version);
+    if (const char* e = getenv("PURPLISH_VSYNC_HZ"); e && os_major >= 6 && os_major <= 8) {
         double hz = atof(e);
         if (hz >= 30 && hz <= 240) vsync_hz = hz;
     }

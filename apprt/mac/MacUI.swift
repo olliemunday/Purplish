@@ -134,7 +134,7 @@ private struct GraphicsSettingsTab: View {
             } header: {
                 Text("Experimental")
             } footer: {
-                Text("iOS 6 only. Applies the next time iOS starts.")
+                Text("iOS 6, 7 and 8. Applies the next time iOS starts.")
             }
             Section("Debug") {
                 Toggle("Show FPS", isOn: $m.showFPS)
