@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #if defined(__APPLE__) && !defined(IOS_USER_COOPERATIVE)
 #include <pthread.h>
+#include <TargetConditionals.h>
 // <mach/mach.h> defines KERN_* macros that clash with ipc.h: declare the two calls task_times_us needs.
 extern "C" int thread_info(unsigned thread, int flavor, int* info, unsigned* count);
 extern "C" unsigned pthread_mach_thread_np(pthread_t);
@@ -580,6 +581,17 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
         pgroup = (int32_t)k.mem().r32(ad[1] + 12);
     }
     if (k.trace) fprintf(stderr, "[proc] posix_spawn %s flags 0x%x fa %u@0x%x pa %u@0x%x\n", path.c_str(), flags, ad[2], ad[3], ad[4], ad[5]);
+    // Jetsam attributes (xnu-3789 _posix_spawnattr: psa_jetsam_flags @64, psa_priority @68, memlimits @72/@76; the
+    // kernel applies them when POSIX_SPAWN_JETSAM_SET 0x8000 is in the flags). iOS 10 only: the guest jetsam
+    // (memstatus) uses the band.
+    int jetsam_prio = -1;
+    if (ad[1] && ad[0] >= 72 && profile::ios10plus()) {
+        const uint16_t jf = (uint16_t)k.mem().r32(ad[1] + 64);
+        if (jf & 0x8000) jetsam_prio = (int32_t)k.mem().r32(ad[1] + 68);
+        static const bool jlog = getenv("IOSUSER_JETSAM_LOG") != nullptr;
+        if (jlog) fprintf(stderr, "[jetsam] spawn %s by %d: jetsam flags 0x%x priority %d memlimit %d/%d\n", path.c_str(), p.pid, jf,
+                          (int32_t)k.mem().r32(ad[1] + 68), (int32_t)k.mem().r32(ad[1] + 72), (int32_t)k.mem().r32(ad[1] + 76));
+    }
     if (flags & kPS_SETEXEC) {
         // exec in place, but the attributes and file actions apply first and a failure leaves the caller as it was.
         if (int e = check_exec(k, p, path)) return Ret::fail(e);
@@ -603,6 +615,7 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
                 for (int s = 1; s < 32; s++)
                     if (sigdef & (1u << (s - 1))) p.sig[s] = SigAction{};
             if (flags & kPS_SETSIGMASK) k.thread().sigmask = sigmask;
+            if (jetsam_prio >= 0) p.jetsam_prio = jetsam_prio;
         }
         {
             std::vector<FdTable::Ent> old;
@@ -667,6 +680,7 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     }
     if (flags & kPS_SETPGROUP) c->pgid = pgroup ? pgroup : c->pid;
     if (flags & kPS_RESETIDS) { c->euid = c->uid; c->egid = c->gid; }
+    c->jetsam_prio = jetsam_prio;
     apply_setuid_image(k, *c, path);
     c->sugid = c->euid != c->uid || c->egid != c->gid;
     k.arm_breakpoints(*c);   // IOSUSER_BKPT, as after execve
@@ -2329,6 +2343,29 @@ int Kernel::relieve_memory_pressure(const char* why, int max_kills) {
 }
 
 extern "C" uint64_t ios_user_gfx_bytes();   // host/memstat.cpp
+extern "C" void ios_user_host_headroom(long* va_free_mb, long* ram_avail_mb);   // host/memstat.cpp
+
+// memorystatus_control(command, pid, flags, buffer, buffersize), iOS 10 table (xnu-3789 kern_memorystatus.c).
+// MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES (2): buffer = memorystatus_priority_properties_t {int32 priority;
+// uint64 user_data}: the band the guest jetsam uses. Everything else succeeds with nothing done, as before (sys_ok):
+// GET_PRIORITY_LIST returns 0 entries, limits are not enforced.
+Ret sys_memorystatus_control10(Kernel& k, const uint32_t* a) {
+    const uint32_t cmd = a[0];
+    const int32_t pid = (int32_t)a[1];
+    static const bool jlog = getenv("IOSUSER_JETSAM_LOG") != nullptr;
+    if (cmd == 2) {
+        if (!a[3] || a[4] < 12) return Ret::fail(EINVAL);
+        const int32_t prio = (int32_t)k.mem().r32(a[3]);
+        std::lock_guard<std::mutex> lk(k.ipc.mu);
+        Task* t = pid <= 0 ? &k.task() : k.find_task(pid);
+        if (!t || t->reaped) return Ret::fail(ESRCH);
+        if (jlog) fprintf(stderr, "[jetsam] %d: set priority of pid %d (%s) %d -> %d\n", k.task().pid, t->pid, t->exe.c_str(), t->jetsam_prio, prio);
+        t->jetsam_prio = prio < 0 ? -1 : prio;   // JETSAM_PRIORITY_DEFAULT (-1) puts it back in its default band
+        return Ret::ok(0);
+    }
+    if (jlog) fprintf(stderr, "[jetsam] %d: memorystatus_control cmd %u pid %d flags 0x%x size %u\n", k.task().pid, cmd, pid, a[2], a[4]);
+    return Ret::ok(0);
+}
 
 // ---- Guest memorystatus -----------------------------------------------------------------------------------------
 // xnu-2050: memorystatus_update() keeps memorystatus_available_pages (re-read on a 5% change, or below critical),
@@ -2342,6 +2379,24 @@ namespace {
 std::atomic<bool> g_on{false};
 std::atomic<uint32_t> g_avail{0}, g_level{0};
 }
+// xnu idle band (JETSAM_PRIORITY_IDLE): a dirty-tracked process that allows idle exit and is clean
+// (memorystatus_dirty_set moves it there), or one put at priority 0 by its spawn attributes / memorystatus_control.
+bool in_idle_band(const Task& t) {
+    enum : uint32_t { TRACK = 1, IDLE = 2, DIRTY = 4, SHUT = 8, TERM = 0x10 };
+    if ((t.p_dirty & (TRACK | IDLE)) == (TRACK | IDLE)) return !(t.p_dirty & (DIRTY | SHUT | TERM));
+    return t.jetsam_prio == 0;
+}
+// What the host has left that grows with guest processes: address space (the iPhone app gets ~6.6 GB of free VA on
+// iOS 27; each guest task costs page tables, stacks, frames), host threads (iOS stops pthread_create near 1024 per
+// process) and memory iOS lets the app use. -1 = unknown (macOS: no limit). Test fakes: IOSUSER_FAKE_VA_FREE_MB=<n>
+// (free VA at the first call, less what the process maps after), IOSUSER_JIT_BUDGET_MB=<n> (as the JIT governor).
+struct HostHeadroom { long va_free_mb = -1, ram_avail_mb = -1; int threads = 0; };
+HostHeadroom host_headroom() {
+    HostHeadroom h;
+    h.threads = Kernel::host_threads();
+    ios_user_host_headroom(&h.va_free_mb, &h.ram_avail_mb);
+    return h;
+}
 bool on() { return g_on.load(std::memory_order_relaxed); }
 uint32_t total_pages() { return profile::physmem_mb() << 8; }
 uint32_t available_pages() { return g_avail.load(std::memory_order_relaxed); }
@@ -2351,8 +2406,11 @@ uint32_t level() { return g_level.load(std::memory_order_relaxed); }
 void Kernel::memstatus_start() {
 #ifdef IOSUSER_SOFTMEM
     static std::atomic<uint32_t> g_last_gfx_pages{0};   // for the log
-    static std::atomic<bool> started{false};
-    if (started.exchange(true)) return;
+    // One watcher per boot: a firmware or device switch in the same process starts a new Kernel (the old one is parked), so
+    // the old watcher (its Kernel, RAM size and graphics baseline) must stop and the new boot gets its own.
+    static std::atomic<uint32_t> g_gen{0};
+    const uint32_t my_gen = ++g_gen;
+    memstatus::g_on.store(false);
     // Default on from iOS 4: with no dyld shared cache (iPhone OS 1-3.0) every process holds rebased private copies of
     // its frameworks (iOS 1.0 at Home: 166 MB of frames on a 128 MB device), so frames are no measure of the device's
     // RAM there. IOSUSER_MEMSTATUS=1 / 0 forces it on / off.
@@ -2368,6 +2426,8 @@ void Kernel::memstatus_start() {
     // GPU memory is RAM on a device: the host graphics ledger counts, less what it held when the guest started (on
     // the iPhone host: the app's own UI, phone model and drawables).
     const uint64_t gfx_base = ios_user_gfx_bytes() >> 12;
+    static uint32_t ring[40]; static unsigned ri; static bool full;   // reset per boot
+    memset(ring, 0, sizeof ring); ri = 0; full = false;
     auto sample = [this, total, reserve, gfx_base](int& nsusp) {
         nsusp = 0;
         {
@@ -2377,7 +2437,6 @@ void Kernel::memstatus_start() {
         }
         // The ledger also holds the host's own short-lived buffers (a screenshot readback: +100 MB for a moment), so
         // the lowest value of the last 10 s (40 samples) counts.
-        static uint32_t ring[40]; static unsigned ri = 0; static bool full = false;
         const uint64_t g_now = ios_user_gfx_bytes() >> 12;
         ring[ri] = (uint32_t)(g_now > gfx_base ? g_now - gfx_base : 0);
         if (++ri == 40) { ri = 0; full = true; }
@@ -2396,13 +2455,104 @@ void Kernel::memstatus_start() {
     fprintf(stderr, "[memstatus] on: %u MB RAM, reserve %d%%, host graphics before the guest %llu MB, pressure below %u MB free, "
             "critical below %u MB; now %u MB free (%u%%)\n", total >> 8, reserve_pct, (unsigned long long)(gfx_base >> 8), pressure >> 8,
             critical >> 8, a0 >> 8, memstatus::level());
-    std::thread([this, total, delta, critical, pressure, sample] {
+    // Idle exit (xnu-3789 memorystatus_idle_exit_from_VM / kill of the idle band under pressure): iOS 10 boots ~140
+    // processes, and a device jetsams the clean idle-exit daemons as memory runs short. Here also when the host runs
+    // short of what each guest process costs (address space, threads, memory: host_headroom), which is what ended
+    // the iPhone app's first iOS 10 boot (2026-12-20: frame pool mmap ENOMEM at 144 tasks, 987 host threads).
+    // Opt-in: IOSUSER_JETSAM_IDLE=1 (iOS 10). Lines: IOSUSER_JETSAM_VA_MB (free host VA,
+    // default 768), IOSUSER_JETSAM_THREADS (host threads held 2 s, default 900), IOSUSER_JETSAM_RAM_MB (available, 450).
+    // Host threads only count where the host caps them (iOS: pthread_create EAGAIN near 1024 per process); macOS
+    // allows thousands, and its first boot holds 1000-1200 without the phone's workqueue policy.
+#if TARGET_OS_IPHONE
+    constexpr bool kHostThreadCap = true;
+#else
+    constexpr bool kHostThreadCap = false;
+#endif
+    const char* ie = getenv("IOSUSER_JETSAM_IDLE");
+    // Off by default (opt-in IOSUSER_JETSAM_IDLE=1, iOS 10 only): the kills still hang Setup's activation (see below),
+    // and the thread line and the memory-warning window have not been through a Setup walk.
+    const bool idle_on = ie && atoi(ie) != 0 && profile::ios10plus();
+    auto envl = [](const char* n, long d) { const char* e = getenv(n); return e ? atol(e) : d; };
+    const bool guest_on = envl("IOSUSER_JETSAM_GUEST", 0) != 0;
+    // Lines near the end, not early: SIGKILL of idle daemons is device behaviour, but here it still breaks Setup
+    // (Mac first boot with 23 idle kills at a 1000 MB memory line: activation hung, not with the kills off; cause
+    // not found). So it only runs where the next step is the host refusing memory or threads (the phone run ended
+    // at 231 MB VA free, 987 host threads; the JIT governor's pressure line on a 3.4 GB budget is ~450 MB).
+    const long va_line = envl("IOSUSER_JETSAM_VA_MB", 768), thr_line = envl("IOSUSER_JETSAM_THREADS", kHostThreadCap ? 900 : 0),
+               ram_line = envl("IOSUSER_JETSAM_RAM_MB", 450);
+    if (idle_on) fprintf(stderr, "[jetsam] idle exit on: idle-band daemons go when host headroom is below %ld MB VA, "
+                         "%ld threads, %ld MB memory\n", va_line, thr_line, ram_line);
+    std::thread([this, total, delta, critical, pressure, sample, my_gen, idle_on, guest_on, va_line, thr_line, ram_line] {
         enum { Normal, Warning, Urgent } state = Normal;
         bool host_ep = false;
         uint64_t next_kill = 0;
         bool crit_said = false;
+        uint64_t next_idle_kill = 0, next_head_log = 0;
+        int idle_cat = 0;   // reason category last logged (0 = fine): the headroom line is said on a change, else every 10 s
+        int idle_kills = 0;
+        // Per executable: when it was last killed. A daemon launchd starts again at once costs a new task (page tables,
+        // translation): no second kill of the same image within 60 s (Mac first boot: mediaremoted killed 4 times).
+        std::map<std::string, uint64_t> killed_at;
+        int thr_ring[8] = {}; unsigned thr_i = 0;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            if (g_gen.load() != my_gen) return;   // another boot started its own watcher
+            if (idle_on) {
+                const uint64_t tnow = steady_ns();
+                memstatus::HostHeadroom h = memstatus::host_headroom();
+                // Threads: the lowest count of the last 2 s. Workqueue bursts (a thread per request) come and go in
+                // a second; only a level that holds says there are too many processes (Mac first boot: bursts to
+                // ~1000 over a steady ~450 killed 73 daemons in 200 s when the raw count was used).
+                thr_ring[thr_i++ % 8] = h.threads;
+                for (int q = 0; q < 8; q++) h.threads = std::min(h.threads, thr_ring[q]);
+                const uint32_t av = memstatus::g_avail.load();
+                char rb[128] = {};
+                bool hard = false;   // well past a line: idle 2 s is enough
+                int cat = 0;
+                // Guest memory: off unless IOSUSER_JETSAM_GUEST=1 (then below critical, 5%). The model has no VM
+                // compressor or file cache to give back and reads far too low on iOS 10 (Mac first boot: 0% free in the
+                // migration peak). At pressure it killed 160 daemons in a Setup walk, at critical 86, and activation then
+                // hung ("It may take a few minutes to activate"). Host headroom is real and acts at its lines.
+                if (guest_on && av < critical) { cat = 1; snprintf(rb, sizeof rb, "guest memory %u%% free", (uint32_t)((uint64_t)av * 100 / total)); }
+                else if (h.va_free_mb >= 0 && h.va_free_mb < va_line) { cat = 2; snprintf(rb, sizeof rb, "host VA %ld MB free", h.va_free_mb); hard = h.va_free_mb < va_line / 2; }
+                else if (thr_line > 0 && h.threads > thr_line) { cat = 3; snprintf(rb, sizeof rb, "host threads %d", h.threads); hard = h.threads > thr_line + 100; }
+                else if (h.ram_avail_mb >= 0 && h.ram_avail_mb < ram_line) { cat = 4; snprintf(rb, sizeof rb, "host memory %ld MB available", h.ram_avail_mb); hard = h.ram_avail_mb < ram_line / 2; }
+                else if (tnow < host_pressure_until_ns_.load()) { cat = 5; snprintf(rb, sizeof rb, "host memory warning"); }
+                Task* victim = nullptr;
+                uint64_t victim_idle = 0;
+                int cands = 0;
+                {
+                    std::lock_guard<std::mutex> g(ipc.mu);
+                    for (auto& tp : tasks) {
+                        Task& t = *tp;
+                        if (t.zombie || t.exiting || t.pid <= 1) { t.idle_since_ns = 0; continue; }
+                        if (!memstatus::in_idle_band(t)) { t.idle_since_ns = 0; continue; }
+                        if (!t.idle_since_ns) t.idle_since_ns = tnow;
+                        const uint64_t idle = tnow - t.idle_since_ns;
+                        if (idle < (hard ? 2000000000ull : 10000000000ull)) continue;   // xnu idle deferral: 10 s
+                        if (auto it = killed_at.find(t.exe); it != killed_at.end() && tnow - it->second < 60000000000ull) continue;
+                        cands++;
+                        if (!victim || idle > victim_idle) { victim = &t; victim_idle = idle; }
+                    }
+                    if (*rb && victim && tnow >= next_idle_kill) {
+                        next_idle_kill = tnow + (hard ? 500000000ull : 2000000000ull);   // one at a time: let the headroom come back
+                        idle_kills++;
+                        int nth = 0;
+                        { std::lock_guard<std::mutex> q(victim->wq_mu); nth = (int)victim->threads.size(); }
+                        fprintf(stderr, "[jetsam] idle exit (%s): killing pid %d (%s, idle %.0f s, ~%.1f MB guest memory + code, %d threads; "
+                                "%d idle left, %d killed)\n", rb, victim->pid, victim->exe.c_str(), victim_idle / 1e9,
+                                mem_weight(*victim) / 1048576.0, nth, cands - 1, idle_kills);
+                        killed_at[victim->exe] = tnow;
+                        terminate_by_signal(*this, *victim, kSIGKILL);
+                    }
+                }
+                if (idle_cat != cat || (cat && tnow >= next_head_log)) {
+                    fprintf(stderr, "[jetsam] headroom: VA %ld MB free, %d host threads, memory %ld MB available, guest %u MB free: %s (%d idle-band candidates)\n",
+                            h.va_free_mb, h.threads, h.ram_avail_mb, av >> 8, *rb ? rb : "fine", cands);
+                    idle_cat = cat;
+                    next_head_log = tnow + 10000000000ull;
+                }
+            }
             int nsusp = 0;
             const uint32_t now_avail = sample(nsusp);
             const uint32_t cur = memstatus::g_avail.load();

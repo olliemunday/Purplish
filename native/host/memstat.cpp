@@ -9,7 +9,12 @@
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 
 #include <algorithm>
 #include <map>
@@ -50,6 +55,30 @@ const char* tag_name(unsigned t) {
     }
 }
 }  // namespace
+
+// Host headroom for the guest jetsam (kern/proc.cpp memstatus): free address space (max - min - virtual_size; only
+// where the range is a real limit, i.e. iOS: macOS's 128 TB gives -1) and memory iOS still lets the app use
+// (os_proc_available_memory, iOS only; -1 elsewhere). Test fakes: IOSUSER_FAKE_VA_FREE_MB=<n> = free VA at the first
+// call less what the process maps after; IOSUSER_JIT_BUDGET_MB=<n> = n less phys_footprint (as the JIT governor).
+extern "C" void ios_user_host_headroom(long* va_free_mb, long* ram_avail_mb) {
+    *va_free_mb = *ram_avail_mb = -1;
+    task_vm_info_data_t i{};
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &n) != KERN_SUCCESS) return;
+    static const char* fake_va = getenv("IOSUSER_FAKE_VA_FREE_MB");
+    if (fake_va) {
+        static const uint64_t vs0 = i.virtual_size;
+        *va_free_mb = atol(fake_va) - (long)(((int64_t)i.virtual_size - (int64_t)vs0) >> 20);
+    } else if (i.max_address > i.min_address && i.max_address - i.min_address < (1ull << 42)) {
+        const uint64_t range = i.max_address - i.min_address;
+        *va_free_mb = (long)((range - std::min<uint64_t>(i.virtual_size, range)) >> 20);
+    }
+    static const char* fake_ram = getenv("IOSUSER_JIT_BUDGET_MB");
+    if (fake_ram) *ram_avail_mb = atol(fake_ram) - (long)(i.phys_footprint >> 20);
+#if TARGET_OS_IPHONE
+    else *ram_avail_mb = (long)(os_proc_available_memory() >> 20);
+#endif
+}
 
 // Host graphics memory (GL textures, IOSurfaces, the window's own drawables): the phys_footprint graphics ledger.
 // The guest memorystatus counts it as guest RAM, as GPU memory is on a device. 0 where the ledger is missing.

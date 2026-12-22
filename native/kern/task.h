@@ -147,6 +147,11 @@ struct Task {
     bool zombie = false;                     // all threads gone, waiting for wait4 (under Ipc::mu)
     bool reaped = false;
     uint32_t p_dirty = 0;                    // xnu proc p_dirty (P_DIRTY_* bits), proc_info DIRTYCONTROL / TERMINATE (under Ipc::mu)
+    // Guest jetsam band (xnu p_memstat_effectivepriority): -1 = never set (JETSAM_PRIORITY_DEFAULT), else from the
+    // posix_spawn jetsam attributes or memorystatus_control SET_PRIORITY_PROPERTIES. idle_since_ns: when it last
+    // entered the idle band (priority 0, or dirty-tracked + idle exit allowed + clean). Under Ipc::mu.
+    int jetsam_prio = -1;
+    uint64_t idle_since_ns = 0;
     int exit_code = 0;
     int wait_status = 0;                     // wait4 status word
     uint32_t umask = 022;
