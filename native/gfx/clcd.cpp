@@ -25,6 +25,18 @@ namespace gfx {
 double vsync_cap_for(int pid);   // below: set_vsync_cap
 namespace {
 
+// iOS 10 panel power (selector 12, IOMobileFramebufferRequestPowerChange: backboardd sends 0 when the display goes to
+// sleep, 1 when it wakes). A sleeping panel makes no vsync interrupts, so no client gets vsync messages while it is
+// off (Gfx::panelOff). backboardd disables its own notifications first, but SpringBoard keeps a QuartzCore
+// IOMobileFramebuffer vsync client (opened again at every wake) and was woken 60 times a second while locked.
+// IOSUSER_PANEL_GATE=0: old behaviour (A/B).
+bool panel_gate() {
+    static const bool on = [] { const char* e = getenv("IOSUSER_PANEL_GATE"); return !e || atoi(e) != 0; }();
+    return on && profile::ios10plus();
+}
+// IOSUSER_VSYNC_LOG=1: vsync clients (armed, closed, messages per 10 s), panel power, swaps per 10 s, other selectors.
+bool vsync_log() { static const bool on = getenv("IOSUSER_VSYNC_LOG") != nullptr; return on; }
+
 struct ClcdClient : UserClient {
     std::shared_ptr<Gfx> g;
     uint32_t swapId = 2;  // first SwapBegin returns 3, as on the device
@@ -37,6 +49,7 @@ struct ClcdClient : UserClient {
         std::mutex mu;
         std::condition_variable cv;
         bool notifyPortSet = false, stop = false, running = false;
+        uint32_t portType = 0;           // notification port the messages go to: 0, or 5 (iOS 10 vsync type)
         uint64_t cb = 0, refcon = 0;  // guest callback + refcon from selector 9 (0 = disarmed); >= 4 GB: 64-bit client
         uint64_t count = 0;
         uint64_t tickSeq = 0, tickNs = 0;  // host display-link ticks (purplish_host_vsync), steady ns
@@ -45,20 +58,26 @@ struct ClcdClient : UserClient {
         std::function<void(uint32_t, int32_t, const void*, size_t)> send;  // copy of host->send_async
     };
     std::shared_ptr<VState> vs = std::make_shared<VState>();
+    bool panelOwner = false;   // this client turned the panel off (selector 12 with 0)
 
     explicit ClcdClient(std::shared_ptr<Gfx> gg) : g(std::move(gg)) {
         for (int i = 0; i < 3072; i++) gamma[i] = (uint8_t)(i & 0xff);
     }
     ~ClcdClient() override {
+        if (panelOwner) g->panelOff = false;   // the client that put the panel to sleep is gone (backboardd exited)
+        if (vsync_log()) fprintf(stderr, "[vsync] client %p (%s) closed\n", (void*)vs.get(), vs->who);
         std::lock_guard<std::mutex> lk(vs->mu);
         vs->stop = true;
         vs->cv.notify_all();
     }
 
     void setNotificationPort(uint32_t type) override {
-        if (type != 0) return;  // 1 = hot plug, 2 = CRC: never fire
+        // 1 = hot plug, 2 = CRC: never fire. iOS 10 IOMobileFramebuffer gives every notification type its own
+        // port (type = selector 72's type; vsync is 5) and sends no type 0 port.
+        if (type != 0 && !(type == 5 && profile::ios10plus())) return;
         std::lock_guard<std::mutex> lk(vs->mu);
         vs->notifyPortSet = true;
+        vs->portType = type;
         vs->cv.notify_all();
     }
 
@@ -113,11 +132,12 @@ struct ClcdClient : UserClient {
         kern::timerq::run_at(t0 + period, [] { return kern::timerq::steady_ns(); }, [v, g, period](uint64_t dl) -> uint64_t {
             uint64_t cb, rc;
             uint64_t n;
+            uint32_t pt;
             std::function<void(uint32_t, int32_t, const void*, size_t)> send;
             {
                 std::lock_guard<std::mutex> lk(v->mu);
                 if (v->stop) return 0;
-                cb = v->cb; rc = v->refcon;
+                cb = v->cb; rc = v->refcon; pt = v->portType;
                 send = v->send;
                 n = (cb && v->notifyPortSet) ? ++v->count : 0;
             }
@@ -131,7 +151,7 @@ struct ClcdClient : UserClient {
                 }
                 uint8_t body[124];
                 size_t bn = buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / g->cfg.vsyncHz));
-                send(0, 53 /* kOSNotificationMessageID */, body, bn);
+                send(pt, 53 /* kOSNotificationMessageID */, body, bn);
             }
             uint64_t now = kern::timerq::steady_ns(), next = dl + period;
             if (next <= now) next += ((now - next) / period + 1) * period;
@@ -220,6 +240,12 @@ struct ClcdClient : UserClient {
                 seen = v->tickSeq;
                 continue;
             }
+            if (g->panelOff.load(std::memory_order_relaxed) && panel_gate()) {   // panel asleep (iOS 10 selector 12): no vsync
+                v->cv.wait_for(lk, std::chrono::milliseconds(100));
+                next = first_tick();
+                seen = v->tickSeq;
+                continue;
+            }
             uint64_t due;
             if (ext && v->tickSeq != seen) {   // host tick: send now; watchdog 2.5 periods out
                 seen = v->tickSeq;
@@ -235,6 +261,7 @@ struct ClcdClient : UserClient {
             }
             if (!(v->cb && v->notifyPortSet) || v->stop) continue;
             uint64_t cb = v->cb, rc = v->refcon;
+            const uint32_t pt = v->portType;
             uint64_t n = ++v->count;
             auto send = v->send;
             char who[64];
@@ -252,7 +279,18 @@ struct ClcdClient : UserClient {
             if (perf::on) perf::vsync_stamp(v.get(), who, (uint64_t)((double)ts * 1e9 / (double)tps), late);
             uint8_t body[124];
             size_t bn = buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / hz));
-            if (send) send(0, 53 /* kOSNotificationMessageID */, body, bn);
+            if (send) send(pt, 53 /* kOSNotificationMessageID */, body, bn);
+            {   // IOSUSER_VSYNC_LOG=1: vsync messages sent per client, every 10 s
+                const bool log = vsync_log();
+                static thread_local uint64_t sent_n = 0;
+                static thread_local auto log_at = clk::now() + std::chrono::seconds(10);
+                sent_n++;
+                if (log && clk::now() >= log_at) {
+                    fprintf(stderr, "[vsync] %s (client %p): %llu sent in the last 10 s\n", who, (void*)v.get(), (unsigned long long)sent_n);
+                    sent_n = 0;
+                    log_at = clk::now() + std::chrono::seconds(10);
+                }
+            }
             lk.lock();
         }
     }
@@ -263,6 +301,12 @@ struct ClcdClient : UserClient {
                        uint64_t* sOut, uint32_t* nOut, void* stOut, size_t* stOutSize) override {
         if (g->cfg.trace) fprintf(stderr, "[gfx] AppleCLCD sel %u nIn=%u st=%zu outcap=%u stcap=%zu\n", sel, nIn, stInSize,
                                   nOut ? *nOut : 0, stOutSize ? *stOutSize : (size_t)0);
+        if (vsync_log() && sel != 4 && sel != 5 && sel != 6 && sel != 20 && sel != 72) {
+            char nm[64] = "";
+            pthread_getname_np(pthread_self(), nm, sizeof nm);
+            fprintf(stderr, "[clcd] %s sel %u nIn=%u a0=%llx a1=%llx st=%zu\n", nm, sel, nIn, nIn > 0 ? (unsigned long long)sIn[0] : 0ull,
+                    nIn > 1 ? (unsigned long long)sIn[1] : 0ull, stInSize);
+        }
         uint32_t outCap = nOut ? *nOut : 0;
         if (nOut) *nOut = 0;
         size_t stCap = stOutSize ? *stOutSize : 0;
@@ -290,6 +334,13 @@ struct ClcdClient : UserClient {
                     fprintf(stderr, "[gfx] swap block (%u): %s\n", (unsigned)stInSize, h.c_str());
                 }
                 g->composeAndPresent((const uint8_t*)stIn, stInSize);
+                if (vsync_log()) {   // swaps per 10 s
+                    static std::atomic<uint64_t> n{0};
+                    static std::atomic<int64_t> at{0};
+                    const int64_t now = (int64_t)kern::timerq::steady_ns();
+                    n++;
+                    if (now >= at.load()) { fprintf(stderr, "[clcd] %llu swaps in the last 10 s\n", (unsigned long long)n.exchange(0)); at = now + 10000000000ll; }
+                }
                 return kIOReturnSuccess;
             case 6:   // SwapWait: SwapEnd presents synchronously, so every swap is already done
             case 20:  // SwapSignal (EAGL's per-swap signal)
@@ -298,6 +349,19 @@ struct ClcdClient : UserClient {
                 return ret({0xc846e000u});
             case 8:  // GetDisplaySize
                 return ret({g->cfg.width, g->cfg.height});
+            case 72:  // iOS 10 Enable/DisableNotifications(callout, refcon, type, 0): one selector for every
+                if (vsync_log()) {
+                    char nm[64] = "";
+                    pthread_getname_np(pthread_self(), nm, sizeof nm);
+                    fprintf(stderr, "[vsync] %s sel 72 n=%u cb=%llx rc=%llx type=%llx a3=%llx\n", nm, nIn, nIn > 0 ? (unsigned long long)sIn[0] : 0ull,
+                            nIn > 1 ? (unsigned long long)sIn[1] : 0ull, nIn > 2 ? (unsigned long long)sIn[2] : 0ull, nIn > 3 ? (unsigned long long)sIn[3] : 0ull);
+                }
+                      // notification type (IOMobileFramebuffer 14G60 0x1d0447ba; disable sends callout 0). Type 5 is
+                      // vsync, its callout takes the same six args as selector 9's; other types are accepted, never fire.
+                if (!profile::ios10plus()) goto unimplemented;
+                if (nIn < 3) return kIOReturnBadArgument;
+                if (sIn[2] != 5) return kIOReturnSuccess;
+                [[fallthrough]];
             case 9: {  // Enable/DisableVSyncNotifications(cb, refcon)
                 if (nIn < 2) return kIOReturnBadArgument;
                 std::lock_guard<std::mutex> lk(vs->mu);
@@ -344,13 +408,25 @@ struct ClcdClient : UserClient {
             case 28:  // GetDotPitch: the panel's ppi (MobileGestalt main-screen-pitch). 326 unless the device sets it
                       // (iPad mini 163: UIKit then uses its 163r keyboard sizes; at 326 the keys' labels drew 2x).
                 return ret({profile::dev().dot_pitch ? (uint64_t)profile::dev().dot_pitch : 326u});
-            case 10: case 11: case 12: case 13: case 14: case 16: case 19: case 21: case 22: case 23:
+            case 12:  // RequestPowerChange(on): iOS 10 backboardd, 0 = display asleep, 1 = awake (see Gfx::panelOff)
+                if (panel_gate() && nIn >= 1) {
+                    const bool off = sIn[0] == 0;
+                    panelOwner = off;
+                    if (g->panelOff.exchange(off) != off) {
+                        if (vsync_log()) fprintf(stderr, "[vsync] panel %s\n", off ? "off" : "on");
+                        std::lock_guard<std::mutex> lk(vs->mu);
+                        vs->cv.notify_all();
+                    }
+                }
+                [[fallthrough]];
+            case 10: case 11: case 13: case 14: case 16: case 19: case 21: case 22: case 23:
             case 26: case 30: case 31: case 32: case 33: case 34: case 35:
                 // power, TV out, flags, white-on-black, hot plug, display device, dithering, CRC ...: accepted
                 for (uint32_t i = 0; i < outCap && sOut; i++) sOut[i] = 0;
                 if (nOut) *nOut = outCap;
                 return kIOReturnSuccess;
             default:  // 0-2 (old surface API), 24 HDCP, 29 display area: unknown output layouts
+            unimplemented:
                 fprintf(stderr, "[gfx] AppleCLCD UNIMPLEMENTED selector %u\n", sel);
                 return kIOReturnUnsupported;
         }

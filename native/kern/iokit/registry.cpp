@@ -287,6 +287,12 @@ struct AsyncSender {
             bool ok = send(it);
             lk.lock();
             if (ok) sent++; else dropped++;
+            static const bool log = getenv("IOSUSER_VSYNC_LOG") != nullptr;
+            static auto log_at = std::chrono::steady_clock::now();
+            if (log && std::chrono::steady_clock::now() >= log_at) {
+                fprintf(stderr, "[iokit] async sender: %llu sent, %llu dropped\n", (unsigned long long)sent, (unsigned long long)dropped);
+                log_at = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            }
         }
     }
     bool send(Item& it) {

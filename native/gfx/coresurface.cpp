@@ -6,6 +6,7 @@
 #include <string>
 
 #include "gfx.h"
+#include "kern/iokit/registry.h"
 
 // GL bridge (native/gles): a written surface makes bound surface textures compare their memory
 // again. Weak: absent when the core is built without the bridge (IOS_USER_GLES=OFF).
@@ -129,14 +130,22 @@ struct CoreSurfaceClient : UserClient {
     int infoOut(Surface& s, void* structOut, size_t* structOutSize) {
         UserClientHost* h = caller ? caller : host;
         if (!g->ensureMapped(s, h)) return kIOReturnNoMemory;
-        // iOS 3 passes 0x4b8 (no tile-mode byte at +0x4b8); iOS 4 passes kInfoSize.
-        if (!structOut || !structOutSize || *structOutSize < kInfoSizeV3) return kIOReturnBadArgument;
+        // iOS 3 passes 0x4b8 (no tile-mode byte at +0x4b8); iOS 4 passes kInfoSize; iOS 10 kInfoSizeV10.
+        const size_t need = g->cfg.info_v10 ? kInfoSizeV10 : kInfoSizeV3, full = g->cfg.info_v10 ? kInfoSizeV10 : kInfoSize;
+        if (!structOut || !structOutSize || *structOutSize < need) return kIOReturnBadArgument;
         uint8_t info[kInfoSize];
         g->fillInfo(s, h, info);
-        size_t n = std::min(*structOutSize, (size_t)kInfoSize);
+        size_t n = std::min(*structOutSize, full);
         memcpy(structOut, info, n);
         *structOutSize = n;
         return kIOReturnSuccess;
+    }
+
+    // iOS 10: what the copy-all reply holds (8-byte header + <dict> of the values + NUL), for the state block.
+    static void sizeValues(Surface& s) {
+        size_t n = 8 + 13 + 1;
+        for (auto& kv : s.values) n += 11 + kv.first.size() + kv.second.size();
+        s.valuesSize = s.values.empty() ? 0 : (uint32_t)n;
     }
 
     int create(const std::string& xml, void* out, size_t* outSize) {
@@ -191,6 +200,16 @@ struct CoreSurfaceClient : UserClient {
                 const auto& lp = s->planes.back();
                 uint32_t need = lp.offset + (lp.size ? lp.size : lp.bytesPerRow * lp.height);
                 if (s->allocSize < need) s->allocSize = need;
+            }
+        }
+        if (g->cfg.info_v10) {
+            // iOS 10 keeps the create properties as the surface value "CreationProperties" (CoreVideo's
+            // CVPixelBufferCreateWithIOSurface builds its attributes from IOSurfaceCopyAllValues).
+            size_t a = xml.find("<dict");
+            if (a != std::string::npos) {
+                s->values["CreationProperties"] = xml.substr(a, skipElement(xml, a) - a);
+                s->valueGen = 1;
+                sizeValues(*s);
             }
         }
         s->global = xmlTrue(d, "IOSurfaceIsGlobal");
@@ -366,6 +385,36 @@ struct CoreSurfaceClient : UserClient {
         if (g->cfg.trace) fprintf(stderr, "[gfx] IOCoreSurfaceRoot sel %u nIn=%u st=%zu outcap=%zu\n", sel, nIn, stInSize, outCap);
         if (stOutSize) *stOutSize = 0;
         const uint8_t* in = (const uint8_t*)stIn;
+        std::string v10in;
+        if (g->cfg.info_v10) {
+            // iOS 10 (14G60 IOSurfaceClient*) dropped the iOS 9 plane lock / unlock (4, 5) and iOS 9 15: 0..3 unchanged,
+            // 4..12 are the iOS 9 6..14, 13 and up the iOS 9 16 and up (call shapes: 6 st=32 wrap = 9's 8, 13 outcap 20
+            // limits = 9's 16, 14/15 use count = 9's 17/18, 22 IsTiled = 9's 25).
+            // Set / remove / copy value send {id, pad, data} with data from +8; set / remove data is OSSerializeBinary.
+            const uint32_t s9 = sel < 4 ? sel : sel <= 12 ? sel + 2 : sel + 3;
+            if (s9 == 11 || s9 == 13) {
+                if (stInSize < 9) return kIOReturnBadArgument;
+                std::string data((const char*)in + 8, stInSize - 8);
+                if ((uint8_t)data[0] == 0xd3) {
+                    auto v = kern::iokit::parse_xml(data);
+                    if (!v) return kIOReturnBadArgument;
+                    data = kern::iokit::serialize_xml(*v);
+                }
+                v10in.assign((const char*)in, 4);
+                v10in += data;
+                v10in += '\0';
+                in = (const uint8_t*)v10in.data();
+                stInSize = v10in.size();
+            } else if (s9 == 12) {
+                if (stInSize < 9) return kIOReturnBadArgument;
+                v10in.assign((const char*)in, 4);
+                v10in.append((const char*)in + 8, strnlen((const char*)in + 8, stInSize - 8));
+                v10in += '\0';
+                in = (const uint8_t*)v10in.data();
+                stInSize = v10in.size();
+            }
+            sel = s9;
+        }
         switch (sel) {
             case 0: {  // create(XML)
                 if (boundId && (!stIn || !stInSize)) {   // port client: no input = info of the surface it was opened for
@@ -378,6 +427,11 @@ struct CoreSurfaceClient : UserClient {
                 }
                 if (!stIn || !stInSize) return kIOReturnBadArgument;
                 if (stOutSize) *stOutSize = outCap;
+                if (g->cfg.info_v10 && stInSize >= 4 && in[0] == 0xd3) {   // iOS 10: OSSerializeBinary properties
+                    auto v = kern::iokit::parse_xml(std::string((const char*)stIn, stInSize));
+                    if (!v) return kIOReturnBadArgument;
+                    return create(kern::iokit::serialize_xml(*v), stOut, stOutSize);
+                }
                 return create(std::string((const char*)stIn, strnlen((const char*)stIn, stInSize)), stOut, stOutSize);
             }
             case 1: {  // release(id)
@@ -498,6 +552,12 @@ struct CoreSurfaceClient : UserClient {
                     else if (items.size() >= 2) s->values.erase(keyOf(items[1]));
                     else s->values.clear();
                 }
+                if (g->cfg.info_v10) {   // iOS 10 returns the value generation and reads it, and the size, from the state
+                    uint32_t gen = ++s->valueGen;
+                    sizeValues(*s);
+                    g->writeState(*s);
+                    if (stOut && outCap >= 4) { memcpy(stOut, &gen, 4); *stOutSize = 4; }
+                }
                 return kIOReturnSuccess;
             }
             case 12: {  // copyValue {id} + key + NUL (just NUL = all values)
@@ -518,6 +578,20 @@ struct CoreSurfaceClient : UserClient {
                         if (it == s->values.end()) return kIOReturnNotFound;
                         out = it->second;
                     }
+                }
+                if (g->cfg.info_v10) {
+                    // iOS 10: 8-byte header, then the value for IOCFUnserializeWithSize. Too small a buffer is
+                    // kIOReturnNoSpace (0x2db, xnu IOReturn.h) with the size needed; the client retries with it.
+                    const size_t need = 8 + out.size() + 1;
+                    if (!stOut || outCap < need) { if (stOutSize) *stOutSize = need; return (int)0xe00002db; }
+                    memset(stOut, 0, 8);   // +4: value generation, cached by the client against state +16
+                    {
+                        std::lock_guard<std::mutex> lk(g->mu);
+                        if (auto s = g->find(get32(in))) memcpy((uint8_t*)stOut + 4, &s->valueGen, 4);
+                    }
+                    memcpy((uint8_t*)stOut + 8, out.c_str(), out.size() + 1);
+                    *stOutSize = need;
+                    return kIOReturnSuccess;
                 }
                 if (!stOut || outCap < out.size() + 1) return kIOReturnNoSpace;
                 memcpy(stOut, out.c_str(), out.size() + 1);

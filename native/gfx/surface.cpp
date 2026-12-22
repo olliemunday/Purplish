@@ -235,14 +235,16 @@ std::shared_ptr<Surface> Gfx::find(uint32_t id) {
 
 uint32_t Gfx::allocState(UserClientHost* host) {
     // 32-byte state blocks carved out of one guest page per task.
+    // iOS 10 reads the block up to +96 (bulk attachments at +32, 64 bytes): 128-byte blocks there.
+    const uint32_t stride = cfg.info_v10 ? 128 : 32;
     auto& sp = statePages[host];
-    if (!sp.first || sp.second + 32 > 4096) {
+    if (!sp.first || sp.second + stride > 4096) {
         sp.first = host->map_anywhere ? host->map_anywhere(4096) : 0;
         sp.second = 0;
         if (!sp.first) return 0;
     }
     uint32_t a = sp.first + sp.second;
-    sp.second += 32;
+    sp.second += stride;
     return a;
 }
 
@@ -326,12 +328,19 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
 }
 
 void Gfx::writeState(Surface& s) {
-    uint32_t st[5] = {0, 0, s.seed, s.useCount, 0};
-    if (s.hasHost()) { memcpy(s.hostBase() + s.stateOff, st, sizeof st); return; }
+    uint32_t st[8] = {0, 0, s.seed, s.useCount, 0, 0, 0, 0};
+    size_t n = 5 * 4;
+    if (cfg.info_v10) {
+        // 14G60 IOSurfaceClient state block: +4 seed, +12 use count, +16 value generation, +24 size of the
+        // serialized values (0 = none: IOSurfaceClientCopyAllValues returns NULL without asking the kernel).
+        st[1] = s.seed; st[2] = 0; st[4] = s.valueGen; st[6] = s.valuesSize;
+        n = sizeof st;
+    }
+    if (s.hasHost()) { memcpy(s.hostBase() + s.stateOff, st, n); return; }
     for (auto& v : s.views)
-        if (v.host && v.state && v.host->write) v.host->write(v.state, st, sizeof st);
+        if (v.host && v.state && v.host->write) v.host->write(v.state, st, n);
     if (!s.owner || !s.statePtr || !s.owner->write) return;
-    s.owner->write(s.statePtr, st, sizeof st);
+    s.owner->write(s.statePtr, st, n);
 }
 
 void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
@@ -345,6 +354,40 @@ void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
         const Surface::View* v = s.boundView(host);
         addr = v ? v->addr : 0;
         state = v ? v->state : 0;
+    }
+    if (cfg.info_v10) {
+        // iOS 10 (14G60 IOSurfaceClient: object = 60-byte header + reply, IOSurfaceClientGet*): the iOS 6 head
+        // (+0 address, +8 state block, +0x10 id ... +0x30 plane count, +0x38 bpe / elem w / h), then 28-byte plane
+        // records from +0x48: +0 width, +4 height, +0xc offset, +0x10 bytes per row, +0x18 bpe (u16), +0x1a / +0x1b
+        // elem w / h. 32 records: 968 bytes.
+        memset(o, 0, kInfoSizeV10);
+        put32(o + 0x00, addr);
+        put32(o + 0x08, state);
+        put32(o + 0x10, s.id);
+        put32(o + 0x14, s.allocSize);
+        put32(o + 0x18, s.width);
+        put32(o + 0x1c, s.height);
+        put32(o + 0x20, s.bytesPerRow);
+        put32(o + 0x24, s.offset);
+        put32(o + 0x28, s.pixelFormat);
+        uint16_t bpe10 = s.bytesPerElement;
+        memcpy(o + 0x38, &bpe10, 2);
+        o[0x3a] = s.elemW;
+        o[0x3b] = s.elemH;
+        uint32_t np = (uint32_t)std::min<size_t>(s.planes.size(), 32);
+        put32(o + 0x30, np);
+        for (uint32_t i = 0; i < np; i++) {
+            const auto& p = s.planes[i];
+            uint8_t* r = o + 0x48 + 28 * i;
+            put32(r + 0x00, p.width);
+            put32(r + 0x04, p.height);
+            put32(r + 0x0c, p.offset);
+            put32(r + 0x10, p.bytesPerRow);
+            memcpy(r + 0x18, &p.bytesPerElement, 2);
+            r[0x1a] = p.elemW;
+            r[0x1b] = p.elemH;
+        }
+        return;
     }
     if (cfg.v6 && cfg.info_v5) {
         // iOS 5 (9A334 IOSurfaceClient getters, read from guest code: client object = reply - 8): the iOS 6 block
@@ -582,13 +625,16 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
     // dst +340, mask +404, bg +412).
     // iOS 9 (544 bytes, 13G36 backboardd): two u64 times, +24 swap id, +28 three layer ids, +40 src rects, +88 two
     // words per layer, +112 dst rects, +160 mask, +168 bg.
+    // iOS 10 (596 bytes, 14G60 IOMobileFramebuffer 0x1d043a6c): four u64 times, then the iOS 9 fields 32 bytes on
+    // (swap id +56, ids +60, src +72, dst +144, mask +192, bg +200).
     const bool v9 = cfg.swap_v9 && n >= 544;
+    const uint32_t d10 = v9 && cfg.swap_v10 && n >= 596 ? 32 : 0;
     const bool v7 = n >= 312 && !v9;
     const uint32_t d8 = n >= 448 ? 136 : 0;
     const bool sw6 = cfg.v6 || cfg.swap_v6;
-    const uint32_t mask = get32(sw + (v9 ? 160 : v7 ? 268 + d8 : sw6 ? 184 : 0x70));
-    const uint32_t idOff = v9 ? 28 : v7 ? 28 + d8 : 0x04, srcOff = v9 ? 40 : v7 ? 44 + d8 : 0x10,
-                   dstOff = v9 ? 112 : v7 ? 204 + d8 : sw6 ? 136 : 0x40, bgOff = v9 ? 168 : v7 ? 276 + d8 : sw6 ? 192 : 0x78;
+    const uint32_t mask = get32(sw + (v9 ? 160 + d10 : v7 ? 268 + d8 : sw6 ? 184 : 0x70));
+    const uint32_t idOff = v9 ? 28 + d10 : v7 ? 28 + d8 : 0x04, srcOff = v9 ? 40 + d10 : v7 ? 44 + d8 : 0x10,
+                   dstOff = v9 ? 112 + d10 : v7 ? 204 + d8 : sw6 ? 136 : 0x40, bgOff = v9 ? 168 + d10 : v7 ? 276 + d8 : sw6 ? 192 : 0x78;
     if (cfg.trace)
         fprintf(stderr, "[gfx] swap mask 0x%x ids %u %u %u L0 src %d,%d %dx%d dst %d,%d %dx%d bg 0x%x\n", mask, get32(sw + idOff), get32(sw + idOff + 4),
                 get32(sw + idOff + 8), (int)get32(sw + srcOff), (int)get32(sw + srcOff + 4), (int)get32(sw + srcOff + 8), (int)get32(sw + srcOff + 12),

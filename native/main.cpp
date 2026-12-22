@@ -806,6 +806,8 @@ int main(int argc, char** argv) {
         gc.info_v5 = profile::os().surface_info_v5;
         gc.swap_v6 = profile::os().mfb_swap_v6;
         gc.swap_v9 = profile::ios9plus();
+        gc.swap_v10 = profile::ios10plus();
+        gc.info_v10 = profile::ios10plus();
         gc.v1 = profile::pre3();   // 2.0 CoreSurface keeps the 1.x selectors (sel 6 create, 4-byte id out)
 #ifdef IOS_USER_GLES
         if (gl && atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_LAZY") ?: "1", "0") != 0)

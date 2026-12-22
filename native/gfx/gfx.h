@@ -38,6 +38,7 @@ constexpr uint32_t kScreenW = 640, kScreenH = 960;   // defaults (iPhone 4); the
 constexpr uint32_t kFmtBGRA = 0x42475241;  // 'BGRA': bytes B,G,R,A in memory
 constexpr uint32_t kInfoSize = 0x4bc;       // IOSurface client info block
 constexpr uint32_t kInfoSizeV3 = 0x4b8;     // iOS 3 info block (no tile-mode byte)
+constexpr uint32_t kInfoSizeV10 = 968;      // iOS 10 info block: iOS 6 head, 32 28-byte plane records from +0x48
 
 // One IOSurface. Its pixels live in guest memory of the task that created/wrapped it (`owner`).
 struct Surface {
@@ -90,6 +91,7 @@ struct Surface {
         return nullptr;
     }
     uint32_t seed = 1, useCount = 0, refs = 1;
+    uint32_t valueGen = 0, valuesSize = 0;  // iOS 10: value generation, serialized size of the values
     std::map<std::string, std::string> values;  // IOSurfaceSetValue: key -> serialized XML value
     // IOSurfacePlaneInfo (planar formats such as '420v'): offsets are from the surface base.
     struct Plane { uint32_t width = 0, height = 0, bytesPerRow = 0, offset = 0, size = 0; uint16_t bytesPerElement = 1; uint8_t elemW = 1, elemH = 1; };
@@ -122,6 +124,8 @@ struct Config {
     bool info_v5 = false;
     bool swap_v6 = false;   // the 216-byte swap block alone (v6 implies it; iOS 4.3)   // with v6: iOS 5 info block (the iOS 6 one without the u64 state pointer at +8; 1344 bytes)
     bool swap_v9 = false;   // iOS 9 544-byte swap block (surface.cpp composeAndPresent)
+    bool swap_v10 = false;  // iOS 10 596-byte swap block: the iOS 9 fields 32 bytes further on
+    bool info_v10 = false;  // iOS 10 IOSurface: binary create properties, 968-byte info, seed at state +4
     bool v1 = false;        // iPhone OS 1.x CoreSurface protocol (IOCSBuffer* keys, 424-byte lock info; coresurface.cpp)
     // Swap: write the guest address's GL-rendered pixels into memory first (GL lazy flush, iOS 7). Null = off.
     std::function<void(uint32_t address)> sync_surface;
@@ -144,6 +148,8 @@ public:
     explicit Gfx(Config cfg);
     ~Gfx();
     Config cfg;
+    // iOS 10 panel asleep (AppleCLCD selector 12, clcd.cpp): no vsync to any client while set. Per boot.
+    std::atomic<bool> panelOff{false};
 
     // Surfaces.
     std::mutex mu;
