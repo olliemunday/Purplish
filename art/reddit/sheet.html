@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Purplish 0.3.3</title>
+<style>
+  :root {
+    --bg: #0b0a10;
+    --panel: #15131d;
+    --line: #2a2636;
+    --text: #f2f0f7;
+    --dim: #9d97ad;
+    --purple: #8f5cf0;
+    --purple-hi: #b48cff;
+    --stable: #46c776;
+    --beta: #e5a93b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: var(--bg); }
+  body {
+    width: 1600px;
+    color: var(--text);
+    font-family: -apple-system, "SF Pro Display", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .sheet { padding: 72px 80px 56px; }
+
+  /* Hero */
+  .hero { display: flex; align-items: center; gap: 40px; }
+  .hero img { width: 168px; height: 168px; margin: -12px; }
+  .hero h1 { font-size: 92px; font-weight: 700; letter-spacing: -2px; line-height: 1; }
+  .hero h1 small { font-size: 30px; font-weight: 500; color: var(--dim); letter-spacing: 0; margin-left: 18px; vertical-align: 14px; }
+  .hero p { font-size: 34px; color: var(--dim); margin-top: 14px; line-height: 1.25; }
+  .hero p b { color: var(--text); font-weight: 600; }
+  .pills { display: flex; gap: 10px; margin-top: 22px; }
+  .pill { font-size: 19px; font-weight: 600; padding: 8px 16px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); color: var(--text); }
+  .pill.accent { background: var(--purple); border-color: var(--purple); }
+
+  /* Screens */
+  .screens { display: grid; grid-template-columns: repeat(6, 1fr); gap: 18px; margin-top: 56px; }
+  .screens figure { background: #000; border-radius: 22px; overflow: hidden; border: 1px solid var(--line); }
+  .screens img { display: block; width: 100%; }
+  .screens figcaption { font-size: 18px; color: var(--dim); text-align: center; padding: 12px 6px 14px; background: var(--panel); border-top: 1px solid var(--line); }
+
+  h2 { font-size: 40px; font-weight: 700; letter-spacing: -0.5px; margin: 64px 0 22px; display: flex; align-items: baseline; gap: 18px; }
+  h2 span { font-size: 22px; font-weight: 500; color: var(--dim); letter-spacing: 0; }
+
+  /* Matrix */
+  table { table-layout: fixed; border-collapse: separate; border-spacing: 6px; margin: -6px; width: calc(100% + 12px); }
+  th, td { font-size: 19px; text-align: center; }
+  thead th { color: var(--dim); font-weight: 600; padding: 0 0 6px; font-variant-numeric: tabular-nums; }
+  thead th.era { font-size: 15px; color: #6e6880; text-transform: none; padding-bottom: 0; }
+  thead th:first-child { width: 190px; }
+  tbody th { text-align: left; font-size: 22px; font-weight: 600; padding-right: 14px; white-space: nowrap; }
+  tbody th em { display: block; font-style: normal; font-size: 15px; color: var(--dim); font-weight: 500; }
+  td { height: 58px; border-radius: 10px; background: #12101a; }
+  td.s { background: rgba(70,199,118,.16); box-shadow: inset 0 0 0 2px var(--stable); color: var(--stable); font-weight: 700; }
+  td.b { background: rgba(229,169,59,.12); box-shadow: inset 0 0 0 1.5px rgba(229,169,59,.55); color: var(--beta); font-weight: 600; }
+  .legend { display: flex; gap: 28px; margin-top: 22px; font-size: 19px; color: var(--dim); }
+  .legend i { display: inline-block; width: 18px; height: 18px; border-radius: 5px; vertical-align: -3px; margin-right: 8px; }
+  .legend .ls { background: rgba(70,199,118,.16); box-shadow: inset 0 0 0 2px var(--stable); }
+  .legend .lb { background: rgba(229,169,59,.12); box-shadow: inset 0 0 0 1.5px rgba(229,169,59,.55); }
+
+  /* Features */
+  .features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .feat { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 24px 26px 26px; }
+  .feat h3 { font-size: 24px; font-weight: 700; margin-bottom: 8px; }
+  .feat h3::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px; background: var(--purple-hi); margin-right: 12px; vertical-align: 3px; }
+  .feat p { font-size: 19px; line-height: 1.4; color: var(--dim); }
+
+  /* Install */
+  .install { display: grid; grid-template-columns: 1.3fr 1fr; gap: 18px; }
+  .box { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 26px 28px; }
+  .box h3 { font-size: 24px; margin-bottom: 16px; }
+  .row { display: grid; grid-template-columns: 112px 1fr; gap: 16px; align-items: baseline; padding: 12px 0; border-top: 1px solid var(--line); }
+  .row:first-of-type { border-top: 0; padding-top: 0; }
+  .row code { font-family: "SF Mono", Menlo, monospace; font-size: 20px; color: var(--purple-hi); font-weight: 600; }
+  .row div { font-size: 20px; line-height: 1.35; }
+  .row div span { color: var(--dim); }
+  ul.jit { list-style: none; }
+  ul.jit li { font-size: 20px; line-height: 1.35; padding: 12px 0; border-top: 1px solid var(--line); }
+  ul.jit li:first-child { border-top: 0; padding-top: 0; }
+  ul.jit li span { color: var(--dim); display: block; font-size: 18px; }
+
+  footer { margin-top: 56px; padding-top: 26px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; font-size: 19px; color: var(--dim); }
+  footer b { color: var(--text); font-size: 24px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+
+  <section class="hero">
+    <img src="../readme-icon.png" alt="">
+    <div>
+      <h1>Purplish<small>0.3.3</small></h1>
+      <p><b>Classic iOS, running on your iPhone.</b> iPhone OS 1.0 to iOS 8, in an app.</p>
+      <div class="pills">
+        <span class="pill accent">.deb for rootless jailbreaks</span>
+        <span class="pill">TrollStore .tipa</span>
+        <span class="pill">.ipa for iOS 17.4+</span>
+        <span class="pill">7 iPhones · 16 iOS versions</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="screens">
+    <figure><img src="../../demos/picker-iphone.png" alt=""><figcaption>Pick a phone</figcaption></figure>
+    <figure><img src="../../demos/home-iphoneos2.png" alt=""><figcaption>iPhone OS 2.0 in 3D</figcaption></figure>
+    <figure><img src="../../demos/picker-iphone5.png" alt=""><figcaption>iPhone 5 · iOS 6.1.3</figcaption></figure>
+    <figure><img src="../../demos/home-ios6.png" alt=""><figcaption>iOS 6 Home screen</figcaption></figure>
+    <figure><img src="../../demos/siri.png" alt=""><figcaption>Siri, working again</figcaption></figure>
+    <figure><img src="../../demos/weather.png" alt=""><figcaption>Live Weather</figcaption></figure>
+  </section>
+
+  <h2>Devices and versions <span>Each phone has its own 3D model, in its original colours</span></h2>
+  <table>
+    <thead>
+      <tr>
+        <th></th>
+        <th>1.0</th><th>2.0</th><th>2.2.1</th><th>3.0</th><th>3.1.3</th><th>4.0</th><th>4.2.1</th><th>4.3.5</th>
+        <th>5.0</th><th>5.1.1</th><th>6.1.3</th><th>6.1.4</th><th>6.1.6</th><th>7.0.1</th><th>7.1.2</th><th>8.0</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><th>iPhone<em>2007</em></th>
+        <td class="b">β</td><td></td><td></td><td class="b">β</td><td></td><td></td><td></td><td></td>
+        <td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+      <tr><th>iPhone 3G</th>
+        <td></td><td class="b">β</td><td class="b">β</td><td class="b">β</td><td></td><td></td><td></td><td></td>
+        <td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+      <tr><th>iPhone 3GS</th>
+        <td></td><td></td><td></td><td class="b">β</td><td class="b">β</td><td></td><td></td><td class="b">β</td>
+        <td></td><td class="b">β</td><td class="s">✓</td><td></td><td class="s">✓</td><td></td><td></td><td></td></tr>
+      <tr><th>iPhone 4</th>
+        <td></td><td></td><td></td><td></td><td></td><td class="b">β</td><td class="b">β</td><td class="b">β</td>
+        <td class="b">β</td><td class="b">β</td><td class="s">✓</td><td></td><td></td><td></td><td class="b">β</td><td></td></tr>
+      <tr><th>iPhone 4S</th>
+        <td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+        <td class="b">β</td><td class="b">β</td><td class="s">✓</td><td></td><td></td><td></td><td></td><td></td></tr>
+      <tr><th>iPhone 5</th>
+        <td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+        <td></td><td></td><td class="s">✓</td><td class="s">✓</td><td></td><td></td><td class="b">β</td><td></td></tr>
+      <tr><th>iPhone 5s<em>64-bit</em></th>
+        <td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+        <td></td><td></td><td></td><td></td><td></td><td class="b">β</td><td class="b">β</td><td class="b">β</td></tr>
+    </tbody>
+  </table>
+  <div class="legend">
+    <div><i class="ls"></i>Stable: most apps work</div>
+    <div><i class="lb"></i>Beta: boots to Home, most built-in apps open</div>
+  </div>
+
+  <h2>What works <span>Real Apple firmware, real dyld, real launchd. No kernel needed.</span></h2>
+  <div class="features">
+    <div class="feat"><h3>Old App Store apps</h3><p>Install <code>.ipa</code> files on iPhone OS 2 and up. Apps that need a newer iOS get a clean message, not a crash.</p></div>
+    <div class="feat"><h3>Full-speed graphics</h3><p>JIT ARM recompiler and a host OpenGL ES bridge. 3D games run at full speed on recent phones.</p></div>
+    <div class="feat"><h3>Siri is back</h3><p>iPhone 5 on iOS 6 and 4S on 5.1.1. Hold Home and ask. Purplish answers in place of Apple's dead servers.</p></div>
+    <div class="feat"><h3>Weather, Stocks, Maps</h3><p>Live forecasts, share prices, map tiles and search again on iOS 6, from free public sources.</p></div>
+    <div class="feat"><h3>Your phone's sensors</h3><p>GPS, compass, accelerometer and gyro feed the guest. Maps and Compass follow you.</p></div>
+    <div class="feat"><h3>Camera and mic</h3><p>Front and back camera into the Camera Roll on iOS 6. Mic for Voice Memos, Voice Control and Siri.</p></div>
+    <div class="feat"><h3>Touch ID on the 5s</h3><p>Enrol a finger, unlock the lock screen, set a passcode. Survives a reboot.</p></div>
+    <div class="feat"><h3>Jailbroken inside too</h3><p>File owners, permissions, <code>setuid</code> and <code>#!</code> scripts work as on a jailbroken phone. Terminal runs.</p></div>
+    <div class="feat"><h3>Builds iOS from an IPSW</h3><p>Point it at an Apple firmware file and it builds the system on the device. No Apple code ships with it.</p></div>
+  </div>
+
+  <h2>Get it</h2>
+  <div class="install">
+    <div class="box">
+      <h3>Pick your build</h3>
+      <div class="row"><code>.deb</code><div>Rootless jailbreak (palera1n, Dopamine), install with Sileo. <span>iOS 16+. Tested on iPhone 8 Plus, iOS 16.7.16.</span></div></div>
+      <div class="row"><code>.tipa</code><div>TrollStore. <span>iOS 16+, self-JIT, no pairing file needed.</span></div></div>
+      <div class="row"><code>.ipa</code><div>Sideload on stock iOS. <span>iOS 17.4 or later, built-in JIT helper.</span></div></div>
+    </div>
+    <div class="box">
+      <h3>JIT, any one of</h3>
+      <ul class="jit">
+        <li>Your jailbreak, TrollStore or LiveContainer<span>Already gives JIT. Nothing to set up.</span></li>
+        <li>Built-in JIT helper<span>Pairing file in Settings &gt; JIT, LocalDevVPN on.</span></li>
+        <li>StikDebug</li>
+      </ul>
+    </div>
+  </div>
+
+  <footer>
+    <div><b>github.com/olliemunday/Purplish</b></div>
+    <div>Ships no Apple software: bring your own firmware and apps. Not affiliated with Apple.</div>
+  </footer>
+
+</div>
+</body>
+</html>
