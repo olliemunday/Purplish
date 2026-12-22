@@ -472,6 +472,8 @@ final class EmuModel: ObservableObject {
                                    FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n88ap", beta: true),
                                    FirmwareDef(os: "6.1.3", profile: "ios6.1.3:n88ap", beta: true),
                                    FirmwareDef(os: "6.1.6", profile: "ios6.1.6:n88ap", beta: true)]),
+        // iPad 1 (iPad1,1, Wi-Fi): iOS 3.2 (bring-up; iPad only). Black front only (3d/ipad1, from 3d/ipad1/src/apple-ipad.blend).
+        DeviceDef(id: "k48ap", name: "iPad", os: "3.2", model: "ipad1", profile: "ios3.2:k48ap", spec: .ipad1, beta: true),
         // iPhone 4 (GSM shell): black and white (3d/iphone4_black, 3d/iphone4_white; built from 3d/iphone4-4s/iphone4.blend).
         DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4_black", profile: "ios6.1.3", spec: .iphone4,
                   extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2", beta: true),
@@ -483,6 +485,12 @@ final class EmuModel: ObservableObject {
                                    FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n90ap", beta: true)],
                   colors: [DeviceColor(name: "Black", model: "iphone4_black", swatch: 0x1a1a1a, front: 0x0a0a0a),
                            DeviceColor(name: "White", model: "iphone4_white", swatch: 0xe6e6e6, front: 0xf4f4f4)]),
+        // iPod touch 4th generation (iPod4,1): iOS 6.1.6 (bring-up). Black and white fronts (3d/ipodtouch4g_*; built by
+        // 3d/3d-gather/ipod-touch-4g-a1367/model/build.py).
+        DeviceDef(id: "n81ap", name: "iPod touch 4G", os: "6.1.6", model: "ipodtouch4g_black", profile: "ios6.1.6:n81ap",
+                  spec: .ipodtouch4g, beta: true,
+                  colors: [DeviceColor(name: "Black", model: "ipodtouch4g_black", swatch: 0x1a1a1a, front: 0x0a0a0a),
+                           DeviceColor(name: "White", model: "ipodtouch4g_white", swatch: 0xe6e6e6, front: 0xf4f4f4)]),
         // iPhone 4S: iOS 5.0, 5.1.1 and 6.1.3 (bring-up). Own models (3d/iphone4s_*, from 3d/iphone4-4s/iphone4s.blend: band gaps,
         // mute, screws differ), same sizes as the 4.
         DeviceDef(id: "n94ap", name: "iPhone 4S", os: "5.1.1", model: "iphone4s_black", profile: "ios5.1.1:n94ap", spec: .iphone4,
@@ -498,12 +506,6 @@ final class EmuModel: ObservableObject {
                                    FirmwareDef(os: "10.3.3", profile: "ios10.3.3:n41ap", beta: true)],
                   colors: [DeviceColor(name: "Black & Slate", model: "iphone5_slate", swatch: 0x3a3f45, front: 0x0a0a0a),
                            DeviceColor(name: "White & Silver", model: "iphone5_white", swatch: 0xd6d8d9, front: 0xf4f4f5)]),
-        // iPod touch 4th generation (iPod4,1): iOS 6.1.6 (bring-up). Black and white fronts (3d/ipodtouch4g_*; built by
-        // 3d/3d-gather/ipod-touch-4g-a1367/model/build.py).
-        DeviceDef(id: "n81ap", name: "iPod touch 4G", os: "6.1.6", model: "ipodtouch4g_black", profile: "ios6.1.6:n81ap",
-                  spec: .ipodtouch4g, beta: true,
-                  colors: [DeviceColor(name: "Black", model: "ipodtouch4g_black", swatch: 0x1a1a1a, front: 0x0a0a0a),
-                           DeviceColor(name: "White", model: "ipodtouch4g_white", swatch: 0xe6e6e6, front: 0xf4f4f4)]),
         // iPod touch 5th generation (iPod5,1): iOS 6.1.3 (bring-up). Six colourways (3d/ipodtouch5g_*; built by
         // 3d/3d-gather/ipod-touch-5g-a1421/model/build.py).
         DeviceDef(id: "n78ap", name: "iPod touch 5G", os: "6.1.3", model: "ipodtouch5g_slate", profile: "ios6.1.3:n78ap",
@@ -514,6 +516,11 @@ final class EmuModel: ObservableObject {
                            DeviceColor(name: "Yellow", model: "ipodtouch5g_yellow", swatch: 0xe6d94a, front: 0xf3f3f1),
                            DeviceColor(name: "Blue", model: "ipodtouch5g_blue", swatch: 0x2b9fd0, front: 0xf3f3f1),
                            DeviceColor(name: "(PRODUCT)RED", model: "ipodtouch5g_red", swatch: 0xd0202a, front: 0xf3f3f1)]),
+        // iPad mini (1st gen, Wi-Fi): iOS 6.1.3 (bring-up). Two colourways (3d/3d-gather/ipad-mini-1-wifi/model/ipadmini1_*.usdz).
+        DeviceDef(id: "p105ap", name: "iPad mini", os: "6.1.3", model: "ipadmini1_slate", profile: "ios6.1.3:p105ap", spec: .ipadmini,
+                  beta: true,
+                  colors: [DeviceColor(name: "Black & Slate", model: "ipadmini1_slate", swatch: 0x3a3f45, front: 0x0a0a0a),
+                           DeviceColor(name: "White & Silver", model: "ipadmini1_white", swatch: 0xd6d8d9, front: 0xf4f4f5)]),
         // iPhone 5s: iOS 7.1.2 and 7.0.1 (A7 / arm64 bring-up). Own models (3d/iphone5s_*, from 3d/iphone5-5s/iphone5s.blend),
         // same sizes as the 5.
         DeviceDef(id: "n51ap", name: "iPhone 5s", os: "7.1.2", model: "iphone5s_spacegray", profile: "ios7.1.2:n51ap", spec: .iphone5,
@@ -533,13 +540,6 @@ final class EmuModel: ObservableObject {
                            DeviceColor(name: "Silver", model: "iphone6s_silver", swatch: 0xe1e2e3, front: 0xf4f4f5),
                            DeviceColor(name: "Gold", model: "iphone6s_gold", swatch: 0xe2cab2, front: 0xf4f4f5),
                            DeviceColor(name: "Rose Gold", model: "iphone6s_rosegold", swatch: 0xebc2bc, front: 0xf4f4f5)]),
-        // iPad mini (1st gen, Wi-Fi): iOS 6.1.3 (bring-up). Two colourways (3d/3d-gather/ipad-mini-1-wifi/model/ipadmini1_*.usdz).
-        DeviceDef(id: "p105ap", name: "iPad mini", os: "6.1.3", model: "ipadmini1_slate", profile: "ios6.1.3:p105ap", spec: .ipadmini,
-                  beta: true,
-                  colors: [DeviceColor(name: "Black & Slate", model: "ipadmini1_slate", swatch: 0x3a3f45, front: 0x0a0a0a),
-                           DeviceColor(name: "White & Silver", model: "ipadmini1_white", swatch: 0xd6d8d9, front: 0xf4f4f5)]),
-        // iPad 1 (iPad1,1, Wi-Fi): iOS 3.2 (bring-up; iPad only). Black front only (3d/ipad1, from 3d/ipad1/src/apple-ipad.blend).
-        DeviceDef(id: "k48ap", name: "iPad", os: "3.2", model: "ipad1", profile: "ios3.2:k48ap", spec: .ipad1, beta: true),
     ]
     let defaultProfile = "ios6.1.3"
     /// The picked device. Switching works while iOS is not running (canSwitchDevice: before the first boot or powered
