@@ -301,7 +301,16 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
     if (s.wrapped && !s.wrapAlias && s.owner == host && host->alias_range && s.address && wsize) {
         // Wrapped over the client's memory: hold its pages now, while the client still maps them.
         uint32_t hlen = 0, delta = 0;
-        if (void* p = host->alias_range(s.address, wsize, &hlen, &delta)) {
+        // alias_range parks the task's other threads and gives up Ipc::mu while it waits (share_range_quiesced).
+        // The order is Ipc::mu, then mu, so give up mu too: another thread's IOServiceOpen on a surface holds
+        // Ipc::mu and wants mu, and keeping it here deadlocked the whole guest. Callers all hold mu and s by
+        // shared_ptr.
+        mu.unlock();
+        void* p = host->alias_range(s.address, wsize, &hlen, &delta);
+        mu.lock();
+        if (s.owner != host) { if (p) munmap(p, hlen); return false; }   // the wrapping task went away meanwhile
+        if (p && s.wrapAlias) munmap(p, hlen);   // mapped by someone else meanwhile
+        else if (p) {
             s.wrapAlias = std::shared_ptr<uint8_t>((uint8_t*)p, [hlen](uint8_t* q) { munmap(q, hlen); });
             s.wrapAliasLen = hlen;
             s.wrapDelta = delta;
