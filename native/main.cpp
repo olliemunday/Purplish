@@ -554,12 +554,14 @@ int main(int argc, char** argv) {
     if (!profile::select(profile_spec, root, devicetree)) return 2;
     const profile::Device& pdev = profile::dev();
     if (!overlay.empty() && chdir(overlay.c_str()) < 0) perror("chdir overlay");
+    kern::iokit::aks_reboot();   // passcode keybag from THIS overlay (a device switch keeps the previous boot's singleton)
     signal(SIGPIPE, SIG_IGN);
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0) { rl.rlim_cur = std::min<rlim_t>(rl.rlim_max, 10240); setrlimit(RLIMIT_NOFILE, &rl); }
 
     // Host-written overlay state. Runs again before a warm reboot boots (the host app may have erased the overlay).
     auto seed_overlay_dir = [&] {
+    kern::g_dyld_versioned_framework_path = nullptr;   // set below for iOS 9 GL only: not the previous boot's
     // GL on/off: dyld loads the overlay's OpenGLES (the qemu-ios gles-public build) instead of the
     // cached one only while this empty switch file exists (gles/README.md).
     if (!overlay.empty()) {
@@ -704,6 +706,13 @@ int main(int argc, char** argv) {
     if (profile::os().audio_v6 || atoi(profile::os().version) >= 8) audio::register_ios6();
     // iPhone OS 2.x / 3.x: the hardware AAC decoder movie playback needs.
     if (profile::os().version[1] == '.' && (profile::os().version[0] == '2' || profile::os().version[0] == '3')) audio::register_amc();
+    // Per-firmware Wi-Fi flags back to their defaults first: config() outlives a boot (firmware switch in one process).
+    {
+        net::Config& nc = net::config();
+        const net::Config d;
+        nc.sc_prefs_dir = d.sc_prefs_dir; nc.airport_join_mode = d.airport_join_mode; nc.scan_ie_v1 = d.scan_ie_v1;
+        nc.status_bitmask = d.status_bitmask; nc.apple80211_v2 = d.apple80211_v2;
+    }
     net::config().known_network = profile::os().wifi_known_network;
     if (profile::os().version[0] == '1' && profile::os().version[1] == '.') {
         net::config().sc_prefs_dir = "/private/var/root/Library/Preferences/SystemConfiguration";
@@ -881,7 +890,11 @@ int main(int argc, char** argv) {
         });
         cpu::jit_pcache_init(pc);
     }
-    static kern::Kernel* s_pool_k = &k;   // JIT cache full: kill one guest app instead of ending the run
+    // JIT cache full: kill one guest app instead of ending the run. Re-pointed every boot (a firmware or device switch in
+    // the same process runs a new Kernel; the hooks must not keep the parked one).
+    static std::atomic<kern::Kernel*> s_pool_kp{nullptr};
+    s_pool_kp = &k;
+#define s_pool_k (s_pool_kp.load())
 #ifdef OAKNUT_DUAL_MAP
     // IOSUSER_JIT_PROBE=<dir>: the device give-back probe (the iPhone app runs it after the debugger detaches).
     if (const char* pd = getenv("IOSUSER_JIT_PROBE")) purplish_jit_pool_probe(pd);

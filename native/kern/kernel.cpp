@@ -80,11 +80,17 @@ static const char* perf_key_name(uint32_t key, char* buf, size_t n) {
     return s;
 }
 
+void sysctl_new_boot();   // kern/sysctl.cpp
 Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace(tr), ipc(*this) {
     ipc.trace = tr;
     // iOS 9 data partition: unmounted until launchd mounts it, also on a restart in the same process (the app's
     // Restart / reboot): left set, the next boot's fsck -q saw /private/var mounted read-write and launchd halted.
     reset_data_mounted();
+    cpu::reset_shared_code_all();
+    sysctl_new_boot();
+    mem::GuestMem::sc_text_lo = 0; mem::GuestMem::sc_text_hi = 0;      // widen-only ranges of the previous boot's cache
+    mem::GuestMem::dl_text_lo = 0; mem::GuestMem::dl_text_hi = 0;
+    mem::GuestMem::dl32_text_lo = 0; mem::GuestMem::dl32_text_hi = 0;
     g_perf_kernel = this;
     perf::set_call_namer(perf_key_name);
 #ifndef IOS_USER_COOPERATIVE
@@ -104,6 +110,7 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
     const uint8_t ncpu = (uint8_t)profile::ncpu();
     auto w16 = [](uint32_t off, uint16_t val) { memcpy(g_commpage + off, &val, 2); };
     auto w32 = [](uint32_t off, uint32_t val) { memcpy(g_commpage + off, &val, 4); };
+    memset(g_commpage, 0, sizeof g_commpage);   // not the previous boot's page shifts and memory size
     memcpy(g_commpage, "commpage 32-bit", 16);  // _COMM_PAGE_SIGNATURE
     w16(0x1e, 2);           // _COMM_PAGE_VERSION
     w32(0x20, 0x0000 | (1 << 9) | (1 << 8));  // _COMM_PAGE_CPU_CAPABILITIES: kHasNeon|kHasVfp-ish
@@ -432,16 +439,18 @@ bool Kernel::load_image64(mem::GuestMem& m, const std::string& guest, const std:
         // IOSUSER_JIT_SHARE_DYLD=0: off.
         static const bool on = [] { const char* e = getenv("IOSUSER_JIT_SHARE_DYLD"); return !e || atoi(e) != 0; }();
         static std::mutex dmu;
-        static std::string dyld_path;
+        static std::string dyld_path, dyld_cache;
         static uint32_t dyld_lo = 0, dyld_hi = 0;
         static off_t dyld_size = 0;
         static time_t dyld_mtime = 0;
         std::lock_guard<std::mutex> g(dmu);
         struct stat st = {};
         const std::string hp = vfs.resolve(main_img.dylinker);
+        // Re-recorded when the shared cache changes (firmware switch in the same process), as the 32-bit block does.
+        const std::string cache_id = cache_lo64 ? std::to_string(cache_lo64) + ":" + std::to_string(cache_hi64) + ":" + profile::os().version : "";
         const bool ok = on && cache_lo64 && dyld_img.text_hi && stat(hp.c_str(), &st) == 0;
-        if (ok && dyld_path.empty()) {
-            dyld_path = hp; dyld_lo = dyld_img.text_lo; dyld_hi = dyld_img.text_hi; dyld_size = st.st_size; dyld_mtime = st.st_mtime;
+        if (ok && (dyld_path.empty() || dyld_cache != cache_id)) {
+            dyld_path = hp; dyld_cache = cache_id; dyld_lo = dyld_img.text_lo; dyld_hi = dyld_img.text_hi; dyld_size = st.st_size; dyld_mtime = st.st_mtime;
             mem::GuestMem::dl_text_lo = dyld_lo;
             mem::GuestMem::dl_text_hi = dyld_hi;
             cpu::set_shared_dyld_range64(abi64::kBias | dyld_lo, abi64::kBias | dyld_hi);

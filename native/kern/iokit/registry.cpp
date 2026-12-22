@@ -746,7 +746,7 @@ struct KeyStoreClient : UserClient {
         // crash (SecAccessControlCopyData(NULL)) on every boot after the first. No device keys here: the "wrap" is the
         // RFC 3394 IV (8 bytes, the real wrap's overhead) then the key, and unwrap strips it.
         // Soft keybag (passcode) only on Touch ID devices, which have AppleEffaceableStorage; the others answer as before.
-        static const bool soft = profile::dev().touch_id;
+        const bool soft = profile::dev().touch_id;
         if (soft && (sel == 2 || sel == 3 || sel == 4 || sel == 5 || sel == 6 || sel == 8 || sel == 9 || sel == 12 || sel == 13 ||
                      sel == 14 || sel == 15 || sel == 23 || sel == 32)) {
             auto state = [] {

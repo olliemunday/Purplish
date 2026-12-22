@@ -1805,7 +1805,8 @@ void fake_data_statfs(Kernel& k, struct statfs& f) {
 // refuses a volume mounted with write access ("Re-run with (-l)"), and launchd halts when that fsck fails.
 static std::atomic<bool> g_data_mounted{false};
 static bool data_mounted() {
-    static const bool early = !(profile::os().version[0] == '9' && profile::os().version[1] == '.');
+    // Not a function-local static: the host app boots another firmware in the same process (8.0 then 9.3.5 left it true).
+    const bool early = !((profile::os().version[0] == '9' && profile::os().version[1] == '.') || profile::ios10plus());
     return early || g_data_mounted.load(std::memory_order_relaxed);
 }
 void mark_data_mounted() { g_data_mounted = true; }

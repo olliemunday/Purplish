@@ -141,10 +141,9 @@ Node& rwstr(Node& p, int id, const char* name, const std::string& init, size_t m
     return n;
 }
 
-timeval boot_time() {
-    static const timeval t = [] { timeval x; gettimeofday(&x, nullptr); return x; }();   // emulator start
-    return t;
-}
+timeval g_boot_tv = [] { timeval x; gettimeofday(&x, nullptr); return x; }();   // boot start (Kernel ctor resets it)
+bool g_tree_stale = false;                                                       // rebuild for the next firmware
+timeval boot_time() { return g_boot_tv; }
 
 std::string fmt_uuid(uint64_t a, uint64_t b) {
     char s[40];
@@ -211,6 +210,7 @@ int procargs(Ctx& c, Out& o, bool with_argc) {
 Node& build_tree() {
     static Node root;
     static bool done = false;
+    if (done && g_tree_stale) { root = Node{}; done = false; g_tree_stale = false; }   // new Kernel: another profile
     if (done) return root;
     done = true;
 
@@ -682,6 +682,13 @@ Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint3
         if (se) return Ret::fail(se);
     }
     return Ret::ok(0);
+}
+
+// A new Kernel (firmware or device switch in the same process): the tree is built from the profile (physmem, version
+// specific oids) and kern.boottime is that boot's, so both are redone.
+void sysctl_new_boot() {
+    gettimeofday(&g_boot_tv, nullptr);
+    g_tree_stale = true;
 }
 
 }  // namespace kern
