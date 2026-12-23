@@ -31,7 +31,11 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#ifdef __APPLE__
 #include <mach-o/loader.h>
+#else
+#include <link.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -78,6 +82,7 @@ struct Idx {
 bool g_uuid_ok = false;
 uint8_t g_uuid[16];
 
+#ifdef __APPLE__
 void host_uuid() {
     Dl_info di{};
     if (!dladdr(reinterpret_cast<const void*>(&host_uuid), &di) || !di.dli_fbase) return;
@@ -92,6 +97,39 @@ void host_uuid() {
         lc = reinterpret_cast<const load_command*>(reinterpret_cast<const char*>(lc) + lc->cmdsize);
     }
 }
+#else
+// The ELF build-id of the module holding this code (--build-id). None: g_uuid_ok stays false and the cache stays off.
+void host_uuid() {
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void*) -> int {
+        const auto self = reinterpret_cast<uintptr_t>(&host_uuid);
+        bool mine = false;
+        for (int i = 0; i < info->dlpi_phnum && !mine; i++) {
+            const auto& h = info->dlpi_phdr[i];
+            mine = h.p_type == PT_LOAD && self >= info->dlpi_addr + h.p_vaddr && self < info->dlpi_addr + h.p_vaddr + h.p_memsz;
+        }
+        if (!mine) return 0;
+        for (int i = 0; i < info->dlpi_phnum; i++) {
+            const auto& h = info->dlpi_phdr[i];
+            if (h.p_type != PT_NOTE) continue;
+            const auto* p = reinterpret_cast<const uint8_t*>(info->dlpi_addr + h.p_vaddr);
+            const auto* end = p + h.p_memsz;
+            while (p + sizeof(ElfW(Nhdr)) <= end) {
+                const auto* n = reinterpret_cast<const ElfW(Nhdr)*>(p);
+                const uint8_t* name = p + sizeof *n;
+                const uint8_t* desc = name + ((n->n_namesz + 3) & ~3u);
+                if (desc + n->n_descsz > end) break;
+                if (n->n_type == NT_GNU_BUILD_ID && n->n_namesz == 4 && !memcmp(name, "GNU", 4) && n->n_descsz >= 16) {
+                    memcpy(g_uuid, desc, 16);
+                    g_uuid_ok = true;
+                    return 1;
+                }
+                p = desc + ((n->n_descsz + 3) & ~3u);
+            }
+        }
+        return 1;
+    }, nullptr);
+}
+#endif
 
 std::string g_path;
 bool (*g_filter)() = nullptr;
