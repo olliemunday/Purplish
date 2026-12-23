@@ -84,7 +84,7 @@ int list_entries(const Vfs& v, const std::string& g, std::vector<Ent>& out) {
                 struct stat t;
                 kind = stat(v.resolve(cg, "/", true).c_str(), &t) == 0 && S_ISDIR(t.st_mode) ? 'L' : 'l';
             }
-            out.push_back({nm, kind, S_ISREG(st.st_mode) ? (uint64_t)st.st_size : 0, (int64_t)st.st_mtimespec.tv_sec,
+            out.push_back({nm, kind, S_ISREG(st.st_mode) ? (uint64_t)st.st_size : 0, (int64_t)st.st_mtime,
                            !in_overlay(v, h)});
         }
         closedir(d);
@@ -113,19 +113,28 @@ void set_owner(const std::string& h, int fd, kern::GAttr owner, uint32_t mode, b
     kern::attr_store(h, fd, owner, dir, false);
 }
 
+// uchg and friends stop a remove on the Mac. Elsewhere the flags are only stored (fa::set_flags): nothing to clear.
+void clear_flags(const std::string& path) {
+#ifdef __APPLE__
+    lchflags(path.c_str(), 0);
+#else
+    (void)path;
+#endif
+}
+
 // Deletes a host tree the guest wrote (uchg flags and read-only dirs would stop a plain remove half way).
 int remove_host_tree(const std::string& path) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::exists(fs::symlink_status(path, ec))) return 0;
-    lchflags(path.c_str(), 0);
+    clear_flags(path);
     struct stat st;
     if (lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
         chmod(path.c_str(), 0755);
         for (auto it = fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied, ec);
              !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
             const std::string q = it->path().string();
-            lchflags(q.c_str(), 0);
+            clear_flags(q);
             if (it->is_directory(ec) && !it->is_symlink(ec)) chmod(q.c_str(), 0755);
         }
     }
