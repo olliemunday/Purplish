@@ -639,10 +639,11 @@ std::string Vfs::to_guest(const std::string& h) const {
 #ifndef __APPLE__
 // --- hard links where the host has none --------------------------------------------------------------
 // A group is the names of one file. Which name holds the file is read off the disk, not the index: the
-// other names are empty files carrying kLinkMark. So a kill between a host rename and the index write
-// leaves the file reachable, and names that no longer exist mean nothing.
+// other names are empty files with the modification time kStandInTime (a "stand-in"). So a kill between a
+// host rename and the index write leaves the file reachable, and names that no longer exist mean nothing.
+// The mark is in the inode: it moves with it, atomically, through rename and exchange, on any file system.
 static const char* kLinkIndex = "/.ios-user-links";
-static const char* kLinkMark = "purplish.alias";
+static constexpr time_t kStandInTime = 1000000000;   // even: FAT stores two-second steps
 static const char* kLinkNew = "/.ios-user-links.new";   // a stand-in being made: it appears complete or not at all
 // renameat2 flags, without the libc wrapper (bionic has it from API 30 only)
 static int host_rename2(const std::string& a, const std::string& b, unsigned flags) {
@@ -651,9 +652,8 @@ static int host_rename2(const std::string& a, const std::string& b, unsigned fla
 
 static bool is_alias(const std::string& h) {
     struct stat st;
-    char c;
     return lstat(h.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0 &&
-           plat::xattr_get({h.c_str(), -1, true}, kLinkMark, &c, 1) == 1;
+           st.st_mtim.tv_sec == kStandInTime && st.st_mtim.tv_nsec == 0;
 }
 // Off unless IOSUSER_HARDLINKS=1: Android refuses link(), and a Linux run should exercise what Android needs.
 static bool real_links() {
@@ -790,7 +790,8 @@ int Vfs::make_link(const std::string& from, const std::string& to) const {
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     int e = fd < 0 ? errno : 0;
     if (fd >= 0) {
-        if (plat::xattr_set({nullptr, fd, false}, kLinkMark, "1", 1) != 0) e = errno;
+        const struct timespec mark[2] = {{kStandInTime, 0}, {kStandInTime, 0}};
+        if (futimens(fd, mark) != 0) e = errno;
         close(fd);
         if (!e && host_rename2(tmp, dst, 1 /* RENAME_NOREPLACE */) != 0 && (errno == EEXIST || rename(tmp.c_str(), dst.c_str()) != 0))
             e = errno;
