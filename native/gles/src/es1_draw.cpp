@@ -239,6 +239,8 @@ std::string vertex_shader(const Key &k) {
         s += "  size = clamp(size, u_point.y, u_point.z);\n";
         if (p.smooth)
             s += "  gl_PointSize = size;\n  v_psize = size;\n";
+        else if (p.sprite)   // a sprite's square has the size as it is
+            s += "  gl_PointSize = size;\n";
         else   // an aliased point is as wide as the nearest integer, which drivers leave to us
             s += "  gl_PointSize = max(floor(size + 0.5), 1.0);\n";
     }
