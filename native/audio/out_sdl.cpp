@@ -9,6 +9,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include <atomic>
 #include <mutex>
 
 namespace audio::out {
@@ -17,6 +18,8 @@ namespace {
 // SDL_InitSubSystem is not thread safe and host_out opens from guest threads. A host with a window creates it
 // first (on the main thread), which main.cpp does.
 std::mutex g_init_mu;
+// host_out tries again at every sound until a device opens: say what is wrong once, not every time.
+std::atomic<bool> g_complained{false};
 
 class SdlDevice final : public Device {
 public:
@@ -45,6 +48,7 @@ public:
         if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &dev, &frames) && frames > 0 && dev.freq > 0)
             lead = std::min<uint64_t>(lead, (uint64_t)frames * rate_ / dev.freq);
         lead_ns_ = lead * 1000000000u / rate_;
+        g_complained = false;
         return true;
     }
 
@@ -65,7 +69,7 @@ public:
 
 private:
     static bool complain() {
-        fprintf(stderr, "[audio] host: no sound output: %s\n", SDL_GetError());
+        if (!g_complained.exchange(true)) fprintf(stderr, "[audio] host: no sound output: %s\n", SDL_GetError());
         return false;
     }
     // SDL's audio thread, with the stream locked: `need` bytes are wanted now.
