@@ -16,6 +16,11 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifndef __APPLE__
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <thread>
+#endif
 #include <resolv.h>   // after the socket headers; only types and MAXNS are used (libresolv is loaded with dlopen)
 
 #include <algorithm>
@@ -29,8 +34,11 @@
 #include <mutex>
 #include <set>
 
+#include "kern/guest_abi.h"
+#include "kern/hostio.h"
 #include "kern/iokit/user_client.h"
 #include "kern/kernel.h"
+#include "plat/errno_map.h"
 #include "plat/hostinfo.h"
 #include "net/wifi.h"
 
@@ -39,6 +47,14 @@ namespace net {
 Config& config() { static Config c; return c; }
 
 namespace {
+namespace gabi = kern::gabi;
+
+// Our end of an emulated socket's pair: never wait, never a SIGPIPE.
+#ifdef __APPLE__
+constexpr int kPeerSend = MSG_DONTWAIT;
+#else
+constexpr int kPeerSend = MSG_DONTWAIT | MSG_NOSIGNAL;
+#endif
 
 // --- interfaces -------------------------------------------------------------------------------
 struct Ifc {
@@ -212,7 +228,7 @@ void bpf_write(Emu* e, const uint8_t* p, size_t n) {
     uint16_t hl = 18;
     memcpy(rec + 16, &hl, 2);
     memcpy(rec + 18, f, 42);
-    (void)!send(e->peer, rec, 60, MSG_DONTWAIT);
+    (void)!send(e->peer, rec, 60, kPeerSend);
 }   // live emulated sockets (write_hook fast path)
 
 // Kernel control "com.apple.network.statistics" (xnu bsd/net/ntstat.c), used by NetworkStatistics'
@@ -248,9 +264,9 @@ void nstat_send(Emu* e, const uint8_t* p, size_t n) {
     uint8_t out[20] = {};
     size_t outn = 16;
     memcpy(out, &h.context, 8);
-    if (err) { uint32_t t = 1; memcpy(out + 8, &t, 4); memcpy(out + 16, &err, 4); outn = 20; }   // nstat_msg_error
+    if (err) { err = plat::darwin_errno(err); uint32_t t = 1; memcpy(out + 8, &t, 4); memcpy(out + 16, &err, 4); outn = 20; }   // nstat_msg_error
     else if (h.type != 1002 && h.type != 1004) return;
-    (void)!send(e->peer, out, outn, MSG_DONTWAIT);
+    (void)!send(e->peer, out, outn, kPeerSend);
 }
 
 // com.apple.netsrc (xnu bsd/net/netsrc.c, v1): {u32 ver; u32 ifscope; sockaddr dst} -> {sockaddr src; u16 flags,
@@ -266,7 +282,7 @@ void netsrc_send(Emu* e, const uint8_t* p, size_t n) {
     memcpy(rep + 4, &a, 4);
     uint16_t v[5] = {0, 4, 35, 4, 35};
     memcpy(rep + 28, v, 10);
-    (void)!send(e->peer, rep, sizeof rep, MSG_DONTWAIT);
+    (void)!send(e->peer, rep, sizeof rep, kPeerSend);
 }
 Emu::~Emu() {
     close(peer);
@@ -295,7 +311,7 @@ std::vector<uint8_t> route_reply(const uint8_t* m, size_t n) {
         if (config().trace) fprintf(stderr, "[net] route RTM_GET pid %d seq %d family %u dst 0x%08x -> %s\n", pid, seq, fam, d, r ? r->ifc->name : "ESRCH");
         if (!r) {
             std::vector<uint8_t> out(m, m + n);
-            int32_t e = ESRCH;
+            int32_t e = plat::darwin_errno(ESRCH);
             memcpy(out.data() + 24, &e, 4);
             out[3] = 4;
             return out;
@@ -739,7 +755,7 @@ void post_kev(uint32_t vendor, uint32_t cls, uint32_t subcls, uint32_t code, con
         if (!e) continue;
         if (e->kind != kSystem) continue;
         if ((e->kev[0] && e->kev[0] != vendor) || (e->kev[1] && e->kev[1] != cls) || (e->kev[2] && e->kev[2] != subcls)) continue;
-        if (send(e->peer, m.data(), m.size(), MSG_DONTWAIT) > 0) sent++;
+        if (send(e->peer, m.data(), m.size(), kPeerSend) > 0) sent++;
     }
     if (config().trace) fprintf(stderr, "[net] kernel event vendor %u class %u subclass %u code %u -> %d sockets\n", vendor, cls, subcls, code, sent);
 }
@@ -759,7 +775,7 @@ void post_wifi_status(uint32_t type, const void* data, size_t n) {
     int sent = 0;
     for (auto& w : g_kev_socks) {
         auto e = w.lock();
-        if (e && e->kind == kStatus && send(e->peer, m.data(), m.size(), MSG_DONTWAIT) > 0) sent++;
+        if (e && e->kind == kStatus && send(e->peer, m.data(), m.size(), kPeerSend) > 0) sent++;
     }
     if (config().trace) fprintf(stderr, "[net] wifi status event %u -> %d devices\n", type, sent);
 }
@@ -798,7 +814,7 @@ bool write_hook(kern::Kernel& k, uint32_t gfd, uint32_t buf, uint32_t len, kern:
         // XNU route_output stamps rtm_pid with the writer's pid; IPConfiguration (iOS 3) reads until it
         // sees a reply with its own pid and seq.
         if (out.size() >= kRtHdr) { int32_t pid = k.task().pid; memcpy(out.data() + 16, &pid, 4); }
-        if (!out.empty()) (void)!send(e->peer, out.data(), out.size(), MSG_DONTWAIT);
+        if (!out.empty()) (void)!send(e->peer, out.data(), out.size(), kPeerSend);
     } else if (e->kind == kBpf && len) {
         std::vector<uint8_t> pkt(len);
         k.mem().read(buf, pkt.data(), len);
@@ -861,12 +877,50 @@ void refresh_dns_locked(bool force) {
 bool port53(const uint8_t* p) { return p[2] == 0 && p[3] == 53; }
 }  // namespace
 
+#ifndef __APPLE__
+// The host's network changed (another Wi-Fi, a VPN): read its DNS servers again now rather than at a
+// query 5 s on. Android refuses apps the netlink groups below, so its front end calls this (after
+// plat::set_dns_servers).
+void network_changed() {
+    std::lock_guard<std::mutex> g(g_follow_mu);
+    if (g_follow) refresh_dns_locked(true);
+}
+namespace {
+void watch_netlink() {
+    const int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    sockaddr_nl a{};
+    a.nl_family = AF_NETLINK;
+    a.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE;
+    if (s < 0 || bind(s, (const sockaddr*)&a, sizeof a) < 0) {
+        fprintf(stderr, "[net] no netlink network events (%s): DNS servers are re-read at queries\n", strerror(errno));
+        if (s >= 0) close(s);
+        return;
+    }
+    std::thread([s] {
+        char buf[8192];
+        for (;;) {
+            if (recv(s, buf, sizeof buf, 0) < 0 && errno != EINTR && errno != ENOBUFS) break;
+            // One change comes as a burst: wait, take what is queued, read the servers once.
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            while (recv(s, buf, sizeof buf, MSG_DONTWAIT) > 0) {}
+            network_changed();
+        }
+        close(s);
+    }).detach();
+}
+}  // namespace
+#endif
+
 void dns_follow_init() {
     std::lock_guard<std::mutex> g(g_follow_mu);
     g_guest_dns = v4_list(config().dns);
     g_cur_dns = g_guest_dns;
     g_dns_checked = getenv("IOSUSER_NET_GUEST_DNS") ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
     g_follow = !getenv("IOSUSER_NET_DNS") && !g_guest_dns.empty();
+#ifndef __APPLE__
+    static std::once_flag once;
+    if (g_follow) std::call_once(once, watch_netlink);
+#endif
 }
 
 void rewrite_from(void* sa, unsigned len) {
@@ -1044,7 +1098,7 @@ bool enabled() {
 size_t dns_reply(int pid, uint8_t* p, size_t n, size_t cap, const void* from, unsigned fromlen) {
     if (!enabled() || !from || fromlen < 8 || n < 12) return n;
     const uint8_t* sa = (const uint8_t*)from;
-    if ((sa[1] != AF_INET && sa[1] != AF_INET6) || be16(sa + 2) != 53) return n;
+    if ((sa[1] != AF_INET && sa[1] != gabi::AF_INET6_) || be16(sa + 2) != 53) return n;
     const bool lg = log_on(), blk = block_updates(), wx = weather::enabled(), sr = siri::enabled(), at = apptapp::enabled();
     if (!lg && !blk && !wx && !sr && !at) return n;
     if (!(p[2] & 0x80) || be16(p + 4) != 1) return n;   // an answer with one question
@@ -1114,7 +1168,7 @@ size_t dns_reply(int pid, uint8_t* p, size_t n, size_t cap, const void* from, un
 void log_connect(int pid, const void* sa, unsigned len, int r, int err) {
     if (!log_on() || len < 8) return;
     const uint8_t* p = (const uint8_t*)sa;
-    if (p[1] != AF_INET && p[1] != AF_INET6) return;
+    if (p[1] != AF_INET && p[1] != gabi::AF_INET6_) return;
     char addr[64] = "?";
     std::string name;
     if (p[1] == AF_INET) {
@@ -1144,7 +1198,11 @@ static Revive revive_udp(int hfd, int dom, const sockaddr_storage& ss, socklen_t
     // Options the guest may have set; a defunct socket may refuse to report one: then it keeps the default.
     struct Opt { int level, name, val; bool have; };
     Opt opts[] = {{SOL_SOCKET, SO_REUSEADDR}, {SOL_SOCKET, SO_REUSEPORT}, {SOL_SOCKET, SO_BROADCAST},
-                  {SOL_SOCKET, SO_RCVBUF}, {SOL_SOCKET, SO_SNDBUF}, {SOL_SOCKET, SO_NOSIGPIPE}};
+                  {SOL_SOCKET, SO_RCVBUF}, {SOL_SOCKET, SO_SNDBUF},
+#ifdef __APPLE__
+                  {SOL_SOCKET, SO_NOSIGPIPE},
+#endif
+    };
     for (auto& o : opts) {
         socklen_t l = sizeof o.val;
         o.have = getsockopt(hfd, o.level, o.name, &o.val, &l) == 0;
@@ -1153,7 +1211,7 @@ static Revive revive_udp(int hfd, int dom, const sockaddr_storage& ss, socklen_t
     if (s < 0) return Revive::Failed;
     for (auto& o : opts)
         if (o.have) setsockopt(s, o.level, o.name, &o.val, sizeof o.val);
-    if (dup2(s, hfd) < 0) { close(s); return Revive::Failed; }
+    if (kern::hostio::dup2(s, hfd) < 0) { close(s); return Revive::Failed; }
     close(s);
     if (fl >= 0) fcntl(hfd, F_SETFL, fl);
     if (fdfl >= 0) fcntl(hfd, F_SETFD, fdfl);
@@ -1171,6 +1229,9 @@ void network_resume(kern::Kernel& k) {
         std::lock_guard<std::mutex> g(g_follow_mu);
         if (g_follow) refresh_dns_locked(true);
     }
+#ifndef __APPLE__
+    return;   // Linux and Android do not defunct sockets
+#endif
     // iOS defuncts a suspended app's sockets (TN2277): every call on one then fails (EPIPE / ENOTCONN, xnu
     // SOF_DEFUNCT), and its read filter reports EV_EOF forever. Guest daemons are not suspended on a real device,
     // so they do not expect it: mediaserverd's UDP read source (port 3721) then spun its GCD workers at ~85% of
