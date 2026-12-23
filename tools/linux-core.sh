@@ -50,6 +50,8 @@ ndk_tools() {
 port_files() {
     grep -v '^ *#' "$N/cmake/sources-linux.cmake" | sed 's/#.*//' | grep -oE '[A-Za-z0-9_/]+\.cpp' | grep -v '\[' | sort -u
     printf '%s\n' gles/src/egl_ctx.cpp ipsw/http_dev.cpp ipsw/package.cpp
+    # needs SDL's headers: git submodule update --init --checkout external-sources/SDL
+    if [ -d "$N/../external-sources/SDL/include" ]; then echo host/display_sdl.cpp; fi
 }
 
 ndk_check() {   # compile only: no link, no packages (Android has none of the distribution libraries)
@@ -61,7 +63,7 @@ ndk_check() {   # compile only: no link, no packages (Android has none of the di
         [ -f "$N/$f" ] || continue
         n=$((n + 1))
         "$NDK_CXX" -std=c++20 -fsigned-char -Wall -Wno-unused-parameter -fsyntax-only $compat -I"$N" -I"$N/ipsw" \
-            -I"$N/../external-sources/mbedtls/include" \
+            -I"$N/../external-sources/mbedtls/include" -I"$N/../external-sources/SDL/include" \
             "$N/$f" || { echo "  NDK: $f fails"; bad=1; }
     done
     echo "NDK: $n port files checked, $([ $bad = 0 ] && echo all pass || echo FAILURES)"
