@@ -86,10 +86,10 @@ struct State {
 };
 
 // A context with a 64x64 renderbuffer bound, and a texture to bind.
-State setup(Caller& c) {
+State setup(Caller& c, int api = 2) {
     State s;
     s.group = (uint32_t)c.qc(GLES_OP_NEW_SHAREGROUP, 0, {});
-    c.ctx = (uint32_t)c.qc(GLES_OP_NEW_CONTEXT, 0, {s.group, 2});
+    c.ctx = (uint32_t)c.qc(GLES_OP_NEW_CONTEXT, 0, {s.group, (uint32_t)api});
     const uint32_t names = c.data;
     c.gl(GLES_ID_glGenTextures, {1, names});
     memcpy(&s.tex, &g_mem[names], 4);
@@ -187,6 +187,97 @@ void run(const char* what, Kind k, int threads, bool shared_context, int traps) 
     }
 }
 
+// Many small draws, one trap each, on an ES 2 context and on an ES 1.1 one (which off Apple is the ES 1.1 layer
+// where the driver has none): a two-texel texture times a colour, four vertices in client arrays, a few pixels.
+// What changes between draws: nothing, the texture, the transform (a uniform against glTranslatef), the colour.
+enum Change { kSame, kTexture, kTransform, kColour };
+
+uint32_t put(const void* p, size_t n) {
+    const uint32_t va = galloc((uint32_t)n);
+    memcpy(&g_mem[va], p, n);
+    return va;
+}
+
+void draws(int api, Change change, int n) {
+    Caller c;
+    const State s = setup(c, api);
+    const float pos[8] = {0, 0, 0.05f, 0, 0, 0.05f, 0.05f, 0.05f};
+    const float uv[8] = {0, 0, 1, 0, 0, 1, 1, 1};
+    const uint8_t texels[16] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255};
+    uint32_t tex[2];
+    for (uint32_t& t : tex) {
+        c.gl(GLES_ID_glGenTextures, {1, c.data});
+        memcpy(&t, &g_mem[c.data], 4);
+        c.gl(GLES_ID_glBindTexture, {0x0DE1, t});
+        c.gl(GLES_ID_glTexParameteri, {0x0DE1, 0x2801, 0x2600});
+        c.gl(GLES_ID_glTexParameteri, {0x0DE1, 0x2800, 0x2600});
+        c.gl(GLES_ID_glTexImage2D, {0x0DE1, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401, put(texels, sizeof texels)});
+    }
+    uint32_t offset = 0, tint = 0;
+    if (api == 2) {
+        const char* src[2] = {
+            "attribute vec2 a_pos; attribute vec2 a_uv; uniform vec2 u_offset; varying vec2 v_uv;\n"
+            "void main() { gl_Position = vec4(a_pos + u_offset, 0.0, 1.0); v_uv = a_uv; }\n",
+            "precision mediump float; varying vec2 v_uv; uniform sampler2D u_tex; uniform vec4 u_tint;\n"
+            "void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_tint; }\n"};
+        const uint32_t prog = (uint32_t)c.gl(GLES_ID_glCreateProgram, {});
+        for (int i = 0; i < 2; i++) {
+            const uint32_t sh = (uint32_t)c.gl(GLES_ID_glCreateShader, {i ? 0x8B30u : 0x8B31u});
+            const uint32_t text = put(src[i], strlen(src[i]) + 1);
+            c.gl(GLES_ID_glShaderSource, {sh, 1, put(&text, 4), 0});
+            c.gl(GLES_ID_glCompileShader, {sh});
+            c.gl(GLES_ID_glAttachShader, {prog, sh});
+        }
+        c.gl(GLES_ID_glBindAttribLocation, {prog, 0, put("a_pos", 6)});
+        c.gl(GLES_ID_glBindAttribLocation, {prog, 1, put("a_uv", 5)});
+        c.gl(GLES_ID_glLinkProgram, {prog});
+        offset = (uint32_t)c.gl(GLES_ID_glGetUniformLocation, {prog, put("u_offset", 9)});
+        tint = (uint32_t)c.gl(GLES_ID_glGetUniformLocation, {prog, put("u_tint", 7)});
+        c.gl(GLES_ID_glUseProgram, {prog});
+        c.gl(GLES_ID_glUniform4f, {tint, F(1), F(1), F(1), F(1)});
+        c.gl(GLES_ID_glVertexAttribPointer, {0, 2, 0x1406, 0, 0, put(pos, sizeof pos)});
+        c.gl(GLES_ID_glVertexAttribPointer, {1, 2, 0x1406, 0, 0, put(uv, sizeof uv)});
+        c.gl(GLES_ID_glEnableVertexAttribArray, {0});
+        c.gl(GLES_ID_glEnableVertexAttribArray, {1});
+    } else {
+        c.gl(GLES_ID_glEnable, {0x0DE1});
+        c.gl(GLES_ID_glEnableClientState, {0x8074});
+        c.gl(GLES_ID_glEnableClientState, {0x8078});
+        c.gl(GLES_ID_glVertexPointer, {2, 0x1406, 0, put(pos, sizeof pos)});
+        c.gl(GLES_ID_glTexCoordPointer, {2, 0x1406, 0, put(uv, sizeof uv)});
+    }
+    c.gl(GLES_ID_glDrawArrays, {5, 0, 4});
+    c.gl(GLES_ID_glFinish, {});
+    const double c0 = cpu_now();
+    const auto w0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < n; i++) {
+        const float step = (i & 1) ? 0.1f : -0.1f;
+        if (change == kTexture) c.gl(GLES_ID_glBindTexture, {0x0DE1, tex[i & 1]});
+        if (change == kTransform) {
+            if (api == 2) c.gl(GLES_ID_glUniform2f, {offset, F(step), F(0)});
+            else c.gl(GLES_ID_glTranslatef, {F(step), F(0), F(0)});
+        }
+        if (change == kColour) {
+            if (api == 2) c.gl(GLES_ID_glUniform4f, {tint, F(1), F((i & 1) * 0.5f), F(1), F(1)});
+            else c.gl(GLES_ID_glColor4f, {F(1), F((i & 1) * 0.5f), F(1), F(1)});
+        }
+        c.gl(GLES_ID_glDrawArrays, {5, 0, 4});
+    }
+    c.gl(GLES_ID_glFinish, {});
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
+    const double cpu = cpu_now() - c0;
+    static const char* const kNames[] = {"nothing changes", "texture changes", "transform changes", "colour changes"};
+    printf("draw ES %d, %-22s           wall %7.2f us/draw  cpu %7.2f us/draw\n", api, kNames[change],
+           wall * 1e6 / n, cpu * 1e6 / n);
+    const int64_t err = c.gl(GLES_ID_glGetError, {});
+    if (err) {
+        printf("GL error 0x%llx\n", (unsigned long long)err);
+        g_errors++;
+    }
+    c.qc(GLES_OP_DELETE_CONTEXT, c.ctx, {});
+    c.qc(GLES_OP_DELETE_SHAREGROUP, 0, {s.group});
+}
+
 // Contexts of one sharegroup: what one did is there for the next, although none of them calls glFlush between.
 // (A device asks for that glFlush; the bridge did not need it while it flushed on every release, and must not
 // start to.) Each step draws in one context and reads the shared texture from another, on its own thread.
@@ -271,6 +362,8 @@ int main(int argc, char** argv) {
     run("glBindTexture, own contexts", kBind, 2, false, traps);
     run("glClearColor + glClear (2 traps)", kClear, 1, false, traps);
     run("batch of 64 glBindTexture", kBatch, 1, false, traps);
+    for (Change ch : {kSame, kTexture, kTransform, kColour})
+        for (int api : {2, 1}) draws(api, ch, traps);
     readback(traps / 40);
     sharing();
     printf("%d errors\n", g_errors.load());
