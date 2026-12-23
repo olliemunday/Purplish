@@ -312,7 +312,7 @@ static void wipe(const std::string& p) {
 }
 static void save(const std::string& p, const Bytes& b) {
     FILE* f = fopen(p.c_str(), "wb");
-    if (!f || fwrite(b.data(), 1, b.size(), f) != b.size()) { perror(p.c_str()); exit(2); }
+    if (!f || (!b.empty() && fwrite(b.data(), 1, b.size(), f) != b.size())) { perror(p.c_str()); exit(2); }
     fclose(f);
 }
 static std::string slurp(const std::string& p) {

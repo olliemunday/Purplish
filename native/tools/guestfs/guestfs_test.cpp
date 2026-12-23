@@ -21,7 +21,7 @@
 namespace kern {
 #define STUB(n) const SyscallTable& n() { static SyscallTable t; return t; }
 STUB(ios1_table) STUB(ios2_table) STUB(ios3_table) STUB(ios30_table) STUB(ios4_table) STUB(ios43_table)
-STUB(ios5_table) STUB(ios6_table) STUB(ios7_table) STUB(ios8_table)
+STUB(ios5_table) STUB(ios6_table) STUB(ios7_table) STUB(ios8_table) STUB(ios9_table) STUB(ios10_table)
 }  // namespace kern
 
 namespace fs = std::filesystem;
