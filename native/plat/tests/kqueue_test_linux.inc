@@ -488,7 +488,7 @@ template <class F> void timed(const char* what, int n, F&& f) {
 }
 
 int bench() {
-    const int N = 200000;
+    static constexpr int N = 200000;
     const char* only = getenv("KQ_BENCH");   // run one case, for strace -c
     auto on = [&](const char* k) { return !only || !strcmp(only, k); };
     struct timespec zero{0, 0};
@@ -541,7 +541,7 @@ int bench() {
         struct timespec a, b;
         clock_gettime(CLOCK_MONOTONIC, &a);
         for (int t = 0; t < threads; t++)
-            v.emplace_back([N] {
+            v.emplace_back([] {
                 int q = kqueue(), sp[2];
                 if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) || write(sp[1], "x", 1) != 1) abort();
                 change1(q, sp[0], EVFILT_READ, EV_ADD);
