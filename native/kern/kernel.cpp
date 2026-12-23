@@ -25,6 +25,7 @@
 #include "host/perf.h"
 #include "plat/thread.h"
 #include "plat/clock.h"
+#include "plat/errno_map.h"
 #include "plat/platform.h"
 #include "kern/qos.h"
 namespace gfx { void y420_shadow(uint32_t id); }   // gfx/surface.cpp
@@ -51,6 +52,13 @@ static thread_local Thread* g_cur = nullptr;
 void Kernel::set_current(Thread* th) { g_cur = th; }   // one worker: run_slice sets it (S3)
 #endif
 static void kick_handler(int) {}
+static inline uint64_t uptime_ns() {   // CLOCK_UPTIME_RAW
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    return plat::monotonic_ns();
+#endif
+}
 Thread* Kernel::current() { return g_cur; }
 
 TraceFlag::operator bool() const {
@@ -1038,6 +1046,9 @@ void Kernel::kick(Thread& th) {
 #else
     if (&th != current() && th.hthread) hostio::interrupt(th.hthread);
 #endif
+#ifndef __APPLE__
+    kq_wake_all();   // a SIGUSR2 just before epoll_wait is lost; this wake stays until the waiter sees `kicked`
+#endif
     // XNU thread_abort -> clear_wait_internal(thread): only that thread's wait. Plus its task's unkeyed waiters:
     // post_signal marks the signal pending on the task and kicks one target, and a sibling in sigsuspend /
     // __sigwait (unkeyed) may be the one to take it. IOSUSER_TARGETED_WAKE=0: broadcast.
@@ -1765,7 +1776,7 @@ static void syscall_lr_note(Kernel& k, cpu::Cpu& c, int num) {
     }
     std::lock_guard<std::mutex> g(mu);
     counts[{t.pid, num, c.reg(14), b, d}]++;
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t now = uptime_ns();
     if (now - last_ns < 5000000000ull) return;
     last_ns = now;
     std::vector<std::pair<uint64_t, Key>> v;
@@ -1924,7 +1935,7 @@ void Kernel::on_svc(uint32_t imm) {
     // (registers change); the destructor records it on every return path.
     struct StatTimer {
         int key = 0; uint64_t t0 = 0;
-        ~StatTimer() { if (t0) stats::sys_done(key, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0); }
+        ~StatTimer() { if (t0) stats::sys_done(key, uptime_ns() - t0); }
     } stat_timer;
     // perf: this call's host-handler / blocked time on this thread (host/perf.h; one branch when off).
     // mach_msg's key is replaced by the MIG routine or IOKit selector when it goes to a kernel port.
@@ -1934,7 +1945,7 @@ void Kernel::on_svc(uint32_t imm) {
         int key = r12 ? r12 : (int32_t)c.reg(0);
         if ((key == -31 || key == -32) && (c.reg(1) & 2)) key = -310;   // mach_msg_trap with MACH_RCV_MSG
         stat_timer.key = key;
-        stat_timer.t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        stat_timer.t0 = uptime_ns();
     }
     Thread& cur = thread();
 #ifndef IOS_USER_COOPERATIVE
@@ -2141,6 +2152,8 @@ void Kernel::bsd(int num, const uint32_t* a) {
     if (r.err == iosweb::hostio_web::kParkErrno) r.err = EINTR;
     if (ipc.cv.parked()) return;
     if (r.err) r.err = coop::darwin_errno(r.err);   // host (musl) errno -> guest (Darwin)
+#else
+    if (r.err) r.err = plat::darwin_errno(r.err);   // the one host -> guest errno exit (nothing on Apple)
 #endif
     if (!r.keep) {
         if (r.err) {

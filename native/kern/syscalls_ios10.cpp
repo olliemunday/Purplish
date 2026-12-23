@@ -1,6 +1,8 @@
 // iOS 10.x (xnu-3789) syscall table: the iOS 9 table plus the xnu-3789 deltas. Numbers and arguments from
 // xnu-3789.x (macOS 10.12) bsd/kern/syscalls.master, which iOS 10 shares.
 #include "plat/clock.h"
+#include "plat/errno_map.h"
+#include "kern/guest_abi.h"
 #include "kern/kernel.h"
 #include "kern/task.h"
 #include "kern/hostio.h"
@@ -45,7 +47,7 @@ std::map<std::pair<Task*, uint32_t>, UlockQ> g_ulock;
 constexpr uint32_t kUlfWakeAll = 0x100, kUlfNoErrno = 0x1000000;
 
 Ret ulock_ret(uint32_t op, int err) {
-    if (op & kUlfNoErrno) return Ret::ok((uint32_t)-err);
+    if (op & kUlfNoErrno) return Ret::ok((uint32_t)-plat::darwin_errno(err));
     return Ret::fail(err);
 }
 
@@ -168,8 +170,8 @@ std::vector<uint8_t> necp_result(const NecpClient& c) {
     const std::vector<uint8_t>& p = c.params;
     auto sa = [](const uint8_t* s, uint32_t len, int& fam, uint32_t& a4, uint8_t* a6) {
         if (len < 2 || s[0] > len) return false;
-        if (s[1] == AF_INET && len >= 8) { fam = AF_INET; memcpy(&a4, s + 4, 4); a4 = ntohl(a4); return true; }
-        if (s[1] == AF_INET6 && len >= 24) { fam = AF_INET6; memcpy(a6, s + 8, 16); return true; }
+        if (s[1] == gabi::AF_INET_ && len >= 8) { fam = gabi::AF_INET_; memcpy(&a4, s + 4, 4); a4 = ntohl(a4); return true; }
+        if (s[1] == gabi::AF_INET6_ && len >= 24) { fam = gabi::AF_INET6_; memcpy(a6, s + 8, 16); return true; }
         return false;
     };
     for (size_t off = 0; off + 5 <= p.size();) {
@@ -204,8 +206,8 @@ std::vector<uint8_t> necp_result(const NecpClient& c) {
     }
     const net::Config& cfg = net::config();
     auto has_local = [&](const NecpIf& i) {
-        if (lfam == AF_INET) return i.index == 1 ? (laddr4 >> 24) == 127 : laddr4 == cfg.addr;
-        if (lfam == AF_INET6) { static const uint8_t lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}; return i.index == 1 && !memcmp(laddr6, lo6, 16); }
+        if (lfam == gabi::AF_INET_) return i.index == 1 ? (laddr4 >> 24) == 127 : laddr4 == cfg.addr;
+        if (lfam == gabi::AF_INET6_) { static const uint8_t lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}; return i.index == 1 && !memcmp(laddr6, lo6, 16); }
         return false;
     };
     // necp_ifnet_matches_parameters (no agents exist: any required agent or agent type fails).
@@ -237,23 +239,23 @@ std::vector<uint8_t> necp_result(const NecpClient& c) {
     uint32_t routing = 0, param = 0, routed = 0, flags = 0;
     if (found) {
         // Route lookup (rtalloc1_scoped) for the remote address, scoped to the required interface if any.
-        bool no_remote = rfam == 0 || (rfam == AF_INET && raddr4 == 0);
-        if (rfam == AF_INET6) { static const uint8_t z[16] = {}; no_remote = !memcmp(raddr6, z, 16); }
+        bool no_remote = rfam == 0 || (rfam == gabi::AF_INET_ && raddr4 == 0);
+        if (rfam == gabi::AF_INET6_) { static const uint8_t z[16] = {}; no_remote = !memcmp(raddr6, z, 16); }
         static const uint8_t lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
         bool gateway = false, rt_local = false, have_rt = false;
         uint32_t rt_if = 0;
-        if (!no_remote && rfam == AF_INET && ((raddr4 >> 24) == 127 || (net::enabled() && raddr4 == cfg.addr))) {
+        if (!no_remote && rfam == gabi::AF_INET_ && ((raddr4 >> 24) == 127 || (net::enabled() && raddr4 == cfg.addr))) {
             rt_if = 1; have_rt = true; rt_local = raddr4 == 0x7f000001 || raddr4 == cfg.addr;
-        } else if (!no_remote && rfam == AF_INET6 && !memcmp(raddr6, lo6, 16)) {
+        } else if (!no_remote && rfam == gabi::AF_INET6_ && !memcmp(raddr6, lo6, 16)) {
             rt_if = 1; have_rt = true; rt_local = true;
-        } else if ((no_remote || rfam == AF_INET) && net::enabled() && (!required_if || required_if == 2)) {
+        } else if ((no_remote || rfam == gabi::AF_INET_) && net::enabled() && (!required_if || required_if == 2)) {
             rt_if = 2; have_rt = true;   // en0: subnet route or the default route via the router
             gateway = no_remote || (raddr4 & cfg.mask) != (cfg.addr & cfg.mask);
         }
         if (have_rt && required_if && rt_if != required_if && rt_if != 1) have_rt = false;
         if (have_rt) routed = rt_if;
         // A given local address must be on the routed interface (lo0 accepts any).
-        if (routed && routed != 1 && lfam && !(lfam == AF_INET && laddr4 == 0)) {
+        if (routed && routed != 1 && lfam && !(lfam == gabi::AF_INET_ && laddr4 == 0)) {
             NecpIf e{"en0", 2, 3, 1500};
             if (!has_local(e)) { routed = 0; have_rt = false; }
         }
