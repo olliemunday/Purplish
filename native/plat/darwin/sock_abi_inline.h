@@ -2,6 +2,7 @@
 #pragma once
 #include <cerrno>
 #include <cstring>
+#include <unistd.h>
 
 namespace plat::sock {
 inline int family_to_host(int g) { return g; }
@@ -12,39 +13,83 @@ inline int msg_flags_to_guest(int h) { return h; }
 inline short poll_to_host(short g) { return g; }
 inline short poll_to_guest(short h) { return h; }
 inline bool addr_to_host(const void* g, uint32_t glen, sockaddr_storage* out, socklen_t* outlen) {
-    if (glen < 2 || glen > sizeof *out) { errno = EINVAL; return false; }
+    // xnu getsockaddr takes up to 255 bytes (lockdown_connect passes 210); only sockaddr_storage is kept.
+    if (glen > 255) { errno = ENAMETOOLONG; return false; }
+    if (glen < 2) { errno = EINVAL; return false; }
+    if (glen > sizeof *out) glen = sizeof *out;
     memset(out, 0, sizeof *out);
     memcpy(out, g, glen);
     *outlen = glen;
     return true;
 }
 inline uint32_t addr_to_guest(const sockaddr* h, socklen_t hlen, void* g, uint32_t cap) {
-    memcpy(g, h, hlen < cap ? hlen : cap);
+    if (g && hlen && cap) memcpy(g, h, hlen < cap ? hlen : cap);
     return hlen;
 }
+// NEVER hand the host kernel an unchecked guest control buffer. xnu accepts an SCM_RIGHTS message whose
+// length is not a multiple of 4 (unp_internalize) and panics when it is received (copyout_control,
+// "cp_size > buflen"; seen on macOS 2026-12-23). Refused here with EINVAL, as are the lengths xnu itself
+// refuses.
 inline int control_to_host(const void* g, size_t glen, std::vector<uint8_t>& out, const FdMap& map) {
+    out.clear();
+    if (!glen) return 0;
+    if (!g || glen < sizeof(cmsghdr) || glen > 2048 /* MCLBYTES */) return EINVAL;
     out.assign((const uint8_t*)g, (const uint8_t*)g + glen);
-    for (size_t off = 0; off + sizeof(cmsghdr) <= out.size();) {
-        cmsghdr* c = (cmsghdr*)(out.data() + off);
-        if (c->cmsg_len < sizeof(cmsghdr) || off + c->cmsg_len > out.size()) break;
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-            int* fds = (int*)CMSG_DATA(c);
-            for (size_t i = 0; i < (c->cmsg_len - sizeof(cmsghdr)) / 4; i++)
-                if ((fds[i] = map(fds[i])) < 0) return EBADF;
+    for (size_t off = 0; glen - off >= sizeof(cmsghdr);) {
+        cmsghdr c;
+        memcpy(&c, out.data() + off, sizeof c);
+        if (c.cmsg_len < sizeof c || c.cmsg_len > glen - off) { out.clear(); return EINVAL; }
+        if (c.cmsg_level == SOL_SOCKET && c.cmsg_type == SCM_RIGHTS) {
+            if (off || c.cmsg_len != glen || (c.cmsg_len & 3)) { out.clear(); return EINVAL; }
+            for (size_t at = sizeof c; at < c.cmsg_len; at += 4) {
+                int fd;
+                memcpy(&fd, out.data() + at, 4);
+                if ((fd = map(fd)) < 0) { out.clear(); return EBADF; }
+                memcpy(out.data() + at, &fd, 4);
+            }
         }
-        off += (c->cmsg_len + 3) & ~3u;
+        const size_t step = (c.cmsg_len + 3) & ~(size_t)3;
+        if (step >= glen - off) break;
+        off += step;
     }
     return 0;
 }
+// Descriptors that do not fit in `cap` are closed, and the rights message's length says what was
+// delivered. Give recvmsg a host buffer larger than the guest's: descriptors xnu cuts off are lost.
 inline size_t control_to_guest(const msghdr& h, void* g, size_t cap, const FdMap& map, bool* truncated) {
-    for (cmsghdr* c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR((msghdr*)&h, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-        int* fds = (int*)CMSG_DATA(c);
-        for (size_t i = 0; i < (c->cmsg_len - sizeof(cmsghdr)) / 4; i++) fds[i] = map(fds[i]);
+    const uint8_t* in = (const uint8_t*)h.msg_control;
+    const size_t total = in ? h.msg_controllen : 0;
+    if (!g) cap = 0;
+    size_t n = total < cap ? total : cap;
+    if (n) memcpy(g, in, n);
+    for (size_t off = 0; off < total && total - off >= sizeof(cmsghdr);) {
+        cmsghdr c;
+        memcpy(&c, in + off, sizeof c);
+        if (c.cmsg_len < sizeof c) break;
+        const size_t len = c.cmsg_len < total - off ? c.cmsg_len : total - off;
+        if (c.cmsg_level == SOL_SOCKET && c.cmsg_type == SCM_RIGHTS) {
+            const size_t nfds = (len - sizeof c) / 4;
+            const bool header = off + sizeof c <= n;
+            size_t fit = header ? (n - off - sizeof c) / 4 : 0;
+            if (fit > nfds) fit = nfds;
+            for (size_t i = 0; i < nfds; i++) {
+                int fd;
+                memcpy(&fd, in + off + sizeof c + 4 * i, 4);
+                if (i >= fit) { close(fd); continue; }
+                fd = map(fd);
+                memcpy((uint8_t*)g + off + sizeof c + 4 * i, &fd, 4);
+            }
+            if (header && fit < nfds) {
+                c.cmsg_len = (socklen_t)(sizeof c + 4 * fit);
+                memcpy((uint8_t*)g + off, &c, sizeof c);
+                n = off + c.cmsg_len;
+                if (truncated) *truncated = true;
+                return n;
+            }
+        }
+        off += (len + 3) & ~(size_t)3;
     }
-    const size_t n = h.msg_controllen < cap ? h.msg_controllen : cap;
-    if (n) memcpy(g, h.msg_control, n);
-    if (truncated) *truncated = n < h.msg_controllen || (h.msg_flags & MSG_CTRUNC);
+    if (truncated) *truncated = (n < total && cap) || (h.msg_flags & MSG_CTRUNC);
     return n;
 }
 }
