@@ -128,6 +128,30 @@ void group_unref(Group* g) {
     delete g;
 }
 
+// Whether BGRA texels may be stored in GL_RGBA storage (APPLE_texture_format_BGRA8888), per API: 0 ES1,
+// 1 ES3. The extension's name is not enough: the Android emulator lists it and then refuses the upload.
+// Probed once, on a new context, where there is no guest binding or pending error to disturb.
+std::atomic<int8_t> g_bgra[2] = {{-1}, {-1}};
+
+void probe_bgra(bool es3) {
+    if (g_bgra[es3] >= 0) return;
+    const char* list = (const char*)glGetString(GL_EXTENSIONS);
+    bool ok = list && strstr(list, "GL_APPLE_texture_format_BGRA8888");
+    if (ok) {
+        GLuint tex = 0;
+        const uint32_t texel = 0;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        while (glGetError() != GL_NO_ERROR) {}
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, 0x80E1 /* GL_BGRA_EXT */, GL_UNSIGNED_BYTE, &texel);
+        ok = glGetError() == GL_NO_ERROR;
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDeleteTextures(1, &tex);
+        while (glGetError() != GL_NO_ERROR) {}
+    }
+    g_bgra[es3] = ok;
+}
+
 }  // namespace
 
 extern "C" {
@@ -209,6 +233,7 @@ bool gles_egl_set_current(void* ctx) {
             glViewport(0, 0, 0, 0);
             glScissor(0, 0, 0, 0);
         }
+        probe_bgra(c->group->es2);
     }
     return true;
 }
@@ -216,6 +241,10 @@ bool gles_egl_set_current(void* ctx) {
 void* gles_egl_get_current(void) {
     return t_thread.used && eglGetCurrentContext() != EGL_NO_CONTEXT ? t_thread.current : nullptr;
 }
+
+bool gles_egl_bgra_in_rgba(void) { return t_thread.current && g_bgra[t_thread.current->group->es2] > 0; }
+
+bool gles_egl_current_es1(void) { return t_thread.current && !t_thread.current->group->es2; }
 
 void gles_egl_release_thread(void) {
     if (!t_thread.used) return;
@@ -249,9 +278,19 @@ bool gles_egl_es1(void) {
         if (e && !atoi(e)) return false;
         void* group = nullptr;
         void* c = gles_egl_create(false, nullptr, &group);
+        // The bridge draws into framebuffer objects, an extension in ES 1.1: the Android emulator has ES1
+        // contexts without it (and hands out its entry points all the same).
+        bool fbo = false;
+        void* before = gles_egl_get_current();
+        if (c && gles_egl_set_current(c)) {
+            const char* list = (const char*)glGetString(GL_EXTENSIONS);
+            fbo = list && strstr(list, "GL_OES_framebuffer_object");
+            gles_egl_set_current(before);
+            if (!fbo) fprintf(stderr, "[gles-egl] OpenGL ES 1.1 here has no OES_framebuffer_object: ES1 refused\n");
+        }
         gles_egl_release(c);
         gles_egl_release(group);
-        return c != nullptr;
+        return fbo;
     }();
     return have;
 }

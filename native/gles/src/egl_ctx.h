@@ -27,8 +27,12 @@ bool gles_egl_set_current(void *ctx);
 void *gles_egl_get_current(void);       /* this thread's, not retained */
 void gles_egl_release_thread(void);     /* before a thread that used GL exits (eglReleaseThread); also run at thread exit */
 void gles_egl_release(void *obj);       /* a context or a sharegroup */
+bool gles_egl_current_es1(void);        /* this thread's context is an ES 1.1 one */
+/* This thread's context takes BGRA texels into GL_RGBA storage (APPLE_texture_format_BGRA8888, tried, not only
+ * listed). When not, the bridge swaps red and blue itself on upload. */
+bool gles_egl_bgra_in_rgba(void);
 
-/* Whether the host has OpenGL ES 1.1 (tried once). When not, ES1 guest contexts are refused when the guest
+/* Whether the host has an OpenGL ES 1.1 the bridge can use (with OES_framebuffer_object; tried once). When not, ES1 guest contexts are refused when the guest
  * makes them, as an unsupported API. PURPLISH_GL_ES1=0 says no. */
 bool gles_egl_es1(void);
 /* PURPLISH_GL_EGL_KEEP=1: the bridge leaves a context current between calls. Only for guests whose

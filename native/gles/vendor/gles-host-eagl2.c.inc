@@ -36,6 +36,7 @@
 #include <OpenGLES/ES2/glext.h>
 #ifdef GLES_HOST_EGL
 #include "egl_ctx.h"
+#include "gles-host-egl-api.h"
 #define gles_eagl2_create gles_egl_create
 #define gles_eagl2_set_current gles_egl_set_current
 #define gles_eagl2_release gles_egl_release
@@ -109,12 +110,7 @@ static bool gles_angle_create(CGLContextObj share, bool es2, CGLContextObj *out)
 #define GLES_OES_LOAD(type, name) gles_oes_##name = (type)gles_egl_proc(#name);
     if (!es2) {
         GLES_OES_FUNCTIONS(GLES_OES_LOAD)
-        if (!gles_oes_glBindFramebufferOES) {
-            fprintf(stderr, "[gles-egl] ES 1.1 without OES_framebuffer_object: ES1 contexts refused\n");
-            gles_eagl2_release(ctx);
-            gles_eagl_family_unref(f);
-            return false;
-        }
+        gles_egl_load_es1_blend();
     }
 #undef GLES_OES_LOAD
 #endif
@@ -246,12 +242,10 @@ static bool gles_egl_has(const char *name)
 static const void *gles_egl_bgra(GLsizei w, GLsizei h, GLenum *fmt, GLenum type, const void *pixels,
                                  uint8_t **swapped)
 {
-    static int8_t native[2] = { -1, -1 };       /* [ES1, ES3] host context */
     bool es2 = angle_current && angle_current->es2;
     *swapped = NULL;
     if (*fmt != GL_BGRA_EXT || type != GL_UNSIGNED_BYTE) return pixels;
-    if (native[es2] < 0) native[es2] = gles_egl_has("GL_APPLE_texture_format_BGRA8888");
-    if (native[es2]) return pixels;
+    if (gles_egl_bgra_in_rgba()) return pixels;
     *fmt = GL_RGBA;
     if (!pixels || w <= 0 || h <= 0) return pixels;
     GLint rl = 0, align = 4, skip_rows = 0, skip_pixels = 0;
@@ -316,7 +310,18 @@ static GLenum gles_angle_CheckFramebufferStatus(GLenum a) { return gles_angle_es
 static void gles_angle_DeleteFramebuffers(GLsizei a, const GLuint *b) { if (gles_angle_es2()) glDeleteFramebuffers(a, b); else glDeleteFramebuffersOES(a, b); }
 static void gles_angle_DeleteRenderbuffers(GLsizei a, const GLuint *b) { if (gles_angle_es2()) glDeleteRenderbuffers(a, b); else glDeleteRenderbuffersOES(a, b); }
 static void gles_angle_GetRenderbufferParameteriv(GLenum a, GLenum b, GLint *c) { if (gles_angle_es2()) glGetRenderbufferParameteriv(a, b, c); else glGetRenderbufferParameterivOES(a, b, c); }
-static void gles_angle_GetFramebufferAttachmentParameteriv(GLenum a, GLenum b, GLenum c, GLint *d) { if (gles_angle_es2()) glGetFramebufferAttachmentParameteriv(a, b, c, d); else glGetFramebufferAttachmentParameterivOES(a, b, c, d); }
+static void gles_angle_GetFramebufferAttachmentParameteriv(GLenum a, GLenum b, GLenum c, GLint *d)
+{
+    if (gles_angle_es2()) {
+        glGetFramebufferAttachmentParameteriv(a, b, c, d);
+        return;
+    }
+    glGetFramebufferAttachmentParameterivOES(a, b, c, d);
+#ifdef GLES_HOST_EGL
+    /* The Android emulator's ES 1.1 answers a texture's target for its type: nothing is drawn back then. */
+    if (c == 0x8CD0 /* ..._OBJECT_TYPE */ && d && *d == GL_TEXTURE_2D) *d = GL_TEXTURE;
+#endif
+}
 #undef glIsFramebufferOES
 #define glIsFramebufferOES gles_angle_IsFramebuffer
 #undef glIsRenderbufferOES
