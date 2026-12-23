@@ -3,9 +3,14 @@
 // with ImageIO and CoreGraphics, uses libavcodec (PNG/JPEG decode, JPEG encode) and its own scaler.
 #include "net/maps.h"
 #include "net/net_util.h"
+// An Android build without FFmpeg (the NDK check) serves tiles as fetched: no overzoom, no hybrid.
+#if defined(__ANDROID__) && !__has_include(<libavcodec/avcodec.h>)
+#define PURPLISH_NO_FFMPEG 1
+#else
 extern "C" {
 #include <libavcodec/avcodec.h>
 }
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -174,10 +179,14 @@ struct Image {
     explicit operator bool() const { return !px.empty(); }
 };
 
-constexpr int kMaxSide = 4096;
+[[maybe_unused]] constexpr int kMaxSide = 4096;
 
 int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
+#ifdef PURPLISH_NO_FFMPEG
+Image decode(const std::string&) { return {}; }
+Reply encode_jpeg(const Image&) { Reply r; r.status = 503; return r; }
+#else
 // A decoded frame as RGBA. false for a pixel format a PNG or JPEG tile does not use.
 bool to_rgba(const AVFrame* f, Image& out) {
     const int w = f->width, h = f->height;
@@ -315,6 +324,8 @@ Reply encode_jpeg(const Image& img) {
     avcodec_free_context(&c);
     return r;
 }
+
+#endif
 
 constexpr int kTile = 256;          // Esri tile size; geod scales what it gets
 constexpr int kMaxOverzoom = 8;     // levels to climb for a parent tile where the source has none
