@@ -451,7 +451,9 @@ static void hostile() {
 }
 
 static void files() {
-    char dir[] = "/tmp/plist_test.XXXXXX";
+    const char* t = getenv("TMPDIR");
+    std::string tmpl = std::string(t && *t ? t : "/tmp") + "/plist_test.XXXXXX";
+    char* dir = &tmpl[0];
     if (!mkdtemp(dir)) { check(false, "mkdtemp"); return; }
     const std::string path = std::string(dir) + "/a.plist";
     Value v, back;

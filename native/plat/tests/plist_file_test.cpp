@@ -18,7 +18,9 @@ static std::string text(const std::string& p) {
 static bool put(const std::string& p, const char* s, int mode = -1) { return plat::replace_file(p, s, strlen(s), mode); }
 
 int main() {
-    char tmpl[] = "/tmp/plist_file_test.XXXXXX";
+    const char* t = getenv("TMPDIR");
+    std::string name = std::string(t && *t ? t : "/tmp") + "/plist_file_test.XXXXXX";
+    char* tmpl = &name[0];
     if (!mkdtemp(tmpl)) return 2;
     const std::string d = tmpl, f = d + "/f", l = d + "/l", h = d + "/h", ro = d + "/ro", sub = d + "/sub";
     struct stat a, b;
@@ -33,9 +35,11 @@ int main() {
         printf("skipped: no extended attributes here\n");
     check(!symlink("f", l.c_str()) && put(l, "four") && text(f) == "four" && !lstat(l.c_str(), &a) && S_ISLNK(a.st_mode),
           "a symlink is followed and stays one");
-    check(!link(f.c_str(), h.c_str()) && put(f, "five") && text(h) == "five" && !stat(f.c_str(), &a) && !stat(h.c_str(), &b) &&
-              a.st_ino == b.st_ino,
-          "hard links stay one file");
+    if (link(f.c_str(), h.c_str()) && (errno == EACCES || errno == EPERM))
+        printf("skipped: this host refuses hard links (Android does)\n");
+    else
+        check(put(f, "five") && text(h) == "five" && !stat(f.c_str(), &a) && !stat(h.c_str(), &b) && a.st_ino == b.st_ino,
+              "hard links stay one file");
     check(put(ro, "kept") && !chmod(ro.c_str(), 0400), "a read-only file");
     if (getuid()) check(!put(ro, "no") && text(ro) == "kept", "read-only refused");
     check(!mkdir(sub.c_str(), 0755) && !put(sub, "no"), "a directory refused");

@@ -401,7 +401,16 @@ static void test_options_live() {
     lg(SO_LINGER_SEC_, 3, 300, 3);
     lg(SO_LINGER_, 300, 300, 3);
     lg(SO_LINGER_, 3, 100, 1);   // rounded up: never a reset. xnu keeps the 3 ticks.
-    lg(SO_LINGER_SEC_, INT32_MAX, INT32_MAX, INT32_MAX);   // ticks clamp, no overflow
+    // ticks clamp, no overflow. Kernels up to 5.4 at least (Android 11) overflow seconds * HZ in 32 bits
+    // themselves, so there is nothing to see on them.
+    int h = socket(AF_INET, SOCK_STREAM, 0);
+    linger big{1, INT32_MAX}, kept{};
+    socklen_t kl = sizeof kept;
+    setsockopt(h, SOL_SOCKET, SO_LINGER, &big, sizeof big);
+    getsockopt(h, SOL_SOCKET, SO_LINGER, &kept, &kl);
+    close(h);
+    if (kept.l_linger == INT32_MAX) lg(SO_LINGER_SEC_, INT32_MAX, INT32_MAX, INT32_MAX);
+    else printf("linger clamp: skipped, this kernel cuts a host linger of INT32_MAX to %d\n", kept.l_linger);
 
     // timeouts, both guest sizes
     timeval32_ t32{0, 30000};
@@ -571,7 +580,9 @@ static void roundtrip_inet(bool v6, bool stream) {
 }
 
 static void roundtrip_unix(bool stream) {
-    char dir[] = "/tmp/t14XXXXXX";
+    const char* t = getenv("TMPDIR");
+    std::string tmpl = std::string(t && *t ? t : "/tmp") + "/t14XXXXXX";
+    char* dir = &tmpl[0];
     CHECK(mkdtemp(dir));
     const std::string path = std::string(dir) + "/s";
     const int type = stream ? SOCK_STREAM : SOCK_DGRAM;
