@@ -90,6 +90,17 @@ bool unix_dgram(int s) {
     l = sizeof v;
     return !hostio::getsockopt(s, SOL_SOCKET, SO_DOMAIN, &v, &l) && v == AF_UNIX;
 }
+// A receive that just failed with ECONNRESET on an AF_UNIX stream is EOF on XNU: unp_disconnect sets no
+// so_error (only datagram peers get one), Linux does when data or a pending connection was left behind.
+bool unix_reset_is_eof(int s) {
+    if (errno != ECONNRESET) return false;
+    int v = 0;
+    socklen_t l = sizeof v;
+    if (hostio::getsockopt(s, SOL_SOCKET, SO_DOMAIN, &v, &l) || v != AF_UNIX) { errno = ECONNRESET; return false; }
+    l = sizeof v;
+    if (hostio::getsockopt(s, SOL_SOCKET, SO_TYPE, &v, &l) || v == SOCK_DGRAM) { errno = ECONNRESET; return false; }
+    return true;
+}
 // Linux refuses ports below 1024 to an unprivileged process (EACCES).
 inline bool port_refused(int e) { return e == EADDRINUSE || e == EACCES; }
 #endif
@@ -305,7 +316,11 @@ Ret sys_connect(Kernel& k, const uint32_t* a) {
 Ret sys_listen(Kernel& k, const uint32_t* a) {
     int s = k.hfd(a[0]);
     if (s < 0) return Ret::fail(EBADF);
-    if (hostio::listen(s, (int)a[1]) < 0) return Ret::fail(errno);
+    int backlog = (int)a[1];
+#ifndef __APPLE__
+    if (backlog <= 0) backlog = SOMAXCONN;   // xnu solisten; Linux takes 0 literally
+#endif
+    if (hostio::listen(s, backlog) < 0) return Ret::fail(errno);
 #ifndef __APPLE__
     note_peer(k, s);   // xnu: a client reads the listener's credentials, from listen() on
     sock_peer_listen(s);
@@ -573,6 +588,9 @@ Ret sys_recvfrom(Kernel& k, const uint32_t* a) {
     socklen_t l = sizeof sa;
     mem::GuestSpan buf(k.mem(), a[1], a[2], false, true);
     ssize_t n = hostio::recvfrom(s, buf.data(), a[2], plat::sock::msg_flags_to_host((int)a[3], nullptr), (sockaddr*)&sa, &l);
+#ifndef __APPLE__
+    if (n < 0 && unix_reset_is_eof(s)) { n = 0; l = 0; }
+#endif
     if (n < 0) return Ret::fail(errno);
     to_guest(sa, l);
     net::rewrite_from(&sa, l);   // DNS answer from the host's current server: the source the guest asked
@@ -803,6 +821,12 @@ Ret sys_recvmsg(Kernel& k, const uint32_t* a) {
     m.msg_control = hctl;
     m.msg_controllen = sizeof hctl;
     ssize_t n = hostio::recvmsg(s, &m, plat::sock::msg_flags_to_host((int)a[2], nullptr));
+    if (n < 0 && unix_reset_is_eof(s)) {   // the failed call left msg_* as they went in
+        n = 0;
+        m.msg_namelen = 0;
+        m.msg_controllen = 0;
+        m.msg_flags = 0;
+    }
     socklen_t nl = m.msg_namelen;
     if (n >= 0) { to_guest(sa, nl); net::rewrite_from(&sa, nl); }
     if (n > 0 && g.iovlen && (size_t)n <= v[0].iov_len)   // one-buffer datagram (mDNSResponder): update hosts -> NXDOMAIN
