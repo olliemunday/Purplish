@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -183,15 +184,34 @@ class Handler(BaseHTTPRequestHandler):
             data = pat_bytes(0, size)
             return self.send_chunked(data[i:i + 7001] for i in range(0, size, 7001))
         if path == "/gzip":
+            # enc=gzip|deflate|br, force: encode unasked, cut: stop half way (HTTP framing still whole),
+            # multi: two gzip members, empty: no bytes at all, chunked: chunked framing.
             data = pat_bytes(0, int(q["size"]))
             seen = self.headers.get("Accept-Encoding", "")
+            enc = q.get("enc", "gzip")
             head = [("X-Seen-Accept-Encoding", seen)]
-            if "gzip" in seen:
-                head.append(("Content-Encoding", "gzip"))
-                data = gzip.compress(data)
+            if "gzip" in seen or q.get("force"):
+                head.append(("Content-Encoding", enc))
+                if q.get("multi"):
+                    half = len(data) // 2
+                    data = gzip.compress(data[:half]) + gzip.compress(data[half:])
+                elif enc == "deflate":
+                    data = zlib.compress(data)
+                elif enc != "br":
+                    data = gzip.compress(data)
                 if q.get("cut"):
-                    data = data[:len(data) // 2]
-            return self.reply(200, head, data)
+                    # Two members: cut inside the second. At the joint it would be a complete gzip file.
+                    data = data[:len(data) * 3 // 4] if q.get("multi") else data[:len(data) // 2]
+                if q.get("empty"):
+                    data = b""
+            if q.get("chunked"):
+                self.send_response(200)
+                for k, v in head:
+                    self.send_header(k, v)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                return self.send_chunked(data[i:i + 7001] for i in range(0, len(data), 7001))
+            return self.reply(int(q.get("code", 200)), head, data)
         if path == "/silent-close":   # keep-alive offered, then closed behind the client's back
             self.reply(200, body=b"ok")
             self.wfile.flush()

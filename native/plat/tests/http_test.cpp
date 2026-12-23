@@ -247,18 +247,94 @@ static void test_encodings() {
     http::Client c;
     auto r = c.fetch(req("/chunked?size=100000"));
     CHECK(r.status == 200 && r.body.size() == 100000 && is_pattern(r.body.data(), r.body.size(), 0), "chunked %ld %s", ST, ERR);
-    r = c.fetch(req("/gzip?size=300000"));
-    CHECK(r.status == 200 && r.body.size() == 300000 && is_pattern(r.body.data(), r.body.size(), 0), "gzip %ld %zu %s", ST, r.body.size(), ERR);
-    CHECK(r.header("content-encoding") == "gzip", "enc [%s]", r.header("content-encoding").c_str());
-    r = c.fetch(req("/gzip?size=30000", 0, 99));
-    CHECK(r.header("x-seen-accept-encoding") == "identity", "[%s]", r.header("x-seen-accept-encoding").c_str());
     // A whole-body download cut off by the server, with a length and chunked.
     for (const char* path : {"/cut?size=300000", "/cut?size=300000&chunked=1"}) {
         r = c.fetch(req(path));
         CHECK(r.status == 0 && r.body.empty() && !r.error.empty(), "%s: %ld %zu %s", path, ST, r.body.size(), ERR);
     }
-    r = c.fetch(req("/gzip?size=300000&cut=1"));
-    printf("gzip stream cut short, HTTP complete: status %ld, %zu of 300000 bytes, error '%s'\n", r.status, r.body.size(), ERR);
+}
+
+static void test_compression() {
+    http::Client c;
+    auto whole = [](const std::string& b, size_t n) { return b.size() == n && is_pattern(b.data(), n, 0); };
+    auto get = [&](const std::string& path, bool compressed, const http::Sink& sink = {}) {
+        auto q = req(path);
+        q.compressed = compressed;
+        return c.fetch(q, sink);
+    };
+    auto r = get("/gzip?size=300000", false);
+    CHECK(r.status == 200 && whole(r.body, 300000) && r.header("content-encoding").empty(), "plain: %ld %s", ST, ERR);
+    CHECK(r.header("x-seen-accept-encoding") == "identity", "[%s]", r.header("x-seen-accept-encoding").c_str());
+    r = get("/gzip?size=300000", true);
+    CHECK(r.status == 200 && whole(r.body, 300000) && r.header("content-encoding") == "gzip", "gzip: %ld %zu %s", ST, r.body.size(), ERR);
+    CHECK(r.header("x-seen-accept-encoding") == "gzip", "[%s]", r.header("x-seen-accept-encoding").c_str());
+    auto q = req("/gzip?size=30000", 0, 99);
+    q.compressed = true;
+    r = c.fetch(q);
+    CHECK(r.header("x-seen-accept-encoding") == "identity", "ranged: [%s]", r.header("x-seen-accept-encoding").c_str());
+
+    for (const char* ok : {"/gzip?size=300000&force=1", "/gzip?size=300000&enc=deflate&force=1", "/gzip?size=300000&multi=1&force=1",
+                           "/gzip?size=300000&chunked=1&force=1", "/gzip?size=0&force=1", "/gzip?size=300000&enc=x-gzip&force=1"})
+        for (bool compressed : {false, true}) {
+            r = get(ok, compressed);
+            CHECK(r.status == 200 && whole(r.body, strstr(ok, "size=0&") ? 0 : 300000), "%s: %ld %zu %s", ok, ST, r.body.size(), ERR);
+        }
+    for (const char* bad : {"/gzip?size=300000&cut=1", "/gzip?size=300000&cut=1&chunked=1", "/gzip?size=300000&enc=deflate&cut=1",
+                            "/gzip?size=300000&multi=1&cut=1", "/gzip?size=300000&empty=1", "/gzip?size=300000&enc=br",
+                            "/gzip?size=300000&cut=1&code=404"})
+        for (bool compressed : {false, true}) {
+            std::string path = bad + std::string(compressed ? "" : "&force=1");
+            size_t sunk = 0;
+            r = get(path, compressed);
+            CHECK(r.status == 0 && r.body.empty() && starts(r.error, "compressed body"), "%s: %ld %zu %s", path.c_str(), ST, r.body.size(), ERR);
+            r = get(path, compressed, [&](const void*, size_t n) { sunk += n; return true; });
+            CHECK(r.status == 0 && starts(r.error, "compressed body"), "%s, sink: %ld %s", path.c_str(), ST, ERR);
+        }
+    uint64_t done = 0;
+    size_t largest = 0;
+    bool good = true;
+    r = get("/gzip?size=20000000", true, [&](const void* d, size_t n) {
+        good = good && is_pattern(d, n, done);
+        done += n; largest = std::max(largest, n);
+        return true;
+    });
+    CHECK(r.status == 200 && good && done == 20000000 && largest <= (64u << 10), "20 MB gzip: %ld %llu %zu %s", ST, (unsigned long long)done, largest, ERR);
+    r = get("/gzip?size=20000000", true, [](const void*, size_t) { return false; });
+    CHECK(r.status == 0 && r.error == "aborted by sink", "%s", ERR);
+    q = req("/gzip?size=1000&force=1");
+    q.method = "HEAD";
+    r = c.fetch(q);
+    CHECK(r.status == 200 && r.body.empty(), "HEAD of a gzip file: %ld %s", ST, ERR);
+}
+
+// A cancel flag raised from another thread after a second, while the server says nothing.
+static void test_cancel() {
+    for (const char* path : {"/slow?delay=8", "/stall?size=200000&delay=8"}) {
+        http::Client c;
+        std::atomic<bool> stop{false};
+        auto q = req(path);
+        q.cancel = [&] { return stop.load(); };
+        std::thread t([&] { sleep(1); stop = true; });
+        double start = now_s();
+        auto r = c.fetch(q, [](const void*, size_t) { return true; });
+        double took = now_s() - start;
+        t.join();
+        CHECK(r.status == 0 && r.error == "cancelled" && took >= 0.9 && took < 2.5, "%s: %.2f s %s", path, took, ERR);
+        printf("cancel after 1 s, %s: returned at %.2f s\n", path, took);
+        r = c.fetch(req("/data?size=100"));
+        CHECK(r.status == 200 && r.body.size() == 100, "after cancel: %ld %s", ST, ERR);
+    }
+    int before = stat_of("connections");
+    auto q = req("/data?size=100");
+    q.cancel = [] { return true; };
+    auto r = http::fetch(q);
+    CHECK(r.status == 0 && r.error == "cancelled" && stat_of("connections") - before == 1, "cancelled before starting: %s", ERR);
+    q.cancel = []() -> bool { throw 1; };
+    r = http::fetch(q);
+    CHECK(r.status == 0 && r.error == "cancelled", "throwing cancel: %s", ERR);
+    q.cancel = [] { return false; };
+    r = http::fetch(q);
+    CHECK(r.status == 200, "%ld %s", ST, ERR);
 }
 
 static void test_timeouts_and_cancel() {
@@ -528,6 +604,7 @@ int main(int argc, char** argv) {
     struct { const char* name; void (*fn)(); } tests[] = {
         {"memory", test_memory}, {"basic", test_basic}, {"ranges", test_ranges},
         {"redirects and status", test_redirects_and_status}, {"encodings", test_encodings},
+        {"compression", test_compression}, {"cancel", test_cancel},
         {"timeouts and cancel", test_timeouts_and_cancel}, {"connections", test_connections},
         {"range reader", test_range_reader}};
     for (auto& t : tests) {
