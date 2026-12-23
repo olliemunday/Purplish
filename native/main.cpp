@@ -743,7 +743,7 @@ int main(int argc, char** argv) {
 #ifndef __APPLE__
     // Off Apple an embedding app draws the frames itself: --api opens no window unless it asks for one
     // (apprt/electron's `window: true`).
-    if (!api_spec.empty() && !getenv("PURPLISH_API_WINDOW")) headless = true;
+    if (const char* w = getenv("PURPLISH_API_WINDOW"); !api_spec.empty() && !(w && !strcmp(w, "1"))) headless = true;
 #ifndef PURPLISH_SDL
     if (!headless) fprintf(stderr, "ios-user: built without a window (PURPLISH_SDL=OFF): running headless\n"), headless = true;
 #endif
