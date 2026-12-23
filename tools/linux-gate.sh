@@ -15,8 +15,8 @@ PARTS=${GATE_PART:-port guest boot}
 # Guest programs that fail on the Mac as well (mac/tests/results.tsv). Anything else that fails, crashes or times
 # out fails the gate, nettest included.
 KNOWN_GUEST_FAIL="
-notifytest-alone    needs notifyd, which runs alone here: 'fail' on the Mac too
-notifytest-launch2  notifyd under launchd answers no registration this early: 'fail' on the Mac too
+notifytest-alone    needs a booted system (no notifyd runs): fails on the Mac too
+notifytest-launch2  iOS 6 notifyd exits with 'launchd checkin failed', so there is no server: as on the Mac
 "
 # Lines kqueue_test prints on Linux that differ from plat/tests/kqueue_test.macos.txt (inotify and epoll limits).
 KNOWN_KQUEUE='  poll kq drained, before kevent: not readable
