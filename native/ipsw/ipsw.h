@@ -121,6 +121,7 @@ struct Firmware {
 // iOS 7.0.x: launchd overrides (wirelessproxd off) in overlay `ov`; no-op for other builds. Safe to repeat.
 bool launchd_overrides(const std::string& rootfs, const std::string& ov, std::string* err);
 std::string package_os_tag(const Firmware* fw);
+const Firmware* firmware_rows(size_t* count);   // every known firmware, in table order
 const Firmware* known_firmware(const std::string& profile);   // "ios6.1.3" (iPhone 4) or "ios6.1.3:n41ap"; nullptr if unknown
 std::string package_os_tag(const Firmware* fw);   // "6", "2.2.1": the <tag> of the app's ios<tag>-ipsw package dir
 struct PackageOptions {

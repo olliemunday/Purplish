@@ -367,6 +367,11 @@ static const Firmware kFirmware[] = {
      "22ae754a5c3e85d7e804bef7fc5f2251", "fc9b7aa1cca3c18706636fa38bf34dd4"},
 };
 
+const Firmware* firmware_rows(size_t* count) {
+    *count = std::size(kFirmware);
+    return kFirmware;
+}
+
 // "<os>" = the OS's first row (iPhone 4); "<os>:<board>" = that board's row.
 const Firmware* known_firmware(const std::string& profile) {
     size_t c = profile.find(':');
