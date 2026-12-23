@@ -268,12 +268,7 @@ endif()
 
 # OpenGL ES host (gles/). GPL-2.0-or-later (QEMU-derived): linking it makes ios-user a GPL-2
 # combined work. -DIOS_USER_GLES=OFF builds without it (software CoreAnimation only).
-if (APPLE)
-    set(_gles_default ON)
-else()
-    set(_gles_default OFF)   # T17 turns it on
-endif()
-option(IOS_USER_GLES "Build the GL guest-service host (gles/, GPL-2)" ${_gles_default})
+option(IOS_USER_GLES "Build the GL guest-service host (gles/, GPL-2)" ON)
 if (IOS_USER_GLES)
     set(IOS_USER_GLES_TESTS OFF CACHE BOOL "" FORCE)
     add_subdirectory(gles)
