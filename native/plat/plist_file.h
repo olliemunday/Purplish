@@ -119,6 +119,7 @@ inline bool replace_file(const std::string& path, const void* data, size_t n, in
     }
     if (ok) e = errno;
     unlink(tmp.c_str());
+    xattr_sidecar_removed(tmp.c_str());
     return fail(e);
 }
 

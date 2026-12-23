@@ -2,12 +2,17 @@
 """A "used" overlay for seed_test: valid files of the kinds kern/seed.cpp and net/prefs.cpp merge into, so that
 every branch that rewrites an existing file runs.  seed_fixtures.py <dir> <variant> [keychain-2-debug.db]
 variant "a": files that need changing (stale DNS, old network name, foreign SystemConfiguration on 4+, ...);
-variant "b": files that are already right or must be left alone (ours, user's DNS, SetupDone, ...)."""
+variant "b": files that are already right or must be left alone (ours, user's DNS, SetupDone, ...).
+The other variants are "a" with one thing different:
+  foreign  SystemConfiguration holds only another service      nosvc  it has no NetworkServices
+  olddns   ours without PurplishDNS, DNS as this boot's        olddns2  the same, stale DNS
+  mgtext   MobileGestalt cache as XML and as old-style text    array  every plist read has an array at the root
+  empty    every plist read is an empty file"""
 import datetime, os, plistlib, shutil, sqlite3, struct, sys
 
 root, variant = sys.argv[1], sys.argv[2]
 keychain = sys.argv[3] if len(sys.argv) > 3 else None
-a = variant == "a"
+a = variant != "b"
 B, X = plistlib.FMT_BINARY, plistlib.FMT_XML
 OURS = "6F1C55A4-1D2B-4E3A-9C77-105E7A0E0E00"
 OLD = datetime.datetime(2012, 3, 4, 5, 6, 7)
@@ -106,6 +111,38 @@ if keychain:
         c.execute("delete from keys")
         c.commit()
         c.close()
+
+sc_dirs = ("private/var/preferences/SystemConfiguration/", "private/var/root/Library/Preferences/SystemConfiguration/")
+if variant in ("foreign", "nosvc", "olddns", "olddns2"):
+    for sc in sc_dirs:
+        dns = ["10.9.8.7", "10.9.8.8"] if variant == "olddns" else ["192.0.2.1"]
+        d = dict(keep, Model="iPhone3,1", CurrentSet="/Sets/X", Sets={"X": {}})
+        if variant == "foreign":
+            d["NetworkServices"] = {"AAAA-BBBB": {"IPv4": {"ConfigMethod": "DHCP"}}}
+        elif variant != "nosvc":
+            d["NetworkServices"] = {OURS: {"DNS": {"ServerAddresses": dns}, "UserDefinedName": "Wi-Fi"}}
+        pl(sc + "preferences.plist", d, X)
+
+names = [prefs + "com.apple.%s.plist" % n for n in ("locationd", "GEO", "assistant", "springboard", "purplebuddy")]
+names += ["private/var/root/Library/Lockdown/data_ark.plist"]
+names += [sc + n for sc in sc_dirs for n in ("preferences.plist", "com.apple.wifi.plist")]
+caches = [prefs.replace("Preferences", "Caches") + "com.apple.MobileGestalt.plist",
+          "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
+          "com.apple.MobileGestalt.plist"]
+if variant == "array":
+    for n in names + caches:
+        pl(n, [keep, "x"], B)
+    blob = plistlib.dumps([1], fmt=B)
+    put("private/var/shm/GSCapabilities", struct.pack("<I", len(blob)) + blob)
+if variant == "empty":
+    for n in names + caches + ["private/var/shm/GSCapabilities", "private/var/db/com.apple.xpc.launchd/disabled.plist",
+                               "System/Library/CoreServices/SpringBoard.app/N90AP.plist",
+                               "System/Library/CoreServices/SpringBoard.app/N41AP.plist"]:
+        put(n, b"")
+if variant == "mgtext":
+    # XML first, old-style text second: CoreFoundation reads the second but cannot write it.
+    pl(caches[0], {k: v for k, v in mg.items()}, X)
+    put(caches[1], b'{ CacheData = <0101>; CacheVersion = "14G60"; CacheExtra = { "97JDvERpVwO+GHtthIh7hA" = "syscfg/RMd#/0x20"; }; }\n')
 
 # Stale or wrong-sized files that are rewritten, and ones that are kept.
 put("dev/disk0s1", b"x" * (100 if a else 8192))

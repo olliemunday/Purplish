@@ -252,7 +252,17 @@ void seed_screen_dims(const std::string& overlay) {
     if (int_of(dims->get("main-screen-width"), 0) == w && int_of(dims->get("main-screen-height"), 0) == h) return;
     dims->set("main-screen-width", w);
     dims->set("main-screen-height", h);
-    if (save_shm(path, pl)) fprintf(stderr, "ios-user: GSCapabilities screen-dimensions -> %dx%d\n", w, h);
+    // Written in place, not through a temporary file: this is a POSIX shm object (kern/bsd_file.cpp) and a live
+    // screen switch runs while guests have it mapped; a new file would leave them on the old one.
+    std::string body;
+    if (!plist::write(pl, Format::Binary, &body)) return;
+    if (FILE* o = fopen(path.c_str(), "wb")) {
+        const uint32_t ol = (uint32_t)body.size();
+        fwrite(&ol, 4, 1, o);
+        fwrite(body.data(), 1, ol, o);
+        fclose(o);
+        fprintf(stderr, "ios-user: GSCapabilities screen-dimensions -> %dx%d\n", w, h);
+    }
 }
 
 static void seed_no_telephony(const std::string& root, const std::string& overlay) {
