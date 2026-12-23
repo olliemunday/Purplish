@@ -32,6 +32,10 @@
 
 #include "plat/clock.h"
 #include "plat/hostinfo.h"
+#ifndef __APPLE__
+#include "plat/meminfo.h"
+#include "plat/platform.h"
+#endif
 #include "cpu/dynarmic_a32.h"
 #include "gfx/gfx.h"
 #include "bio/mesa.h"
@@ -189,9 +193,14 @@ extern "C" void ios_user_mem_tags(char* buf, size_t n);
 static void poolstat_glue(const char* tag) {   // script poolstat / pressure: pool use + this process's footprint
     char b[256];
     ios_user_pool_line(b, sizeof b);
+#ifdef __APPLE__
     task_vm_info_data_t vi{};
     mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
     double fp = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS ? vi.phys_footprint / 1048576.0 : -1;
+#else
+    plat::MemInfo mi;
+    double fp = plat::mem_info(&mi) ? mi.footprint / 1048576.0 : -1;
+#endif
     fprintf(stderr, "[glue] %s: phys_footprint %.1f MB, %s\n", tag, fp, b);
     char m[512];
     ios_user_mem_line(m, sizeof m);
@@ -364,10 +373,21 @@ static std::vector<ScriptCmd> load_script(const std::string& path) {
 // --- IOSUSER_STATS helpers (kern/stats.h) ---
 // Host process memory: phys_footprint and resident size (TASK_VM_INFO), in bytes.
 static void host_mem(uint64_t& footprint, uint64_t& resident) {
+#ifdef __APPLE__
     task_vm_info_data_t vi{};
     mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     footprint = resident = 0;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS) { footprint = vi.phys_footprint; resident = vi.resident_size; }
+#else   // resident counts an aliased page once per view, footprint does not
+    footprint = resident = 0;
+    plat::MemInfo mi;
+    if (plat::mem_info(&mi)) footprint = mi.footprint;
+    if (FILE* f = fopen("/proc/self/statm", "re")) {
+        unsigned long long total = 0, res = 0;
+        if (fscanf(f, "%llu %llu", &total, &res) == 2) resident = res * plat::page_size();
+        fclose(f);
+    }
+#endif
 }
 static uint64_t mapped_guest_pages(const mem::GuestMem& m) {
     const auto& p = m.prot_table();
