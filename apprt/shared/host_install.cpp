@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <strings.h>
 #include <thread>
 #include <chrono>
@@ -21,6 +22,21 @@ namespace purplish {
 namespace {
 
 using namespace fsutil;
+
+// What the build wrote reaches the disk before the stamp says it is complete: a power cut then leaves an
+// unfinished <package>.new, not a package with empty files.
+void flush_tree(const std::string& dir) {
+#ifdef __linux__
+    const int fd = open(dir.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        syncfs(fd);
+        close(fd);
+    }
+#else
+    (void)dir;
+    sync();
+#endif
+}
 
 bool is_url(const std::string& s) { return strncasecmp(s.c_str(), "http://", 7) == 0 || strncasecmp(s.c_str(), "https://", 8) == 0; }
 
@@ -209,21 +225,21 @@ bool download(const std::string& url, const std::string& dest, uint64_t expected
         // never reaches the file, and a reply cut short leaves correct bytes to carry on from.
         const bool changed = ranges && !g.headers.empty() && (g.status == 0 || g.status == 200 || g.status == 206) &&
                              g.header("etag") + "|" + g.header("last-modified") != tag;
-        if (changed) {
+        if (changed) {   // trying again here would compare with the old tag each time: the next call probes anew
             *err = "the file on the server changed during the download";
             unlink(part.c_str());
-            have = 0;
+            return false;
         }
         const bool good = g.status == 200 || g.status == 206;
-        if (!changed && good && g.error.empty() && !size) size = have;   // no ranges, no size: the whole body
-        if (!changed && good && g.error.empty() && have == size) break;
+        if (good && g.error.empty() && !size) size = have;   // no ranges, no size: the whole body
+        if (good && g.error.empty() && have == size) break;
         if (!ranges) {   // nothing to carry on from
             unlink(part.c_str());
             have = 0;
         }
-        if (have > before && !changed) attempt = 0;
+        if (have > before) attempt = 0;
         if (++attempt >= 4) {
-            if (err->empty()) *err = "cannot download " + url + ": " + (g.error.empty() ? "HTTP " + std::to_string(g.status) : g.error);
+            *err = "cannot download " + url + ": " + (g.error.empty() ? "HTTP " + std::to_string(g.status) : g.error);
             return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(500 * attempt));
@@ -365,7 +381,10 @@ InstallResult install(const Host& h, const Device& d, const InstallOptions& o) {
         else {
             std::string stamp;
             if (!read_file(fresh + "/.purplish-package", &stamp)) err = "the build left no package stamp";
-            else write_file(fresh + "/.purplish-package", stamp + "profile\t" + d.id + "\nbuild\t" + d.build + "\n", &err);
+            else {
+                flush_tree(fresh);
+                write_file(fresh + "/.purplish-package", stamp + "profile\t" + d.id + "\nbuild\t" + d.build + "\n", &err);
+            }
         }
     }
     if (!built || cancelled || !err.empty()) {

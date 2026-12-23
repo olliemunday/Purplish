@@ -618,6 +618,8 @@ struct Server {
     std::atomic<long> cut_after{-1};   // close after this many bytes of the body, once
     std::atomic<bool> ranges{true};
     std::atomic<bool> busy_once{false};   // answer one request past the start with 503
+    std::atomic<bool> retag_after_probe{false};   // another file (another tag) once the probe is answered
+    std::atomic<int> requests{0};
     std::atomic<long> resumed_from{-1};   // the first byte of the last request that did not start at 0
     int fd = -1, port = 0;
     std::thread thread;
@@ -661,6 +663,7 @@ struct Server {
             if (n <= 0 || rq.size() > 16384) return;
             rq.append(buf, (size_t)n);
         }
+        requests++;
         long long from = 0, to = (long long)body.size() - 1;
         const size_t r = rq.find("Range: bytes=");
         const bool ranged = ranges && r != std::string::npos;
@@ -681,6 +684,7 @@ struct Server {
                                         std::to_string(to) + "/" + std::to_string(body.size()) + "\r\n"
                                   : "HTTP/1.1 200 OK\r\n";
         head += "ETag: " + etag + "\r\nContent-Length: " + std::to_string(len) + "\r\nConnection: close\r\n\r\n";
+        if (from == 0 && to == 0 && retag_after_probe.exchange(false)) etag = "\"3\"";
         if (!send_all(c, head.data(), head.size())) return;
         long long n = len;
         const long cut = cut_after;
@@ -760,6 +764,15 @@ static void test_download() {
     unlink(dest.c_str());
 
 #ifndef __APPLE__
+    // The file changes between the probe and the transfer: one try, not the whole file again and again.
+    s.retag_after_probe = true;
+    s.requests = 0;
+    CHECK(!download(s.url("file.ipsw"), dest, 0, {}, &err) && err.find("changed") != std::string::npos);
+    CHECK(s.requests == 2 && !fs::exists(part) && !fs::exists(dest));
+    CHECK(download(s.url("file.ipsw"), dest, 0, {}, &err));
+    CHECK(fs::read_file(dest, &got, 8 << 20) && got == s.body);
+    unlink(dest.c_str());
+
     // A server without ranges: the whole file, or nothing.
     s.ranges = false;
     CHECK(download(s.url("file.ipsw"), dest, s.body.size(), {}, &err));
