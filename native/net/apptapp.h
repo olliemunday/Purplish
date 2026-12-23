@@ -17,7 +17,8 @@
 // url, category, description}; packages = ( {bundleIdentifier, name, version, location, size, ...}, ... ) }.
 //   PURPLISH_APPTAPP=0 (Mac: IOSUSER_APPTAPP=0)  off: the host stays dead
 //   PURPLISH_APPTAPP_DIR=<dir>                    repository folder (host apps set it; CLI default:
-//                                                 ~/Library/Application Support/Purplish/apptapp)
+//                                                 ~/Library/Application Support/Purplish/apptapp; off Apple
+//                                                 $XDG_DATA_HOME or ~/.local/share, then /Purplish/apptapp)
 //   PURPLISH_APPTAPP_PORT=<n>                     use a server already listening on 127.0.0.1:<n>
 #include <cstdint>
 #include <string>
