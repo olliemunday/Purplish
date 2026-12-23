@@ -49,6 +49,13 @@ struct Cursor {
 // times). Up to this many frames (or 1/32 of the buffer, if that is more) the ring is read on from where it was,
 // without a gap or a second look, and resampled to end where it is due; further off is a jump.
 constexpr int64_t kSmallStep = 16;
+// Apple reads at the due time itself, as before: its hardware times rarely move, and at a jump the frames skipped
+// there are played a ring later, which clearing them would take away.
+#ifdef __APPLE__
+constexpr bool kKeepCursor = false;
+#else
+constexpr bool kKeepCursor = true;
+#endif
 
 // Zero [from, to) of the stream in the ring.
 void clear(const State& s, int64_t from, int64_t to) {
@@ -58,7 +65,7 @@ void clear(const State& s, int64_t from, int64_t to) {
     }
 }
 
-// Each frame of the ring leaves it once: `frames` frames of output take [cursor, position + frames) of the stream.
+// Off Apple each frame of the ring leaves it once: `frames` frames of output take [cursor, position + frames).
 // While the position keeps step with the frame count that is `frames` frames, read as they are.
 void render(void*, int16_t* out, uint32_t frames, const out::Timing& t) {
     const State& s = g_state;
@@ -70,7 +77,7 @@ void render(void*, int16_t* out, uint32_t frames, const out::Timing& t) {
         const int64_t pos = (int64_t)((double)(t.time - s.t0) / s.ticks_per_frame) - s.delay;
         from = pos;
         int64_t to = pos + frames;
-        if (g_cursor.run == s.run) {
+        if (kKeepCursor && g_cursor.run == s.run) {
             const int64_t step = pos - g_cursor.end;
             if (!t.resync && std::llabs(step) <= std::max<int64_t>(kSmallStep, frames / 32)) {
                 from = g_cursor.end;

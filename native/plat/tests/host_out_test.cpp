@@ -43,6 +43,11 @@ public:
 };
 
 constexpr uint32_t kRate = 44100, kRing = 16384, kDelay = 2048;
+#ifdef __APPLE__
+constexpr bool kKeepsCursor = false;   // host_out reads at the due time there
+#else
+constexpr bool kKeepsCursor = true;
+#endif
 int16_t g_ring[kRing * 2];
 const double kTpf = (double)plat::ns_to_ticks(1000000000) / kRate;
 const uint64_t kT0 = 1000000000;
@@ -289,7 +294,8 @@ void check_stream(const char* what, double jitter_ms, double stall_ms, double se
     printf("  %-28s %lld frames played, %lld silent, %lld stretched, %lld squeezed, %lld skipped, %lld repeated, %lld jumps (%lld)\n",
            what, (long long)played, (long long)silent, (long long)stretched, (long long)squeezed, (long long)skipped,
            (long long)repeated, (long long)jumps, (long long)biggest);
-    CHECK(repeated == 0 && skipped == 0, "%s: went back %lld frames, skipped %lld", what, (long long)repeated, (long long)skipped);
+    CHECK(repeated == 0 && skipped <= (kKeepsCursor ? 0 : total / 1000), "%s: went back %lld frames, skipped %lld", what,
+          (long long)repeated, (long long)skipped);
     CHECK(stretched < total / 100 && squeezed < total / 100 && silent < total / 1000, "%s: %lld stretched, %lld squeezed, %lld silent",
           what, (long long)stretched, (long long)squeezed, (long long)silent);
     CHECK(jumps == (stall_ms >= 100), "%s: %lld jumps", what, (long long)jumps);
@@ -327,7 +333,7 @@ int main() {
     setenv("IOSUSER_AUDIO_IDLE_PAUSE_S", "1", 1);
     check_opening();
     check_reading();
-    check_cursor();
+    if (kKeepsCursor) check_cursor();
     check_stream("steady", 0, 0, 60);
     check_stream("8 ms jitter", 8, 0, 60);
     check_stream("8 ms jitter, 500 ms stall", 8, 500, 60);
