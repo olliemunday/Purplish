@@ -43,6 +43,9 @@
 #include "host/display.h"
 #ifdef PURPLISH_SDL
 #include "host/display_sdl.h"
+#ifndef __APPLE__
+#include "audio/out_device.h"
+#endif
 #endif
 #include "host/api.h"
 #include "host/spinner.h"
@@ -1699,6 +1702,10 @@ int main(int argc, char** argv) {
         }
     }).detach();
 
+#if defined(PURPLISH_SDL) && !defined(__APPLE__)
+    if (headless) audio::out::events_init();   // on the main thread, before the guest can open sound
+#endif
+
     // The root guest thread runs on its own host thread like every other guest thread; the host
     // main thread belongs to AppKit. Guest code never assumes it runs on the host main thread.
     {
@@ -1709,7 +1716,16 @@ int main(int argc, char** argv) {
         {
             std::unique_lock<std::mutex> lk(k.ipc.mu);
             // The guest main thread may leave early (bsdthread_terminate); the task lives until exit().
-            k.ipc.cv.wait(lk, [&] { return root_task.load()->zombie && !rebooting; }, kern::ipc::WaitPoint::HostMain);
+            auto gone = [&] { return root_task.load()->zombie && !rebooting; };
+#if defined(PURPLISH_SDL) && !defined(__APPLE__)
+            // Without a window nothing else reads SDL's queue, so it could not leave a sound device that goes.
+            while (headless && !k.ipc.cv.wait_for(lk, std::chrono::seconds(1), gone, kern::ipc::WaitPoint::HostMain)) {
+                lk.unlock();
+                audio::out::events_poll();
+                lk.lock();
+            }
+#endif
+            k.ipc.cv.wait(lk, gone, kern::ipc::WaitPoint::HostMain);
         }
         int st = root_task.load()->wait_status;
         int code = (st & 0x7f) ? 128 + (st & 0x7f) : (st >> 8) & 0xff;

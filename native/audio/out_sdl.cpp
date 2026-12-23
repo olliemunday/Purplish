@@ -109,6 +109,23 @@ std::unique_ptr<Device> open(uint32_t rate, Render render, void* ctx) {
     return d;
 }
 
+void events_init() {
+    std::lock_guard<std::mutex> g(g_init_mu);
+    SDL_SetMainReady();
+    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");   // Ctrl+C keeps ending the emulator
+    if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) fprintf(stderr, "[audio] host: no event queue: %s\n", SDL_GetError());
+}
+
+void events_poll() {
+    std::lock_guard<std::mutex> g(g_init_mu);
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) return;
+    static const bool trace = getenv("IOSUSER_AUDIO_TRACE") != nullptr;
+    for (SDL_Event e; SDL_PollEvent(&e);)
+        if (trace && (e.type == SDL_EVENT_AUDIO_DEVICE_ADDED || e.type == SDL_EVENT_AUDIO_DEVICE_REMOVED))
+            fprintf(stderr, "[audio] host: sound device %u %s\n", (unsigned)e.adevice.which,
+                    e.type == SDL_EVENT_AUDIO_DEVICE_ADDED ? "added" : "removed");
+}
+
 }  // namespace audio::out
 #else
 namespace audio::out {

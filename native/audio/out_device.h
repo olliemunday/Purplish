@@ -43,6 +43,13 @@ public:
 // route changes (headphones, Bluetooth).
 std::unique_ptr<Device> open(uint32_t rate, Render render, void* ctx);
 
+#if defined(PURPLISH_SDL) && !defined(__APPLE__)
+// SDL reports a lost device, and moves the stream to another, from its event queue on the thread that set the
+// queue up. A host with a window pumps it as it runs; one without calls these on its main thread.
+void events_init();   // before anything else can open a device
+void events_poll();   // about once a second; nothing while no device is open
+#endif
+
 // Turns the jittery times a device asks for data at into the smooth times its frames are due. Not thread safe.
 class Clock {
 public:
