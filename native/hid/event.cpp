@@ -71,7 +71,15 @@ const Layout& layout(bool v6) {
 void put32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
 void put16(uint8_t* p, uint16_t v) { memcpy(p, &v, 2); }
 void put64(uint8_t* p, uint64_t v) { memcpy(p, &v, 8); }
-int32_t fixed(float v) { return (int32_t)lroundf(v * 65536.0f); }
+// 16.16. The values can come from the host's sensors or a script, so NaN and out-of-range must not reach the
+// conversion (its result is undefined and differs between CPUs).
+int32_t fixed(float v) {
+    const float s = v * 65536.0f;
+    if (std::isnan(s)) return 0;
+    if (s >= 2147483520.0f) return 2147483520;    // the largest float below 2^31
+    if (s <= -2147483520.0f) return -2147483520;
+    return (int32_t)lroundf(s);
+}
 
 void header(const Layout& L, std::vector<uint8_t>& out, uint64_t ts, uint32_t count) {
     out.assign(L.header, 0);
