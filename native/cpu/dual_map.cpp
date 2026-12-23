@@ -16,10 +16,17 @@
 #include <cerrno>
 #include <cstdarg>
 #include <fcntl.h>
+#ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/machine.h>
+#endif
 #include <atomic>
+#ifdef __APPLE__
 #include <os/proc.h>
+#else
+#include "plat/jitmem.h"    // the pool's RW + RX views, and give-back
+#include "plat/meminfo.h"   // the governor's footprint and available memory
+#endif
 #include <sys/mman.h>
 #include <TargetConditionals.h>
 #include "plat/thread.h"
@@ -29,11 +36,15 @@ void pcprof_start();
 // iOS 26+ (TXM/SPTM) RW-alias drop gate: the launch probe's alias-drop step (purplish_jit_pool_probe) sets 1 when the
 // drop left code running and the alias writable, -1 when it failed or an earlier launch died in it. 0 = not run.
 static std::atomic<int> g_alias_drop_probe{0};   // pcprof.cpp: guest-code sampling profiler (Documents/pcprof trigger)
+#ifdef __APPLE__
 extern "C" kern_return_t mach_vm_remap_new(vm_map_t, mach_vm_address_t*, mach_vm_size_t, mach_vm_offset_t, int, mach_port_t,
                                            mach_vm_address_t, boolean_t, vm_prot_t*, vm_prot_t*, vm_inherit_t);
+#endif
 
 #include <pthread.h>
+#ifdef __APPLE__
 #include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 
 // ---- Code-write modes ----
@@ -46,12 +57,16 @@ extern "C" kern_return_t mach_vm_remap_new(vm_map_t, mach_vm_address_t*, mach_vm
 //   A thread that runs into a page while it is RW faults too and waits until it is RX again.
 // mapjit (PURPLISH_JIT_MODE=mapjit only): one MAP_JIT region, per-thread RW/RX switch like JavaScriptCore.
 // PURPLISH_JIT_MODE=dual|flip|mapjit overrides the choice (macOS: flip and mapjit are test modes for those paths).
+// Off Apple there is only "dual": plat/jitmem.h gives the two views and nothing ever changes a page's protection.
 #include <sched.h>
 #include <signal.h>
+#ifdef __APPLE__
 #include <sys/ucontext.h>
+#endif
 namespace {
 enum : int { kWxDual = 0, kWxMapJit = 1, kWxFlip = 2 };
 int g_wx = kWxDual;
+#ifdef __APPLE__
 thread_local int t_jit_depth = 0;
 #if TARGET_OS_IPHONE
 // The per-thread switch libpthread uses (pthread_jit_write_with_callback_np): commpage byte 0x10c says which
@@ -157,7 +172,10 @@ void flip_install() {
     sigaction(SIGBUS, &sa, &g_flip_old_bus);
     sigaction(SIGSEGV, &sa, &g_flip_old_segv);
 }
+#endif  // __APPLE__
 }  // namespace
+
+#ifdef __APPLE__
 
 extern "C" void oaknut_jit_write_begin(void) {
     if (g_wx == kWxDual) return;
@@ -184,6 +202,14 @@ extern "C" const char* purplish_jit_mode(void) {
     return g_wx == kWxMapJit ? "MAP_JIT (per-thread RW/RX)" : g_wx == kWxFlip ? "flip (one mapping, pages RW only while written)"
                                                                              : "dual map (RX + RW alias)";
 }
+#else
+// The write view is always writable: dynarmic's write scopes have nothing to do.
+extern "C" void oaknut_jit_write_begin(void) {}
+extern "C" void oaknut_jit_write_end(void) {}
+extern "C" int oaknut_jit_write_depth(void) { return 0; }
+extern "C" void oaknut_jit_write_restore(int) {}
+extern "C" const char* purplish_jit_mode(void) { return "dual map (memfd RX + RW views)"; }
+#endif
 // Why that mode (chip, OS, switch kind, mmap result): set at pool setup, which runs at image init before run.log exists.
 static char g_mode_why[200] = "pool not set up";
 extern "C" const char* purplish_jit_mode_reason(void) { return g_mode_why; }
@@ -267,7 +293,9 @@ extern "C" void dynarmic_jit_par_stats(unsigned long long* out, size_t n);
 
 namespace {
 
+#ifdef __APPLE__
 constexpr uintptr_t kBlessLimit = 0x1000000000;   // 64 GB: what a 9-hex-digit bless address reaches
+#endif
 
 // One dual-mapped region (RX + RW alias) of `size` bytes.
 // allow_high = false: on the TXM debugger path, fail rather than place the region above 64 GB (caller shrinks first).
@@ -328,7 +356,7 @@ bool map_region(size_t size, void** rx, void** rw, bool allow_high = true) {
     *rx = x;
     *rw = (void*)w;
     return true;
-#else
+#elif defined(__APPLE__)
     // macOS test mode: one memory entry mapped twice (RW and RX).
     memory_object_size_t s = size;
     mach_port_t port = MACH_PORT_NULL;
@@ -346,9 +374,19 @@ bool map_region(size_t size, void** rx, void** rw, bool allow_high = true) {
     *rx = (void*)x;
     *rw = (void*)w;
     return true;
+#else
+    plat::JitRegion r;
+    if (!plat::jit_map(size, nullptr, &r)) {
+        fprintf(stderr, "[jit] cannot map %zu KB of RW + RX memory: %s\n", size >> 10, strerror(errno));
+        return false;
+    }
+    *rx = r.rx;
+    *rw = r.rw;
+    return true;
 #endif
 }
 
+#ifdef __APPLE__
 // Crash safety for the single-mapping modes: <home>/Documents/jitmode.trying names the mode whose pool check is
 // running (purplish_jit_pool_verify); a launch killed there leaves it, and the next launch moves it to jitmode.died.
 // A mode listed in jitmode.died is not picked again (delete the file to retry it).
@@ -445,6 +483,7 @@ bool map_jit_region(size_t size, void** rx, void** rw) {
     *rx = *rw = p;
     return true;
 }
+#endif  // __APPLE__
 
 void gov_start();   // JIT memory governor (below), started once the pool is up
 
@@ -469,7 +508,12 @@ struct Pool {
     // A page goes back only after it has been free for kGiveAfter seconds (IOSUSER_JIT_POOL_RELEASE_SECS),
     // so code freed and soon reused (task exit + respawn, reclaim + refill) never takes that path; under
     // host memory pressure (purplish_jit_pool_trim) for kPressureWindow seconds, at once.
+#ifdef __APPLE__
     static constexpr size_t kPg = 0x4000;   // slices are 16 KB aligned (oaknut_dual_map_alloc)
+#else
+    // 16 KB, or the host page if larger (64 KB kernels): give-back works on whole host pages only.
+    static inline const size_t kPg = std::max<size_t>(0x4000, plat::page_size());
+#endif
     static constexpr uint32_t kPressureWindow = 15;
     bool give_back = true;
     uint32_t give_after = 30;
@@ -496,6 +540,7 @@ struct Pool {
         size = mb << 20;
         top = size;
         void *x, *w;
+#ifdef __APPLE__
         // Single-mapping modes (flip, MAP_JIT): no alias. Only the first MAP_JIT mmap of the process may work: if it
         // fails, the dual map is all that is left.
         if (g_wx == kWxDual) {
@@ -519,18 +564,21 @@ struct Pool {
                 }
             }
         }
+#else
+        snprintf(g_mode_why, sizeof g_mode_why, "memfd");
+#endif
         // The reservation must fit the address space (RX + RW alias): retry at 3/4 and 1/2.
         // Below 64 GB first (bless reach, map_region), shrinking; only then the full size anywhere.
         const size_t full = size;
         bool mapped = g_wx != kWxDual || map_region(size, &x, &w, false);
         for (int i = 0; !mapped && i < 2; i++) {
             fprintf(stderr, "[jit] pool of %zu MB failed, trying %zu MB\n", size >> 20, (size * 3 / 4) >> 20);
-            size = (size * 3 / 4) & ~(size_t)0x3fff;
+            size = (size * 3 / 4) & ~(kPg - 1);
             mapped = map_region(size, &x, &w, false);
         }
         if (!mapped) { size = full; mapped = map_region(size, &x, &w, true); }
         for (int i = 0; !mapped && i < 2; i++) {
-            size = (size * 3 / 4) & ~(size_t)0x3fff;
+            size = (size * 3 / 4) & ~(kPg - 1);
             mapped = map_region(size, &x, &w, true);
         }
         if (!mapped) { fprintf(stderr, "[jit] pool of %zu MB failed\n", mb); return; }
@@ -612,7 +660,12 @@ struct Pool {
             if (!ready(p)) { p++; continue; }
             size_t q = p;
             while (q < n && ready(q)) q++;
-            if (madvise(rw + p * kPg, (q - p) * kPg, MADV_FREE_REUSABLE) == 0) {
+#ifdef __APPLE__
+            const bool gone = madvise(rw + p * kPg, (q - p) * kPg, MADV_FREE_REUSABLE) == 0;
+#else
+            const bool gone = plat::jit_discard(plat::JitRegion{rx, rw, size}, p * kPg, (q - p) * kPg);
+#endif
+            if (gone) {
                 for (size_t i = p; i < q; i++) given[i] = 1;
                 given_bytes += (q - p) * kPg;
             }
@@ -639,6 +692,9 @@ struct Pool {
     size_t alias_drops = 0;
     double alias_drop_ms_max = 0;
     bool drop_alias() {   // under mu
+#ifndef __APPLE__
+        return false;   // Pss splits a page between its two views: nothing is counted twice
+#else
         if (!on || g_wx != kWxDual || rw == rx) return false;
         const auto t = std::chrono::steady_clock::now();
         const double before = alias_drops < 3 ? gov_footprint_mb_pool() : 0;
@@ -665,12 +721,15 @@ struct Pool {
             fprintf(stderr, "[jit] alias drop %zu: %.1f -> %.1f MB footprint, %.2f ms (%zu + %zu MB of alias)\n", alias_drops, before,
                     gov_footprint_mb_pool(), ms, bump >> 20, (size - top) >> 20);
         return ok;
+#endif
     }
+#ifdef __APPLE__
     static double gov_footprint_mb_pool() {
         task_vm_info_data_t i; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &n) != KERN_SUCCESS) return 0;
         return i.phys_footprint / 1048576.0;
     }
+#endif
 
     void pressure() {
         pressure_until = now_s() + kPressureWindow;
@@ -692,16 +751,20 @@ struct Pool {
             if (!given[p]) { p++; continue; }
             size_t q = p;
             while (q < e && given[q]) {
+#ifdef __APPLE__
                 // Not resident: iOS took the page, the next write gets a new physical page (the TXM question).
                 char v = 0;
                 if (mincore(rw + q * kPg, 1, &v) == 0 && !(v & MINCORE_INCORE)) refaulted++;
+#endif
                 freed_at[q] = 0; given[q++] = 0; given_bytes -= kPg;
             }
+#ifdef __APPLE__
             madvise(rw + p * kPg, (q - p) * kPg, MADV_FREE_REUSE);
             if (refaulted >= next_refault_log) {
                 fprintf(stderr, "[jit] pool: %zu given-back pages were taken by iOS and are now reused for code\n", refaulted);
                 next_refault_log = refaulted * 2;
             }
+#endif   // elsewhere a discarded page reads zero and comes back on the next write
             p = q;
         }
         sweep(false);
@@ -837,6 +900,8 @@ Pool g_pool;
 //                      normal reclaim / wait / kill path in dynarmic handles the rest;
 //   critical (< 300 MB; all four thresholds scale down with app budgets under ~6 GB, see gov_loop): kill a guest app now (suspended first, else the biggest installed one, frontmost too):
 //                      one guest app is cheaper than jetsam of the whole emulator.
+// Off Apple the same thresholds work on plat/meminfo.h's ram_available (MemAvailable, the cgroup limit, or the
+// front end's budget).
 // 0 from os_proc_available_memory means unknown: no limit. macOS (no jetsam): IOSUSER_JIT_BUDGET_MB=<n> fakes a
 // limit of n MB of phys_footprint, for tests. IOSUSER_JIT_GOVERNOR=0: off.
 extern "C" void ios_user_mem_line(char* buf, size_t n);   // host/memstat.cpp
@@ -847,18 +912,31 @@ int (*g_gov_pressure)(const char*) = nullptr;   // host pressure path (native/ma
 bool (*g_gov_kill)(int mode, uint64_t crit_since_ns) = nullptr;
 
 double gov_footprint_mb() {
+#ifdef __APPLE__
     task_vm_info_data_t i; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &n) != KERN_SUCCESS) return 0;
     return i.phys_footprint / 1048576.0;
+#else
+    plat::MemInfo m;
+    return plat::mem_info(&m) ? m.footprint / 1048576.0 : 0;
+#endif
 }
 
 long gov_avail_mb() {
     static const char* fake = getenv("IOSUSER_JIT_BUDGET_MB");
+#ifdef __APPLE__
     if (fake) return atol(fake) - (long)gov_footprint_mb();
 #if TARGET_OS_IPHONE
     return (long)(os_proc_available_memory() >> 20);
 #else
     return 0;
+#endif
+#else
+    // 0 means "unknown, no limit" to gov_loop: a known value is at least 1, or it would go green when memory runs out.
+    if (fake) return std::max(1L, atol(fake) - (long)gov_footprint_mb());
+    plat::MemInfo m;
+    if (!plat::mem_info(&m) || m.ram_available < 0) return 0;
+    return std::max(1L, (long)(m.ram_available >> 20));
 #endif
 }
 
@@ -876,7 +954,11 @@ void gov_loop() {
     long t_yellow = 1000, t_press = 800, t_red = 600, t_crit = 300;
     bool scaled = false;
     // RW alias drop (Pool::drop_alias): every drop_secs, and at once on entering yellow or worse.
+#ifdef __APPLE__
     long drop_secs = 15;
+#else
+    long drop_secs = 0;
+#endif
     bool txm_gate = false;   // iOS 26+: drop only once the launch probe passed its alias-drop step
 #if TARGET_OS_IPHONE
     {
@@ -884,7 +966,9 @@ void gov_loop() {
         if (sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26) txm_gate = true;   // probe decides
     }
 #endif
+#ifdef __APPLE__
     if (const char* e = getenv("IOSUSER_JIT_ALIAS_DROP_SECS")) { drop_secs = atol(e); txm_gate = false; }   // forced
+#endif
     clk::time_point last_drop = clk::now();
     bool drop_on = drop_secs > 0;
     if (drop_on) fprintf(stderr, "[jitgov] RW alias drop every %ld s%s\n", drop_secs, txm_gate ? " once the launch probe passes it (iOS 26+)" : "");
@@ -1016,7 +1100,7 @@ extern "C" bool oaknut_dual_map_alloc(size_t size, const void* near_hint, void**
     std::lock_guard<std::mutex> g(g_pool.mu);
     g_pool.setup();
     if (!g_pool.on) return map_region(size, rx, rw);
-    size = (size + 0x3fff) & ~(size_t)0x3fff;
+    size = (size + Pool::kPg - 1) & ~(Pool::kPg - 1);
     size_t hint = SIZE_MAX;
     if (near_hint && (const char*)near_hint >= g_pool.rx && (const char*)near_hint <= g_pool.rx + g_pool.size)
         hint = (size_t)((const char*)near_hint - g_pool.rx);
@@ -1046,7 +1130,7 @@ extern "C" void oaknut_dual_map_free(void* rx, void* rw, size_t size) {
         if (rx) munmap(rx, size);
         return;
     }
-    size = (size + 0x3fff) & ~(size_t)0x3fff;
+    size = (size + Pool::kPg - 1) & ~(Pool::kPg - 1);
     g_pool.release((size_t)((char*)rx - g_pool.rx), size);
 }
 
@@ -1107,6 +1191,7 @@ extern "C" void purplish_jit_pool_trim(void) {
     if (g_pool.on) g_pool.pressure();
 }
 
+#ifdef __APPLE__
 // ---- JIT pool probe (device test for give-back under iOS 26 TXM) ----
 // Runs once at launch after the debugger detached, before the guest boots (apprt/ios/main.mm). Answers:
 //  - does MADV_FREE_REUSABLE on the RW alias lower phys_footprint on this device?
@@ -1471,6 +1556,27 @@ extern "C" void purplish_jit_pool_probe(const char* docs) {
     fprintf(stderr, "[jitprobe] initial give-back %.1f MB: footprint %.1f -> %.1f MB\n",
             (g_pool.given_bytes - before) / 1048576.0, g0, probe_fp());
 }
+
+#else
+// The pool probe is an iOS device test.
+extern "C" void purplish_jit_pool_probe(const char*) {}
+
+// Does the pool run code? A two-instruction stub, written through RW and called through RX. A system that
+// refuses executable memory has already failed at map time (plat::jit_map), so no signal handler is used.
+extern "C" bool purplish_jit_pool_verify(bool) {
+    std::lock_guard<std::mutex> g(g_pool.mu);
+    size_t off = 0;
+    if (!g_pool.on || !g_pool.alloc(Pool::kPg, SIZE_MAX, &off)) return false;
+    const uint32_t code[2] = {0x52800000u | (7u << 5), 0xd65f03c0u};   // mov w0, #7; ret
+    memcpy(g_pool.rw + off, code, sizeof code);
+    plat::jit_flush(g_pool.rx + off, sizeof code);
+    const int r = reinterpret_cast<int (*)()>(g_pool.rx + off)();
+    memset(g_pool.rw + off, 0, sizeof code);
+    g_pool.release(off, Pool::kPg);
+    if (r != 7) fprintf(stderr, "[jit] pool check returned %d: no JIT\n", r);
+    return r == 7;
+}
+#endif
 
 // The governor's hooks into the guest kernel (native/main.cpp, once the kernel is up).
 extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), bool (*kill)(int mode, uint64_t crit_since_ns)) {

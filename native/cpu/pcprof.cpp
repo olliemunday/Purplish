@@ -22,6 +22,10 @@
 // bucket, blocked stacks, dispatcher targets. A "raw" section lists every sampled block for tools/pcprof_sym.py,
 // which names guest functions from the rootfs dyld shared cache. Other host threads: running samples by name.
 // thread_suspend / thread_get_state stop each sampled thread for a moment: the app runs a little slower while on.
+#ifndef __APPLE__
+// Not ported: the sampler stops and reads other threads with Mach calls. Off Apple use `perf`.
+void pcprof_start() {}
+#else
 #include "plat/thread.h"
 #include <cctype>
 #include <cxxabi.h>
@@ -592,3 +596,4 @@ void pcprof_start() {
         }
     }).detach();
 }
+#endif  // __APPLE__
