@@ -26,6 +26,9 @@
 // down, so none is sent; the HAL only needs the timestamps to move.)
 #include "plat/clock.h"
 #include "plat/thread.h"
+#ifndef __APPLE__
+#include "plat/platform.h"
+#endif
 #include "audio/audio.h"
 #include "profile/profile.h"
 
@@ -322,7 +325,11 @@ struct CodecClient : UserClient {
         std::lock_guard<std::mutex> g(blocks_mu);
         void*& b = blocks[t];
         if (!b && mirrored(t)) b = mirrored_ring();
+#ifdef __APPLE__
         if (!b) b = aligned_alloc(16384, map_size(t)), memset(b, 0, map_size(t));
+#else   // map_shared aliases it, so it must be shared memory (and not a tagged malloc pointer): zero-filled pages
+        if (!b) b = kern::host_alloc((map_size(t) + plat::page_size() - 1) & ~(plat::page_size() - 1));
+#endif
         return b;
     }
     // iPhone OS 1.x's HAL hands an IOProc the address in the ring itself (IOA2_Stream::GetHWBuffer) and never splits a

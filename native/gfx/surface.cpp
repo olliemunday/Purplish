@@ -23,6 +23,13 @@
 #include "plat/clock.h"
 #include "plat/thread.h"
 #include "gfx.h"
+#ifdef __APPLE__
+#define SURF_UNVIEW(p, n) munmap(p, n)
+#else
+#include "plat/alias.h"
+#include "plat/platform.h"
+#define SURF_UNVIEW(p, n) plat::alias_unmap(p, n)
+#endif
 #include "host/perf.h"
 #include "kern/qos.h"
 
@@ -273,9 +280,16 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
             uint32_t total = px + hp;
             if (s.yuvShadow && total <= kYuvShadowOff) total = kYuvShadowOff + ((s.width * s.height * 4 + hp - 1) & ~(hp - 1));
             else s.yuvShadow = false;
+#ifdef __APPLE__
             void* p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
             if (p == MAP_FAILED) return false;
             s.hostMem = std::shared_ptr<uint8_t>((uint8_t*)p, [total](uint8_t* q) { munmap(q, total); });
+#else   // an alias source (map_shared below) must be shared memory, in whole host pages
+            total = (total + (uint32_t)plat::page_size() - 1) & ~((uint32_t)plat::page_size() - 1);
+            void* p = plat::alias_alloc(total);
+            if (!p) return false;
+            s.hostMem = std::shared_ptr<uint8_t>((uint8_t*)p, [total](uint8_t* q) { plat::alias_unmap(q, total); });
+#endif
             s.hostSize = total;
             s.stateOff = px;
         }
@@ -308,10 +322,10 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
         mu.unlock();
         void* p = host->alias_range(s.address, wsize, &hlen, &delta);
         mu.lock();
-        if (s.owner != host) { if (p) munmap(p, hlen); return false; }   // the wrapping task went away meanwhile
-        if (p && s.wrapAlias) munmap(p, hlen);   // mapped by someone else meanwhile
+        if (s.owner != host) { if (p) SURF_UNVIEW(p, hlen); return false; }   // the wrapping task went away meanwhile
+        if (p && s.wrapAlias) SURF_UNVIEW(p, hlen);   // mapped by someone else meanwhile
         else if (p) {
-            s.wrapAlias = std::shared_ptr<uint8_t>((uint8_t*)p, [hlen](uint8_t* q) { munmap(q, hlen); });
+            s.wrapAlias = std::shared_ptr<uint8_t>((uint8_t*)p, [hlen](uint8_t* q) { SURF_UNVIEW(q, hlen); });
             s.wrapAliasLen = hlen;
             s.wrapDelta = delta;
         }
