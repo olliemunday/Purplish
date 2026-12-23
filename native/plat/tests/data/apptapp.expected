@@ -1,0 +1,130 @@
+>>> GET /
+HTTP/1.0 200 OK
+Content-Type: text/xml
+Content-Length: 2799
+Connection: close
+
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>info</key><dict><key>name</key><string>Nullriver Software</string><key>maintainer</key><string>Nullriver, Inc.</string><key>contact</key><string>support@nullriver.com</string><key>url</key><string>http://iphone.nullriver.com/</string><key>category</key><string>Nullriver</string><key>description</key><string>Test packages &lt;&amp;&gt;.</string></dict><key>packages</key><array><dict><key>location</key><string>http://iphone.nullriver.com/zips/Installer-2.63.zip</string><key>size</key><string>13</string><key>bundleIdentifier</key><string>com.nullriver.iphone.Installer</string><key>name</key><string>Installer</string><key>version</key><string>2.63</string><key>category</key><string>System</string><key>description</key><string>This is the package manager you are using :)</string><key>scripts</key><dict><key>install</key><array><array><string>CopyPath</string><string>Installer.app</string><string>/Applications/Installer.app</string></array></array></dict><key>restartInstaller</key><true/></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/59e6dfeed45b0607dadc3f4db81063b1037eb26467c8313d3abf891e03e2307c.zip</string><key>size</key><string>16</string><key>bundleIdentifier</key><string>test.good</string><key>name</key><string>good</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/a603b0e15e8b7a203454166871a5a326500d74524fe855af588b77653f1724cb.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.wrong</string><key>name</key><string>wrong</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/861d4a56990b987b88230f5d107183af1f24b1fa58084a6930ce6f074f038d36.zip</string><key>size</key><string>16</string><key>bundleIdentifier</key><string>test.gone</string><key>name</key><string>gone</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/886a5a4c4b23bd803dcbd7abfd41e4279bf35c3a5fcc20ac98bb57eb24222a40.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.flaky</string><key>name</key><string>flaky</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/514f5426b98039c6a2c1608c3bf3d0675be08f93072fee00b50defed9d7939db.zip</string><key>size</key><string>18</string><key>bundleIdentifier</key><string>test.cached</string><key>name</key><string>cached</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/zips/alpha.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.alpha</string><key>name</key><string>Alpha &amp; co</string></dict></array></dict></plist>
+
+>>> GET /?x=1
+HTTP/1.0 200 OK
+Content-Type: text/xml
+Content-Length: 2799
+Connection: close
+
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>info</key><dict><key>name</key><string>Nullriver Software</string><key>maintainer</key><string>Nullriver, Inc.</string><key>contact</key><string>support@nullriver.com</string><key>url</key><string>http://iphone.nullriver.com/</string><key>category</key><string>Nullriver</string><key>description</key><string>Test packages &lt;&amp;&gt;.</string></dict><key>packages</key><array><dict><key>location</key><string>http://iphone.nullriver.com/zips/Installer-2.63.zip</string><key>size</key><string>13</string><key>bundleIdentifier</key><string>com.nullriver.iphone.Installer</string><key>name</key><string>Installer</string><key>version</key><string>2.63</string><key>category</key><string>System</string><key>description</key><string>This is the package manager you are using :)</string><key>scripts</key><dict><key>install</key><array><array><string>CopyPath</string><string>Installer.app</string><string>/Applications/Installer.app</string></array></array></dict><key>restartInstaller</key><true/></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/59e6dfeed45b0607dadc3f4db81063b1037eb26467c8313d3abf891e03e2307c.zip</string><key>size</key><string>16</string><key>bundleIdentifier</key><string>test.good</string><key>name</key><string>good</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/a603b0e15e8b7a203454166871a5a326500d74524fe855af588b77653f1724cb.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.wrong</string><key>name</key><string>wrong</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/861d4a56990b987b88230f5d107183af1f24b1fa58084a6930ce6f074f038d36.zip</string><key>size</key><string>16</string><key>bundleIdentifier</key><string>test.gone</string><key>name</key><string>gone</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/886a5a4c4b23bd803dcbd7abfd41e4279bf35c3a5fcc20ac98bb57eb24222a40.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.flaky</string><key>name</key><string>flaky</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/514f5426b98039c6a2c1608c3bf3d0675be08f93072fee00b50defed9d7939db.zip</string><key>size</key><string>18</string><key>bundleIdentifier</key><string>test.cached</string><key>name</key><string>cached</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/zips/alpha.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.alpha</string><key>name</key><string>Alpha &amp; co</string></dict></array></dict></plist>
+
+>>> GET http://iphone.nullriver.com/
+HTTP/1.0 200 OK
+Content-Type: text/xml
+Content-Length: 2799
+Connection: close
+
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>info</key><dict><key>name</key><string>Nullriver Software</string><key>maintainer</key><string>Nullriver, Inc.</string><key>contact</key><string>support@nullriver.com</string><key>url</key><string>http://iphone.nullriver.com/</string><key>category</key><string>Nullriver</string><key>description</key><string>Test packages &lt;&amp;&gt;.</string></dict><key>packages</key><array><dict><key>location</key><string>http://iphone.nullriver.com/zips/Installer-2.63.zip</string><key>size</key><string>13</string><key>bundleIdentifier</key><string>com.nullriver.iphone.Installer</string><key>name</key><string>Installer</string><key>version</key><string>2.63</string><key>category</key><string>System</string><key>description</key><string>This is the package manager you are using :)</string><key>scripts</key><dict><key>install</key><array><array><string>CopyPath</string><string>Installer.app</string><string>/Applications/Installer.app</string></array></array></dict><key>restartInstaller</key><true/></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/59e6dfeed45b0607dadc3f4db81063b1037eb26467c8313d3abf891e03e2307c.zip</string><key>size</key><string>16</string><key>bundleIdentifier</key><string>test.good</string><key>name</key><string>good</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/a603b0e15e8b7a203454166871a5a326500d74524fe855af588b77653f1724cb.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.wrong</string><key>name</key><string>wrong</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/861d4a56990b987b88230f5d107183af1f24b1fa58084a6930ce6f074f038d36.zip</string><key>size</key><string>16</string><key>bundleIdentifier</key><string>test.gone</string><key>name</key><string>gone</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/886a5a4c4b23bd803dcbd7abfd41e4279bf35c3a5fcc20ac98bb57eb24222a40.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.flaky</string><key>name</key><string>flaky</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/514f5426b98039c6a2c1608c3bf3d0675be08f93072fee00b50defed9d7939db.zip</string><key>size</key><string>18</string><key>bundleIdentifier</key><string>test.cached</string><key>name</key><string>cached</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/zips/alpha.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.alpha</string><key>name</key><string>Alpha &amp; co</string></dict></array></dict></plist>
+
+>>> GET http://iphone.nullriver.com
+HTTP/1.0 200 OK
+Content-Type: text/xml
+Content-Length: 2799
+Connection: close
+
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>info</key><dict><key>name</key><string>Nullriver Software</string><key>maintainer</key><string>Nullriver, Inc.</string><key>contact</key><string>support@nullriver.com</string><key>url</key><string>http://iphone.nullriver.com/</string><key>category</key><string>Nullriver</string><key>description</key><string>Test packages &lt;&amp;&gt;.</string></dict><key>packages</key><array><dict><key>location</key><string>http://iphone.nullriver.com/zips/Installer-2.63.zip</string><key>size</key><string>13</string><key>bundleIdentifier</key><string>com.nullriver.iphone.Installer</string><key>name</key><string>Installer</string><key>version</key><string>2.63</string><key>category</key><string>System</string><key>description</key><string>This is the package manager you are using :)</string><key>scripts</key><dict><key>install</key><array><array><string>CopyPath</string><string>Installer.app</string><string>/Applications/Installer.app</string></array></array></dict><key>restartInstaller</key><true/></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/59e6dfeed45b0607dadc3f4db81063b1037eb26467c8313d3abf891e03e2307c.zip</string><key>size</key><string>16</string><key>bundleIdentifier</key><string>test.good</string><key>name</key><string>good</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/a603b0e15e8b7a203454166871a5a326500d74524fe855af588b77653f1724cb.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.wrong</string><key>name</key><string>wrong</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/861d4a56990b987b88230f5d107183af1f24b1fa58084a6930ce6f074f038d36.zip</string><key>size</key><string>16</string><key>bundleIdentifier</key><string>test.gone</string><key>name</key><string>gone</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/886a5a4c4b23bd803dcbd7abfd41e4279bf35c3a5fcc20ac98bb57eb24222a40.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.flaky</string><key>name</key><string>flaky</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/wb/514f5426b98039c6a2c1608c3bf3d0675be08f93072fee00b50defed9d7939db.zip</string><key>size</key><string>18</string><key>bundleIdentifier</key><string>test.cached</string><key>name</key><string>cached</string></dict><dict><key>location</key><string>http://iphone.nullriver.com/zips/alpha.zip</string><key>size</key><string>17</string><key>bundleIdentifier</key><string>test.alpha</string><key>name</key><string>Alpha &amp; co</string></dict></array></dict></plist>
+
+>>> GET /trusted.plist
+HTTP/1.0 200 OK
+Content-Type: text/xml
+Content-Length: 285
+Connection: close
+
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><array><string>http://iphone.nullriver.com/</string><string>http://iphone.nullriver.com</string></array></plist>
+
+>>> GET /zips/Installer-2.63.zip
+HTTP/1.0 200 OK
+Content-Type: application/zip
+Content-Length: 13
+Connection: close
+
+PK installer
+
+>>> GET /zips/alpha.zip
+HTTP/1.0 200 OK
+Content-Type: application/zip
+Content-Length: 17
+Connection: close
+
+PK alpha package
+
+>>> GET /zips/notes.txt
+HTTP/1.0 404 Not Found
+Content-Type: text/plain
+Content-Length: 10
+Connection: close
+
+not found
+
+>>> GET /zips/none.zip
+HTTP/1.0 404 Not Found
+Content-Type: text/plain
+Content-Length: 10
+Connection: close
+
+not found
+
+>>> GET /zips/.zip
+HTTP/1.0 404 Not Found
+Content-Type: text/plain
+Content-Length: 10
+Connection: close
+
+not found
+
+>>> GET /zips/../alpha.zip
+HTTP/1.0 404 Not Found
+Content-Type: text/plain
+Content-Length: 10
+Connection: close
+
+not found
+
+>>> GET /zips/cache/x.zip
+HTTP/1.0 404 Not Found
+Content-Type: text/plain
+Content-Length: 10
+Connection: close
+
+not found
+
+>>> GET /wb/nonesuch.txt
+HTTP/1.0 404 Not Found
+Content-Type: text/plain
+Content-Length: 10
+Connection: close
+
+not found
+
+>>> GET /wb/514f5426b98039c6a2c1608c3bf3d0675be08f93072fee00b50defed9d7939db.zip
+HTTP/1.0 200 OK
+Content-Type: application/zip
+Content-Length: 18
+Connection: close
+
+PK cached package
+
+>>> GET /favicon.ico
+HTTP/1.0 404 Not Found
+Content-Type: text/plain
+Content-Length: 10
+Connection: close
+
+not found
+
