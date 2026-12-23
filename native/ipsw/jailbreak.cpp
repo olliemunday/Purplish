@@ -477,7 +477,11 @@ JailbreakResult install_bootstrap(const JailbreakOptions& o) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"
         static const unsigned char kApt[] = {
+#ifdef PURPLISH_APT7_INC   // off Apple: clang 18 has no #embed (ipsw/CMakeLists.txt)
+#include PURPLISH_APT7_INC
+#else
 #embed "bootstrap/apt7-lib_0.7.25.3-16.tar.gz"
+#endif
         };
 #pragma clang diagnostic pop
         std::vector<uint8_t> apt;

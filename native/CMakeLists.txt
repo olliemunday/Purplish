@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
-project(ios-user CXX C OBJCXX)
+project(ios-user CXX C)
+# Apple (macOS, iOS) or "Linux" (every other host; Android reuses it): cmake/sources-*.cmake.
+if (APPLE)
+    enable_language(OBJCXX)
+    set(_port_default OFF)
+else()
+    set(_port_default ON)
+    add_compile_options(-fsigned-char)   # as on Apple arm64; before dynarmic so it covers everything
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,12 +22,19 @@ set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_USE_PRECOMPILED_HEADERS OFF CACHE BOOL "" FORCE)
 # Dual-mapped JIT memory (RX + RW alias) instead of MAP_JIT. Required on iOS 26+ (TXM); on macOS it is a test mode.
-option(IOS_USER_SOFTMEM "guest memory is a per-page host-pointer table with frames + COW, no 4 GB window (mem/guest_mem_soft.cpp)" OFF)
+option(IOS_USER_SOFTMEM "guest memory is a per-page host-pointer table with frames + COW, no 4 GB window (mem/guest_mem_soft.cpp)" ${_port_default})
 if (IOS_USER_SOFTMEM)
     add_compile_definitions(IOSUSER_SOFTMEM=1)
 endif()
-option(IOS_USER_DUAL_MAP "dynarmic code cache is dual-mapped (cpu/dual_map.cpp)" OFF)
+option(IOS_USER_DUAL_MAP "dynarmic code cache is dual-mapped (cpu/dual_map.cpp)" ${_port_default})
 add_subdirectory("${DYNARMIC_SRC}" dynarmic EXCLUDE_FROM_ALL)
+if (NOT APPLE)
+    # Soft memory needs no fault handler, and dynarmic's POSIX one would take SIGSEGV from Android's runtime.
+    get_target_property(_dyn_src dynarmic SOURCES)
+    list(FILTER _dyn_src EXCLUDE REGEX "backend/exception_handler_(posix|generic)\\.cpp$")
+    list(APPEND _dyn_src "${DYNARMIC_SRC}/src/dynarmic/backend/exception_handler_generic.cpp")
+    set_property(TARGET dynarmic PROPERTY SOURCES "${_dyn_src}")
+endif()
 if (IOS_USER_DUAL_MAP)
     target_compile_definitions(dynarmic PUBLIC OAKNUT_DUAL_MAP)
 endif()
@@ -42,6 +57,13 @@ else()
     function(ios_user_target name)
         add_executable(${name} ${ARGN})
     endfunction()
+endif()
+
+if (APPLE)
+    include(cmake/sources-apple.cmake)
+else()
+    include(cmake/sources-linux.cmake)
+    include(cmake/linux.cmake)
 endif()
 
 ios_user_target(ios-user
@@ -91,15 +113,14 @@ ios_user_target(ios-user
     net/net.cpp
     net/wifi.cpp
     net/prefs.cpp
-    net/apptapp.mm
-    net/weather.mm net/stocks.mm net/maps.mm net/places.mm net/knowledge.mm net/siri.mm
+    ${SRC_NET_SERVICES}
     # display (gfx/, host/) and input (hid/)
     gfx/surface.cpp
     gfx/clcd.cpp
     gfx/coresurface.cpp
     gfx/register.cpp
-    $<IF:$<STREQUAL:${CMAKE_SYSTEM_NAME},iOS>,host/display_ios.mm,$<IF:$<BOOL:${IOS_USER_HOST_APP}>,host/display_macapp.mm,host/display.mm>>
-    host/perf.cpp
+    ${SRC_DISPLAY}
+    ${SRC_PERF}
     host/memstat.cpp
     host/api.cpp
     hid/event.cpp
@@ -110,20 +131,52 @@ ios_user_target(ios-user
     # Touch ID (bio/): Mesa sensor + SEP matcher stand-in (iPhone 5s)
     bio/mesa.cpp
     # media (media/): video decoder
-    media/vxd.cpp media/camera.cpp media/camera_host.mm
+    media/vxd.cpp media/camera.cpp ${SRC_CAMERA_HOST}
     # audio (audio/): iOS 6 IOAudio2Device
     audio/audio.cpp
     audio/amc.cpp
-    audio/aac_host.cpp
-    audio/host_out.cpp
-    audio/host_in.mm
+    ${SRC_AUDIO_HOST}
 )
+file(GLOB _optional CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${SRC_OPTIONAL_GLOBS})
+if (_optional)
+    target_sources(ios-user PRIVATE ${_optional})
+endif()
 target_include_directories(ios-user PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+include(cmake/plat.cmake)
+if (NOT APPLE)
+    target_include_directories(ios-user BEFORE PRIVATE ${PURPLISH_COMPAT_DIR})
+    target_link_libraries(ios-user PRIVATE purplish_plat)
+    target_link_options(ios-user PRIVATE -Wl,-z,max-page-size=16384)
+    if (PURPLISH_SDL)
+        target_sources(ios-user PRIVATE host/display_sdl.cpp)
+        target_compile_definitions(ios-user PRIVATE PURPLISH_SDL=1)
+        target_link_libraries(ios-user PRIVATE SDL3::SDL3-static)
+    endif()
+    add_subdirectory(ipsw)   # purplish_ipsw + ipsw2root
+    # apprt/shared: the IPA and store servers (T28) and the shared host logic (T42). Not linked into
+    # ios-user yet (T41, T43); `ninja purplish_shared` builds them.
+    file(GLOB _shared CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../apprt/shared/*.cpp)
+    add_library(purplish_shared STATIC EXCLUDE_FROM_ALL ${_shared})
+    target_include_directories(purplish_shared BEFORE PUBLIC ${PURPLISH_COMPAT_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../apprt/shared ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(purplish_shared PUBLIC purplish_plat purplish_ipsw)
+endif()
 
 # Guest video decoder plugin for iPhone OS 1.x-3.x (media/guest), embedded in the binary; kern/seed.cpp writes it to
 # the overlay. Needs Xcode's iphoneos clang; set IOS_USER_GUEST_VD=OFF to build without it (no video on those versions).
 option(IOS_USER_GUEST_VD "embed the iPhone OS 1-3 guest video decoder plugin (media/guest)" ON)
-if (IOS_USER_GUEST_VD)
+# Without Xcode: the folder tools/prebuild-guest.sh makes on a Mac (inc/purplishvd.inc, inc/purplishcam.inc).
+# Off Apple it is the only way to have the plugins; unset there = built without them.
+set(IOS_USER_GUEST_PREBUILT "" CACHE PATH "prebuilt guest files (tools/prebuild-guest.sh)")
+if (IOS_USER_GUEST_PREBUILT)
+    foreach(_inc purplishvd.inc purplishcam.inc)
+        if (NOT EXISTS "${IOS_USER_GUEST_PREBUILT}/inc/${_inc}")
+            message(FATAL_ERROR "IOS_USER_GUEST_PREBUILT: ${IOS_USER_GUEST_PREBUILT}/inc/${_inc} is missing")
+        endif()
+    endforeach()
+    target_include_directories(ios-user PRIVATE "${IOS_USER_GUEST_PREBUILT}/inc")
+    target_compile_definitions(ios-user PRIVATE IOS_USER_GUEST_VD=1)
+elseif (IOS_USER_GUEST_VD AND APPLE)
     set(PVD_INC ${CMAKE_CURRENT_BINARY_DIR}/guest/purplishvd.inc)
     add_custom_command(OUTPUT ${PVD_INC}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/guest
@@ -201,15 +254,22 @@ if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS_USER_HOST_APP)
     set_source_files_properties(host/upscale.mm host/framegen.mm host/location.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(ios-user PRIVATE "-framework Metal" "-framework CoreLocation")
 endif()
+if (APPLE)
 target_link_libraries(ios-user PRIVATE ${_ui_fw} "-framework QuartzCore" "-framework ImageIO" "-framework CoreText"
                       "-framework CoreGraphics" "-framework UniformTypeIdentifiers"
                       "-framework AudioToolbox" "-framework CoreAudio"
                       "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo"
                       "-framework AVFoundation" "-framework Speech")   # net/siri.mm: host speech to text
+endif()
 
 # OpenGL ES host (gles/). GPL-2.0-or-later (QEMU-derived): linking it makes ios-user a GPL-2
 # combined work. -DIOS_USER_GLES=OFF builds without it (software CoreAnimation only).
-option(IOS_USER_GLES "Build the GL guest-service host (gles/, GPL-2)" ON)
+if (APPLE)
+    set(_gles_default ON)
+else()
+    set(_gles_default OFF)   # T17 turns it on
+endif()
+option(IOS_USER_GLES "Build the GL guest-service host (gles/, GPL-2)" ${_gles_default})
 if (IOS_USER_GLES)
     set(IOS_USER_GLES_TESTS OFF CACHE BOOL "" FORCE)
     add_subdirectory(gles)

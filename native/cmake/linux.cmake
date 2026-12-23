@@ -1,0 +1,38 @@
+# Off Apple: the platform library and its dependencies. Distribution packages through pkg-config
+# (Android will provide the same target names from external-sources). Owner: T03, then the lead.
+find_package(Threads REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(BZip2 REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PLIST REQUIRED IMPORTED_TARGET libplist-2.0)
+pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil)
+pkg_check_modules(SQLITE REQUIRED IMPORTED_TARGET sqlite3)
+find_package(nlohmann_json 3 REQUIRED)
+
+# Mbed TLS (crypto for T10): its generated sources are committed, so compile library/ directly and
+# skip its CMake project (which wants the framework submodule).
+set(MBEDTLS_SRC "${CMAKE_CURRENT_LIST_DIR}/../../external-sources/mbedtls" CACHE PATH "Mbed TLS 3.6 tree")
+file(GLOB _mbed "${MBEDTLS_SRC}/library/*.c")
+if (NOT _mbed)
+    message(FATAL_ERROR "Mbed TLS missing: git submodule update --init external-sources/mbedtls")
+endif()
+add_library(purplish_mbedtls STATIC EXCLUDE_FROM_ALL ${_mbed})
+target_include_directories(purplish_mbedtls PUBLIC "${MBEDTLS_SRC}/include" PRIVATE "${MBEDTLS_SRC}/library")
+target_compile_options(purplish_mbedtls PRIVATE -w)
+
+# SDL3 (not in Ubuntu 24.04): external-sources/SDL, fetched only on request
+# (git submodule update --init --checkout external-sources/SDL).
+option(PURPLISH_SDL "SDL3 window and sound (builds external-sources/SDL)" OFF)
+if (PURPLISH_SDL)
+    set(_sdl "${CMAKE_CURRENT_LIST_DIR}/../../external-sources/SDL")
+    if (NOT EXISTS "${_sdl}/CMakeLists.txt")
+        message(FATAL_ERROR "PURPLISH_SDL: run git submodule update --init --checkout external-sources/SDL")
+    endif()
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    add_subdirectory("${_sdl}" SDL EXCLUDE_FROM_ALL)
+endif()
+
+# Stand-ins for Apple headers: ours only, never dynarmic's.
+set(PURPLISH_COMPAT_DIR "${CMAKE_CURRENT_LIST_DIR}/../plat/linux/compat")

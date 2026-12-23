@@ -96,7 +96,11 @@ inline ssize_t pread(int h, void* b, size_t n, off_t off) { return ::pread(h, b,
 inline ssize_t pwrite(int h, const void* b, size_t n, off_t off) { return ::pwrite(h, b, n, off); }
 inline ssize_t readv(int h, const iovec* v, int n) { uint64_t t = perf::io_begin(); ssize_t r = ::readv(h, v, n); perf::io_end(h, t); return r; }
 inline ssize_t writev(int h, const iovec* v, int n) { return ::writev(h, v, n); }
+#ifdef __APPLE__
 inline int close(int h) { return ::close(h); }
+#else
+inline int close(int h) { ::plat_kqueue_fd_closed(h); return ::close(h); }   // drop knotes first (plat/linux/kqueue.cpp)
+#endif
 inline int fstat(int h, struct stat* st) { return ::fstat(h, st); }
 inline off_t lseek(int h, off_t off, int whence) { return ::lseek(h, off, whence); }
 inline int ftruncate(int h, off_t len) { return ::ftruncate(h, len); }
