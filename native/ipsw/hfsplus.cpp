@@ -145,6 +145,11 @@ bool decmpfs_write(Vol& v, Fork& rsrc, const std::vector<uint8_t>& hdr, int fd, 
     if (type == 4) {
         if (usize == 0) return true;
         if (rsrc.logical > (1u << 29)) { *why = "decmpfs resource fork too large"; return false; }
+#ifndef __APPLE__   // the claimed length needs blocks behind it, and no more than usize bytes compress to
+        uint64_t have = 0;
+        for (auto& e : rsrc.ext) have += e.count;
+        if (rsrc.logical > have * v.bs || rsrc.logical > usize + usize / 8 + 65536) { *why = "bad decmpfs resource fork size"; return false; }
+#endif
         std::vector<uint8_t> rf((size_t)rsrc.logical);
         if (rf.size() < 0x108 || !v.read_fork(rsrc, 0, rf.data(), rf.size())) { *why = "decmpfs resource fork read"; return false; }
         auto le32 = [&](size_t o) { return (uint32_t)rf[o] | (rf[o + 1] << 8) | (rf[o + 2] << 16) | ((uint32_t)rf[o + 3] << 24); };

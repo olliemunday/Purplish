@@ -153,6 +153,9 @@ bool Zip::read_all(const ZipEntry& e, std::vector<uint8_t>* out, std::string* er
     uint64_t off;
     if (!data_off(e, &off, err)) return false;
     if (e.csize > dev_->size() || e.usize > (1u << 28)) { setErr(err, "bad size: " + e.name); return false; }   // whole entries in memory: small ones only
+#ifndef __APPLE__   // deflate expands about 1032 times at most: a larger claim has no data behind it
+    if (e.usize / 1100 > e.csize + 1) { setErr(err, "bad size: " + e.name); return false; }
+#endif
     std::vector<uint8_t> in(e.csize);
     if (!dev_->read(off, in.data(), in.size())) { setErr(err, "read error"); return false; }
     if (e.method == 0) { *out = std::move(in); return true; }
