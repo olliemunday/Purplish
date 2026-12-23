@@ -49,12 +49,6 @@ inline bool attr_read(const std::string& h, int fd, GAttr& a) {
         a.uid = v[0]; a.gid = v[1]; a.mode = v[2];
         return true;
     }
-    // A Linux symlink is always 0777; macOS makes them 0755, and the guest sees that.
-    struct stat st;
-    if (fd < 0 && lstat(h.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
-        a = {0, 0, 0755};
-        return true;
-    }
     return false;
 }
 inline void attr_store(const std::string& h, int fd, const GAttr& a, bool dir, bool had) {

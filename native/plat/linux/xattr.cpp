@@ -356,6 +356,8 @@ ssize_t xattr_get(const XattrTarget& t, const char* name, void* value, size_t si
             return n;
         }
         if (errno != ENODATA && errno != EPERM) return -1;
+        // Still nothing there: an entry is in the table before its host value goes, so this miss is final.
+        if (s.count.load(std::memory_order_acquire) == 0) { errno = kNoAttr; return -1; }
     }
     if (!f.open()) return -1;
     std::string v;

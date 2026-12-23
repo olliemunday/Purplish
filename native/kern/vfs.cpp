@@ -1,6 +1,7 @@
 #include "profile/profile.h"
 #include "kern/vfs.h"
 #ifndef __APPLE__
+#include "kern/file_abi.h"
 #include "plat/xattr.h"
 #endif
 
@@ -385,7 +386,7 @@ unsigned Vfs::guest_dev(const std::string& n) const {
 #ifdef __APPLE__
     if (profile::os().version[0] == '1' && profile::os().version[1] == '.') return makedev(14, data ? 2 : 1);
 #else   // the guest reads Darwin's encoding, major << 24 | minor, not this host's makedev
-    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') return 14u << 24 | (data ? 2u : 1u);
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') return (unsigned)fileabi::make_rdev(14, data ? 2 : 1);
 #endif
     struct stat st;
     if (data) {

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 
+#include "kern/file_abi.h"
 #include "kern/gattr.h"
 #include "kern/guest_abi.h"
 #include "kern/hostio.h"
@@ -19,7 +20,7 @@ static bool in_root(Kernel& k, const std::string& h) { return h.rfind(k.vfs.root
 // so fchmod/futimens/fchflags on a read-only rootfs fd would succeed and survive Erase iPhone.
 static bool fd_in_overlay(Kernel& k, int fd) {
     char p[MAXPATHLEN];
-    return !k.vfs.overlay.empty() && hostio::fcntl(fd, gabi::F_GETPATH_, p) == 0 && std::string(p).rfind(k.vfs.overlay + "/", 0) == 0;
+    return !k.vfs.overlay.empty() && fileabi::fd_path(fd, p) == 0 && std::string(p).rfind(k.vfs.overlay + "/", 0) == 0;
 }
 
 // Guest owner and mode of overlay files: GAttr and its xattr helpers (kern/gattr.h).

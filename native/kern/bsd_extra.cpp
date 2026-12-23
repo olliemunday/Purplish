@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "kern/kernel.h"
+#include "kern/file_abi.h"
 #include "kern/guest_abi.h"
 #include "kern/hostio.h"
 
@@ -137,7 +138,9 @@ Ret sys_sem_post(Kernel& k, const uint32_t* a) {
 // the guest. Files read from the rootfs image keep the attributes the image has, as is.
 constexpr const char* kXPrefix = "ios-user.";
 #ifndef __APPLE__
-// The guest's option bits, which are Darwin's.
+// The guest's option bits, which are Darwin's (<sys/xattr.h>, from kern/file_abi.h, has Linux's own).
+#undef XATTR_CREATE
+#undef XATTR_REPLACE
 constexpr int XATTR_NOFOLLOW = gabi::XATTR_NOFOLLOW_, XATTR_CREATE = gabi::XATTR_CREATE_, XATTR_REPLACE = gabi::XATTR_REPLACE_;
 #endif
 #ifdef __APPLE__
@@ -193,12 +196,17 @@ bool xfd(Kernel& k, uint32_t fd, XTarget& t) {
     if (!f || f->fd < 0) return false;
     t.fd = f->fd;
     char p[MAXPATHLEN];
-    t.overlay = hostio::fcntl(f->fd, gabi::F_GETPATH_, p) == 0 && in_overlay(k, p);
+    t.overlay = fileabi::fd_path(f->fd, p) == 0 && in_overlay(k, p);
     return true;
 }
 std::string xname(const XTarget& t, const std::string& n) { return t.overlay ? kXPrefix + n : n; }
 
 #ifndef __APPLE__
+// The emulator's own records on a host file: guest owner and mode (kern/gattr.h), file flags and birth
+// time (kern/file_abi.h). The guest never sees them. In the overlay its names carry kXPrefix, so they are
+// out of reach there anyway; a rootfs file's names are passed as they are.
+bool host_record(const std::string& n) { return n.rfind("com.purplish.", 0) == 0; }
+
 // The host calls, through plat/xattr.h: guest names, with a sidecar for what the host cannot keep.
 plat::XattrTarget hx_target(const XTarget& t, int opts) { return {t.host.c_str(), t.fd, (opts & XATTR_NOFOLLOW) != 0}; }
 ssize_t hx_get(const XTarget& t, const char* n, void* buf, size_t size, uint32_t pos, int opts) {
@@ -214,6 +222,9 @@ ssize_t hx_list(const XTarget& t, char* names, size_t size, int opts) { return p
 
 Ret x_get(Kernel& k, XTarget t, uint32_t name, uint32_t val, uint32_t size, uint32_t pos, int opts) {
     std::string n = xname(t, k.str(name));
+#ifndef __APPLE__
+    if (!t.overlay && host_record(n)) return Ret::fail(ENOATTR);
+#endif
     if (val && size && !k.mem().is_mapped(val)) return Ret::fail(EFAULT);
     mem::GuestSpan sp(k.mem(), val, val && size ? size : 0, false, true);
     void* buf = val && size ? sp.data() : nullptr;
@@ -275,7 +286,11 @@ Ret x_list(Kernel& k, XTarget t, uint32_t buf, uint32_t size, int opts) {
         i += nm.size() + 1;
         if (t.overlay) {
             if (nm.compare(0, pl, kXPrefix) == 0) out += nm.substr(pl) + '\0';
+#ifdef __APPLE__
         } else if (nm != "com.apple.quarantine" && nm != "com.apple.provenance" && nm != "com.apple.macl") {
+#else
+        } else if (!host_record(nm)) {
+#endif
             out += nm + '\0';
         }
     }
