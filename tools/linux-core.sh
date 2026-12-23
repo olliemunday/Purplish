@@ -49,7 +49,8 @@ ndk_tools() {
 # The port's own non-Apple files: everything cmake/sources-linux.cmake names, plus the other stubs.
 port_files() {
     grep -v '^ *#' "$N/cmake/sources-linux.cmake" | sed 's/#.*//' | grep -oE '[A-Za-z0-9_/]+\.cpp' | grep -v '\[' | sort -u
-    printf '%s\n' gles/src/egl_ctx.cpp ipsw/http_dev.cpp ipsw/package.cpp
+    printf '%s\n' gles/src/egl_ctx.cpp ipsw/http_dev.cpp ipsw/package.cpp \
+        kern/seed.cpp net/prefs.cpp ../apprt/shared/ipa_server.cpp ../apprt/shared/store_server.cpp
     # needs SDL's headers: git submodule update --init --checkout external-sources/SDL
     if [ -d "$N/../external-sources/SDL/include" ]; then echo host/display_sdl.cpp; fi
 }
@@ -57,9 +58,11 @@ port_files() {
 ndk_check() {   # compile only: no link, no packages (Android has none of the distribution libraries)
     ndk_tools
     local compat="-Iplat/linux/compat" f bad=0 n=0 json
-    # nlohmann/json is headers only; give the check that folder alone, not all of Homebrew's include.
+    # Headers the Android build will bring along (nlohmann/json, SQLite, bzip2): these alone, not all of Homebrew's
+    # or the Mac SDK's include folder.
     json=$(mktemp -d)
     ln -s "$(brew --prefix)/include/nlohmann" "$json/nlohmann"
+    cp "$(xcrun --show-sdk-path)"/usr/include/{sqlite3,bzlib}.h "$json/"
     [ -f "$json/nlohmann/json.hpp" ] || echo "NDK: brew's nlohmann-json is missing: net/ files will fail"
     cd "$N"
     check_headers NDK "$NDK_CXX $compat" "$NDK_CC $compat" || bad=1
