@@ -1417,7 +1417,7 @@ static Ret build_attrs(Kernel& k, const fa::HStat& s, const std::string& gpath, 
         if (vol & 0x10000) p.u64(0);                                 // ENCODINGSUSED
         if (vol & 0x20000) {                                         // CAPABILITIES: {caps[4], valid[4]}, an HFS+ volume's
             // (all zero said "no persistent object ids, no hard links, ..."; iOS 9 LaunchServices then failed every
-            // bundle registration with -10810). Not claimed: CASE_SENSITIVE (host lookups may fold case),
+            // bundle registration with -10810). Not claimed: CASE_SENSITIVE on Apple hosts (lookups may fold case),
             // PATH_FROM_ID (no fsgetpath), SEARCHFS / EXCHANGEDATA / COPYFILE / NAMEDSTREAMS.
 #ifdef __APPLE__
             constexpr uint32_t caseSensitive = 0;

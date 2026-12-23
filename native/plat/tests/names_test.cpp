@@ -22,6 +22,7 @@ int main() { puts("names_test: nothing to test on an Apple host"); return 0; }
 #include <thread>
 #include <vector>
 
+#include "kern/guestfs.h"
 #include "kern/vfs.h"
 #include "kern/vfs_nfd.h"
 #include "profile/profile.h"
@@ -199,6 +200,17 @@ static void kills(const std::string& dir, int seconds) {
 }
 
 // One name in two Unicode forms is one file, listed decomposed as on HFS+.
+// The file manager removes a tree that holds the content of a name outside it.
+static void file_manager(const std::string& dir) {
+    wipe(dir);
+    mkdir((v.overlay + "/d/tree").c_str(), 0755);
+    write_file("/d/tree/a", "kept");
+    CK(v.make_link("/d/tree/a", "/d/out") == 0);
+    CK(purplish_fs_remove(v.root.c_str(), v.overlay.c_str(), "/d/tree") == 0);
+    remount(dir);
+    CK(!exists("/d/tree") && read_file("/d/out") == "kept" && nlink_of("/d/out") == 1);
+}
+
 static void unicode(const std::string& dir) {
     wipe(dir);
     const std::string nfc = "/d/caf\xc3\xa9 \xed\x95\x9c", nfd = "/d/cafe\xcc\x81 \xe1\x84\x92\xe1\x85\xa1\xe1\x86\xab";
@@ -259,6 +271,7 @@ int main(int argc, char** argv) {
     printf("real links: %s\n", fallback ? "off" : "on");
     basics(dir, fallback);
     unicode(dir);
+    file_manager(dir);
     if (argc > 2 && atoi(argv[2])) kills(dir, atoi(argv[2]));
     if (argc > 3 && atoi(argv[3])) threads(dir, atoi(argv[3]));
     printf("%d checks, %d failed\n", checks, failed);

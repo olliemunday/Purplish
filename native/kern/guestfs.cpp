@@ -180,11 +180,13 @@ int unlink_names(const Vfs& v, const std::string& g, const std::string& h) {
     chmod(h.c_str(), 0755);
     std::vector<std::string> names;
     std::error_code ec;
-    for (auto it = fs::recursive_directory_iterator(h, fs::directory_options::skip_permission_denied, ec);
-         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (it->is_directory(ec) && !it->is_symlink(ec)) chmod(it->path().c_str(), 0755);
+    for (auto it = fs::recursive_directory_iterator(h, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        std::error_code te;
+        if (it->is_directory(te) && !it->is_symlink(te)) chmod(it->path().c_str(), 0755);
         else names.push_back(it->path().string());
     }
+    // A name not seen could hold the content of one that stays: remove nothing then.
+    if (ec) return ec.value() ? ec.value() : EIO;
     for (auto& q : names)
         if (int e = v.unlink_file(q.substr(v.overlay.size()), q)) return e;
     return 0;
