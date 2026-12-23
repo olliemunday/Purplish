@@ -70,6 +70,7 @@ int fetch(int kq, struct kevent& ev, int ms) {
 struct Waiter {
     std::atomic<bool> kicked{false}, looked{false}, done{false};
     std::thread t;
+    std::atomic<int> returns{0};
     int64_t took = 0;
 };
 
@@ -150,6 +151,73 @@ void kick_stress(int threads, int rounds) {
     check(!lost && woken == rounds, "no kick lost with several waiters on one wake kqueue");
 }
 
+// As Kernel::kick: one thread of many, each waiting on its own kqueue. Only its wait may end, with no kq_wake_all().
+// Also prints what waking every kqueue on each kick (kq_wake_all) costs beside it.
+void kick_targeted(int queues, int rounds, bool wake_all) {
+    std::vector<int> w(queues);
+    std::vector<std::unique_ptr<Waiter>> ws;
+    std::atomic<bool> stop{false};
+    std::atomic<int> woken{0};
+    for (int i = 0; i < queues; i++) {
+        w[i] = hostio::kqueue();
+        change(w[i], 0x10c0de, EVFILT_USER, EV_ADD | EV_CLEAR);
+        ws.push_back(std::make_unique<Waiter>());
+        Waiter* x = ws.back().get();
+        x->t = std::thread([x, q = w[i], &stop, &woken] {
+            while (!stop) {
+                if (x->kicked.exchange(false)) { woken++; continue; }
+                struct kevent ev;
+                hostio::kevent_wait(q, &ev, 1, nullptr, [x, &stop] { return x->kicked.load() || stop.load(); });
+                x->returns++;
+            }
+            x->done = true;
+        });
+    }
+    sleep_ms(200);   // all blocked
+    unsigned seed = 999;
+    int lost = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < rounds && !lost; r++) {
+        Waiter& x = *ws[rand_r(&seed) % queues];
+        const int want = woken + 1;
+        const int64_t start = now_ms();
+        x.kicked = true;
+        hostio::interrupt(x.t.native_handle());
+        if (wake_all)
+            for (int q : w) change(q, 0x10c0de, EVFILT_USER, 0, NOTE_TRIGGER);
+        while (woken < want && now_ms() - start < 2000) sched_yield();
+        if (woken < want) lost++;
+    }
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / rounds;
+    sleep_ms(100);
+    auto total = [&] { int n = 0; for (auto& x : ws) n += x->returns; return n; };
+    const int ended = total();
+    // One more kick with everyone settled: the target's wait ends once and nobody else's.
+    std::vector<int> before;
+    for (auto& x : ws) before.push_back(x->returns);
+    ws[7]->kicked = true;
+    hostio::interrupt(ws[7]->t.native_handle());
+    sleep_ms(200);
+    bool only = true;
+    for (int i = 0; i < queues; i++) only &= ws[i]->returns - before[i] == (i == 7);
+    stop = true;
+    for (auto& x : ws) {
+        while (!x->done) {
+            hostio::interrupt(x->t.native_handle());
+            sleep_ms(1);
+        }
+        x->t.join();
+    }
+    for (int q : w) hostio::close(q);
+    printf("     %d kqueues, %d kicks%s: %.1f us each, %d waits ended\n", queues, rounds, wake_all ? " + wake all" : "", us, ended);
+    if (!wake_all) {
+        check(!lost && ended < rounds + rounds / 20, "one kqueue per thread: no kick lost, about one wait ended per kick");
+        check(only, "a kick ends the target's wait and no other");
+    } else {
+        check(!lost, "(the same with every kqueue woken as well, for the cost)");
+    }
+}
+
 void kicks() {
     const int64_t bare = kick_between_look_and_wait(false);
     check(bare >= 350, "control: a kick between the look and a plain wait is lost");
@@ -159,6 +227,8 @@ void kicks() {
     pthread_sigmask(SIG_BLOCK, nullptr, &cur);
     check(!sigismember(&cur, SIGUSR2), "SIGUSR2 is open again afterwards");
     kick_stress(4, 3000);
+    kick_targeted(50, 2000, false);
+    kick_targeted(50, 2000, true);
 }
 
 // ---- close and reuse under a waiter ------------------------------------------------------------------------------
@@ -221,29 +291,13 @@ void close_reuse() {
 
 // ---- errnos ------------------------------------------------------------------------------------------------------
 
-// errno_map.cpp may still be T03's stub, which aborts on a host number: ask in a child.
-bool have_errno_map() {
-    const pid_t p = fork();
-    if (!p) {
-        freopen("/dev/null", "w", stderr);
-        _exit(plat::darwin_errno(ENOENT) == 2 ? 0 : 1);
-    }
-    int st = 0;
-    waitpid(p, &st, 0);
-    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
-}
-
-void errnos(bool mapped) {
+void errnos() {
     const int kq = hostio::kqueue();
     struct kevent ch, ev;
     EV_SET(&ch, 77, EVFILT_USER, EV_DELETE, 0, 0, nullptr);
     const timespec zero{0, 0};
     check(hostio::kevent(kq, &ch, 1, &ev, 1, &zero) == 1 && (ev.flags & EV_ERROR) && ev.data == ENOENT, "EV_ERROR data is a host errno (ENOENT)");
     hostio::close(kq);
-    if (!mapped) {
-        printf("skip translation to Darwin numbers: plat/linux/errno_map.cpp is still the stub (T22)\n");
-        return;
-    }
     check(plat::darwin_errno(0) == 0 && plat::darwin_errno(ENOENT) == 2 && plat::darwin_errno(EBADF) == 9, "darwin_errno: 0, ENOENT, EBADF");
     check(plat::darwin_errno(EINPROGRESS) == 36 && plat::darwin_errno(ECONNRESET) == 54 && plat::darwin_errno(ECONNREFUSED) == 61,
           "darwin_errno: EINPROGRESS 36, ECONNRESET 54, ECONNREFUSED 61");
@@ -438,8 +492,7 @@ int main() {
     sigaction(SIGUSR2, &sa, nullptr);
     signal(SIGPIPE, SIG_IGN);
     parent_watch();   // first: it forks, so before any thread of ours
-    const bool mapped = have_errno_map();
-    errnos(mapped);
+    errnos();
     kicks();
     close_reuse();
     socket_errors();
