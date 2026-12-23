@@ -50,8 +50,7 @@ volatile sig_atomic_t g_hits = 0;
 void* g_fault_addr = nullptr;
 void* g_handler_sp = nullptr;
 void embedder_handler(int, siginfo_t* si, void*) {
-    int local;
-    g_handler_sp = &local;
+    g_handler_sp = __builtin_frame_address(0);   // not the address of a local: ASan may move those off the stack
     g_fault_addr = si->si_addr;
     g_hits++;
     siglongjmp(g_jb, 1);
