@@ -9,7 +9,8 @@
 // - Integers are int64: values above INT64_MAX wrap (CoreFoundation keeps them when passing them through).
 // - A lone UTF-16 surrogate in a binary string becomes U+FFFD.
 // - Dates with a month above 13 are refused.
-// - Input is limited to kMaxDepth nesting and, for binary files that share objects, kMaxNodes / kMaxBytes.
+// - Input is limited to kMaxDepth nesting and, for binary files that share objects, kMaxNodes (or four per
+//   input byte) / kMaxBytes.
 #include "plat/plist.h"
 
 #include <cerrno>
@@ -605,14 +606,15 @@ struct Bin {
     const uint8_t* d;
     uint64_t count = 0, table = 0;   // objects; offset of the offset table
     unsigned osize = 0, rsize = 0;
-    size_t nodes = 0, bytes = 0;
+    size_t nodes = 0, bytes = 0, max_nodes = 0;
+    std::vector<uint64_t> open = {};   // the containers being read
     const char* why = nullptr;
 
     bool bad(const char* w) { if (!why) why = w; return false; }
 
     bool object(uint64_t ref, Value& v, int depth) {
         if (ref >= count) return bad("object reference out of range");
-        if (++nodes > kMaxNodes) return bad("too many objects");
+        if (++nodes > max_nodes) return bad("too many objects");
         uint64_t p = be(d + table + ref * osize, osize);
         if (p < 8 || p >= table) return bad("object offset out of range");
         const uint8_t marker = d[p++];
@@ -666,6 +668,8 @@ struct Bin {
         if (depth >= kMaxDepth) return bad("nested too deeply");
         const bool dict = kind == 13;
         if (n > left / rsize / (dict ? 2 : 1)) return bad("container past the end");
+        if (std::find(open.begin(), open.end(), ref) != open.end()) return bad("a container holds itself");
+        open.push_back(ref);
         if (!dict) {
             v = Value::array();
             for (uint64_t k = 0; k < n; k++) {
@@ -673,6 +677,7 @@ struct Bin {
                 if (!object(be(d + p + k * rsize, rsize), item, depth + 1)) return false;
                 v.a.push_back(std::move(item));
             }
+            open.pop_back();
             return true;
         }
         v = Value::dict();
@@ -683,6 +688,7 @@ struct Bin {
             if (!object(be(d + p + (n + k) * rsize, rsize), item, depth + 1)) return false;
             v.d.emplace(std::move(key.s), std::move(item));   // the first of two equal keys wins
         }
+        open.pop_back();
         return true;
     }
 };
@@ -699,6 +705,8 @@ bool parse_binary(const uint8_t* d, size_t n, Value& v, std::string* err) {
     if (b.osize < 1 || b.osize > 8 || b.rsize < 1 || b.rsize > 8 || b.table < 9 || b.table > n - 32 || !b.count ||
         b.count > (n - 32 - b.table) / b.osize || top >= b.count)
         return fail(err, "bad binary plist trailer");
+    // Writers share equal scalars but not containers, so a real file expands to fewer nodes than it has bytes.
+    b.max_nodes = std::min(kMaxNodes, 4 * n);
     Value out;
     if (!b.object(top, out, 0)) return fail(err, b.why ? b.why : "bad binary plist");
     v = std::move(out);
