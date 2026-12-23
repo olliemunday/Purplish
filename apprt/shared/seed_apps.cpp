@@ -129,6 +129,20 @@ std::vector<std::string> names_in(int dir) {
     return out;
 }
 
+// Removes everything under dir, never following a link. false: there was nothing.
+bool empty_dir(int dir, int depth = 0) {
+    bool any = false;
+    for (const std::string& n : names_in(dir)) {
+        if (n == "." || n == "..") continue;
+        any = true;
+        if (unlinkat(dir, n.c_str(), 0) == 0 || depth >= 8) continue;
+        Fd sub(openat(dir, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (sub) empty_dir(sub.fd, depth + 1);
+        unlinkat(dir, n.c_str(), AT_REMOVEDIR);
+    }
+    return any;
+}
+
 bool ends_with(const std::string& s, const char* suffix) {
     size_t n = strlen(suffix);
     return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
@@ -347,6 +361,13 @@ bool seed(const Boot& b, std::string* error) {
             }
 
     // App Store-style installs (placeholder icon and progress): appinstalld reads the server's URL from "server".
+    // itunesstored keeps its download queue across boots, and every address in it is the loopback server of an earlier
+    // run, on another port: a cut-off download would stay on Home as a dead placeholder, over the app installed later.
+    static bool queue_cleared = false;
+    if (!queue_cleared) {
+        queue_cleared = true;
+        if (Fd dl(open_below(b.overlay, "private/var/mobile/Media/Downloads", false)); dl) empty_dir(dl.fd);
+    }
     const std::string url = ipa_server_start(b.overlay + "/" + media + "/work");
     if (!b.store_dir.empty()) {
         mkdir(b.store_dir.c_str(), 0755);
