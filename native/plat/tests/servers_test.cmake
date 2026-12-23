@@ -16,5 +16,9 @@ if (APPLE)
     target_compile_definitions(servers_test_portable PRIVATE PURPLISH_SERVERS_PORTABLE)
     target_link_libraries(servers_test_portable PRIVATE "-framework CoreFoundation" ${_libs})
 else()
-    set(PLAT_TEST_servers_test_SOURCES ${_servers} "${_native}/ipsw/http_dev.cpp")
+    set(PLAT_TEST_servers_test_SOURCES ${_servers} "${_native}/ipsw/http_dev.cpp"
+        "${_shared}/seed_apps.cpp" "${_shared}/jb_boot.cpp")
+    set_source_files_properties("${_shared}/seed_apps.cpp" "${_shared}/jb_boot.cpp" PROPERTIES
+        INCLUDE_DIRECTORIES "${_native};${_native}/ipsw")
+    set(PLAT_TEST_servers_test_LIBS purplish_ipsw)
 endif()
