@@ -37,6 +37,9 @@ extern "C" {
 int kqueue(void);
 int kevent(int kq, const struct kevent* changelist, int nchanges, struct kevent* eventlist, int nevents, const struct timespec* timeout);
 void plat_kqueue_fd_closed(int fd);
+// The socket error kevent() took from fd while filling an event (on Linux reading SO_ERROR clears it, on
+// Darwin's filters it does not). 0 if none; reading it here clears it. For getsockopt(SO_ERROR) and reads (T26).
+int plat_kqueue_so_error(int fd);
 #ifdef __cplusplus
 }
 #endif
