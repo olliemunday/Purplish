@@ -1,6 +1,7 @@
 // audio/out_device.h on SDL3. SDL has no device timestamps, so the due time of a buffer is when SDL asked for
 // it plus one device buffer, smoothed by out::Clock. Built without PURPLISH_SDL there is no output (silent).
 #include <cstdio>
+#include <cstdlib>
 
 #include "audio/out_device.h"
 
@@ -49,6 +50,8 @@ public:
             lead = std::min<uint64_t>(lead, (uint64_t)frames * rate_ / dev.freq);
         lead_ns_ = lead * 1000000000u / rate_;
         g_complained = false;
+        if (getenv("IOSUSER_AUDIO_TRACE"))
+            fprintf(stderr, "[audio] host: %s output, %d frames a buffer at %d Hz\n", SDL_GetCurrentAudioDriver(), frames, dev.freq);
         return true;
     }
 
@@ -69,7 +72,8 @@ public:
 
 private:
     static bool complain() {
-        if (!g_complained.exchange(true)) fprintf(stderr, "[audio] host: no sound output: %s\n", SDL_GetError());
+        if (!g_complained.exchange(true) || getenv("IOSUSER_AUDIO_TRACE"))
+            fprintf(stderr, "[audio] host: no sound output: %s\n", SDL_GetError());
         return false;
     }
     // SDL's audio thread, with the stream locked: `need` bytes are wanted now.
