@@ -1,4 +1,3 @@
-// UNBUILT: written without an Android SDK; never compiled.
 package org.purplish.rulecheck;
 
 import android.app.Activity;

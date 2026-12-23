@@ -1,5 +1,1 @@
-app/.gradle/
-app/build/
-app/.cxx/
-app/local.properties
-results-*.txt
+build/

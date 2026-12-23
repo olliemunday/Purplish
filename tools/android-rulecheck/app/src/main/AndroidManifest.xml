@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- UNBUILT: see ../../build.gradle -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:label="rulecheck" android:allowBackup="false">
+<!-- Built without Gradle by ../../../run-emulator.sh, which passes min and target SDK to aapt2.
+     Not debuggable, so it runs like a release app (untrusted_app). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.purplish.rulecheck">
+    <application android:label="rulecheck" android:allowBackup="false" android:extractNativeLibs="false">
         <activity
             android:name=".MainActivity"
             android:exported="true"

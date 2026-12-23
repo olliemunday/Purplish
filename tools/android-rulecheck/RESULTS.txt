@@ -1,85 +1,134 @@
 T02 rule check results, 2026-12-23
-Machine: OrbStack "purplish-linux", Ubuntu 24.04 arm64, kernel 7.2.12-orbstack, clang 18, btrfs home disk, run as a
-normal user. Android: NOT RUN (no SDK on this Mac; app/ and run-emulator.sh are unbuilt).
+
+  Linux   OrbStack "purplish-linux", Ubuntu 24.04 arm64, kernel 7.2.12, btrfs home, normal user
+  API 30  emulator, Android 11, kernel 5.4.86, ext4 /data, installed app (untrusted_app, seccomp filter, Enforcing)
+  API 36  emulator, Android 16, kernel 6.6.66, ext4 /data, installed app (untrusted_app, seccomp filter, Enforcing)
+  All three: 4 KB pages. Emulators: userdebug system images on this Mac's CPU. No real phone yet.
+  Rerun: clang build and ./rulecheck <dir>; ./run-emulator.sh 30|36 [app] [shell].
+
+================ SIDE BY SIDE ================
+                                      Linux          API 30 app       API 36 app
+PASS / FAIL                           72 / 0         71 / 1 (a)       71 / 1 (a)
+user address space                    48 bits        39 bits          39 bits
+mapping limit (probed)                > 200,000      ~65,500          ~66,000
+open files                            1,048,576      32,768           32,768
+memfd RW + RX JIT, 8 threads          yes            yes              yes
+anon shared + mremap alias, then RX   yes            yes              yes
+anonymous RWX / RW -> RX              yes            yes              yes
+mremap(p,0,len) of shared memory      yes            yes              yes
+MADV_REMOVE / PUNCH_HOLE free pages   yes            yes              yes
+MADV_REMOVE via a read-only view      allowed        EACCES           EACCES
+tag bits 63/62: load, store, atomics  yes            yes              yes
+tagged address syscalls on by default no             yes              yes
+malloc pointer top byte               0x00           0xb4             0xb4
+mmap pointer top byte                 0x00           0x00             0x00
+link()                                allowed        EACCES           EACCES
+linkat() of O_TMPFILE                 allowed        EACCES           EACCES
+user.* xattr: file, directory         yes            yes              yes
+user.* xattr: symlink, FIFO           EPERM          EPERM            EPERM
+user.* xattr: socket                  allowed        EPERM            EPERM
+largest xattr value                   16,220         3,968            3,968
+1 KiB attributes on one file          128+           3                3
+mkfifo, symlink, AF_UNIX, flock       yes            yes              yes
+inotify, O_TMPFILE, statx btime       yes            yes              yes
+1000 threads, 512 KiB stacks          yes            yes              yes
+address space per thread              0.56 MiB       16.6 MiB         16.6 MiB
+maps lines per thread                 2              ~7               ~7
+SIGUSR2 interrupts blocking calls     yes            yes              yes
+pthread_cond_wait woken by signal     no             yes, spurious    yes, spurious
+our SEGV/ILL/TRAP handlers work       yes            yes              yes
+maps below 4 GiB without a hint       0 of 4000      0 of 4000        0 of 4000
+
+(a) signal.cond_wait: bionic returns from pthread_cond_wait (a legal spurious wakeup) when a signal handler runs; glibc
+    does not. A real difference, left as FAIL. Code must loop on its predicate and must not assume either behaviour.
 
 ================ READING ================
 
-1. Aliasing for T20: MAP_SHARED|MAP_ANONYMOUS sources, second view by mremap(p, 0, len, MREMAP_MAYMOVE[|MREMAP_FIXED]).
-   Both methods passed every functional check here (both directions, unmap either side, sub-range, MAP_FIXED over an
-   existing mapping, ring, one-view protection).
-   Why mremap: it works from a pointer and a length, like vm_remap, so host_alias()/host_alias_at() keep their
-   signatures; no fd or offset registry; no fds; MADV_REMOVE frees the pages through either view.
-   Numbers over 5 runs on the Linux disk, 5,000 aliases of 16 KiB:
-                          alias ns    unalias ns   region create ns   fds
-     mremap (anon)        540-790     390-710      770-990            0
-     memfd per region     560-970     430-820      1590-3300          5000
-     memfd one pool       510-615     330-460      595-665            1
-   maps lines: 10,026 after 5,000 regions + 5,000 aliases, the same for all three (nothing merges); 5,027 for 5,000
-   aliases of one region. Android's usual vm.max_map_count is 65530 (not checked here; this machine has 1048576), so
-   budget about 30,000 aliased regions, less the JIT, stacks and runtime.
+1. JIT (T21). The memfd RW + RX pair works inside the app, including patching while other threads run and running code
+   another thread published (after ISB). memfd is not the only route: anonymous shared memory plus an mremap alias made
+   RX also works, as do anonymous RW -> RX and RWX. __builtin___clear_cache stays required (CTR_EL0 DIC=0; IDC=1 on
+   this CPU, so the data-cache half is not exercised).
 
-   What T20 must respect (all measured):
-   a. The source must be MAP_SHARED. mremap(0) of private memory gives EINVAL. That includes the frame pool or file
-      maps if mach.cpp's host_alias(host_pages(..)) can point into them.
-   b. The range must lie inside ONE mmap object. A range spanning two succeeds, then SIGBUSes past the first.
-   c. A page later replaced with MAP_FIXED is not followed: the alias shows the original object's page.
-   d. The alias takes the source mapping's protection (read-only source gives a read-only alias; mprotect can lift it).
-   e. MADV_DONTNEED does not free shared memory (data stays). Use MADV_REMOVE. Private memory: MADV_DONTNEED.
-   f. statm/Rss count an aliased page once per view (64 MiB in two views reads as 128 MiB); Pss counts it once.
-      T21's meminfo should use Pss (/proc/self/smaps_rollup) or its own accounting.
-   If Android refuses either mremap(0) or MADV_REMOVE, the fallback is one memfd pool (all checks passed, fastest),
-   at the cost of a pointer -> offset registry.
+2. Aliasing (T20): MAP_SHARED|MAP_ANONYMOUS + mremap(p, 0, len, MREMAP_MAYMOVE[|MREMAP_FIXED]). Confirmed in the app.
+   It takes a pointer and a length like vm_remap, needs no fd or offset registry and no fds. An alias can be made RX.
+   Cost per alias, 5,000 of 16 KiB (emulator timings are rough, one run each):
+                        API 30: alias / region create      API 36: alias / region create     fds
+     mremap             460 / 840 ns                       1,460 / 1,190 ns                  0
+     memfd per region   640 / 39,600 ns                    1,950 / 28,500 ns                 5,000
+     memfd one pool     420 / 420 ns                       1,340 / 890 ns                    1
+   memfd per region is out on Android (slow to create, 32,768 fd limit). The one-pool memfd is the fallback.
+   Mapping budget: about 65,500 lines. One region plus one alias costs 2; the app starts with 2,000-3,000; 1000 threads
+   add about 7,000.
 
-2. host_tbi_ok: hardcode it for Linux arm64. Load/store, LDXR/STXR and LSE atomics all work with bit 63, bit 62 and
-   both set. TBI for user data pointers is part of the arm64 Linux ABI. Hardcoding also avoids the probe's temporary
-   SIGSEGV handler, which section 3 rule 10 says to leave alone. For Android, confirm with the app first.
-   System calls are different: a tagged pointer gives EFAULT by default and works once a thread has enabled
-   PR_SET_TAGGED_ADDR_CTRL. Android's C library may enable that for apps (unverified). So code must strip tags before
-   any system call and never count on either result.
+   What T20 must respect:
+   a. The source must be MAP_SHARED (private gives EINVAL), including whatever host_pages() returns at mach.cpp.
+   b. The range must lie inside one mmap object: spanning two succeeds and SIGBUSes past the first.
+   c. A page later replaced with MAP_FIXED is not followed.
+   d. The alias takes the source's protection (mprotect can lift it).
+   e. MADV_DONTNEED does not free shared memory; MADV_REMOVE does, and on Android needs a writable view.
 
-3. What T24 needs a sidecar (or a workaround) for:
-   - Symlinks and FIFOs: user.* xattrs give EPERM.
-   - Sockets: allowed on this 7.2 kernel; older kernels (Android's) are documented to refuse. Not tested. Treat as
-     sidecar too.
-   - Size: btrfs takes a 16,220-byte value and 128 x 1 KiB on one file. ext4 (test image) takes at most 4040 bytes and
-     only 3 x 1 KiB per file, then ENOSPC. So the sidecar must also catch ENOSPC, on ordinary files too.
-   - Permission bits: setxattr on a 0444 file and getxattr on a 0000 file give EACCES even to the owner. Keep the host
-     file u+rw (dirs u+rwx) and store the guest mode in the record.
-   - Hard links work here; Android refuses them (AOSP policy, not tested). Keep the switch that makes link() fail.
+3. Tagged pointers. Bits 63 and 62 are ignored by loads, stores and atomics everywhere: hardcode host_tbi_ok.
+   Android tags every malloc pointer (top byte 0xb4: bit 63 already set, bit 62 clear), so a malloc pointer must never
+   go into the page table: OR-ing flags into it and masking them off again destroys the tag, and free() of such a
+   pointer aborts (documented bionic behaviour, not tried). mmap pointers are untagged.
+   System calls: in the app, tagged pointers are accepted by default (inherited TAGGED_ADDR_CTRL=1); on Linux they give
+   EFAULT. Strip the flags before any system call, and do not use EFAULT to catch a missed strip.
 
-4. Other facts for later tasks:
-   - inotify: unlinking a file that is still open gives the file watch only ATTRIB; DELETE_SELF waits for the last
-     close. The parent directory watch gets DELETE at once. Matters for NOTE_DELETE.
-   - AF_UNIX: 108-byte relative names work. "/proc/self/fd/N/name" works for any depth and avoids chdir, which is
-     process-wide and unsafe in a threaded emulator.
-   - All blocking calls tested return EINTR for a SIGUSR2 without SA_RESTART; pthread_cond_wait does not return.
-   - Threads: 1000 x 512 KiB started; 2 maps lines and 576 KiB of address space each.
-   - Nothing landed below 4 GiB in 4,000 mappings. User address space is 48 bits here; Android kernels are often 39.
-   - CTR_EL0 has IDC=1, so this run does not exercise data-cache cleaning. __builtin___clear_cache stays required.
+4. Files (T24). A sidecar is needed for symlinks, FIFOs and sockets, and when setxattr gives ENOSPC: on ext4 all of a
+   file's attributes share about 4 KB (3,968-byte value; only 3 x 1 KiB). A 0444 file refuses setxattr and a 0000 file
+   refuses getxattr, so keep host files u+rw and store the guest mode. link() and linkat() are refused by SELinux, so
+   guest hard links need the alias table or a copy, and O_TMPFILE cannot be given a name (create and rename instead).
+   Unlinking an open file sends its own watch only ATTRIB (DELETE_SELF waits for the last close); watch the parent.
+   "/proc/self/fd/N/name" works for AF_UNIX paths of any depth without the process-wide chdir.
 
-5. The shared Mac folder (/Volumes, virtiofs over case-insensitive APFS) must not hold a guest root or test data:
-   no O_TMPFILE, no birth time, case-insensitive names, epoll_ctl on a regular file succeeds, and the longest relative
-   socket path is 79 bytes. xattrs, FIFOs, symlinks and hard links behaved as on the Linux disk.
+5. ART. It has its own SEGV, BUS, ILL and TRAP handlers installed; ours, installed later with sigaction, still caught
+   faults on an ART thread and on a plain pthread. SIGUSR2 is free. The thread that calls into native code has
+   SIGQUIT, SIGUSR1 and SIGPIPE blocked, and new threads inherit that mask. /proc/sys/vm/max_map_count is unreadable.
 
-================ LINUX, own disk (btrfs) ================
+6. adb shell is not the app. In /data/local/tmp it refused mkfifo and AF_UNIX bind, which the app allows (4 extra FAIL).
+   Test inside the app.
+
+7. Shared Mac folder (/Volumes, virtiofs): never keep a guest root there (no O_TMPFILE, no birth time,
+   case-insensitive, epoll accepts a regular file, 79-byte relative socket paths). Measured with the first version of
+   the program; that section is not repeated below.
+
+================ NOT PROVEN: needs a real phone or a 16 KB page image ================
+  - 16 KB pages: nothing has run on them (no 16 KB system image installed; the APK is built 16 KB aligned). Needed for
+    alias sub-ranges, JIT views and the hint-less mappings.
+  - Phone kernels and vendor SELinux policy: mapping limit, thread limits, phantom-process and memory killers, f2fs
+    xattr limits, MTE-capable CPUs (none here), a CPU with different cache type bits, release (user) builds.
+  - Behaviour in a bound service process (plan D12), in the background, or under the cached-app freezer.
+  - 1000 threads attached to ART (these were plain native threads), and threads running guest code.
+  - Memory pressure: how much this app may actually map and touch.
+
+================ LINUX ================
+signal.preexisting INFO handlers: SEGV=default BUS=default ILL=default TRAP=default QUIT=default USR1=default USR2=default PIPE=default SYS=default
+signal.blocked INFO blocked on the calling thread: none
+env.sandbox INFO selinux=none uid=501 501 501 501 seccomp=0 (2 = filter) no_new_privs=0
 env.page_size INFO 4096 bytes
 env.kernel INFO Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64
-env.hwcap INFO AT_HWCAP=0x2fb3ffff AT_HWCAP2=0x386181 LSE(atomics)=yes
+env.hwcap INFO AT_HWCAP=0x2fb3ffff AT_HWCAP2=0x386181 LSE(atomics)=yes MTE=no
 env.ctr_el0 INFO 0x9444c004 IDC=1 DIC=0 (1 = that cache maintenance step is not needed on this CPU)
 env.cpus INFO 12 online
 env.limits INFO uid=501 open files soft=1048576 hard=1048576, processes soft=48183
 env.max_map_count INFO 1048576
-env.va_bits INFO highest user address space: 48 bits (262144 GiB); plain mmap gave 0xffffac9ab000, stack at 0xfffff8022548
+env.map_limit INFO more than 200019 mappings (no limit hit)
+env.va_bits INFO highest user address space: 48 bits (262144 GiB); plain mmap gave 0xffff9b0a1000, stack at 0xffffe8f19610
 env.va_reservable INFO 262142 GiB reservable as PROT_NONE in 20 mappings (1 GiB minimum chunk)
 jit.memfd_create PASS ok
 jit.views PASS RW view ok, RX view ok
 jit.write_run_patch PASS first 0x11112222, patched 0x33334444, fault none
-jit.threads PASS 10000 patches, 7342497 calls on 7 other threads, wrong patched=0 others=0
+jit.threads PASS 10000 patches, 16695889 calls on 7 other threads, wrong patched=0 others=0
 jit.cross_thread PASS 10000 functions written here, run on another thread after ISB, wrong=0
-jit.time INFO write+flush+run 128.0 ns, run alone 0.8 ns (3 instructions, 100000 rounds)
+jit.time INFO write+flush+run 102.1 ns, run alone 0.8 ns (3 instructions, 100000 rounds)
 jit.give_back PASS MADV_REMOVE on RW view ok, RX view then reads 0x0
 jit.anon_mprotect_rx INFO ok, runs
 jit.anon_rwx INFO allowed
+jit.anon_shared_alias_rx PASS mprotect(alias, RX) ok; wrote via RW, ran via alias: 0x55556666, 0x77778888
+jit.memfd_alias_rx PASS mprotect(alias, RX) ok; wrote via RW, ran via alias: 0x55556666, 0x77778888
+tag.this_thread INFO PR_GET_TAGGED_ADDR_CTRL=0 on the calling thread (bit 0 = tagged system call arguments on)
+tag.heap INFO top byte of malloc(64)=0x00, malloc(8 MiB)=0x00, mmap=0x00 (0xaaaafcf21b00, 0xffff9a69f010, 0xffff9b0a1000)
+tag.heap_syscall INFO write() of a malloc pointer: ok
 tag.bit63 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
 tag.bit62 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
 tag.bits63+62 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
@@ -110,23 +159,24 @@ alias.mremap.unmap_source PASS source unmapped, alias still reads and writes
 alias.mremap.private_source INFO mremap(0) of MAP_PRIVATE memory: EINVAL
 alias.mremap.two_objects INFO range over two mappings: call succeeds, but the part from the second mapping faults (SIGBUS past the first object)
 alias.mremap.replaced_page INFO alias over a replaced page shows the ORIGINAL object's page (vm_remap would show the new page)
-alias.memfd.cost_many_regions PASS 5000 aliases of 16 KiB: alias 862 ns, unalias 489 ns, region create 1841 ns; maps lines +5000 for sources, +5000 for aliases (total 10026); fds +5000
-alias.memfd_pool.cost_many_regions PASS 5000 aliases of 16 KiB: alias 512 ns, unalias 330 ns, region create 651 ns; maps lines +5000 for sources, +5000 for aliases (total 10026); fds +1
-alias.mremap.cost_many_regions PASS 5000 aliases of 16 KiB: alias 612 ns, unalias 425 ns, region create 790 ns; maps lines +5000 for sources, +5000 for aliases (total 10026); fds +0
-alias.memfd.cost_one_region PASS 5000 aliases of 16 KiB: alias 563 ns, unalias 428 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 5027); fds +1
-alias.mremap.cost_one_region PASS 5000 aliases of 16 KiB: alias 540 ns, unalias 393 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 5027); fds +0
+alias.memfd.cost_many_regions PASS 5000 aliases of 16 KiB: alias 961 ns, unalias 553 ns, region create 1978 ns; maps lines +5000 for sources, +5000 for aliases (total 10026); fds +5000
+alias.memfd_pool.cost_many_regions PASS 5000 aliases of 16 KiB: alias 557 ns, unalias 378 ns, region create 569 ns; maps lines +5000 for sources, +5000 for aliases (total 10026); fds +1
+alias.mremap.cost_many_regions PASS 5000 aliases of 16 KiB: alias 652 ns, unalias 477 ns, region create 805 ns; maps lines +5000 for sources, +5000 for aliases (total 10026); fds +0
+alias.memfd.cost_one_region PASS 5000 aliases of 16 KiB: alias 567 ns, unalias 386 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 5027); fds +1
+alias.mremap.cost_one_region PASS 5000 aliases of 16 KiB: alias 559 ns, unalias 354 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 5027); fds +0
 give.anon_shared.MADV_REMOVE PASS ok in 2.6 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1
 give.anon_shared.MADV_DONTNEED INFO ok: statm RSS -65536 KiB, pages still cached=16384, data zeroed=0
-give.anon_shared.via_alias PASS ok in 2.6 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1
+give.anon_shared.via_alias PASS ok in 2.7 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1
 give.anon_shared.ro_view INFO MADV_REMOVE through a read-only view: ok
-give.memfd.MADV_REMOVE PASS ok in 3.6 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
-give.memfd.PUNCH_HOLE PASS ok in 2.8 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
+give.memfd.MADV_REMOVE PASS ok in 2.7 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
+give.memfd.PUNCH_HOLE PASS ok in 2.7 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
 give.memfd.MADV_DONTNEED INFO ok: statm RSS -65536 KiB, pages still cached=16384, data zeroed=0, file KiB 65536->65536
 give.private.MADV_DONTNEED PASS ok in 1.0 ms: statm RSS -65536 KiB, smaps Rss -65536 Pss -65536 KiB (64 MiB, 1 view), pages still cached=0, zero=1
 give.private.MADV_REMOVE INFO EINVAL
-place.above_4g PASS 4000 mappings without a hint, 0 below 4 GiB; range 0xfff8ea600000..0xffffac9ab000
+place.above_4g PASS 4000 mappings without a hint, 0 below 4 GiB; range 0xfff8d8e00000..0xffff9b0a1000
 place.existing_low INFO 0 mappings of this process already below 4 GiB (lowest 0x0)
-file.dir INFO /home/ollie/build/t02/run/rc.6957
+file.dir INFO /home/ollie/build/t02/run/rc.13801
+file.fs INFO filesystem type 0x9123683e (btrfs), block 4096
 file.xattr.file PASS set ok, get ok, list ok, remove ok
 file.xattr.dir PASS set ok, get ok, list ok, remove ok
 file.xattr.symlink INFO lsetxattr: set EPERM (needs a sidecar)
@@ -145,7 +195,7 @@ file.name_256 PASS create: ENAMETOOLONG
 file.case INFO names are case-sensitive
 file.unix.relative PASS bind+connect "sock" after chdir: ok
 file.unix.max_path INFO longest relative socket path 108 bytes, then ENAMETOOLONG
-file.unix.deep_dir PASS relative bind in a directory with a 273-byte path: ok
+file.unix.deep_dir PASS relative bind in a directory with a 274-byte path: ok
 file.unix.procfd PASS bind+connect "/proc/self/fd/3/sock" for that directory without chdir: ok
 file.flock PASS lock ok, second open while held EAGAIN, after unlock ok
 file.o_tmpfile PASS ok
@@ -155,14 +205,16 @@ file.inotify.attrib PASS file watch: ATTRIB; dir watch: ATTRIB
 file.inotify.rename PASS file watch: MOVE_SELF; dir watch: MOVED_FROM|MOVED_TO
 file.inotify.unlink_open PASS unlink while open: file watch: ATTRIB; dir watch: DELETE
 file.inotify.last_close INFO then close: file watch: CLOSE_WRITE|DELETE_SELF|IGNORED
-file.statx_btime PASS birth time reported (1797989085.913315612)
-thread.start PASS 1000 of 1000 threads with 512 KiB stacks started, 11 us each
-thread.cost INFO maps lines 26 -> 2026, virtual 34 -> 597 MiB (576 KiB per thread), resident +12 KiB per thread
+file.statx_btime PASS birth time reported (1797989617.036562650)
+thread.start PASS 1000 of 1000 threads with 512 KiB stacks started, 17 us each
+thread.cost INFO maps lines 26 -> 2026, virtual 35 -> 597 MiB (576 KiB per thread), resident +12 KiB per thread
+signal.faults PASS SIGSEGV, SIGILL, SIGTRAP caught by our handlers: 3 of 3 on the calling thread, 3 of 3 on a new thread
+signal.self PASS SIGUSR2 to the calling thread ran our handler 1 time(s)
 signal.read PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
 signal.poll PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
 signal.epoll_wait PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
 signal.futex_wait PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
-signal.cond_wait PASS handler ran 1 time(s), returned because of the signal: no (0 early returns)
+signal.cond_wait PASS handler ran 1 time(s); pthread_cond_wait returned before its condition was set: 0 time(s) before the signal, 0 after
 signal.connect PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
 epoll.pollable PASS poll(epfd): 0 before, 1 after an event
 epoll.nested PASS epfd inside another epoll: add ok, wait=1
@@ -170,20 +222,396 @@ epoll.eventfd PASS eventfd write wakes epoll
 epoll.regular_file PASS epoll_ctl ADD on a regular file: EPERM
 epoll.edge PASS EPOLLET: 1, then 0 unread, then 1 after a new write
 epoll.oneshot PASS EPOLLONESHOT: 1, then 0, then 1 after EPOLL_CTL_MOD
-epoll.timerfd PASS 20 ms timer woke epoll after 20.55 ms
-summary INFO pass=68 fail=0
+epoll.timerfd PASS 20 ms timer woke epoll after 28.01 ms
+summary INFO pass=72 fail=0
 rulecheck DONE
 
-================ LINUX, dir on the shared Mac folder: file/epoll lines that differ ================
-file.xattr.max_value INFO largest single value 65536 bytes (kernel limit)
-file.case INFO names are case-INSENSITIVE
-file.unix.max_path INFO longest relative socket path 79 bytes, then EINVAL
-file.o_tmpfile FAIL EOPNOTSUPP
-file.statx_btime FAIL birth time not reported (0.000000000)
-epoll.regular_file FAIL epoll_ctl ADD on a regular file: ok
-summary INFO pass=65 fail=3
-
-================ LINUX, dir on a temporary ext4 image: file lines that differ ================
-file.xattr.max_value INFO largest single value 4040 bytes, above that ENOSPC
+================ API 30, installed app ================
+# mode: app
+# API 30, Android/sdk_phone_arm64/emulator_arm64:11/RSR1.210722.013.A4/10160917:userdebug/test-keys
+# kernel 5.4.86-android11-2-00006-gae78026f427c-ab7595864, page size 4096, getenforce Enforcing
+signal.preexisting INFO handlers: SEGV=handler BUS=handler ILL=handler TRAP=handler QUIT=default USR1=default USR2=default PIPE=default SYS=handler
+signal.blocked INFO blocked on the calling thread: QUIT USR1 PIPE
+env.sandbox INFO selinux=u:r:untrusted_app:s0:c130,c256,c512,c768 uid=10130 10130 10130 10130 seccomp=2 (2 = filter) no_new_privs=0
+env.page_size INFO 4096 bytes
+env.kernel INFO Linux 5.4.86-android11-2-00006-gae78026f427c-ab7595864 aarch64
+env.hwcap INFO AT_HWCAP=0xefb3ffff AT_HWCAP2=0x183 LSE(atomics)=yes MTE=no
+env.ctr_el0 INFO 0x9444c004 IDC=1 DIC=0 (1 = that cache maintenance step is not needed on this CPU)
+env.cpus INFO 4 online
+env.limits INFO uid=10130 open files soft=32768 hard=32768, processes soft=7858
+env.max_map_count INFO not readable (EACCES)
+env.map_limit INFO about 65536 mappings, then ENOMEM (1966 before the probe)
+env.va_bits INFO highest user address space: 39 bits (512 GiB); plain mmap gave 0x7efb000000, stack at 0x7bfe9c4f40
+env.va_reservable INFO 497 GiB reservable as PROT_NONE in 17 mappings (1 GiB minimum chunk)
+jit.memfd_create PASS ok
+jit.views PASS RW view ok, RX view ok
+jit.write_run_patch PASS first 0x11112222, patched 0x33334444, fault none
+jit.threads PASS 10000 patches, 40131859 calls on 7 other threads, wrong patched=0 others=0
+jit.cross_thread PASS 10000 functions written here, run on another thread after ISB, wrong=0
+jit.time INFO write+flush+run 120.5 ns, run alone 0.8 ns (3 instructions, 100000 rounds)
+jit.give_back PASS MADV_REMOVE on RW view ok, RX view then reads 0x0
+jit.anon_mprotect_rx INFO ok, runs
+jit.anon_rwx INFO allowed
+jit.anon_shared_alias_rx PASS mprotect(alias, RX) ok; wrote via RW, ran via alias: 0x55556666, 0x77778888
+jit.memfd_alias_rx PASS mprotect(alias, RX) ok; wrote via RW, ran via alias: 0x55556666, 0x77778888
+tag.this_thread INFO PR_GET_TAGGED_ADDR_CTRL=1 on the calling thread (bit 0 = tagged system call arguments on)
+tag.heap INFO top byte of malloc(64)=0xb4, malloc(8 MiB)=0xb4, mmap=0x00 (0xb400007ca85f0550, 0xb400007bfd0ce040, 0x7efadb1000)
+tag.heap_syscall INFO write() of a malloc pointer: ok
+tag.bit63 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.bit62 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.bits63+62 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.syscall_abi_off.bit63 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_off.bit62 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_off.bits63+62 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_on.bit63 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_on.bit62 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_on.bits63+62 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+alias.memfd.both_ways PASS writes through either view seen by the other
+alias.memfd.unmap_alias PASS unmapping one alias leaves source and other alias intact
+alias.memfd.subrange PASS 3 pages at page offset 3
+alias.memfd.fixed_over PASS alias placed over an existing mapping, neighbours untouched (ok)
+alias.memfd.ring PASS second half of a region re-pointed at its first half
+alias.memfd.prot_one_view PASS mprotect(alias, R) ok: alias write faults=1, source writable=1, alias sees source write=1
+alias.memfd.alias_of_alias PASS ok
+alias.memfd.ro_source INFO alias of a read-only view is writable
+alias.memfd.unmap_source PASS source unmapped, alias still reads and writes
+alias.mremap.both_ways PASS writes through either view seen by the other
+alias.mremap.unmap_alias PASS unmapping one alias leaves source and other alias intact
+alias.mremap.subrange PASS 3 pages at page offset 3
+alias.mremap.fixed_over PASS alias placed over an existing mapping, neighbours untouched (ok)
+alias.mremap.ring PASS second half of a region re-pointed at its first half
+alias.mremap.prot_one_view PASS mprotect(alias, R) ok: alias write faults=1, source writable=1, alias sees source write=1
+alias.mremap.alias_of_alias PASS ok
+alias.mremap.ro_source INFO alias of a read-only view is read-only; mprotect to RW: ok, then writable
+alias.mremap.unmap_source PASS source unmapped, alias still reads and writes
+alias.mremap.private_source INFO mremap(0) of MAP_PRIVATE memory: EINVAL
+alias.mremap.two_objects INFO range over two mappings: call succeeds, but the part from the second mapping faults (SIGBUS past the first object)
+alias.mremap.replaced_page INFO alias over a replaced page shows the ORIGINAL object's page (vm_remap would show the new page)
+alias.memfd.cost_many_regions PASS 5000 aliases of 16 KiB: alias 626 ns, unalias 268 ns, region create 42863 ns; maps lines +5005 for sources, +5000 for aliases (total 11988); fds +5005
+alias.memfd_pool.cost_many_regions PASS 5000 aliases of 16 KiB: alias 486 ns, unalias 249 ns, region create 458 ns; maps lines +5000 for sources, +5000 for aliases (total 11988); fds +1
+alias.mremap.cost_many_regions PASS 5000 aliases of 16 KiB: alias 548 ns, unalias 201 ns, region create 882 ns; maps lines +5000 for sources, +5000 for aliases (total 11988); fds +0
+alias.memfd.cost_one_region PASS 5000 aliases of 16 KiB: alias 414 ns, unalias 176 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 6989); fds +1
+alias.mremap.cost_one_region PASS 5000 aliases of 16 KiB: alias 398 ns, unalias 181 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 6989); fds +0
+give.anon_shared.MADV_REMOVE PASS ok in 3.0 ms: statm RSS -131008 KiB, smaps Rss -131064 Pss -65528 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1
+give.anon_shared.MADV_DONTNEED INFO ok: statm RSS -65536 KiB, pages still cached=16384, data zeroed=0
+give.anon_shared.via_alias PASS ok in 2.3 ms: statm RSS -127808 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1
+give.anon_shared.ro_view INFO MADV_REMOVE through a read-only view: EACCES
+give.memfd.MADV_REMOVE PASS ok in 2.2 ms: statm RSS -131008 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
+give.memfd.PUNCH_HOLE PASS ok in 2.6 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
+give.memfd.MADV_DONTNEED INFO ok: statm RSS -65536 KiB, pages still cached=16384, data zeroed=0, file KiB 65536->65536
+give.private.MADV_DONTNEED PASS ok in 1.0 ms: statm RSS -65468 KiB, smaps Rss -65536 Pss -65536 KiB (64 MiB, 1 view), pages still cached=0, zero=1
+give.private.MADV_REMOVE INFO EINVAL
+place.above_4g PASS 4000 mappings without a hint, 0 below 4 GiB; range 0x753e5df000..0x7efadb1000
+place.existing_low INFO 88 mappings of this process already below 4 GiB (lowest 0x12c00000)
+file.dir INFO /data/data/org.purplish.rulecheck/files/rc.2050
+file.fs INFO filesystem type 0xef53 (ext4), block 4096
+file.xattr.file PASS set ok, get ok, list ok, remove ok
+file.xattr.dir PASS set ok, get ok, list ok, remove ok
+file.xattr.symlink INFO lsetxattr: set EPERM (needs a sidecar)
+file.xattr.fifo INFO set EPERM (needs a sidecar)
+file.xattr.socket INFO set EPERM (needs a sidecar)
+file.xattr.mode_bits INFO setxattr on a 0444 file: EACCES; getxattr on a 0000 file: EACCES
+file.xattr.missing PASS getxattr of an absent name: ENODATA (61)
+file.xattr.max_value INFO largest single value 3968 bytes, above that ENOSPC
 file.xattr.many INFO 3 attributes of 1024 bytes on one file, then ENOSPC
-summary INFO pass=68 fail=0
+file.mkfifo PASS ok
+file.symlink PASS ok
+file.hardlink INFO link(): EACCES
+file.name_200 PASS create: ok
+file.name_255 PASS create: ok
+file.name_256 PASS create: ENAMETOOLONG
+file.case INFO names are case-sensitive
+file.unix.relative PASS bind+connect "sock" after chdir: ok
+file.unix.max_path INFO longest relative socket path 108 bytes, then ENAMETOOLONG
+file.unix.deep_dir PASS relative bind in a directory with a 287-byte path: ok
+file.unix.procfd PASS bind+connect "/proc/self/fd/50/sock" for that directory without chdir: ok
+file.flock PASS lock ok, second open while held EAGAIN, after unlock ok
+file.o_tmpfile PASS ok
+file.o_tmpfile_link INFO linkat() of an O_TMPFILE: EACCES
+file.inotify.write PASS file watch: MODIFY; dir watch: MODIFY
+file.inotify.attrib PASS file watch: ATTRIB; dir watch: ATTRIB
+file.inotify.rename PASS file watch: MOVE_SELF; dir watch: MOVED_FROM|MOVED_TO
+file.inotify.unlink_open PASS unlink while open: file watch: ATTRIB; dir watch: DELETE
+file.inotify.last_close INFO then close: file watch: CLOSE_WRITE|DELETE_SELF|IGNORED
+file.statx_btime PASS birth time reported (1797989598.096000013)
+thread.start PASS 1000 of 1000 threads with 512 KiB stacks started, 20 us each
+thread.cost INFO maps lines 1988 -> 9251, virtual 13431 -> 29989 MiB (16956 KiB per thread), resident +11 KiB per thread
+signal.faults PASS SIGSEGV, SIGILL, SIGTRAP caught by our handlers: 3 of 3 on the calling thread, 3 of 3 on a new thread
+signal.self PASS SIGUSR2 to the calling thread ran our handler 1 time(s)
+signal.read PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.poll PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.epoll_wait PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.futex_wait PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.cond_wait FAIL handler ran 1 time(s); pthread_cond_wait returned before its condition was set: 0 time(s) before the signal, 1 after
+signal.connect PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+epoll.pollable PASS poll(epfd): 0 before, 1 after an event
+epoll.nested PASS epfd inside another epoll: add ok, wait=1
+epoll.eventfd PASS eventfd write wakes epoll
+epoll.regular_file PASS epoll_ctl ADD on a regular file: EPERM
+epoll.edge PASS EPOLLET: 1, then 0 unread, then 1 after a new write
+epoll.oneshot PASS EPOLLONESHOT: 1, then 0, then 1 after EPOLL_CTL_MOD
+epoll.timerfd PASS 20 ms timer woke epoll after 20.14 ms
+summary INFO pass=71 fail=1
+rulecheck DONE
+# avc: denied { link } for name="#tmpfile" dev="dm-4" scontext=u:r:untrusted_app:s0:c130,c256,c512,c768 tcontext=u:object_r:app_data_file:s0:c130,c256,c512,c768 tclass=file permissive=0 app=org.purplish.rulecheck
+# avc: denied { link } for name="target" dev="dm-4" scontext=u:r:untrusted_app:s0:c130,c256,c512,c768 tcontext=u:object_r:app_data_file:s0:c130,c256,c512,c768 tclass=file permissive=0 app=org.purplish.rulecheck
+# avc: denied { read } for name="max_map_count" dev="proc" scontext=u:r:untrusted_app:s0:c130,c256,c512,c768 tcontext=u:object_r:proc_max_map_count:s0 tclass=file permissive=0 app=org.purplish.rulecheck
+
+================ API 36, installed app ================
+# mode: app
+# API 36, Android/sdk_phone64_arm64/emu64a:16/BE2A.250530.026.D1/13818094:userdebug/test-keys
+# kernel 6.6.66-android15-8-gb66429556fb8-ab13070261-4k, page size 4096, getenforce Enforcing
+signal.preexisting INFO handlers: SEGV=handler BUS=handler ILL=handler TRAP=handler QUIT=default USR1=default USR2=default PIPE=default SYS=handler
+signal.blocked INFO blocked on the calling thread: QUIT USR1 PIPE
+env.sandbox INFO selinux=u:r:untrusted_app:s0:c150,c256,c512,c768 uid=10150 10150 10150 10150 seccomp=2 (2 = filter) no_new_privs=0
+env.page_size INFO 4096 bytes
+env.kernel INFO Linux 6.6.66-android15-8-gb66429556fb8-ab13070261-4k aarch64
+env.hwcap INFO AT_HWCAP=0xefb3ffff AT_HWCAP2=0x105383 LSE(atomics)=yes MTE=no
+env.ctr_el0 INFO 0x9444c004 IDC=1 DIC=0 (1 = that cache maintenance step is not needed on this CPU)
+env.cpus INFO 4 online
+env.limits INFO uid=10150 open files soft=32768 hard=32768, processes soft=9801
+env.max_map_count INFO not readable (EACCES)
+env.map_limit INFO about 65976 mappings, then ENOMEM (2926 before the probe)
+env.va_bits INFO highest user address space: 39 bits (512 GiB); plain mmap gave 0x7435174000, stack at 0x7139ac8f90
+env.va_reservable INFO 491 GiB reservable as PROT_NONE in 12 mappings (1 GiB minimum chunk)
+jit.memfd_create PASS ok
+jit.views PASS RW view ok, RX view ok
+jit.write_run_patch PASS first 0x11112222, patched 0x33334444, fault none
+jit.threads PASS 10000 patches, 36443564 calls on 7 other threads, wrong patched=0 others=0
+jit.cross_thread PASS 10000 functions written here, run on another thread after ISB, wrong=0
+jit.time INFO write+flush+run 128.7 ns, run alone 0.8 ns (3 instructions, 100000 rounds)
+jit.give_back PASS MADV_REMOVE on RW view ok, RX view then reads 0x0
+jit.anon_mprotect_rx INFO ok, runs
+jit.anon_rwx INFO allowed
+jit.anon_shared_alias_rx PASS mprotect(alias, RX) ok; wrote via RW, ran via alias: 0x55556666, 0x77778888
+jit.memfd_alias_rx PASS mprotect(alias, RX) ok; wrote via RW, ran via alias: 0x55556666, 0x77778888
+tag.this_thread INFO PR_GET_TAGGED_ADDR_CTRL=1 on the calling thread (bit 0 = tagged system call arguments on)
+tag.heap INFO top byte of malloc(64)=0xb4, malloc(8 MiB)=0xb4, mmap=0x00 (0xb4000071949662b0, 0xb4000070d99e7000, 0x743516f000)
+tag.heap_syscall INFO write() of a malloc pointer: ok
+tag.bit63 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.bit62 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.bits63+62 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.syscall_abi_off.bit63 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_off.bit62 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_off.bits63+62 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_on.bit63 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_on.bit62 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_on.bits63+62 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+alias.memfd.both_ways PASS writes through either view seen by the other
+alias.memfd.unmap_alias PASS unmapping one alias leaves source and other alias intact
+alias.memfd.subrange PASS 3 pages at page offset 3
+alias.memfd.fixed_over PASS alias placed over an existing mapping, neighbours untouched (ok)
+alias.memfd.ring PASS second half of a region re-pointed at its first half
+alias.memfd.prot_one_view PASS mprotect(alias, R) ok: alias write faults=1, source writable=1, alias sees source write=1
+alias.memfd.alias_of_alias PASS ok
+alias.memfd.ro_source INFO alias of a read-only view is writable
+alias.memfd.unmap_source PASS source unmapped, alias still reads and writes
+alias.mremap.both_ways PASS writes through either view seen by the other
+alias.mremap.unmap_alias PASS unmapping one alias leaves source and other alias intact
+alias.mremap.subrange PASS 3 pages at page offset 3
+alias.mremap.fixed_over PASS alias placed over an existing mapping, neighbours untouched (ok)
+alias.mremap.ring PASS second half of a region re-pointed at its first half
+alias.mremap.prot_one_view PASS mprotect(alias, R) ok: alias write faults=1, source writable=1, alias sees source write=1
+alias.mremap.alias_of_alias PASS ok
+alias.mremap.ro_source INFO alias of a read-only view is read-only; mprotect to RW: ok, then writable
+alias.mremap.unmap_source PASS source unmapped, alias still reads and writes
+alias.mremap.private_source INFO mremap(0) of MAP_PRIVATE memory: EINVAL
+alias.mremap.two_objects INFO range over two mappings: call succeeds, but the part from the second mapping faults (SIGBUS past the first object)
+alias.mremap.replaced_page INFO alias over a replaced page shows the ORIGINAL object's page (vm_remap would show the new page)
+alias.memfd.cost_many_regions PASS 5000 aliases of 16 KiB: alias 1953 ns, unalias 845 ns, region create 28515 ns; maps lines +5023 for sources, +5000 for aliases (total 13043); fds +5012
+alias.memfd_pool.cost_many_regions PASS 5000 aliases of 16 KiB: alias 1341 ns, unalias 757 ns, region create 886 ns; maps lines +5000 for sources, +5000 for aliases (total 13043); fds +2
+alias.mremap.cost_many_regions PASS 5000 aliases of 16 KiB: alias 1461 ns, unalias 662 ns, region create 1190 ns; maps lines +5000 for sources, +5000 for aliases (total 13043); fds +0
+alias.memfd.cost_one_region PASS 5000 aliases of 16 KiB: alias 822 ns, unalias 557 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 8044); fds +1
+alias.mremap.cost_one_region PASS 5000 aliases of 16 KiB: alias 1174 ns, unalias 552 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 8044); fds +0
+give.anon_shared.MADV_REMOVE PASS ok in 2.3 ms: statm RSS -131016 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1
+give.anon_shared.MADV_DONTNEED INFO ok: statm RSS -65536 KiB, pages still cached=16384, data zeroed=0
+give.anon_shared.via_alias PASS ok in 2.2 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1
+give.anon_shared.ro_view INFO MADV_REMOVE through a read-only view: EACCES
+give.memfd.MADV_REMOVE PASS ok in 2.1 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
+give.memfd.PUNCH_HOLE PASS ok in 2.8 ms: statm RSS -131072 KiB, smaps Rss -131052 Pss -65516 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
+give.memfd.MADV_DONTNEED INFO ok: statm RSS -65536 KiB, pages still cached=16384, data zeroed=0, file KiB 65536->65536
+give.private.MADV_DONTNEED PASS ok in 1.0 ms: statm RSS -65460 KiB, smaps Rss -65536 Pss -65536 KiB (64 MiB, 1 view), pages still cached=0, zero=1
+give.private.MADV_REMOVE INFO EINVAL
+place.above_4g PASS 4000 mappings without a hint, 0 below 4 GiB; range 0x6999200000..0x743516f000
+place.existing_low INFO 96 mappings of this process already below 4 GiB (lowest 0x2000000)
+file.dir INFO /data/data/org.purplish.rulecheck/files/rc.2415
+file.fs INFO filesystem type 0xef53 (ext4), block 4096
+file.xattr.file PASS set ok, get ok, list ok, remove ok
+file.xattr.dir PASS set ok, get ok, list ok, remove ok
+file.xattr.symlink INFO lsetxattr: set EPERM (needs a sidecar)
+file.xattr.fifo INFO set EPERM (needs a sidecar)
+file.xattr.socket INFO set EPERM (needs a sidecar)
+file.xattr.mode_bits INFO setxattr on a 0444 file: EACCES; getxattr on a 0000 file: EACCES
+file.xattr.missing PASS getxattr of an absent name: ENODATA (61)
+file.xattr.max_value INFO largest single value 3968 bytes, above that ENOSPC
+file.xattr.many INFO 3 attributes of 1024 bytes on one file, then ENOSPC
+file.mkfifo PASS ok
+file.symlink PASS ok
+file.hardlink INFO link(): EACCES
+file.name_200 PASS create: ok
+file.name_255 PASS create: ok
+file.name_256 PASS create: ENAMETOOLONG
+file.case INFO names are case-sensitive
+file.unix.relative PASS bind+connect "sock" after chdir: ok
+file.unix.max_path INFO longest relative socket path 108 bytes, then ENAMETOOLONG
+file.unix.deep_dir PASS relative bind in a directory with a 287-byte path: ok
+file.unix.procfd PASS bind+connect "/proc/self/fd/109/sock" for that directory without chdir: ok
+file.flock PASS lock ok, second open while held EAGAIN, after unlock ok
+file.o_tmpfile PASS ok
+file.o_tmpfile_link INFO linkat() of an O_TMPFILE: EACCES
+file.inotify.write PASS file watch: MODIFY; dir watch: MODIFY
+file.inotify.attrib PASS file watch: ATTRIB; dir watch: ATTRIB
+file.inotify.rename PASS file watch: MOVE_SELF; dir watch: MOVED_FROM|MOVED_TO
+file.inotify.unlink_open PASS unlink while open: file watch: ATTRIB; dir watch: DELETE
+file.inotify.last_close INFO then close: file watch: CLOSE_WRITE|DELETE_SELF|IGNORED
+file.statx_btime PASS birth time reported (1797989549.384000012)
+thread.start PASS 1000 of 1000 threads with 512 KiB stacks started, 42 us each
+thread.cost INFO maps lines 3045 -> 9938, virtual 16457 -> 33051 MiB (16992 KiB per thread), resident +8 KiB per thread
+signal.faults PASS SIGSEGV, SIGILL, SIGTRAP caught by our handlers: 3 of 3 on the calling thread, 3 of 3 on a new thread
+signal.self PASS SIGUSR2 to the calling thread ran our handler 1 time(s)
+signal.read PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.poll PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.epoll_wait PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.futex_wait PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.cond_wait FAIL handler ran 1 time(s); pthread_cond_wait returned before its condition was set: 0 time(s) before the signal, 1 after
+signal.connect PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+epoll.pollable PASS poll(epfd): 0 before, 1 after an event
+epoll.nested PASS epfd inside another epoll: add ok, wait=1
+epoll.eventfd PASS eventfd write wakes epoll
+epoll.regular_file PASS epoll_ctl ADD on a regular file: EPERM
+epoll.edge PASS EPOLLET: 1, then 0 unread, then 1 after a new write
+epoll.oneshot PASS EPOLLONESHOT: 1, then 0, then 1 after EPOLL_CTL_MOD
+epoll.timerfd PASS 20 ms timer woke epoll after 20.36 ms
+summary INFO pass=71 fail=1
+rulecheck DONE
+# avc:  denied  { link } for  name="#tmpfile" dev="dm-52" scontext=u:r:untrusted_app:s0:c150,c256,c512,c768 tcontext=u:object_r:app_data_file:s0:c150,c256,c512,c768 tclass=file permissive=0 app=org.purplish.rulecheck
+# avc:  denied  { link } for  name="target" dev="dm-52" scontext=u:r:untrusted_app:s0:c150,c256,c512,c768 tcontext=u:object_r:app_data_file:s0:c150,c256,c512,c768 tclass=file permissive=0 app=org.purplish.rulecheck
+# avc:  denied  { read } for  name="max_map_count" dev="proc" scontext=u:r:untrusted_app:s0:c150,c256,c512,c768 tcontext=u:object_r:proc_max_map_count:s0 tclass=file permissive=0 app=org.purplish.rulecheck
+
+================ API 36, adb shell (CONTRAST ONLY, not what an app may do) ================
+# mode: shell
+# API 36, Android/sdk_phone64_arm64/emu64a:16/BE2A.250530.026.D1/13818094:userdebug/test-keys
+# kernel 6.6.66-android15-8-gb66429556fb8-ab13070261-4k, page size 4096, getenforce Enforcing
+signal.preexisting INFO handlers: SEGV=handler BUS=handler ILL=handler TRAP=handler QUIT=default USR1=default USR2=default PIPE=default SYS=handler
+signal.blocked INFO blocked on the calling thread: none
+env.sandbox INFO selinux=u:r:shell:s0 uid=2000 2000 2000 2000 seccomp=0 (2 = filter) no_new_privs=0
+env.page_size INFO 4096 bytes
+env.kernel INFO Linux 6.6.66-android15-8-gb66429556fb8-ab13070261-4k aarch64
+env.hwcap INFO AT_HWCAP=0xefb3ffff AT_HWCAP2=0x105383 LSE(atomics)=yes MTE=no
+env.ctr_el0 INFO 0x9444c004 IDC=1 DIC=0 (1 = that cache maintenance step is not needed on this CPU)
+env.cpus INFO 4 online
+env.limits INFO uid=2000 open files soft=32768 hard=32768, processes soft=9801
+env.max_map_count INFO not readable (EACCES)
+env.map_limit INFO about 65535 mappings, then ENOMEM (121 before the probe)
+env.va_bits INFO highest user address space: 39 bits (512 GiB); plain mmap gave 0x79a2b79000, stack at 0x7ffe3cdb50
+env.va_reservable INFO 501 GiB reservable as PROT_NONE in 11 mappings (1 GiB minimum chunk)
+jit.memfd_create PASS ok
+jit.views PASS RW view ok, RX view ok
+jit.write_run_patch PASS first 0x11112222, patched 0x33334444, fault none
+jit.threads PASS 10000 patches, 15199824 calls on 7 other threads, wrong patched=0 others=0
+jit.cross_thread PASS 10000 functions written here, run on another thread after ISB, wrong=0
+jit.time INFO write+flush+run 129.1 ns, run alone 0.7 ns (3 instructions, 100000 rounds)
+jit.give_back PASS MADV_REMOVE on RW view ok, RX view then reads 0x0
+jit.anon_mprotect_rx INFO ok, runs
+jit.anon_rwx INFO allowed
+jit.anon_shared_alias_rx PASS mprotect(alias, RX) ok; wrote via RW, ran via alias: 0x55556666, 0x77778888
+jit.memfd_alias_rx PASS mprotect(alias, RX) ok; wrote via RW, ran via alias: 0x55556666, 0x77778888
+tag.this_thread INFO PR_GET_TAGGED_ADDR_CTRL=1 on the calling thread (bit 0 = tagged system call arguments on)
+tag.heap INFO top byte of malloc(64)=0xb4, malloc(8 MiB)=0xb4, mmap=0x00 (0xb4000078c089ad30, 0xb40000770fe57000, 0x79a2b79000)
+tag.heap_syscall INFO write() of a malloc pointer: ok
+tag.bit63 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.bit62 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.bits63+62 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.syscall_abi_off.bit63 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_off.bit62 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_off.bits63+62 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_on.bit63 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_on.bit62 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+tag.syscall_abi_on.bits63+62 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=1, prctl ok)
+alias.memfd.both_ways PASS writes through either view seen by the other
+alias.memfd.unmap_alias PASS unmapping one alias leaves source and other alias intact
+alias.memfd.subrange PASS 3 pages at page offset 3
+alias.memfd.fixed_over PASS alias placed over an existing mapping, neighbours untouched (ok)
+alias.memfd.ring PASS second half of a region re-pointed at its first half
+alias.memfd.prot_one_view PASS mprotect(alias, R) ok: alias write faults=1, source writable=1, alias sees source write=1
+alias.memfd.alias_of_alias PASS ok
+alias.memfd.ro_source INFO alias of a read-only view is writable
+alias.memfd.unmap_source PASS source unmapped, alias still reads and writes
+alias.mremap.both_ways PASS writes through either view seen by the other
+alias.mremap.unmap_alias PASS unmapping one alias leaves source and other alias intact
+alias.mremap.subrange PASS 3 pages at page offset 3
+alias.mremap.fixed_over PASS alias placed over an existing mapping, neighbours untouched (ok)
+alias.mremap.ring PASS second half of a region re-pointed at its first half
+alias.mremap.prot_one_view PASS mprotect(alias, R) ok: alias write faults=1, source writable=1, alias sees source write=1
+alias.mremap.alias_of_alias PASS ok
+alias.mremap.ro_source INFO alias of a read-only view is read-only; mprotect to RW: ok, then writable
+alias.mremap.unmap_source PASS source unmapped, alias still reads and writes
+alias.mremap.private_source INFO mremap(0) of MAP_PRIVATE memory: EINVAL
+alias.mremap.two_objects INFO range over two mappings: call succeeds, but the part from the second mapping faults (SIGBUS past the first object)
+alias.mremap.replaced_page INFO alias over a replaced page shows the ORIGINAL object's page (vm_remap would show the new page)
+alias.memfd.cost_many_regions PASS 5000 aliases of 16 KiB: alias 856 ns, unalias 631 ns, region create 1464 ns; maps lines +5002 for sources, +5001 for aliases (total 10125); fds +5000
+alias.memfd_pool.cost_many_regions PASS 5000 aliases of 16 KiB: alias 760 ns, unalias 472 ns, region create 752 ns; maps lines +5000 for sources, +5000 for aliases (total 10125); fds +1
+alias.mremap.cost_many_regions PASS 5000 aliases of 16 KiB: alias 840 ns, unalias 973 ns, region create 1548 ns; maps lines +5000 for sources, +5000 for aliases (total 10125); fds +0
+alias.memfd.cost_one_region PASS 5000 aliases of 16 KiB: alias 794 ns, unalias 510 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 5126); fds +1
+alias.mremap.cost_one_region PASS 5000 aliases of 16 KiB: alias 1254 ns, unalias 604 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 5126); fds +0
+give.anon_shared.MADV_REMOVE PASS ok in 2.1 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1
+give.anon_shared.MADV_DONTNEED INFO ok: statm RSS -65536 KiB, pages still cached=16384, data zeroed=0
+give.anon_shared.via_alias PASS ok in 2.1 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1
+give.anon_shared.ro_view INFO MADV_REMOVE through a read-only view: EACCES
+give.memfd.MADV_REMOVE PASS ok in 2.2 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
+give.memfd.PUNCH_HOLE PASS ok in 2.3 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
+give.memfd.MADV_DONTNEED INFO ok: statm RSS -65536 KiB, pages still cached=16384, data zeroed=0, file KiB 65536->65536
+give.private.MADV_DONTNEED PASS ok in 1.0 ms: statm RSS -65436 KiB, smaps Rss -65536 Pss -65536 KiB (64 MiB, 1 view), pages still cached=0, zero=1
+give.private.MADV_REMOVE INFO EINVAL
+place.above_4g PASS 4000 mappings without a hint, 0 below 4 GiB; range 0x705073e000..0x79a2b79000
+place.existing_low INFO 0 mappings of this process already below 4 GiB (lowest 0x0)
+file.dir INFO /data/local/tmp/rc/rc.3513
+file.fs INFO filesystem type 0xef53 (ext4), block 4096
+file.xattr.file PASS set ok, get ok, list ok, remove ok
+file.xattr.dir PASS set ok, get ok, list ok, remove ok
+file.xattr.symlink INFO lsetxattr: set EPERM (needs a sidecar)
+file.xattr.fifo INFO no FIFO to test
+file.xattr.socket INFO bind: EACCES
+file.xattr.mode_bits INFO setxattr on a 0444 file: EACCES; getxattr on a 0000 file: EACCES
+file.xattr.missing PASS getxattr of an absent name: ENODATA (61)
+file.xattr.max_value INFO largest single value 3984 bytes, above that ENOSPC
+file.xattr.many INFO 3 attributes of 1024 bytes on one file, then ENOSPC
+file.mkfifo FAIL EACCES
+file.symlink PASS ok
+file.hardlink INFO link(): EACCES
+file.name_200 PASS create: ok
+file.name_255 PASS create: ok
+file.name_256 PASS create: ENAMETOOLONG
+file.case INFO names are case-sensitive
+file.unix.relative FAIL bind+connect "sock" after chdir: EACCES
+file.unix.max_path INFO longest relative socket path 0 bytes, then EACCES
+file.unix.deep_dir FAIL relative bind in a directory with a 266-byte path: EACCES
+file.unix.procfd FAIL bind+connect "/proc/self/fd/3/sock" for that directory without chdir: EACCES
+file.flock PASS lock ok, second open while held EAGAIN, after unlock ok
+file.o_tmpfile PASS ok
+file.o_tmpfile_link INFO linkat() of an O_TMPFILE: EACCES
+file.inotify.write PASS file watch: MODIFY; dir watch: MODIFY
+file.inotify.attrib PASS file watch: ATTRIB; dir watch: ATTRIB
+file.inotify.rename PASS file watch: MOVE_SELF; dir watch: MOVED_FROM|MOVED_TO
+file.inotify.unlink_open PASS unlink while open: file watch: ATTRIB; dir watch: DELETE
+file.inotify.last_close INFO then close: file watch: CLOSE_WRITE|DELETE_SELF|IGNORED
+file.statx_btime PASS birth time reported (1797989551.532000013)
+thread.start PASS 1000 of 1000 threads with 512 KiB stacks started, 45 us each
+thread.cost INFO maps lines 129 -> 7420, virtual 10534 -> 27128 MiB (16992 KiB per thread), resident +8 KiB per thread
+signal.faults PASS SIGSEGV, SIGILL, SIGTRAP caught by our handlers: 3 of 3 on the calling thread, 3 of 3 on a new thread
+signal.self PASS SIGUSR2 to the calling thread ran our handler 1 time(s)
+signal.read PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.poll PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.epoll_wait PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.futex_wait PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.cond_wait FAIL handler ran 1 time(s); pthread_cond_wait returned before its condition was set: 0 time(s) before the signal, 1 after
+signal.connect PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+epoll.pollable PASS poll(epfd): 0 before, 1 after an event
+epoll.nested PASS epfd inside another epoll: add ok, wait=1
+epoll.eventfd PASS eventfd write wakes epoll
+epoll.regular_file PASS epoll_ctl ADD on a regular file: EPERM
+epoll.edge PASS EPOLLET: 1, then 0 unread, then 1 after a new write
+epoll.oneshot PASS EPOLLONESHOT: 1, then 0, then 1 after EPOLL_CTL_MOD
+epoll.timerfd PASS 20 ms timer woke epoll after 22.32 ms
+summary INFO pass=67 fail=5
+rulecheck DONE

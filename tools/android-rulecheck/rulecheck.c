@@ -39,6 +39,7 @@
 #include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
+#include <sys/vfs.h>
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
@@ -71,6 +72,9 @@
 #define PR_SET_TAGGED_ADDR_CTRL 55
 #define PR_GET_TAGGED_ADDR_CTRL 56
 #define PR_TAGGED_ADDR_ENABLE 1
+#endif
+#ifndef HWCAP2_MTE
+#define HWCAP2_MTE (1 << 18)
 #endif
 #ifndef HWCAP_ATOMICS
 #define HWCAP_ATOMICS (1 << 8)
@@ -163,8 +167,9 @@ static void msleep(int ms) {
 static __thread sigjmp_buf g_jb;
 static __thread volatile sig_atomic_t g_armed;
 static __thread volatile sig_atomic_t g_sig;
-static const int g_guarded[] = {SIGSEGV, SIGBUS, SIGILL, SIGSYS};
-static struct sigaction g_old[4];
+static const int g_guarded[] = {SIGSEGV, SIGBUS, SIGILL, SIGSYS, SIGTRAP};
+#define NGUARD 5
+static struct sigaction g_old[NGUARD];
 
 static void guard_handler(int sig, siginfo_t *si, void *uc) {
     (void)si;
@@ -183,15 +188,16 @@ static void guard_install(void) {
     sa.sa_sigaction = guard_handler;
     sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
-    for (int i = 0; i < 4; i++) sigaction(g_guarded[i], &sa, &g_old[i]);
+    for (int i = 0; i < NGUARD; i++) sigaction(g_guarded[i], &sa, &g_old[i]);
 }
 
 static void guard_remove(void) {
-    for (int i = 0; i < 4; i++) sigaction(g_guarded[i], &g_old[i], NULL);
+    for (int i = 0; i < NGUARD; i++) sigaction(g_guarded[i], &g_old[i], NULL);
 }
 
 static const char *signame(int s) {
-    return s == SIGSEGV ? "SIGSEGV" : s == SIGBUS ? "SIGBUS" : s == SIGILL ? "SIGILL" : s == SIGSYS ? "SIGSYS" : "none";
+    return s == SIGSEGV ? "SIGSEGV" : s == SIGBUS ? "SIGBUS" : s == SIGILL ? "SIGILL" : s == SIGSYS ? "SIGSYS"
+           : s == SIGTRAP ? "SIGTRAP" : "none";
 }
 
 // TRY { ... } CATCH { ... }  -- the CATCH block runs if the TRY block faulted; g_sig says how.
@@ -291,13 +297,60 @@ static int memfd_sized(size_t len) {
 
 // ---------------------------------------------------------------- 1. env
 
+// Value of "Key:" in /proc/self/status, without the leading blanks.
+static void status_field(const char *st, const char *key, char *out, size_t cap) {
+    snprintf(out, cap, "?");
+    const char *p = strstr(st, key);
+    if (!p) return;
+    p += strlen(key);
+    while (*p == ' ' || *p == '\t') p++;
+    size_t n = strcspn(p, "\n");
+    snprintf(out, cap, "%.*s", (int)n, p);
+}
+
+static void check_sandbox(void) {
+    char ctx[256] = "", st[8192] = "", sec[32], nnp[32], uid[96];
+    if (read_file("/proc/self/attr/current", ctx, sizeof ctx) <= 0) snprintf(ctx, sizeof ctx, "none");
+    ctx[strcspn(ctx, "\n")] = 0;
+    read_file("/proc/self/status", st, sizeof st);
+    status_field(st, "\nSeccomp:", sec, sizeof sec);
+    status_field(st, "\nNoNewPrivs:", nnp, sizeof nnp);
+    status_field(st, "\nUid:", uid, sizeof uid);
+    for (char *c = uid; *c; c++)
+        if (*c == '\t') *c = ' ';
+    info("env.sandbox", "selinux=%s uid=%s seccomp=%s (2 = filter) no_new_privs=%s", ctx, uid, sec, nnp);
+}
+
+// How many mappings the process may have: split a reservation with mprotect until the kernel says no.
+static void probe_map_limit(void) {
+    const size_t cap = 100000;  // splits, two mappings each
+    uint8_t *r = mmap(NULL, 2 * cap * PG, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (r == MAP_FAILED) {
+        info("env.map_limit", "reserve failed %s", en(errno));
+        return;
+    }
+    long base = maps_lines();
+    size_t i = 0;
+    int e = 0;
+    for (; i < cap; i++)
+        if (mprotect(r + (2 * i + 1) * PG, PG, PROT_READ) != 0) {
+            e = errno;
+            break;
+        }
+    munmap(r, 2 * cap * PG);
+    if (e) info("env.map_limit", "about %ld mappings, then %s (%ld before the probe)", base + 2 * (long)i, en(e), base);
+    else info("env.map_limit", "more than %ld mappings (no limit hit)", base + 2 * (long)cap);
+}
+
 static void check_env(void) {
+    check_sandbox();
     info("env.page_size", "%zu bytes", PG);
     struct utsname u;
     if (uname(&u) == 0) info("env.kernel", "%s %s %s", u.sysname, u.release, u.machine);
     else info("env.kernel", "uname failed %s", en(errno));
     unsigned long hw = getauxval(AT_HWCAP), hw2 = getauxval(AT_HWCAP2);
-    info("env.hwcap", "AT_HWCAP=0x%lx AT_HWCAP2=0x%lx LSE(atomics)=%s", hw, hw2, (hw & HWCAP_ATOMICS) ? "yes" : "no");
+    info("env.hwcap", "AT_HWCAP=0x%lx AT_HWCAP2=0x%lx LSE(atomics)=%s MTE=%s", hw, hw2, (hw & HWCAP_ATOMICS) ? "yes" : "no",
+         (hw2 & HWCAP2_MTE) ? "yes" : "no");
 #if defined(__aarch64__)
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
@@ -312,7 +365,8 @@ static void check_env(void) {
          (unsigned long long)nf.rlim_cur, (unsigned long long)nf.rlim_max, (unsigned long long)np.rlim_cur);
     char b[64];
     if (read_file("/proc/sys/vm/max_map_count", b, sizeof b) > 0) info("env.max_map_count", "%ld", atol(b));
-    else info("env.max_map_count", "not readable (%s); Android's kernel default is 65530", en(errno));
+    else info("env.max_map_count", "not readable (%s)", en(errno));
+    probe_map_limit();
 
     int bits = 0;
     for (int n = 56; n >= 32; n--) {
@@ -547,6 +601,46 @@ static void check_jit(void) {
     if (p != MAP_FAILED) munmap(p, PG);
 }
 
+// A second, executable view made with mremap(old_size = 0) + mprotect, of a shared mapping.
+static void jit_alias_exec(const char *name, int fd) {
+    size_t len = 4 * PG;
+    uint8_t *w = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED | (fd < 0 ? MAP_ANONYMOUS : 0), fd, 0);
+    if (w == MAP_FAILED) {
+        check(name, 0, "mmap RW: %s", en(errno));
+        return;
+    }
+    uint8_t *x = mremap(w, 0, len, MREMAP_MAYMOVE);
+    if (x == MAP_FAILED) {
+        check(name, 0, "mremap: %s", en(errno));
+        munmap(w, len);
+        return;
+    }
+    int e = err_of(mprotect(x, len, PROT_READ | PROT_EXEC));
+    volatile uint32_t a = 0, b = 0;
+    if (!e) {
+        TRY {
+            jit_write(w, x, 0x55556666u);
+            a = ((jitfn)(void *)x)();
+            jit_write(w, x, 0x77778888u);
+            b = ((jitfn)(void *)x)();
+        }
+        CATCH {}
+    }
+    check(name, !e && a == 0x55556666u && b == 0x77778888u, "mprotect(alias, RX) %s; wrote via RW, ran via alias: 0x%x, 0x%x",
+          en(e), a, b);
+    munmap(x, len);
+    munmap(w, len);
+}
+
+static void check_jit_alias(void) {
+    jit_alias_exec("jit.anon_shared_alias_rx", -1);
+    int fd = memfd_sized(4 * PG);
+    if (fd >= 0) {
+        jit_alias_exec("jit.memfd_alias_rx", fd);
+        close(fd);
+    }
+}
+
 // ---------------------------------------------------------------- 3. tagged pointers
 
 #if defined(__aarch64__)
@@ -597,8 +691,31 @@ static void *tag_syscall(void *p) {
     return NULL;
 }
 
+// The C library's own pointer tags (Android tags heap pointers in the top byte).
+static void check_heap_tags(void) {
+    info("tag.this_thread", "PR_GET_TAGGED_ADDR_CTRL=%d on the calling thread (bit 0 = tagged system call arguments on)",
+         prctl(PR_GET_TAGGED_ADDR_CTRL, 0, 0, 0, 0));
+    void *m = malloc(64), *big = malloc((size_t)8 << 20), *mm = mmap(NULL, PG, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m && big && mm != MAP_FAILED)
+        info("tag.heap", "top byte of malloc(64)=0x%02x, malloc(8 MiB)=0x%02x, mmap=0x%02x (%p, %p, %p)",
+             (unsigned)((uintptr_t)m >> 56), (unsigned)((uintptr_t)big >> 56), (unsigned)((uintptr_t)mm >> 56), m, big, mm);
+    if (m) {
+        int fd[2];
+        if (pipe(fd) == 0) {
+            memset(m, 'h', 4);
+            info("tag.heap_syscall", "write() of a malloc pointer: %s", en(err_of(write(fd[1], m, 4))));
+            close(fd[0]);
+            close(fd[1]);
+        }
+    }
+    free(m);
+    free(big);
+    if (mm != MAP_FAILED) munmap(mm, PG);
+}
+
 static void check_tags(void) {
 #if defined(__aarch64__)
+    check_heap_tags();
     uint8_t *pg = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (pg == MAP_FAILED) {
         check("tag.mmap", 0, "%s", en(errno));
@@ -1292,6 +1409,16 @@ static void files_xattr(void) {
     }
 }
 
+static void files_fs(void) {
+    struct statfs fs;
+    if (statfs(".", &fs) != 0) return;
+    unsigned long t = (unsigned long)fs.f_type;
+    info("file.fs", "filesystem type 0x%lx (%s), block %ld", t,
+         t == 0xEF53 ? "ext4" : t == 0xF2F52010 ? "f2fs" : t == 0x9123683E ? "btrfs" : t == 0x6a656a63 ? "virtiofs/fuse"
+                     : t == 0x65735546 ? "fuse" : "other",
+         (long)fs.f_bsize);
+}
+
 static void files_names(const char *work) {
     {
         int e = err_of(mkfifo("fifo", 0600));
@@ -1454,6 +1581,7 @@ static void check_files(const char *dir) {
         return;
     }
     info("file.dir", "%s", work);
+    files_fs();
     files_xattr();
     files_names(work);
     files_inotify();
@@ -1613,6 +1741,7 @@ static void signal_one(int kind, const char *name) {
     atomic_store(&g_hits, 0);
     if (pthread_create(&th, NULL, blocker, &b) != 0) goto out;
     msleep(50);
+    int early0 = atomic_load(&b.early);  // wakeups nobody asked for, before the signal
     pthread_kill(th, SIGUSR2);
     for (int i = 0; i < 40 && !atomic_load(&b.done); i++) msleep(5);
     int interrupted = atomic_load(&b.done);
@@ -1642,8 +1771,9 @@ static void signal_one(int kind, const char *name) {
     pthread_join(th, NULL);
     if (kind == B_COND)
         check(name, hits == 1 && !interrupted && !atomic_load(&b.early),
-              "handler ran %d time(s), returned because of the signal: %s (%d early returns)", hits,
-              interrupted ? "YES" : "no", atomic_load(&b.early));
+              "handler ran %d time(s); pthread_cond_wait returned before its condition was set: %d time(s) before the "
+              "signal, %d after",
+              hits, early0, atomic_load(&b.early) - early0);
     else
         check(name, hits == 1 && interrupted && b.err == EINTR, "handler ran %d time(s), %s: ret=%d %s", hits,
               interrupted ? "interrupted" : "NOT interrupted", b.ret, en(b.err));
@@ -1658,7 +1788,61 @@ out:
     pthread_cond_destroy(&b.cv);
 }
 
+// Handlers and mask found on entry (on Android: what the runtime installed before us).
+static void signal_preexisting(void) {
+    static const struct {
+        int s;
+        const char *n;
+    } t[] = {{SIGSEGV, "SEGV"}, {SIGBUS, "BUS"},   {SIGILL, "ILL"},   {SIGTRAP, "TRAP"}, {SIGQUIT, "QUIT"},
+             {SIGUSR1, "USR1"}, {SIGUSR2, "USR2"}, {SIGPIPE, "PIPE"}, {SIGSYS, "SYS"}};
+    sigset_t cur;
+    pthread_sigmask(SIG_BLOCK, NULL, &cur);
+    char h[400] = "", b[200] = "";
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        struct sigaction sa;
+        if (sigaction(t[i].s, NULL, &sa) != 0) continue;
+        const char *kind = (sa.sa_flags & SA_SIGINFO) ? "handler"
+                           : sa.sa_handler == SIG_DFL ? "default"
+                           : sa.sa_handler == SIG_IGN ? "ignored"
+                                                      : "handler";
+        snprintf(h + strlen(h), sizeof h - strlen(h), " %s=%s", t[i].n, kind);
+        if (sigismember(&cur, t[i].s)) snprintf(b + strlen(b), sizeof b - strlen(b), " %s", t[i].n);
+    }
+    info("signal.preexisting", "handlers:%s", h);
+    info("signal.blocked", "blocked on the calling thread:%s", b[0] ? b : " none");
+}
+
+// Faults raised on purpose, caught by our handlers.
+static void *fault_thread(void *arg) {
+    int *ok = arg;
+    uint8_t *p = mmap(NULL, PG, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    volatile int n = 0;
+    TRY { *(volatile uint8_t *)p = 1; }
+    CATCH { n += g_sig == SIGSEGV; }
+#if defined(__aarch64__)
+    TRY { __asm__ volatile("udf #0"); }
+    CATCH { n += g_sig == SIGILL; }
+    TRY { __asm__ volatile("brk #0"); }
+    CATCH { n += g_sig == SIGTRAP; }
+#endif
+    munmap(p, PG);
+    *ok = n;
+    return NULL;
+}
+
+static void signal_faults(void) {
+    int here = 0, there = 0;
+    fault_thread(&here);
+    pthread_t th;
+    if (pthread_create(&th, NULL, fault_thread, &there) == 0) pthread_join(th, NULL);
+    check("signal.faults", here == 3 && there == 3,
+          "SIGSEGV, SIGILL, SIGTRAP caught by our handlers: %d of 3 on the calling thread, %d of 3 on a new thread", here,
+          there);
+}
+
 static void check_signals(void) {
+    signal_faults();
     struct sigaction sa, old;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_usr2;  // no SA_RESTART
@@ -1671,6 +1855,11 @@ static void check_signals(void) {
     sigemptyset(&set);
     sigaddset(&set, SIGUSR2);
     pthread_sigmask(SIG_UNBLOCK, &set, &oldset);
+    atomic_store(&g_hits, 0);
+    pthread_kill(pthread_self(), SIGUSR2);
+    msleep(10);
+    check("signal.self", atomic_load(&g_hits) == 1, "SIGUSR2 to the calling thread ran our handler %d time(s)",
+          atomic_load(&g_hits));
     signal_one(B_READ, "signal.read");
     signal_one(B_POLL, "signal.poll");
     signal_one(B_EPOLL, "signal.epoll_wait");
@@ -1765,9 +1954,11 @@ int rulecheck_run(const char *dir, void (*out)(const char *line)) {
     g_pass = g_fail = 0;
     long ps = sysconf(_SC_PAGESIZE);
     PG = ps > 0 ? (size_t)ps : 4096;
+    signal_preexisting();  // before our own guard handlers go in
     guard_install();
     check_env();
     check_jit();
+    check_jit_alias();
     check_tags();
     check_alias();
     check_give_back();

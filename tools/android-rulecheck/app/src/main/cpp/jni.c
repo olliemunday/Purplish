@@ -1,4 +1,3 @@
-// UNBUILT: written without an Android NDK; never compiled.
 #include <jni.h>
 
 #include "rulecheck.h"
