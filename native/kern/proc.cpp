@@ -10,9 +10,6 @@
 #if defined(__APPLE__) && !defined(IOS_USER_COOPERATIVE)
 #include <pthread.h>
 #include <TargetConditionals.h>
-// <mach/mach.h> defines KERN_* macros that clash with ipc.h: declare the two calls task_times_us needs.
-extern "C" int thread_info(unsigned thread, int flavor, int* info, unsigned* count);
-extern "C" unsigned pthread_mach_thread_np(pthread_t);
 #endif
 #include <sys/stat.h>
 #include <unistd.h>
@@ -27,6 +24,7 @@ extern "C" unsigned pthread_mach_thread_np(pthread_t);
 
 #include "kern/qos.h"
 #include "kern/abi64.h"
+#include "kern/guest_abi.h"
 #include "kern/kernel.h"
 #include "kern/hostio.h"
 #include "kern/timerq.h"
@@ -463,6 +461,26 @@ constexpr uint16_t kPS_RESETIDS = 0x1, kPS_SETPGROUP = 0x2, kPS_SETSIGDEF = 0x4,
                    kPS_START_SUSPENDED = 0x80, kPS_CLOEXEC_DEFAULT = 0x4000;
 
 // File actions, in order, on `fds` (the child's table, or a copy of the caller's for SETEXEC). 0 or the
+// The host open() flags for a file action's guest flags, without O_CLOEXEC (kept in the guest's fd table).
+static inline int spawn_open_flags(int g) {
+#ifdef __APPLE__
+    return g & ~O_CLOEXEC;
+#else
+    int h = g & gabi::O_ACCMODE_;
+    if (g & gabi::O_NONBLOCK_) h |= O_NONBLOCK;
+    if (g & gabi::O_APPEND_) h |= O_APPEND;
+    if (g & gabi::O_SYNC_) h |= O_SYNC;
+    if (g & gabi::O_DSYNC_) h |= O_DSYNC;
+    if (g & gabi::O_NOFOLLOW_) h |= O_NOFOLLOW;
+    if (g & gabi::O_CREAT_) h |= O_CREAT;
+    if (g & gabi::O_EXCL_) h |= O_EXCL;
+    if (g & gabi::O_TRUNC_) h |= O_TRUNC;
+    if (g & gabi::O_NOCTTY_) h |= O_NOCTTY;
+    if (g & gabi::O_DIRECTORY_) h |= O_DIRECTORY;
+    return h;
+#endif
+}
+
 // errno of the first failing action (xnu: posix_spawn returns it and no child exists).
 int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t umask, uint32_t fap, uint32_t fa_size) {
     if (!fap) return 0;
@@ -481,13 +499,13 @@ int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t
             uint16_t mode = (uint16_t)k.mem().r32(act + 12);
             std::string gp = k.mem().read_cstr(act + 14, 1024);
             if ((int32_t)fd < 0 || fd >= maxfd) return EBADF;
-            bool wr = (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+            bool wr = (oflag & (gabi::O_WRONLY_ | gabi::O_RDWR_ | gabi::O_CREAT_ | gabi::O_TRUNC_ | gabi::O_APPEND_)) != 0;
 #ifdef IOS_USER_VFS_EXTERN
             std::string hp = wr ? k.vfs.resolve_write(gp, cwd) : k.vfs.resolve(gp, cwd);
 #else
             std::string hp = wr ? open_write_path(k, gp, cwd, oflag) : k.vfs.resolve(gp, cwd);   // copy-up, as open() does
 #endif
-            int hfd = open(hp.c_str(), oflag & ~O_CLOEXEC, (unsigned)(mode & ~umask & 07777));
+            int hfd = open(hp.c_str(), spawn_open_flags(oflag), (unsigned)(mode & ~umask & 07777));
             // /dev/console -> host /dev/stderr, as sys_open: a read open of a write-only log redirect fails, and the
             // guest console is ours to give (iOS 8 launchd spawns its boot tasks with stdin = /dev/console).
             if (hfd < 0 && (errno == EACCES || errno == ENOENT || errno == EPERM) && hp == "/dev/stderr") {
@@ -496,7 +514,7 @@ int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t
             }
             if (k.trace || hfd < 0) fprintf(stderr, "[proc] spawn file action open(%s, 0x%x) -> fd %u%s\n", gp.c_str(), oflag, fd, hfd < 0 ? " FAILED" : "");
             if (hfd < 0) return errno;
-            fds.install_at((int)fd, std::make_shared<HostFile>(hfd), (oflag & O_CLOEXEC) != 0);
+            fds.install_at((int)fd, std::make_shared<HostFile>(hfd), (oflag & gabi::O_CLOEXEC_) != 0);
             break;
         }
         case 1:  // PSFA_CLOSE
@@ -730,15 +748,11 @@ void task_times_us(const Task& t, uint64_t& u, uint64_t& s) {
     u = s = 0;
     uint64_t n = t.insns.load(std::memory_order_relaxed);
     if (n) { u = n / 1000; return; }
-#if defined(__APPLE__) && !defined(IOS_USER_COOPERATIVE)
+#ifndef IOS_USER_COOPERATIVE
     for (const Thread* th : t.threads) {
         if (!th->hthread) continue;
-        int bi[10] = {};   // thread_basic_info: user_time {sec, usec}, system_time {sec, usec}, ...
-        unsigned cnt = 10;
-        if (thread_info(pthread_mach_thread_np(th->hthread), 3 /* THREAD_BASIC_INFO */, bi, &cnt) == 0) {
-            u += (uint64_t)(uint32_t)bi[0] * 1000000 + (uint32_t)bi[1];
-            s += (uint64_t)(uint32_t)bi[2] * 1000000 + (uint32_t)bi[3];
-        }
+        uint64_t tu = 0, ts = 0;
+        if (plat::thread_cpu_times(th->hthread, &tu, &ts)) { u += tu; s += ts; }
     }
 #endif
 }
@@ -2062,6 +2076,12 @@ Ret proc_pidfdinfo(Kernel& k, int pid, uint32_t flavor, int fd, uint32_t buf, ui
     auto put32 = [&](int off, uint32_t v) { memcpy(b.data() + off, &v, 4); };
     auto put64 = [&](int off, uint64_t v) { memcpy(b.data() + off, &v, 8); };
     int fl = fcntl(f->fd, F_GETFL);
+#ifndef __APPLE__
+    if (fl >= 0) {   // the guest reads Darwin's bits
+        fl = (fl & O_ACCMODE) | ((fl & O_NONBLOCK) ? gabi::O_NONBLOCK_ : 0) | ((fl & O_APPEND) ? gabi::O_APPEND_ : 0) |
+             ((fl & O_SYNC) == O_SYNC ? gabi::O_SYNC_ : (fl & O_DSYNC) ? gabi::O_DSYNC_ : 0);
+    }
+#endif
     bool cloexec;
     {
         std::lock_guard<std::mutex> g(t->fds.mu);
@@ -2078,11 +2098,18 @@ Ret proc_pidfdinfo(Kernel& k, int pid, uint32_t flavor, int fd, uint32_t buf, ui
     uint16_t m = (uint16_t)st.st_mode, nl = (uint16_t)st.st_nlink;
     memcpy(v + 4, &m, 2); memcpy(v + 6, &nl, 2);
     v64(8, (uint64_t)st.st_ino); v32(16, 0); v32(20, 0);   // all host files are owned by root
-    v64(24, (uint64_t)st.st_atimespec.tv_sec); v64(32, (uint64_t)st.st_atimespec.tv_nsec);
-    v64(40, (uint64_t)st.st_mtimespec.tv_sec); v64(48, (uint64_t)st.st_mtimespec.tv_nsec);
-    v64(56, (uint64_t)st.st_ctimespec.tv_sec); v64(64, (uint64_t)st.st_ctimespec.tv_nsec);
+#ifdef __APPLE__
+    const struct timespec &at = st.st_atimespec, &mt = st.st_mtimespec, &ct = st.st_ctimespec;
+    const uint32_t gen = st.st_gen;
+#else
+    const struct timespec &at = st.st_atim, &mt = st.st_mtim, &ct = st.st_ctim;
+    const uint32_t gen = 0;
+#endif
+    v64(24, (uint64_t)at.tv_sec); v64(32, (uint64_t)at.tv_nsec);
+    v64(40, (uint64_t)mt.tv_sec); v64(48, (uint64_t)mt.tv_nsec);
+    v64(56, (uint64_t)ct.tv_sec); v64(64, (uint64_t)ct.tv_nsec);
     v64(88, (uint64_t)st.st_size); v64(96, (uint64_t)st.st_blocks);
-    v32(104, (uint32_t)st.st_blksize); v32(112, (uint32_t)st.st_gen);
+    v32(104, (uint32_t)st.st_blksize); v32(112, gen);
     v32(116, (uint32_t)st.st_rdev);
     v32(136, S_ISDIR(st.st_mode) ? 2u : S_ISREG(st.st_mode) ? 1u : S_ISCHR(st.st_mode) ? 4u : 0u);   // vi_type: VREG 1, VDIR 2, VCHR 4
     if (flavor == 2) memcpy(b.data() + 24 + 152, f->gpath.c_str(), std::min<size_t>(f->gpath.size(), 1023));
