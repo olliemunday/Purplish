@@ -134,6 +134,7 @@ line:
   (`external-sources/mbedtls/LICENSE`)
 - Compiled into the guest `tlsshim.dylib` (`apprt/ios/guest/tls/`), which gives
   iOS 4 apps TLS 1.3 and 1.2.
+- On Linux and Android it is also compiled into the emulator core (`native/cmake/linux.cmake`).
 
 > Copyright The Mbed TLS Contributors
 
@@ -146,6 +147,19 @@ line:
 
 - Licence: zlib
 - Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler
+
+## SDL3 (`external-sources/SDL`, fetched only on request)
+
+- Source: https://github.com/libsdl-org/SDL (release-3.4.22)
+- Licence: zlib (`external-sources/SDL/LICENSE.txt`)
+- The Linux window and sound, only in builds with `-DPURPLISH_SDL=ON`.
+
+## Linux build: distribution libraries (not redistributed here)
+
+Linux builds link the system's libplist (LGPL-2.1-or-later), libcurl (curl licence),
+FFmpeg libavcodec / libavutil (LGPL-2.1-or-later, or GPL as the distribution builds it),
+SQLite (public domain), bzip2 (bzip2 licence) and nlohmann/json (MIT). A binary release
+must carry their notices and meet their terms; revisit this list before shipping one.
 
 ## Not included: Apple software
 
