@@ -624,6 +624,334 @@ void scenes_es1() {
     no_gl_error("es1_fog_light");
 }
 
+// ---- ES 1.1, what es1_basic and es1_fog_light miss ----
+// The expected pictures are the Mac's: its host runs the same calls on the desktop GL's own fixed function.
+enum : uint32_t {
+    ALPHA = 0x1906, RGB = 0x1907, LUMINANCE = 0x1909, LUMINANCE_ALPHA = 0x190A, REPLACE = 0x1E01,
+    TEX_BLEND = 0x0BE2, COMBINE = 0x8570, COMBINE_RGB = 0x8571, COMBINE_ALPHA = 0x8572, RGB_SCALE = 0x8573,
+    ADD_SIGNED = 0x8574, INTERPOLATE = 0x8575, SUBTRACT = 0x84E7, DOT3_RGB = 0x86AE, CONSTANT = 0x8576,
+    PRIMARY_COLOR = 0x8577, PREVIOUS = 0x8578, SRC0_RGB = 0x8580, SRC0_ALPHA = 0x8588, OPERAND0_RGB = 0x8590,
+    TEXTURE = 0x1702, SRC_COLOR = 0x0300, ONE_MINUS_SRC_COLOR = 0x0301, POINTS = 0, LINES = 1,
+    LESS = 0x0201, LEQUAL = 0x0203, GEQUAL = 0x0206, NOTEQUAL = 0x0205, FOG_DENSITY = 0x0B62, EXP = 0x0800,
+    EXP2 = 0x0801, SPECULAR = 0x1202, SHININESS = 0x1601, EMISSION = 0x1600, FRONT_AND_BACK = 0x0408,
+    SPOT_DIRECTION = 0x1204, SPOT_EXPONENT = 0x1205, SPOT_CUTOFF = 0x1206, LINEAR_ATTENUATION = 0x1208,
+    QUADRATIC_ATTENUATION = 0x1209, TWO_SIDE = 0x0B52, COLOR_MATERIAL = 0x0B57, NORMALIZE = 0x0BA1,
+    RESCALE_NORMAL = 0x803A, FLAT = 0x1D00, SMOOTH = 0x1D01, CULL_FACE = 0x0B44, CLIP_PLANE0 = 0x3000,
+    POINT_SMOOTH = 0x0B10, POINT_SPRITE = 0x8861, COORD_REPLACE = 0x8862, CROP_RECT = 0x8B9D,
+    FIXED = 0x140C, SHORT = 0x1402, BYTE = 0x1400, USHORT = 0x1403, DEPTH_TEST = 0x0B71,
+};
+
+void env_i(uint32_t pname, uint32_t value) { gl(GLES_ID_glTexEnvi, {TEXTURE_ENV, pname, value}); }
+
+uint32_t texels(uint32_t fmt, uint32_t bpp) {
+    uint32_t t = texture(NEAREST);
+    std::vector<uint8_t> v(8 * 8 * bpp);
+    for (uint32_t y = 0; y < 8; y++)
+        for (uint32_t x = 0; x < 8; x++) {
+            uint8_t* p = &v[(y * 8 + x) * bpp];
+            p[0] = (uint8_t)(x * 36);
+            if (bpp == 2) p[1] = (uint8_t)(y * 36);
+            if (bpp >= 3) p[1] = (uint8_t)(y * 36), p[2] = (x ^ y) & 1 ? 200 : 40;
+            if (bpp == 4) p[3] = (uint8_t)(255 - x * 30);
+        }
+    gl(GLES_ID_glTexImage2D, {TEXTURE_2D, 0, fmt, 8, 8, 0, fmt, UBYTE, gdata(v.data(), v.size())});
+    return t;
+}
+
+Surf es1_surface(float r, float g, float b) {
+    Surf out = surface(128, 128);
+    render_to(out);
+    matrix(PROJECTION);
+    gl(GLES_ID_glOrthof, {F(0), F(128), F(0), F(128), F(-20), F(20)});
+    matrix(MODELVIEW);
+    clear(r, g, b, 1);
+    return out;
+}
+
+void es1_done(const char* name, const Surf& s) {
+    finish();
+    snapshot(name, s);
+    no_gl_error(name);
+}
+
+// Squares of 24 pixels for the 8 texels of texels(): 3 to a texel, so no pixel centre falls between two.
+void cell(int i, const uint8_t* colors4 = nullptr) {     // 4 x 4 cells
+    es1_square(4 + 32.0f * (i % 4), 4 + 32.0f * (i / 4), 24, colors4, true);
+}
+
+void scene_es1_env() {
+    Surf out = es1_surface(0.3f, 0.3f, 0.35f);
+    const uint32_t rgba = texels(RGBA, 4), rgb = texels(RGB, 3), a = texels(ALPHA, 1), l = texels(LUMINANCE, 1),
+                   la = texels(LUMINANCE_ALPHA, 2);
+    float cc[4] = {0.9f, 0.3f, 0.6f, 0.5f};
+    gl(GLES_ID_glTexEnvfv, {TEXTURE_ENV, TEXTURE_ENV_COLOR, garr(cc)});
+    gl(GLES_ID_glEnable, {TEXTURE_2D});
+    gl(GLES_ID_glEnable, {BLEND});
+    gl(GLES_ID_glBlendFunc, {SRC_ALPHA, ONE_MINUS_SRC_ALPHA});
+    gl(GLES_ID_glColor4f, {F(0.8f), F(0.9f), F(0.5f), F(0.8f)});
+    auto with = [&](int i, uint32_t tex, uint32_t mode) {
+        gl(GLES_ID_glBindTexture, {TEXTURE_2D, tex});
+        env_i(TEXTURE_ENV_MODE, mode);
+        cell(i);
+    };
+    with(0, a, MODULATE);
+    with(1, a, REPLACE);
+    with(2, l, MODULATE);
+    with(3, la, REPLACE);
+    with(4, rgb, TEX_BLEND);
+    with(5, rgba, ADD);
+    with(6, rgba, DECAL);
+    with(7, rgb, DECAL);
+    // Combiners.
+    gl(GLES_ID_glBindTexture, {TEXTURE_2D, rgba});
+    env_i(TEXTURE_ENV_MODE, COMBINE);
+    env_i(COMBINE_RGB, INTERPOLATE);
+    env_i(SRC0_RGB, TEXTURE);
+    env_i(SRC0_RGB + 1, CONSTANT);
+    env_i(SRC0_RGB + 2, PRIMARY_COLOR);
+    env_i(OPERAND0_RGB + 2, SRC_ALPHA);
+    env_i(COMBINE_ALPHA, REPLACE);
+    env_i(SRC0_ALPHA, PREVIOUS);
+    cell(8);
+    env_i(COMBINE_RGB, DOT3_RGB);
+    cell(9);
+    env_i(COMBINE_RGB, ADD_SIGNED);
+    env_i(RGB_SCALE, 2);
+    cell(10);
+    env_i(COMBINE_RGB, SUBTRACT);
+    env_i(RGB_SCALE, 1);
+    env_i(OPERAND0_RGB + 1, ONE_MINUS_SRC_COLOR);
+    cell(11);
+    env_i(OPERAND0_RGB + 1, SRC_COLOR);
+    // Two units, the second with its own coordinates.
+    env_i(TEXTURE_ENV_MODE, MODULATE);
+    gl(GLES_ID_glActiveTexture, {TEXTURE0 + 1});
+    gl(GLES_ID_glClientActiveTexture, {TEXTURE0 + 1});
+    gl(GLES_ID_glBindTexture, {TEXTURE_2D, l});
+    gl(GLES_ID_glEnable, {TEXTURE_2D});
+    env_i(TEXTURE_ENV_MODE, ADD);
+    static const float uv2[8] = {1, 1, 0, 1, 1, 0, 0, 0};
+    gl(GLES_ID_glEnableClientState, {TEXCOORD_ARRAY});
+    gl(GLES_ID_glTexCoordPointer, {2, FLOAT, 0, garr(uv2)});
+    gl(GLES_ID_glClientActiveTexture, {TEXTURE0});
+    cell(12);
+    gl(GLES_ID_glDisable, {TEXTURE_2D});
+    gl(GLES_ID_glClientActiveTexture, {TEXTURE0 + 1});
+    gl(GLES_ID_glDisableClientState, {TEXCOORD_ARRAY});
+    gl(GLES_ID_glClientActiveTexture, {TEXTURE0});
+    gl(GLES_ID_glActiveTexture, {TEXTURE0});
+    // A texture matrix.
+    matrix(TEXTURE);
+    gl(GLES_ID_glScalef, {F(1.5f), F(0.5f), F(1)});
+    cell(13);
+    gl(GLES_ID_glLoadIdentity, {});
+    gl(GLES_ID_glMatrixMode, {MODELVIEW});
+    // Incomplete (the default filter wants mipmaps): the unit is as if disabled.
+    uint32_t bad = gen(GLES_ID_glGenTextures);
+    gl(GLES_ID_glBindTexture, {TEXTURE_2D, bad});
+    static const uint8_t red[16] = {255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255};
+    gl(GLES_ID_glTexImage2D, {TEXTURE_2D, 0, RGBA, 2, 2, 0, RGBA, UBYTE, garr(red)});
+    // Expected from the specification and devices, not the Mac: its desktop GL is given a level limit that makes
+    // such a texture complete (gles-host-eagl2.c.inc), so there the unit is turned off by hand.
+#ifdef __APPLE__
+    gl(GLES_ID_glDisable, {TEXTURE_2D});
+#endif
+    cell(14);
+    gl(GLES_ID_glEnable, {TEXTURE_2D});
+    // Level 0 alone with a filter that wants no more is complete.
+    gl(GLES_ID_glBindTexture, {TEXTURE_2D, rgb});
+    gl(GLES_ID_glTexParameteri, {TEXTURE_2D, TEX_MIN, LINEAR});
+    cell(15);
+    gl(GLES_ID_glDisable, {TEXTURE_2D});
+    gl(GLES_ID_glDisable, {BLEND});
+    es1_done("es1_env", out);
+}
+
+// A square of n x n quads with a dome's normals, as indexed triangles.
+void es1_dome(float x, float y, float size, int n = 10) {
+    std::vector<float> v, nr;
+    std::vector<uint16_t> idx;
+    for (int j = 0; j <= n; j++)
+        for (int i = 0; i <= n; i++) {
+            const float u = (float)i / n * 2 - 1, w = (float)j / n * 2 - 1;
+            v.insert(v.end(), {x + size * i / n, y + size * j / n});
+            const float nx = u * 0.6f, ny = w * 0.6f, nz = std::sqrt(1 - nx * nx - ny * ny);
+            nr.insert(nr.end(), {nx, ny, nz});
+        }
+    for (int j = 0; j < n; j++)
+        for (int i = 0; i < n; i++) {
+            const uint16_t a = (uint16_t)(j * (n + 1) + i), b = (uint16_t)(a + n + 1);
+            idx.insert(idx.end(), {a, (uint16_t)(a + 1), b, b, (uint16_t)(a + 1), (uint16_t)(b + 1)});
+        }
+    gl(GLES_ID_glEnableClientState, {VERTEX_ARRAY});
+    gl(GLES_ID_glVertexPointer, {2, FLOAT, 0, gdata(v.data(), v.size() * 4)});
+    gl(GLES_ID_glEnableClientState, {NORMAL_ARRAY});
+    gl(GLES_ID_glNormalPointer, {FLOAT, 0, gdata(nr.data(), nr.size() * 4)});
+    gl(GLES_ID_glDisableClientState, {TEXCOORD_ARRAY});
+    gl(GLES_ID_glDrawElements, {TRIANGLES, (uint32_t)idx.size(), USHORT, gdata(idx.data(), idx.size() * 2)});
+    gl(GLES_ID_glDisableClientState, {NORMAL_ARRAY});
+}
+
+void light_v(uint32_t pname, float a, float b, float c, float d, uint32_t light = LIGHT0) {
+    float v[4] = {a, b, c, d};
+    gl(GLES_ID_glLightfv, {light, pname, garr(v)});
+}
+void material_v(uint32_t pname, float a, float b, float c, float d) {
+    float v[4] = {a, b, c, d};
+    gl(GLES_ID_glMaterialfv, {FRONT_AND_BACK, pname, garr(v)});
+}
+
+void scene_es1_light() {
+    Surf out = es1_surface(0, 0, 0);
+    gl(GLES_ID_glColor4f, {F(1), F(1), F(1), F(1)});
+    gl(GLES_ID_glEnable, {LIGHTING});
+    gl(GLES_ID_glEnable, {LIGHT0});
+    // Positional, attenuated, with a highlight.
+    light_v(POSITION, 30, 100, 14, 1);
+    gl(GLES_ID_glLightf, {LIGHT0, LINEAR_ATTENUATION, F(0.02f)});
+    gl(GLES_ID_glLightf, {LIGHT0, QUADRATIC_ATTENUATION, F(0.0004f)});
+    material_v(SPECULAR, 0.8f, 0.8f, 0.8f, 1);
+    gl(GLES_ID_glMaterialf, {FRONT_AND_BACK, SHININESS, F(12)});
+    material_v(EMISSION, 0.05f, 0, 0.08f, 1);
+    es1_dome(2, 66, 60);
+    // A spot.
+    gl(GLES_ID_glLightf, {LIGHT0, LINEAR_ATTENUATION, F(0)});
+    gl(GLES_ID_glLightf, {LIGHT0, QUADRATIC_ATTENUATION, F(0)});
+    light_v(POSITION, 96, 96, 40, 1);
+    light_v(SPOT_DIRECTION, 0, 0, -1, 0);
+    gl(GLES_ID_glLightf, {LIGHT0, SPOT_CUTOFF, F(30)});
+    gl(GLES_ID_glLightf, {LIGHT0, SPOT_EXPONENT, F(4)});
+    es1_dome(66, 66, 60);
+    gl(GLES_ID_glLightf, {LIGHT0, SPOT_CUTOFF, F(180)});
+    // Colour material, two lights, a scaled modelview with rescaled and with renormalised normals.
+    light_v(POSITION, -0.5f, 0.3f, 1, 0);
+    gl(GLES_ID_glEnable, {LIGHT0 + 1});
+    light_v(POSITION, 1, 0, 0.3f, 0, LIGHT0 + 1);
+    light_v(DIFFUSE, 0, 0.2f, 0.8f, 1, LIGHT0 + 1);
+    gl(GLES_ID_glEnable, {COLOR_MATERIAL});
+    gl(GLES_ID_glColor4f, {F(0.9f), F(0.6f), F(0.2f), F(1)});
+    gl(GLES_ID_glPushMatrix, {});
+    gl(GLES_ID_glScalef, {F(3), F(3), F(3)});
+    gl(GLES_ID_glEnable, {RESCALE_NORMAL});
+    es1_dome(2.0f / 3, 2.0f / 3, 40.0f / 3);
+    gl(GLES_ID_glDisable, {RESCALE_NORMAL});
+    gl(GLES_ID_glEnable, {NORMALIZE});
+    es1_dome(44.0f / 3, 2.0f / 3, 40.0f / 3);
+    gl(GLES_ID_glDisable, {NORMALIZE});
+    gl(GLES_ID_glPopMatrix, {});
+    gl(GLES_ID_glDisable, {COLOR_MATERIAL});
+    gl(GLES_ID_glDisable, {LIGHT0 + 1});
+    // Two-sided: a back face lit with its normal turned round.
+    float two[1] = {1};
+    gl(GLES_ID_glLightModelfv, {TWO_SIDE, garr(two)});
+    light_v(POSITION, 0, 0, 1, 0);
+    material_v(EMISSION, 0, 0, 0, 1);
+    gl(GLES_ID_glNormal3f, {F(0), F(0), F(-1)});
+    static const float back[6] = {90, 4, 100, 40, 124, 6};
+    gl(GLES_ID_glVertexPointer, {2, FLOAT, 0, garr(back)});
+    gl(GLES_ID_glDrawArrays, {TRIANGLES, 0, 3});
+    two[0] = 0;
+    gl(GLES_ID_glLightModelfv, {TWO_SIDE, garr(two)});
+    // Flat shading takes the last vertex.
+    gl(GLES_ID_glDisable, {LIGHTING});
+    gl(GLES_ID_glShadeModel, {FLAT});
+    static const uint8_t corners[16] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255};
+    es1_square(4, 46, 16, corners);
+    gl(GLES_ID_glShadeModel, {SMOOTH});
+    es1_done("es1_light", out);
+}
+
+void scene_es1_misc() {
+    Surf out = es1_surface(0.1f, 0.1f, 0.1f);
+    const uint32_t rgba = texels(RGBA, 4);
+    // Alpha functions against the texture's alpha.
+    gl(GLES_ID_glEnable, {TEXTURE_2D});
+    env_i(TEXTURE_ENV_MODE, REPLACE);
+    gl(GLES_ID_glEnable, {ALPHA_TEST});
+    const uint32_t funcs[4] = {LESS, LEQUAL, GEQUAL, NOTEQUAL};
+    for (int i = 0; i < 4; i++) {
+        gl(GLES_ID_glAlphaFunc, {funcs[i], F(165.0f / 255)});
+        es1_square(4 + 32.0f * i, 4, 24, nullptr, true);
+    }
+    gl(GLES_ID_glDisable, {ALPHA_TEST});
+    // glDrawTex with a crop rectangle, and a flipped one.
+    int32_t crop[4] = {2, 2, 4, 4};
+    gl(GLES_ID_glTexParameteriv, {TEXTURE_2D, CROP_RECT, garr(crop)});
+    gl(GLES_ID_glDrawTexiOES, {4, 36, 0, 24, 24});
+    int32_t flip[4] = {0, 8, 8, -8};
+    gl(GLES_ID_glTexParameteriv, {TEXTURE_2D, CROP_RECT, garr(flip)});
+    gl(GLES_ID_glDrawTexiOES, {36, 36, 0, 24, 24});
+    gl(GLES_ID_glDisable, {TEXTURE_2D});
+    // A clip plane cuts a square on a slant.
+    float plane[4] = {1, 1, 0, -112};
+    gl(GLES_ID_glClipPlanef, {CLIP_PLANE0, garr(plane)});
+    gl(GLES_ID_glEnable, {CLIP_PLANE0});
+    gl(GLES_ID_glColor4f, {F(0.2f), F(0.8f), F(0.3f), F(1)});
+    es1_square(66, 34, 28);
+    gl(GLES_ID_glDisable, {CLIP_PLANE0});
+    // Fog by density.
+    float fog[4] = {0.8f, 0.8f, 0.9f, 1};
+    gl(GLES_ID_glEnable, {FOG});
+    gl(GLES_ID_glFogfv, {FOG_COLOR, garr(fog)});
+    gl(GLES_ID_glFogf, {FOG_DENSITY, F(0.12f)});
+    gl(GLES_ID_glColor4f, {F(0.9f), F(0.2f), F(0.1f), F(1)});
+    for (int m = 0; m < 2; m++) {
+        gl(GLES_ID_glFogf, {FOG_MODE, F((float)(m ? EXP2 : EXP))});
+        for (int i = 0; i < 4; i++) {
+            gl(GLES_ID_glPushMatrix, {});
+            gl(GLES_ID_glTranslatef, {F(2 + 16.0f * i), F(66 + 16.0f * m), F(-4.0f * i)});
+            es1_square(0, 0, 14);
+            gl(GLES_ID_glPopMatrix, {});
+        }
+    }
+    gl(GLES_ID_glDisable, {FOG});
+    // Points: square, smooth, and a sprite.
+    gl(GLES_ID_glColor4f, {F(1), F(1), F(0.4f), F(1)});
+    static const float pts[4] = {76, 74, 92, 74};
+    gl(GLES_ID_glDisableClientState, {TEXCOORD_ARRAY});
+    gl(GLES_ID_glVertexPointer, {2, FLOAT, 0, garr(pts)});
+    gl(GLES_ID_glPointSize, {F(10)});
+    gl(GLES_ID_glDrawArrays, {POINTS, 0, 1});
+    gl(GLES_ID_glEnable, {POINT_SMOOTH});
+    gl(GLES_ID_glDrawArrays, {POINTS, 1, 1});
+    gl(GLES_ID_glDisable, {POINT_SMOOTH});
+    static const float sprite[2] = {112, 80};
+    gl(GLES_ID_glVertexPointer, {2, FLOAT, 0, garr(sprite)});
+    gl(GLES_ID_glEnable, {TEXTURE_2D});
+    gl(GLES_ID_glEnable, {POINT_SPRITE});
+    gl(GLES_ID_glTexEnvi, {POINT_SPRITE, COORD_REPLACE, 1});
+    gl(GLES_ID_glPointSize, {F(24)});
+    gl(GLES_ID_glDrawArrays, {POINTS, 0, 1});
+    gl(GLES_ID_glTexEnvi, {POINT_SPRITE, COORD_REPLACE, 0});
+    gl(GLES_ID_glDisable, {POINT_SPRITE});
+    gl(GLES_ID_glDisable, {TEXTURE_2D});
+    // Fixed-point, short and byte arrays, lines, and a perspective.
+    static const int32_t fx[8] = {2 << 16, 100 << 16, 26 << 16, 100 << 16, 2 << 16, 124 << 16, 26 << 16, 124 << 16};
+    static const int16_t sh[8] = {30, 100, 54, 100, 30, 124, 54, 124};
+    static const int8_t by[8] = {58, 100, 82, 100, 58, 124, 82, 124};
+    static const float ln[8] = {88, 100, 124, 124, 88, 124, 124, 104};
+    gl(GLES_ID_glColor4ub, {80, 160, 250, 255});
+    gl(GLES_ID_glVertexPointer, {2, FIXED, 0, garr(fx)});
+    gl(GLES_ID_glDrawArrays, {TRIANGLE_STRIP, 0, 4});
+    gl(GLES_ID_glVertexPointer, {2, SHORT, 0, garr(sh)});
+    gl(GLES_ID_glDrawArrays, {TRIANGLE_STRIP, 0, 4});
+    gl(GLES_ID_glVertexPointer, {2, BYTE, 0, garr(by)});
+    gl(GLES_ID_glDrawArrays, {TRIANGLE_STRIP, 0, 4});
+    gl(GLES_ID_glVertexPointer, {2, FLOAT, 0, garr(ln)});
+    gl(GLES_ID_glDrawArrays, {LINES, 0, 4});
+    matrix(PROJECTION);
+    gl(GLES_ID_glFrustumf, {F(-1), F(1), F(-1), F(1), F(1), F(10)});
+    matrix(MODELVIEW);
+    gl(GLES_ID_glTranslatef, {F(0.75f * 2), F(-0.15f * 2), F(-2)});
+    gl(GLES_ID_glRotatef, {F(60), F(1), F(0), F(0)});
+    gl(GLES_ID_glEnable, {TEXTURE_2D});
+    env_i(TEXTURE_ENV_MODE, MODULATE);
+    gl(GLES_ID_glColor4f, {F(1), F(1), F(1), F(1)});
+    es1_square(-0.45f, -0.45f, 0.9f, nullptr, true);
+    gl(GLES_ID_glDisable, {TEXTURE_2D});
+    es1_done("es1_misc", out);
+}
+
 int render(const char* dir) {
     g_outdir = dir;
     g_mem.assign(kMemSize, 0);
@@ -660,6 +988,13 @@ int render(const char* dir) {
         g_ctx = (uint32_t)c1;
         gl(GLES_ID_glDisable, {DITHER});
         scenes_es1();
+        // Each on a context of its own, so none starts with another's state.
+        for (auto* scene : {scene_es1_env, scene_es1_light, scene_es1_misc}) {
+            qc(GLES_OP_DELETE_CONTEXT, g_ctx, {});
+            g_ctx = (uint32_t)qc(GLES_OP_NEW_CONTEXT, 0, {g1, 1});
+            gl(GLES_ID_glDisable, {DITHER});
+            scene();
+        }
         qc(GLES_OP_DELETE_CONTEXT, g_ctx, {});
     } else {
         printf("ES 1.1: no context on this host, scenes es1_* skipped\n");
@@ -712,7 +1047,7 @@ const char* const kScenes[] = {
     "clear", "textured_quads", "bgra_upload", "rgb565_target", "rgb565_source", "blend_alpha", "drawable_bgra",
     "drawable_rgb565", "shared_texture", "shared_texture_updated", "context_moved", "pvrtc_rgb4", "pvrtc_rgb4_mip",
     "pvrtc_rgb2", "pvrtc_rgb2_mip", "pvrtc_rgba4", "pvrtc_rgba4_mip", "pvrtc_rgba2", "pvrtc_rgba2_mip",
-    "es1_basic", "es1_fog_light"};
+    "es1_basic", "es1_fog_light", "es1_env", "es1_light", "es1_misc"};
 
 int compare(const std::string& da, const std::string& db) {
     printf("%-24s %9s %7s %9s %14s\n", "scene", "size", "maxdiff", "differing", "inside maxdiff");
