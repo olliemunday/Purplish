@@ -367,3 +367,20 @@
   poll kqueue after both: readable
   socket, user: 1 3
   poll kqueue after taking: not readable
+== nested clear
+  user triggered: 1 {in READ ADD|CLEAR ff=0x0 data=1 ud=3}
+    and again: 0
+  triggered again, not taken: 0
+    and again: 0
+  inner: 1 {#1 USER ADD|CLEAR ff=0x0 data=0 ud=1}
+  inner taken: 0
+    and again: 0
+  pipe data: 1 {in READ ADD|CLEAR ff=0x0 data=1 ud=3}
+    and again: 0
+  more pipe data, not taken: 0
+    and again: 0
+  inner: 1 {rd READ ADD ff=0x0 data=2 ud=2}
+  inner read its event: 1 {in READ ADD|CLEAR ff=0x0 data=1 ud=3}
+    and again: 0
+  drained and filled to the same length: 0
+    and again: 0

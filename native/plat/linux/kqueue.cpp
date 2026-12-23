@@ -100,6 +100,9 @@ struct Knote {
     uint64_t epoch = 0;
     // EVFILT_USER
     bool triggered = false;
+    // EV_CLEAR knote on a kqueue: what the kqueue held when we looked just now, and what it held when this
+    // knote last reported it
+    uint64_t looked = 0, reported = 0;
     // EVFILT_VNODE, and the growth watch of a regular file
     uint32_t pending = 0;
     off_t size = 0;
@@ -133,6 +136,10 @@ struct KQ {
     bool orphans = false;   // the last harvest met a registration no knote owns
     size_t user_notes = 0;   // EVFILT_USER knotes among `notes`: epoll knows nothing of them
     uint64_t epoch = 1;
+    // For a kqueue around this one: kevent() scans of this one so far, and at the last count_pending that
+    // number mixed with which knotes were pending.
+    uint64_t scans = 0, holds = 0;
+    bool watched = false;   // another kqueue has a knote on this one
     std::vector<int> subs;
     std::map<Key, std::unique_ptr<Knote>> notes;
     std::unordered_map<uint64_t, Knote*> by_serial;
@@ -190,6 +197,14 @@ void sync_event(KQ& kq) {
     if (want) { if (write(kq.evfd, &v, sizeof v) < 0) {} }
     else { if (read(kq.evfd, &v, sizeof v) < 0) {} }
     kq.evset = want;
+}
+
+// Darwin also wakes the kqueue around this one when a scan puts an event back in the queue. Before Linux 5.6
+// epoll does that by itself; later ones need a write to wake it.
+void wake_around(KQ& kq) {
+    uint64_t v = 1;
+    if (write(kq.evfd, &v, sizeof v) < 0) {}
+    if (!kq.evset && read(kq.evfd, &v, sizeof v) < 0) {}
 }
 
 void activate(KQ& kq, Knote& kn) {
@@ -614,6 +629,10 @@ int create(KQ& kq, const Key& key, const struct kevent& c) {
         else if (err) return err == ELOOP ? EINVAL : err;
         else {
             put();
+            if (kn.kind == Kind::Kq) {
+                auto under = g.kqs.find((int)kn.key.ident);
+                if (under != g.kqs.end()) under->second->watched = true;
+            }
             if (pipe_clear_read(kn)) kq.pipes.push_back(kn.serial);
             // A socket that epoll calls ready and we do not (never connected, below NOTE_LOWAT) would
             // leave the kqueue readable until the next kevent(): look once now.
@@ -722,6 +741,7 @@ int apply(KQ& kq, const struct kevent& c) {
     switch (kn.kind) {
     case Kind::Fd:
     case Kind::Kq: {
+        kn.reported = 0;
         kn.sfflags = c.fflags;
         kn.sdata = (int64_t)c.data;
         if (!kn.enabled) {
@@ -926,6 +946,8 @@ bool evaluate(KQ& kq, Knote& kn, struct kevent& ev) {
         if (it == G().kqs.end()) return false;
         const int64_t count = count_pending(*it->second);
         ev.data = (intptr_t)count;
+        kn.looked = it->second->holds;
+        if (!count) kn.reported = 0;
         return count > 0;
     }
     case Kind::Vnode:
@@ -1018,7 +1040,16 @@ int scan(KQ& kq, struct kevent* out, int max) {
             not_ready(kn, kn.epoch == kq.epoch);
             continue;
         }
+        // Darwin wakes this knote when an event joins the queue under it, also when it joins again after a scan
+        // took it. With the same events pending and no scan since it was reported there is nothing to say: the
+        // wake was more data for one of them, or our own look (before Linux 5.6, as on Android 11, asking a
+        // nested epoll for events wakes the epoll around it again).
+        if (kn.kind == Kind::Kq && kn.clear()) {
+            if (kn.looked == kn.reported) continue;
+            if (out) kn.reported = kn.looked;
+        }
         if (!out) {
+            kq.holds += kn.serial * 0x9e3779b97f4a7c15ull;
             n++;
             if (!kn.level_registered()) activate(kq, kn);   // keep it: nothing was taken
             continue;
@@ -1053,6 +1084,7 @@ int scan(KQ& kq, struct kevent* out, int max) {
             activate(kq, kn);   // level, and epoll will not report it again
         }
     }
+    if (out) kq.scans++;
     return n;
 }
 
@@ -1062,6 +1094,7 @@ int64_t count_pending(KQ& kq) {
     const int m = epoll_wait(kq.ep, evs, 64, 0);
     kq.epoch++;
     harvest(kq, evs, m);
+    kq.holds = (kq.scans + 1) * 0x9ddfea08eb382d69ull;
     const int n = scan(kq, nullptr, 0);
     sync_event(kq);
     return n;
@@ -1183,6 +1216,7 @@ extern "C" int kevent(int fd, const struct kevent* changes, int nchanges, struct
         harvest(*kq, evs, r);
         n = scan(*kq, events, nevents);
         sync_event(*kq);
+        if (n && kq->watched) wake_around(*kq);
         if (n) return n;
         // An fd closed without plat_kqueue_fd_closed while a dup keeps its file open leaves a
         // registration that cannot be removed, and a level one is reported for ever: do not spin.

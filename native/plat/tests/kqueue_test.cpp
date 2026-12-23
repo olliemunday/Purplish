@@ -1529,6 +1529,39 @@ void test_order() {
     xclose(b[1]);
 }
 
+// An EV_CLEAR knote on a kqueue fires for each thing that happens inside, and not for being looked at.
+void test_nested_clear() {
+    section("nested clear");
+    int out = new_kq("out"), in = new_kq("in"), p[2];
+    mkpipe(p);
+    C(in, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 1);
+    C(in, p[0], EVFILT_READ, EV_ADD, 0, 0, 2);
+    C(out, in, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 3);
+    auto look = [&](const char* label) {
+        W(out, label);
+        W(out, "  and again");
+    };
+    C(in, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, 1);
+    look("user triggered");
+    C(in, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, 1);
+    look("triggered again, not taken");
+    W(in, "inner");
+    look("inner taken");
+    put(p[1], "a");
+    look("pipe data");
+    put(p[1], "b");
+    look("more pipe data, not taken");
+    W(in, "inner");
+    look("inner read its event");
+    take(p[0], 2);
+    put(p[1], "cd");
+    look("drained and filled to the same length");
+    xclose(out);
+    xclose(in);
+    xclose(p[0]);
+    xclose(p[1]);
+}
+
 void common_log() {
     test_pipe_read();
     test_pipe_write();
@@ -1555,6 +1588,7 @@ void common_log() {
     test_nested();
     test_waiting();
     test_order();
+    test_nested_clear();
 }
 
 // --- Linux only --------------------------------------------------------------------------------
