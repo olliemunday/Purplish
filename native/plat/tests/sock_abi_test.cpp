@@ -103,6 +103,8 @@ static void test_addr_pure() {
     EQ(h.ss_family, AF_INET); EQ(((sockaddr_in*)&h)->sin_port, htons(1234));
     a.sin_len = 0;   // the length argument wins over sa_len
     CHECK(ps::addr_to_host(&a, sizeof a, &h, &hl));
+    a.sin_len = sizeof a;   // the Apple identity keeps the guest's byte (the kernel overwrites it)
+    CHECK(ps::addr_to_host(&a, sizeof a, &h, &hl));
     sockaddr_in_ back{};
     EQ(ps::addr_to_guest((sockaddr*)&h, hl, &back, sizeof back), 16);
     EQ(back.sin_len, 16); EQ(back.sin_family, AF_INET_); EQ(back.sin_addr, a.sin_addr); EQ(back.sin_port, a.sin_port);
