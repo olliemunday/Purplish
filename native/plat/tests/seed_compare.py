@@ -36,14 +36,15 @@ def canon(v):
 
 
 def real_widths(b):
-    """How many 4 and 8 byte reals a bplist00 holds (plistlib reads both as float)."""
+    """The distinct reals of a bplist00 as they are stored, 4 or 8 bytes (plistlib reads both as float). Distinct,
+    because writers differ in which equal objects they share."""
     osize, _, count, _, table = struct.unpack(">6xBBQQQ", b[-32:])
-    n = {4: 0, 8: 0}
+    out = set()
     for i in range(count):
         at = int.from_bytes(b[table + i * osize: table + (i + 1) * osize], "big")
         if b[at] >> 4 == 2:
-            n[1 << (b[at] & 15)] += 1
-    return [n[4], n[8]]
+            out.add(b[at + 1:at + 1 + (1 << (b[at] & 15))].hex())
+    return sorted(out)
 
 
 def plist(b):
