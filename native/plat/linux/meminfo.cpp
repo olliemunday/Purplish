@@ -24,10 +24,13 @@ namespace {
 std::mutex g_mu;
 std::string g_proc = "/proc", g_cgroup = "/sys/fs/cgroup";
 std::atomic<uint64_t> g_limit{0};
-// smaps_rollup walks every page table under the mmap lock: keep the answer for half a second (the governor
-// looks again 1 s after a kill and must see the memory gone).
-uint64_t g_pss = 0;
+// smaps_rollup walks every page table under the mmap lock: 12 ms for a booted iOS 6 (830 MB resident), which
+// the governor's polling turned into 2% of a core with the guest idle. Keep the answer for half a second (the
+// governor looks again 1 s after a kill and must see the memory gone), and longer while the resident size from
+// statm stays within kPssStep of what it was at that read.
+uint64_t g_pss = 0, g_pss_resident = 0;   // bytes; g_pss_resident: statm's figure when g_pss was read
 std::chrono::steady_clock::time_point g_pss_at{};
+constexpr uint64_t kPssStep = 4ull << 20;
 
 bool read_file(const std::string& path, std::string* out) {
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -136,15 +139,19 @@ bool mem_info(MemInfo* out) {
     out->virtual_size = size * page_size();
 
     const auto now = std::chrono::steady_clock::now();
-    if (g_pss_at == std::chrono::steady_clock::time_point{} || now - g_pss_at >= std::chrono::milliseconds(500)) {
+    const uint64_t rss = resident * page_size();
+    const bool moved = rss > g_pss_resident + kPssStep || rss + kPssStep < g_pss_resident;
+    if (g_pss_at == std::chrono::steady_clock::time_point{} || now - g_pss_at >= std::chrono::seconds(5) ||
+        (moved && now - g_pss_at >= std::chrono::milliseconds(500))) {
         std::string roll;
         uint64_t pss = 0, swap = 0;
         if (read_file(g_proc + "/self/smaps_rollup", &roll) && field(roll, "Pss:", &pss)) {
             field(roll, "SwapPss:", &swap);   // swapped (zram) pages are still ours, as Darwin counts compressed ones
             g_pss = (pss + swap) << 10;
         } else {
-            g_pss = resident * page_size();   // counts an aliased page once per view: too high, never too low
+            g_pss = rss;   // counts an aliased page once per view: too high, never too low
         }
+        g_pss_resident = rss;
         g_pss_at = now;
     }
     out->footprint = g_pss;
