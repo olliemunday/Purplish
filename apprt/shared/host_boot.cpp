@@ -114,30 +114,25 @@ bool make_overlay(const Host& h, const Layout& l, std::string* err) {
     return true;
 }
 
+// The jailbreak step (jb_boot.h) with this host's files: a queued .jailbreak installs now.
 void apply_jailbreak(const Host& h, const Device& d, const Layout& l, BootPlan* plan) {
-    const bool installer = d.os.rfind("ios1.", 0) == 0;
-    if (!installer) ipsw::repair_setuid_marks(bootstrap_path(h), l.overlay);
-    // Overlays jailbroken before the toolchain links existed get them too.
-    else if (ipsw::overlay_jailbroken(l.overlay)) ipsw::install_toolchain_links(l.overlay);
-    if (is_file(l.jailbreak_flag)) {
-        ipsw::JailbreakResult r;
-        if (installer) r = ipsw::install_installer(installer_path(h), l.overlay);
-        else {
-            ipsw::JailbreakOptions o;
-            o.tarball = bootstrap_path(h);
-            o.rootfs = l.rootfs;
-            o.overlay = l.overlay;
-            r = ipsw::install_bootstrap(o);
-        }
+    jb::Files f;
+    f.rootfs = l.rootfs;
+    f.overlay = l.overlay;
+    f.installer = d.os.rfind("ios1.", 0) == 0;
+    f.bootstrap = f.installer ? installer_path(h) : bootstrap_path(h);
+    f.install = is_file(l.jailbreak_flag);
+    f.syslogd_wrap = h.resource("syslogd-wrap");
+    f.uicache = h.resource("uicache");
+    const jb::Outcome r = jb::apply(f);
+    if (f.install) {
         unlink(l.jailbreak_flag.c_str());
         if (!r.ok) {
             plan->jailbreak_error = r.error;
             h.say("jailbreak failed: " + r.error);
         } else h.say("jailbroken: " + std::to_string(r.files) + " files");
     }
-    // iOS 8 and 9: the boot job and uicache, again on every start.
-    if (jb::seed_boot(l.overlay, l.rootfs, h.resource("syslogd-wrap"), h.resource("uicache")))
-        h.say("jailbreak: boot job and uicache seeded");
+    if (r.boot_job) h.say("jailbreak: boot job and uicache seeded");
 }
 
 }  // namespace

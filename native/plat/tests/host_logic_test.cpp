@@ -16,8 +16,10 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <zlib.h>
 
 #include "../../../apprt/shared/host_boot.h"
+#include "../../../apprt/shared/jb_boot.h"
 #include "../xattr.h"
 
 using namespace purplish;
@@ -86,7 +88,8 @@ static BuildFn fake(const std::string& mark = "one", const std::string& build_ov
         const std::string build = build_override.empty() ? d.build : build_override;
         put(pkg + "/rootfs/sbin/launchd", mark);
         put(pkg + "/rootfs/System/Library/CoreServices/SystemVersion.plist",
-            "<plist><dict><key>ProductBuildVersion</key>\n\t<string>" + build + "</string></dict></plist>");
+            "<plist><dict><key>ProductBuildVersion</key>\n\t<string>" + build +
+                "</string><key>ProductVersion</key><string>" + d.version + "</string></dict></plist>");
         put(pkg + "/DeviceTree.bin", "tree");
         put(pkg + "/overlay-base/private/var/mobile/base.txt", "from " + mark);
         put(pkg + "/overlay-base/System/Library/Frameworks/OpenGLES.framework/OpenGLES", "gl old");
@@ -492,6 +495,122 @@ static void test_erase_and_switch() {
     CHECK(fs::exists(h.state_dir + "/downloads/" + c.filename + ".part") && status(h, c).state == PackageState::Ready);
 }
 
+// Stand-ins for the bootstrap and Installer archives: a ustar tar.gz and a zip with stored entries.
+struct Item {
+    std::string name, data;
+    int mode = 0644;
+};
+static void write_targz(const std::string& path, const std::vector<Item>& items) {
+    gzFile g = gzopen(path.c_str(), "wb");
+    if (!g) exit(1);
+    for (const Item& it : items) {
+        char h[512] = {};
+        const bool dir = it.name.back() == '/';
+        snprintf(h, 100, "%s", it.name.c_str());
+        snprintf(h + 100, 8, "%07o", it.mode);
+        snprintf(h + 108, 8, "%07o", 0);
+        snprintf(h + 116, 8, "%07o", 0);
+        snprintf(h + 124, 12, "%011o", (unsigned)it.data.size());
+        snprintf(h + 136, 12, "%011o", 0);
+        h[156] = dir ? '5' : '0';
+        memcpy(h + 257, "ustar", 6);
+        memcpy(h + 263, "00", 2);
+        memset(h + 148, ' ', 8);
+        unsigned sum = 0;
+        for (int i = 0; i < 512; i++) sum += (unsigned char)h[i];
+        snprintf(h + 148, 8, "%06o", sum);
+        gzwrite(g, h, 512);
+        std::string body = it.data;
+        body.resize((body.size() + 511) / 512 * 512);
+        if (!body.empty()) gzwrite(g, body.data(), (unsigned)body.size());
+    }
+    const char end[1024] = {};
+    gzwrite(g, end, sizeof end);
+    gzclose(g);
+}
+static void write_zip(const std::string& path, const std::vector<Item>& items) {
+    std::string out, dir;
+    auto le = [](std::string& s, uint32_t v, int n) {
+        for (int i = 0; i < n; i++) s.push_back((char)(v >> (8 * i)));
+    };
+    for (const Item& it : items) {
+        const uint32_t at = (uint32_t)out.size(), size = (uint32_t)it.data.size();
+        const uint32_t crc = (uint32_t)crc32(0, (const Bytef*)it.data.data(), size);
+        auto common = [&](std::string& s) {
+            le(s, 20, 2), le(s, 0, 2), le(s, 0, 2), le(s, 0, 4), le(s, crc, 4), le(s, size, 4), le(s, size, 4);
+            le(s, (uint32_t)it.name.size(), 2), le(s, 0, 2);
+        };
+        le(out, 0x04034b50, 4), common(out), out += it.name + it.data;
+        le(dir, 0x02014b50, 4), le(dir, 20, 2), common(dir);
+        le(dir, 0, 2), le(dir, 0, 2), le(dir, 0, 2), le(dir, 0, 4), le(dir, at, 4), dir += it.name;
+    }
+    const uint32_t at = (uint32_t)out.size();
+    out += dir;
+    le(out, 0x06054b50, 4), le(out, 0, 4), le(out, (uint32_t)items.size(), 2), le(out, (uint32_t)items.size(), 2);
+    le(out, (uint32_t)dir.size(), 4), le(out, at, 4), le(out, 0, 2);
+    put(path, out);
+}
+
+static void test_jailbreak() {
+    Host h = host("jailbreak");
+    std::string err;
+    CHECK(fs::make_dirs(h.state_dir + "/apptapp", &err));
+    const std::string tarball = h.state_dir + "/cydia-bootstrap.tar.gz";
+    write_targz(tarball, {{"Applications/", "", 0755},
+                          {"Applications/Cydia.app/", "", 0755},
+                          {"Applications/Cydia.app/Info.plist", "stand-in"},
+                          {"usr/", "", 0755},
+                          {"usr/bin/", "", 0755},
+                          {"usr/bin/standin", "#!", 04755}});
+    write_zip(h.state_dir + "/apptapp/Installer-2.63.zip",
+              {{"Installer.app/", ""}, {"Installer.app/Info.plist", "stand-in"}});
+
+    for (const char* id : {"ios6.1.3:n90ap", "ios9.3.5:n41ap", "ios1.0:m68ap"}) {
+        const Device d = dev(id);
+        put_ipsw(h, d);
+        CHECK(install_fake(h, d).ok());
+        const Layout l = layout(h, d);
+        put(l.rootfs + "/usr/sbin/syslogd", "real syslogd");
+        put(h.resource_dirs[0] + "/syslogd-wrap", "wrapper");
+        put(h.resource_dirs[0] + "/uicache", "our uicache");
+        CHECK(boot(h, d).ok && status(h, d).jailbreak == JailbreakState::None);
+        put(l.jailbreak_flag, "");
+        const BootPlan p = boot(h, d);
+        const bool one = version_major(d) == 1, nine = version_major(d) == 9;
+        CHECK(p.ok && p.jailbreak_error.empty() && !fs::exists(l.jailbreak_flag));
+        CHECK(status(h, d).jailbreak == JailbreakState::Installed);
+        CHECK(fs::exists(l.overlay + (one ? "/Applications/Installer.app/Info.plist" : "/Applications/Cydia.app/Info.plist")));
+        CHECK((get(l.overlay + "/usr/sbin/syslogd") == "wrapper") == nine);
+        CHECK(!nine || (get(l.overlay + "/usr/sbin/syslogd.real") == "real syslogd" && get(l.overlay + "/usr/bin/uicache") == "our uicache"));
+        CHECK(boot(h, d).ok && status(h, d).jailbreak == JailbreakState::Installed);
+        // Off again only by erasing the data.
+        CHECK(erase_user_data(h, d, &err) == Erase::Done && status(h, d).jailbreak == JailbreakState::None);
+    }
+
+    // The step by itself, with no host state: a missing or broken archive is an error and the flag is the caller's.
+    jb::Files f;
+    f.rootfs = layout(h, dev("ios6.1.3:n90ap")).rootfs;
+    f.overlay = g_base + "/jailbreak/bare overlay";
+    f.bootstrap = tarball;
+    f.install = true;
+    CHECK(fs::make_dirs(f.overlay, &err));
+    jb::Outcome r = jb::apply(f);
+    CHECK(r.ok && r.files > 0 && !r.boot_job && get(f.overlay + "/Applications/Cydia.app/Info.plist") == "stand-in");
+    f.bootstrap = g_base + "/jailbreak/none.tar.gz";
+    r = jb::apply(f);
+    CHECK(!r.ok && !r.error.empty());
+    f.install = false;
+    CHECK(jb::apply(f).ok);
+
+    // A file that is not the bootstrap is not accepted as a download, and nothing is queued. (Never without a source:
+    // that is the real URL.)
+    const Device d = dev("ios6.1.3:n90ap");
+    Host x = host("jailbreak-request");
+    put_ipsw(x, d);
+    CHECK(install_fake(x, d).ok());
+    CHECK(!request_jailbreak(x, d, tarball, {}, &err) && !err.empty() && !fs::exists(layout(x, d).jailbreak_flag));
+}
+
 // --- a small HTTP server with Range, one request a connection -------------------------------------------------------
 
 struct Server {
@@ -711,6 +830,7 @@ int main(int argc, char** argv) {
     test_rebuild();
     test_boot();
     test_erase_and_switch();
+    test_jailbreak();
     test_download();
 
     printf("host_logic_test: %d passed, %d failed\n", g_pass, g_fail);
