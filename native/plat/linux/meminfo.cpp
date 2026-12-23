@@ -24,7 +24,8 @@ namespace {
 std::mutex g_mu;
 std::string g_proc = "/proc", g_cgroup = "/sys/fs/cgroup";
 std::atomic<uint64_t> g_limit{0};
-// smaps_rollup walks every page table under the mmap lock: keep the answer for a second.
+// smaps_rollup walks every page table under the mmap lock: keep the answer for half a second (the governor
+// looks again 1 s after a kill and must see the memory gone).
 uint64_t g_pss = 0;
 std::chrono::steady_clock::time_point g_pss_at{};
 
@@ -135,7 +136,7 @@ bool mem_info(MemInfo* out) {
     out->virtual_size = size * page_size();
 
     const auto now = std::chrono::steady_clock::now();
-    if (g_pss_at == std::chrono::steady_clock::time_point{} || now - g_pss_at >= std::chrono::seconds(1)) {
+    if (g_pss_at == std::chrono::steady_clock::time_point{} || now - g_pss_at >= std::chrono::milliseconds(500)) {
         std::string roll;
         uint64_t pss = 0, swap = 0;
         if (read_file(g_proc + "/self/smaps_rollup", &roll) && field(roll, "Pss:", &pss)) {

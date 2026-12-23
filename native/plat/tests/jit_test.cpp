@@ -2,7 +2,7 @@
 // (tagged page table, inline exclusives), with a small flat guest memory of its own.
 //   jit_test           results against values computed here (arithmetic, loads/stores, faults, SMC): any host
 //   jit_test speed     rough speed of two loops: any host
-//   jit_test stress    threads, pool full, give-back and reuse: the Linux VM only
+//   jit_test stress [blocks]   threads, pool full, give-back and reuse: the Linux VM only
 //   jit_test governor  the memory governor on a faked budget: the Linux VM only
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +12,11 @@
 int main() { puts("jit_test: skipped (built without IOS_USER_DUAL_MAP)"); return 0; }
 #else
 #include <sys/mman.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#else
+#include <sys/auxv.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -152,18 +157,31 @@ struct Cb64 final : Dynarmic::A64::UserCallbacks {
     uint64_t GetCNTPCT() override { return 0; }
 };
 
+// As the core: CASAL for the inline exclusives where the CPU has FEAT_LSE, else LDAXR/STLXR.
+bool host_lse() {
+#ifdef __APPLE__
+    int v = 0;
+    size_t n = sizeof v;
+    return sysctlbyname("hw.optional.arm.FEAT_LSE", &v, &n, nullptr, 0) == 0 && v;
+#else
+    return (getauxval(AT_HWCAP) & HWCAP_ATOMICS) != 0;
+#endif
+}
+
 Dynarmic::A32::UserConfig config32(Guest& g, Cb32& cb) {
     Dynarmic::A32::UserConfig cfg;
     cfg.arch_version = Dynarmic::A32::ArchVersion::v7;
     cfg.code_cache_size = 64u << 10;
     cfg.page_table = g.pt;
     cfg.tagged_offset_page_table = true;
+    cfg.mem_group_reuse = true;
     cfg.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
     cfg.only_detect_misalignment_via_page_table_on_page_boundary = true;
     cfg.callbacks = &cb;
     cfg.global_monitor = &g_mon32;
     cfg.processor_id_fn = &cur_slot;
     cfg.inline_exclusive_access = true;
+    cfg.inline_exclusive_lse = host_lse();
     cfg.enable_cycle_counting = false;
     cfg.define_unpredictable_behaviour = true;
     return cfg;
@@ -185,6 +203,7 @@ Dynarmic::A64::UserConfig config64(Guest& g, Cb64& cb, uint64_t* tpidr) {
     cfg.silently_mirror_page_table = true;
     cfg.absolute_offset_page_table = false;
     cfg.tagged_offset_page_table = true;
+    cfg.mem_group_reuse = true;
     cfg.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
     cfg.only_detect_misalignment_via_page_table_on_page_boundary = true;
     return cfg;
@@ -418,12 +437,15 @@ void build_chain(Guest& g, uint32_t n) {
     p[2 * n] = 0xef000000u;
 }
 
-void stress(Guest& g) {
+void stress(Guest& g, uint32_t chain) {
     Cb32 cb(g);
     auto cfg = config32(g, cb);
     size_t live = 0, hw = 0, size = 0;
 
-    {   // Threads sharing one code space, inline exclusives on one counter, while one rewrites and invalidates.
+    // Threads sharing one code space, inline exclusives on one counter, each rewriting and invalidating its own
+    // stub. Both forms of the exclusives where the CPU has LSE.
+    for (int lse = 0; lse <= (host_lse() ? 1 : 0); lse++) {
+        cfg.inline_exclusive_lse = lse != 0;
         Dynarmic::A32::Jit first(cfg);
         auto space = first.GetSharedSpace();
         *g.at<uint32_t>(kData) = 0;
@@ -455,13 +477,14 @@ void stress(Guest& g) {
         for (auto& t : ts) t.join();
         CHECK(*g.at<uint32_t>(kData) == (uint32_t)kThreads * kRounds * kIncs, "threads: counter %u want %u", *g.at<uint32_t>(kData), kThreads * kRounds * kIncs);
         CHECK(bad == 0, "threads: %d wrong results", bad.load());
+        printf("threads with %s exclusives done\n", lse ? "LSE" : "LDAXR/STLXR");
     }
 
     CHECK(purplish_jit_pool_usage(&live, &hw, &size), "no pool");
     printf("pool %zu MB, live after threads %zu KB, high water %zu KB\n", size >> 20, live >> 10, hw >> 10);
 
     {   // Pool full: far more distinct blocks than the pool holds.
-        const uint32_t n = 400000;
+        const uint32_t n = chain;
         build_chain(g, n);
         Dynarmic::A32::Jit j(cfg);
         j.SetPageTable(g.pt);
@@ -548,6 +571,9 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     const char* mode = argc > 1 ? argv[1] : "basic";
     const bool gov = !strcmp(mode, "governor"), str = !strcmp(mode, "stress");
+#ifdef __APPLE__
+    if (gov || str) { puts("jit_test: stress and governor run in the Linux VM only"); return 2; }
+#endif
     setenv("IOSUSER_JIT_POOL_MB", str ? "8" : "64", 0);
     if (str) setenv("IOSUSER_JIT_POOL_RELEASE_SECS", "0", 0);
     if (gov) setenv("IOSUSER_JIT_BUDGET_MB", "100", 1);
@@ -568,7 +594,7 @@ int main(int argc, char** argv) {
     printf("jit mode: %s\n", purplish_jit_mode());
 
     if (gov) governor();
-    else if (str) stress(g);
+    else if (str) stress(g, argc > 2 ? (uint32_t)atol(argv[2]) : 400000);
     else if (!strcmp(mode, "speed")) speed(g);
     else basic(g);
 
