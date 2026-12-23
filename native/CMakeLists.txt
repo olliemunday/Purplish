@@ -167,6 +167,9 @@ if (NOT APPLE)
     if (IOS_USER_GUEST_PREBUILT)
         target_compile_definitions(purplish_shared PRIVATE PURPLISH_GUEST_DIR_DEFAULT="${IOS_USER_GUEST_PREBUILT}/guest")
     endif()
+    # purplish: build and start devices from a terminal (apprt/linux). `ninja purplish ios-user`.
+    add_executable(purplish EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/../apprt/linux/purplish.cpp)
+    target_link_libraries(purplish PRIVATE purplish_shared)
 endif()
 
 # Guest video decoder plugin for iPhone OS 1.x-3.x (media/guest), embedded in the binary; kern/seed.cpp writes it to
