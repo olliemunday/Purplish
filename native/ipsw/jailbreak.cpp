@@ -361,6 +361,9 @@ static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, 
         uint64_t size = octal(h + 124, 12);
         char type = h[156];
         size_t data = off + 512;
+#ifndef __APPLE__
+        if (size > tar.size()) return "tar: truncated";   // so that data + size cannot wrap
+#endif
         if (data + size > tar.size()) return "tar: truncated";
         off = data + ((size + 511) & ~(uint64_t)511);
         if (progress) progress(off, tar.size());
@@ -380,6 +383,9 @@ static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, 
                 if (sp == std::string::npos) break;
                 size_t len = (size_t)atol(recs.c_str() + i);
                 if (!len || i + len > recs.size()) break;
+#ifndef __APPLE__   // a record covers at least its "len " and newline, and cannot send the position backwards
+                if (len > recs.size() - i || len < sp - i + 2) break;
+#endif
                 std::string kv = recs.substr(sp + 1, i + len - sp - 2);
                 if (type == 'x' && kv.rfind("path=", 0) == 0) longname = kv.substr(5);
                 if (type == 'x' && kv.rfind("linkpath=", 0) == 0) longlink = kv.substr(9);
