@@ -13,19 +13,46 @@
 #include <string>
 #include <vector>
 
-#include <CoreFoundation/CoreFoundation.h>
-#ifdef IOS_USER_ROOTCA
-#include <CommonCrypto/CommonCryptor.h>
-#include <CommonCrypto/CommonDigest.h>
+// The trust store and the keychain need SQLite, which the Android NDK has no headers for until it is bundled.
+#if defined(IOS_USER_ROOTCA) && __has_include(<sqlite3.h>)
+#define SEED_SQLITE 1
 #include <sqlite3.h>
 #endif
 
 #include "hid/gps.h"
 #include "kern/vfs.h"
+#include "plat/crypto.h"
 #include "plat/hostinfo.h"
+#include "plat/plist_file.h"
 #include "profile/profile.h"
 
 namespace kern {
+
+namespace plist = plat::plist;
+using plist::Format;
+using plist::Value;
+using Type = Value::Type;
+constexpr double kEpoch2001 = 978307200;   // 2001-01-01, where plist dates start, in Unix time
+
+static bool is_true(const Value* v) { return v && v->type == Type::Bool && v->b; }
+static bool is_false(const Value* v) { return v && v->type == Type::Bool && !v->b; }
+static bool str_is(const Value* v, const char* s) { return v && v->type == Type::String && v->s == s; }
+static int int_of(const Value* v, int other) {
+    return !v ? other : v->type == Type::Integer ? (int)v->i : v->type == Type::Real ? (int)v->r : other;
+}
+// GSCapabilities: a u32 length, then a binary plist.
+static bool save_shm(const std::string& path, const Value& v) {
+    std::string body;
+    if (!plist::write(v, Format::Binary, &body)) return false;
+    const uint32_t len = (uint32_t)body.size();
+    body.insert(0, (const char*)&len, 4);
+    return plat::replace_file(path, body.data(), body.size());
+}
+// A binary plist at overlay + rel, with the directories above it.
+static void save_copy(const std::string& overlay, const std::string& rel, const Value& v) {
+    for (size_t k = rel.find('/', 1); k != std::string::npos; k = rel.find('/', k + 1)) mkdir((overlay + rel.substr(0, k)).c_str(), 0755);
+    plist::save(overlay + rel, v, Format::Binary);
+}
 
 static void be16(unsigned char* p, unsigned v) { p[0] = v >> 8; p[1] = v; }
 static void be32(unsigned char* p, unsigned v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
@@ -49,7 +76,7 @@ static void write_disk(const std::string& path, unsigned long long bytes) {
     be32(h + 48, (unsigned)(bytes / 8192 / 2));// freeBlocks
     be32(h + 56, 0x10000); be32(h + 60, 0x10000);  // rsrc/data clump sizes
     be32(h + 64, 16);                          // nextCatalogID
-    if (FILE* f = fopen(path.c_str(), "wb")) { fwrite(img, 1, sizeof img, f); fclose(f); }
+    plat::replace_file(path, img, sizeof img);
 }
 
 static void seed_disks(const std::string& overlay) {
@@ -131,7 +158,7 @@ static void seed_itdbprep(const std::string& root, const std::string& overlay) {
         "\t<key>ThrottleInterval</key>\n\t<integer>0</integer>\n"
         "\t<key>UserName</key>\n\t<string>mobile</string>\n"
         "</dict>\n</plist>\n";
-    if (FILE* f = fopen(path.c_str(), "w")) { fwrite(kPlist, 1, sizeof kPlist - 1, f); fclose(f); }
+    plat::replace_file(path, kPlist, sizeof kPlist - 1);
 }
 
 // iOS 9 fairplayd.H2 needs the FairPlay kernel driver (com_apple_driver_FairPlayIOKit) and its real answers: with none it
@@ -148,11 +175,8 @@ static void seed_fairplayd(const std::string& root, const std::string& overlay) 
     std::string dir = overlay + "/private/var/db/com.apple.xpc.launchd", path = dir + "/disabled.plist";
     static const char kKey[] = "<key>com.apple.fairplayd.H2</key>";
     std::string cur;
-    if (FILE* f = fopen(path.c_str(), "r")) {
-        char b[4096]; size_t n;
-        while ((n = fread(b, 1, sizeof b, f)) > 0) cur.append(b, n);
-        fclose(f);
-    }
+    const int e = plat::read_whole(path, &cur);
+    if (e && e != ENOENT) return;
     if (cur.find(kKey) != std::string::npos) return;
     size_t at = cur.rfind("</dict>");
     if (at == std::string::npos) {
@@ -165,7 +189,7 @@ static void seed_fairplayd(const std::string& root, const std::string& overlay) 
     cur.insert(at, std::string("\t") + kKey + "\n\t<true/>\n");
     for (const char* d : {"/private", "/private/var", "/private/var/db"}) mkdir((overlay + d).c_str(), 0755);
     mkdir(dir.c_str(), 0755);
-    if (FILE* f = fopen(path.c_str(), "w")) { fwrite(cur.data(), 1, cur.size(), f); fclose(f); }
+    plat::replace_file(path, cur.data(), cur.size());
 }
 
 // iOS 6 SpringBoard takes the device capabilities from SpringBoard.app/<hw.model>.plist
@@ -186,23 +210,10 @@ static void seed_fairplayd(const std::string& root, const std::string& overlay) 
 // (+[UIImage getDefaultDesktopImage:...]) picks DefaultWallpaper-iPhone or -iPod by GSSystemGetCellularDataCapability,
 // which SpringBoard otherwise only sets from a live baseband. Without it the iPod image is asked for, which iPhone
 // firmware lacks (no @2x), and the default wallpaper is black.
-static CFPropertyListRef read_plist(const std::string& path) {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) return nullptr;
-    std::string buf;
-    char tmp[16384];
-    for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
-    fclose(f);
-    CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
-    CFPropertyListFormat fmt = kCFPropertyListBinaryFormat_v1_0;
-    CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, &fmt, nullptr);
-    CFRelease(in);
-    return pl;
-}
-static CFMutableDictionaryRef plist_caps(CFPropertyListRef pl) {
-    CFMutableDictionaryRef caps = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()
-        ? (CFMutableDictionaryRef)CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("capabilities")) : nullptr;
-    return caps && CFGetTypeID(caps) == CFDictionaryGetTypeID() ? caps : nullptr;
+// The "capabilities" dictionary of a SpringBoard <hw.model>.plist, or null.
+static Value* plist_caps(Value& pl) {
+    Value* caps = pl.get("capabilities");
+    return caps && caps->type == Type::Dict ? caps : nullptr;
 }
 // iOS 4.0 UIKit asks for cellular-data (default wallpaper) about 4 s before SpringBoard rewrites the GSCapabilities shm
 // file (u32 LE length + binary plist), so that boot reads what the last boot left in the overlay: on the first boot
@@ -210,86 +221,38 @@ static CFMutableDictionaryRef plist_caps(CFPropertyListRef pl) {
 // creating the file if absent (SpringBoard replaces it with the full set).
 static void seed_ios40_gscap(const std::string& overlay) {
     if (getenv("IOSUSER_TELEPHONY") || strcmp(profile::os().version, "4.0") != 0) return;
-    std::string dir = overlay + "/private/var/shm", path = dir + "/GSCapabilities";
-    CFMutableDictionaryRef caps = nullptr;
-    if (FILE* f = fopen(path.c_str(), "rb")) {
-        std::string buf;
-        char tmp[16384];
-        for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
-        fclose(f);
-        uint32_t len = 0;
-        if (buf.size() >= 4) memcpy(&len, buf.data(), 4);
-        if (len && 4 + (size_t)len <= buf.size()) {
-            CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data() + 4, (CFIndex)len);
-            CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, nullptr, nullptr);
-            CFRelease(in);
-            if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) caps = (CFMutableDictionaryRef)pl;
-            else if (pl) CFRelease(pl);
-        }
-    }
-    if (caps && CFDictionaryGetValue(caps, CFSTR("cellular-data")) == kCFBooleanTrue &&
-        CFDictionaryGetValue(caps, CFSTR("telephony")) != kCFBooleanFalse) { CFRelease(caps); return; }
-    if (!caps) caps = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(caps, CFSTR("cellular-data"), kCFBooleanTrue);
-    CFDictionarySetValue(caps, CFSTR("telephony"), kCFBooleanTrue);
-    if (CFDataRef out = CFPropertyListCreateData(nullptr, caps, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
-        for (const char* d : {"/private", "/private/var", "/private/var/shm"}) mkdir((overlay + d).c_str(), 0755);
-        if (FILE* o = fopen(path.c_str(), "wb")) {
-            uint32_t len = (uint32_t)CFDataGetLength(out);
-            fwrite(&len, 4, 1, o);
-            fwrite(CFDataGetBytePtr(out), 1, len, o);
-            fclose(o);
-        }
-        CFRelease(out);
-    }
-    CFRelease(caps);
+    std::string dir = overlay + "/private/var/shm", path = dir + "/GSCapabilities", buf;
+    const int e = plat::read_whole(path, &buf);
+    if (e && e != ENOENT) return;
+    Value caps;
+    uint32_t len = 0;
+    if (buf.size() >= 4) memcpy(&len, buf.data(), 4);
+    if (!len || 4 + (size_t)len > buf.size() || !plist::parse(buf.data() + 4, len, &caps) || caps.type != Type::Dict) caps = Value::dict();
+    if (is_true(caps.get("cellular-data")) && !is_false(caps.get("telephony"))) return;
+    caps.set("cellular-data", true);
+    caps.set("telephony", true);
+    for (const char* d : {"/private", "/private/var", "/private/var/shm"}) mkdir((overlay + d).c_str(), 0755);
+    save_shm(path, caps);
 }
 // GSCapabilities screen-dimensions (iOS 5/6): SpringBoard rewrites the shm file from the display at start, but
 // UIKit processes launched before that (and SpringBoard itself) read the copy mkoverlay or the last boot left. When
 // the panel size differs from it (PURPLISH_SCREEN, profile.cpp), set main-screen-width/height to the panel pixels.
 // A file that already matches is left byte-identical.
 void seed_screen_dims(const std::string& overlay) {
-    std::string path = overlay + "/private/var/shm/GSCapabilities";
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) return;
-    std::string buf;
-    char tmp[16384];
-    for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
-    fclose(f);
+    std::string path = overlay + "/private/var/shm/GSCapabilities", buf;
+    if (plat::read_whole(path, &buf)) return;
     uint32_t len = 0;
     if (buf.size() >= 4) memcpy(&len, buf.data(), 4);
     if (!len || 4 + (size_t)len > buf.size()) return;
-    CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data() + 4, (CFIndex)len);
-    CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, nullptr, nullptr);
-    CFRelease(in);
-    if (!pl) return;
-    CFMutableDictionaryRef dims = CFGetTypeID(pl) == CFDictionaryGetTypeID()
-        ? (CFMutableDictionaryRef)CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("screen-dimensions")) : nullptr;
-    if (!dims || CFGetTypeID(dims) != CFDictionaryGetTypeID()) { CFRelease(pl); return; }
-    auto num = [&](CFStringRef k) {
-        int v = 0;
-        CFTypeRef n = CFDictionaryGetValue(dims, k);
-        if (n && CFGetTypeID(n) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)n, kCFNumberIntType, &v);
-        return v;
-    };
+    Value pl;
+    if (!plist::parse(buf.data() + 4, len, &pl)) return;
+    Value* dims = pl.get("screen-dimensions");
+    if (!dims || dims->type != Type::Dict) return;
     int w = (int)profile::dev().screen_w, h = (int)profile::dev().screen_h;
-    if (num(CFSTR("main-screen-width")) == w && num(CFSTR("main-screen-height")) == h) { CFRelease(pl); return; }
-    for (auto [k, v] : {std::pair{CFSTR("main-screen-width"), w}, std::pair{CFSTR("main-screen-height"), h}}) {
-        CFNumberRef n = CFNumberCreate(nullptr, kCFNumberIntType, &v);
-        CFDictionarySetValue(dims, k, n);
-        CFRelease(n);
-    }
-    if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
-        if (FILE* o = fopen(path.c_str(), "wb")) {
-            uint32_t ol = (uint32_t)CFDataGetLength(out);
-            fwrite(&ol, 4, 1, o);
-            fwrite(CFDataGetBytePtr(out), 1, ol, o);
-            fclose(o);
-            fprintf(stderr, "ios-user: GSCapabilities screen-dimensions -> %dx%d\n", w, h);
-        }
-        CFRelease(out);
-    }
-    CFRelease(pl);
+    if (int_of(dims->get("main-screen-width"), 0) == w && int_of(dims->get("main-screen-height"), 0) == h) return;
+    dims->set("main-screen-width", w);
+    dims->set("main-screen-height", h);
+    if (save_shm(path, pl)) fprintf(stderr, "ios-user: GSCapabilities screen-dimensions -> %dx%d\n", w, h);
 }
 
 static void seed_no_telephony(const std::string& root, const std::string& overlay) {
@@ -300,29 +263,23 @@ static void seed_no_telephony(const std::string& root, const std::string& overla
     if (atoi(profile::os().version) < 4 || (telephony && !no_mirroring)) return;
     std::string rel = std::string("/System/Library/CoreServices/SpringBoard.app/") + profile::dev().hw_model + ".plist";
     std::string dir = overlay + "/System/Library/CoreServices/SpringBoard.app", path = overlay + rel;
-    if (CFPropertyListRef cur = read_plist(path)) {   // overlay copy: keep it unless it still asks for mirroring
-        CFMutableDictionaryRef c = plist_caps(cur);
-        bool ok = !c || ((!no_mirroring || !CFDictionaryContainsKey(c, CFSTR("display-mirroring"))) &&
-                         (!cellular_data || (CFDictionaryContainsKey(c, CFSTR("cellular-data")) &&
-                                             CFDictionaryGetValue(c, CFSTR("telephony")) != kCFBooleanFalse)));
-        CFRelease(cur);
+    Value cur;
+    if (plist::load(path, &cur)) {   // overlay copy: keep it unless it still asks for mirroring
+        const Value* c = plist_caps(cur);
+        bool ok = !c || ((!no_mirroring || !c->get("display-mirroring")) &&
+                         (!cellular_data || (c->get("cellular-data") && !is_false(c->get("telephony")))));
         if (ok) return;
     }
-    CFPropertyListRef pl = read_plist(root + rel);
-    if (!pl) return;
-    CFMutableDictionaryRef caps = plist_caps(pl);
-    if (caps) {
-        if (no_telephony) CFDictionarySetValue(caps, CFSTR("telephony"), kCFBooleanFalse);
-        if (no_mirroring) CFDictionaryRemoveValue(caps, CFSTR("display-mirroring"));
-        if (cellular_data) CFDictionarySetValue(caps, CFSTR("cellular-data"), kCFBooleanTrue);
-        if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
-            for (const char* d : {"/System", "/System/Library", "/System/Library/CoreServices"}) mkdir((overlay + d).c_str(), 0755);
-            mkdir(dir.c_str(), 0755);
-            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
-            CFRelease(out);
-        }
+    Value pl;
+    if (!plist::load(root + rel, &pl)) return;
+    if (Value* caps = plist_caps(pl)) {
+        if (no_telephony) caps->set("telephony", false);
+        if (no_mirroring) caps->erase("display-mirroring");
+        if (cellular_data) caps->set("cellular-data", true);
+        for (const char* d : {"/System", "/System/Library", "/System/Library/CoreServices"}) mkdir((overlay + d).c_str(), 0755);
+        mkdir(dir.c_str(), 0755);
+        plist::save(path, pl, Format::Binary);
     }
-    CFRelease(pl);
 }
 
 // iPhone OS 2.x has no Wi-Fi-only mode to switch on: SpringBoard's -[SBPlatformController hasCapability:] is only
@@ -348,30 +305,17 @@ static void seed_ios2_carrier_label(const std::string& root, const std::string& 
         std::string rel = app + "/" + e->d_name + "/SpringBoard.strings", path = overlay + rel;
         struct stat st;
         if (stat(path.c_str(), &st) == 0) continue;
-        FILE* f = fopen((root + rel).c_str(), "rb");
-        if (!f) continue;
-        std::string buf;
-        char tmp[16384];
-        for (size_t k; (k = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, k);
-        fclose(f);
-        CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
-        CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, nullptr, nullptr);
-        CFRelease(in);
-        if (!pl) continue;
-        if (CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
-            CFMutableDictionaryRef s = (CFMutableDictionaryRef)pl;
-            bool hit = false;
-            for (CFStringRef k : {CFSTR("NO_SERVICE"), CFSTR("SEARCHING")})
-                if (CFDictionaryContainsKey(s, k)) { CFDictionarySetValue(s, k, CFSTR("iPhone")); hit = true; }
-            if (hit) if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
-                for (const char* p : {"/System", "/System/Library", "/System/Library/CoreServices", "/System/Library/CoreServices/SpringBoard.app"})
-                    mkdir((overlay + p).c_str(), 0755);
-                mkdir((overlay + app + "/" + e->d_name).c_str(), 0755);
-                if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
-                CFRelease(out);
-            }
+        Value s;
+        if (!plist::load(root + rel, &s) || s.type != Type::Dict) continue;
+        bool hit = false;
+        for (const char* k : {"NO_SERVICE", "SEARCHING"})
+            if (s.get(k)) { s.set(k, "iPhone"); hit = true; }
+        if (hit) {
+            for (const char* p : {"/System", "/System/Library", "/System/Library/CoreServices", "/System/Library/CoreServices/SpringBoard.app"})
+                mkdir((overlay + p).c_str(), 0755);
+            mkdir((overlay + app + "/" + e->d_name).c_str(), 0755);
+            plist::save(path, s, Format::Binary);
         }
-        CFRelease(pl);
     }
     closedir(d);
 }
@@ -418,41 +362,29 @@ static void seed_ios1_lockdown(const std::string& overlay) {
         std::string kp = dir + name;
         struct stat st;
         if (stat(kp.c_str(), &st) == 0) continue;   // a key lockdownd made on an earlier boot stays
-        if (FILE* o = fopen(kp.c_str(), "wb")) { fwrite(pem, 1, strlen(pem), o); fclose(o); }
+        plat::replace_file(kp, pem, strlen(pem));
     }
-    CFMutableDictionaryRef ark = nullptr;
-    if (FILE* f = fopen(path.c_str(), "rb")) {
-        std::string buf;
-        char tmp[16384];
-        for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
-        fclose(f);
-        CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
-        CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, nullptr, nullptr);
-        CFRelease(in);
-        if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) ark = (CFMutableDictionaryRef)pl;
-        else if (pl) CFRelease(pl);
+    Value ark;
+    bool keep = false;
+    if (!plist::load(path, &ark, &keep) || ark.type != Type::Dict) {
+        if (keep) return;
+        ark = Value::dict();
     }
     const bool brick = v == '2' || !strcmp(profile::os().build, "3A101a");
-    const CFStringRef kAct = CFSTR("com.apple.mobile.lockdown_cache-ActivationState");
-    if (ark && CFDictionaryGetValue(ark, CFSTR("-SBLockdownEverRegisteredKey")) == kCFBooleanTrue) {
-        CFTypeRef a = CFDictionaryGetValue(ark, kAct);
-        CFTypeRef b = CFDictionaryGetValue(ark, CFSTR("-BrickState"));
+    const char* kAct = "com.apple.mobile.lockdown_cache-ActivationState";
+    if (is_true(ark.get("-SBLockdownEverRegisteredKey"))) {
+        const Value* act = ark.get(kAct);
         // 2.x lockdownd's first boot writes -BrickState true, and SpringBoard then shows "Connect to iTunes". So does 1.1's
         // on the iPod touch (no baseband: its state function leaves the key to iTunes, which clears it at first sync).
-        bool brick_ok = !brick || (b && CFGetTypeID(b) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)b));
-        if (a && CFEqual(a, CFSTR("Activated")) && brick_ok) { CFRelease(ark); return; }
+        bool brick_ok = !brick || is_false(ark.get("-BrickState"));
+        if (str_is(act, "Activated") && brick_ok) return;
     }   // false (a first boot's SpringBoard writes it) is put right too
-    if (!ark) ark = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(ark, CFSTR("-SBLockdownEverRegisteredKey"), kCFBooleanTrue);
-    CFDictionarySetValue(ark, kAct, CFSTR("Activated"));
-    if (brick) CFDictionarySetValue(ark, CFSTR("-BrickState"), kCFBooleanFalse);
-    if (CFDataRef out = CFPropertyListCreateData(nullptr, ark, kCFPropertyListXMLFormat_v1_0, 0, nullptr)) {
-        for (const char* d : {"/private", "/private/var", "/private/var/root", "/private/var/root/Library"}) mkdir((overlay + d).c_str(), 0755);
-        mkdir(dir.c_str(), 0755);
-        if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
-        CFRelease(out);
-    }
-    CFRelease(ark);
+    ark.set("-SBLockdownEverRegisteredKey", true);
+    ark.set(kAct, "Activated");
+    if (brick) ark.set("-BrickState", false);
+    for (const char* d : {"/private", "/private/var", "/private/var/root", "/private/var/root/Library"}) mkdir((overlay + d).c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    plist::save(path, ark, Format::Xml);
 }
 
 #ifdef IOS_USER_GUEST_VD
@@ -479,11 +411,7 @@ static void seed_video_decoders(const std::string& overlay) {
             fclose(f);
         }
         if (same) continue;
-        if (FILE* f = fopen(path.c_str(), "wb")) {
-            fwrite(kPurplishVd, 1, kPurplishVdSize, f);
-            fclose(f);
-            chmod(path.c_str(), 0755);
-        }
+        plat::replace_file(path, kPurplishVd, kPurplishVdSize, 0755);
     }
 #else
     (void)overlay;
@@ -498,36 +426,22 @@ static void seed_no_stabilization(const std::string& root, const std::string& ov
     const std::string rel = "/System/Library/Frameworks/MediaToolbox.framework/" + board + "/AVCaptureSession.plist";
     struct stat st;
     if (!stat((overlay + rel).c_str(), &st)) return;
-    CFPropertyListRef pl = read_plist(root + rel);
-    if (!pl) return;
+    Value pl;
+    if (!plist::load(root + rel, &pl)) return;
     bool changed = false;
-    auto dict = [](const void* v) { return v && CFGetTypeID(v) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)v : nullptr; };
-    auto array = [&](CFDictionaryRef d, CFStringRef key) {
-        const void* v = d ? CFDictionaryGetValue(d, key) : nullptr;
-        return v && CFGetTypeID(v) == CFArrayGetTypeID() ? (CFArrayRef)v : nullptr;
+    auto array = [](Value* d, const char* key) -> Value* {
+        Value* v = d ? d->get(key) : nullptr;
+        return v && v->type == Type::Array ? v : nullptr;
     };
-    CFArrayRef devs = array(dict(pl), CFSTR("AVCaptureDevices"));
-    for (CFIndex i = 0; devs && i < CFArrayGetCount(devs); i++) {
-        CFMutableDictionaryRef d = dict(CFArrayGetValueAtIndex(devs, i));
-        if (!d || !CFDictionaryContainsKey(d, CFSTR("stabilizationSupported"))) continue;
-        CFDictionarySetValue(d, CFSTR("stabilizationSupported"), kCFBooleanFalse);
-        CFArrayRef formats = array(d, CFSTR("formats"));
-        for (CFIndex j = 0; formats && j < CFArrayGetCount(formats); j++)
-            if (CFMutableDictionaryRef f = dict(CFArrayGetValueAtIndex(formats, j)))
-                CFDictionaryRemoveValue(f, CFSTR("SupportedStabilizationMethod"));
-        changed = true;
-    }
-    if (changed)
-        if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
-            for (size_t k = rel.find('/', 1); k != std::string::npos; k = rel.find('/', k + 1))
-                mkdir((overlay + rel.substr(0, k)).c_str(), 0755);
-            if (FILE* o = fopen((overlay + rel).c_str(), "wb")) {
-                fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o);
-                fclose(o);
-            }
-            CFRelease(out);
+    if (Value* devs = array(&pl, "AVCaptureDevices"))
+        for (Value& d : devs->a) {
+            if (d.type != Type::Dict || !d.get("stabilizationSupported")) continue;
+            d.set("stabilizationSupported", false);
+            if (Value* formats = array(&d, "formats"))
+                for (Value& f : formats->a) f.erase("SupportedStabilizationMethod");
+            changed = true;
         }
-    CFRelease(pl);
+    if (changed) save_copy(overlay, rel, pl);
 }
 
 // iPhone 6s front camera: the plist marks its Photo format QuadraHighResStillImageSupported (5 MP stills from a Bayer
@@ -540,39 +454,19 @@ static void seed_no_quadra(const std::string& root, const std::string& overlay) 
     const std::string rel = "/System/Library/Frameworks/MediaToolbox.framework/" + board + "/AVCaptureSession.plist";
     struct stat st;
     if (!stat((overlay + rel).c_str(), &st)) return;
-    CFPropertyListRef pl = read_plist(root + rel);
-    if (!pl) return;
+    Value pl;
+    if (!plist::load(root + rel, &pl)) return;
     bool changed = false;
-    auto dict = [](const void* v) { return v && CFGetTypeID(v) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)v : nullptr; };
-    CFDictionaryRef top = dict(pl);
-    const void* devs = top ? CFDictionaryGetValue(top, CFSTR("AVCaptureDevices")) : nullptr;
-    if (devs && CFGetTypeID(devs) == CFArrayGetTypeID())
-        for (CFIndex i = 0; i < CFArrayGetCount((CFArrayRef)devs); i++) {
-            CFMutableDictionaryRef d = dict(CFArrayGetValueAtIndex((CFArrayRef)devs, i));
-            CFMutableDictionaryRef ms = d ? dict(CFDictionaryGetValue(d, CFSTR("MultiStream"))) : nullptr;
-            CFMutableDictionaryRef fs = ms ? dict(CFDictionaryGetValue(ms, CFSTR("AVCaptureDeviceFormats"))) : nullptr;
-            if (!fs) continue;
-            CFIndex n = CFDictionaryGetCount(fs);
-            std::vector<const void*> vals((size_t)n);
-            CFDictionaryGetKeysAndValues(fs, nullptr, vals.data());
-            for (const void* v : vals)
-                if (CFMutableDictionaryRef f = dict(v))
-                    if (CFDictionaryContainsKey(f, CFSTR("QuadraHighResStillImageSupported"))) {
-                        CFDictionaryRemoveValue(f, CFSTR("QuadraHighResStillImageSupported"));
-                        changed = true;
-                    }
+    Value* devs = pl.get("AVCaptureDevices");
+    if (devs && devs->type == Type::Array)
+        for (Value& d : devs->a) {
+            Value* ms = d.get("MultiStream");
+            Value* fs = ms ? ms->get("AVCaptureDeviceFormats") : nullptr;
+            if (!fs || fs->type != Type::Dict) continue;
+            for (auto& [name, f] : fs->d)
+                if (f.erase("QuadraHighResStillImageSupported")) changed = true;
         }
-    if (changed)
-        if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
-            for (size_t k = rel.find('/', 1); k != std::string::npos; k = rel.find('/', k + 1))
-                mkdir((overlay + rel.substr(0, k)).c_str(), 0755);
-            if (FILE* o = fopen((overlay + rel).c_str(), "wb")) {
-                fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o);
-                fclose(o);
-            }
-            CFRelease(out);
-        }
-    CFRelease(pl);
+    if (changed) save_copy(overlay, rel, pl);
 }
 
 // iOS 6 camera: the guest capture plugin (media/guest/purplishcam.c) where Celestial loads the AppleH1CamIn one.
@@ -589,7 +483,7 @@ static void seed_camera_plugin(const std::string& root, const std::string& overl
             fclose(f);
             if (same) return;
         }
-        if (FILE* f = fopen(path.c_str(), "wb")) { fwrite(kPurplishCam9, 1, kPurplishCam9Size, f); fclose(f); chmod(path.c_str(), 0755); }
+        plat::replace_file(path, kPurplishCam9, kPurplishCam9Size, 0755);
         return;
     }
     if (!profile::camera_plugin()) return;
@@ -606,11 +500,7 @@ static void seed_camera_plugin(const std::string& root, const std::string& overl
         fclose(f);
         if (same) return;
     }
-    if (FILE* f = fopen(path.c_str(), "wb")) {
-        fwrite(kPurplishCam, 1, kPurplishCamSize, f);
-        fclose(f);
-        chmod(path.c_str(), 0755);
-    }
+    plat::replace_file(path, kPurplishCam, kPurplishCamSize, 0755);
 #else
     (void)root, (void)overlay;
 #endif
@@ -623,34 +513,25 @@ static void seed_camera_plugin(const std::string& root, const std::string& overl
 static void seed_location(const std::string& overlay) {
     if (getenv("IOSUSER_NO_GPS") || profile::os().version[0] != '6') return;
     const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.locationd.plist";
-    CFPropertyListRef pl = read_plist(path);
-    CFMutableDictionaryRef d = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)pl : nullptr;
-    if (!d) {
-        if (pl) CFRelease(pl);
-        d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    Value d;
+    bool keep = false;
+    if (!plist::load(path, &d, &keep) || d.type != Type::Dict) {
+        if (keep) return;
+        d = Value::dict();
     }
-    CFStringRef dev = CFStringCreateWithCString(nullptr, gps::kDevice, kCFStringEncodingUTF8);
-    CFTypeRef cur = CFDictionaryGetValue(d, CFSTR("NmeaDeviceName"));
-    CFTypeRef ign = CFDictionaryGetValue(d, CFSTR("CompassIgnoreCalibration"));
-    bool changed = !cur || !CFEqual(cur, dev) || !CFDictionaryContainsKey(d, CFSTR("LocationServicesEnabled")) ||
-                   ign != kCFBooleanTrue;
+    bool changed = !str_is(d.get("NmeaDeviceName"), gps::kDevice) || !d.get("LocationServicesEnabled") ||
+                   !is_true(d.get("CompassIgnoreCalibration"));
     if (changed) {
-        CFDictionarySetValue(d, CFSTR("NmeaDeviceName"), dev);
+        d.set("NmeaDeviceName", gps::kDevice);
         // The compass service (hid/, CMHIDCompass) gets the host's field already calibrated by its CoreMotion, so
         // locationd's own calibrator (which wants a figure-eight first and shows "Compass Interference" until then)
         // is skipped.
-        CFDictionarySetValue(d, CFSTR("CompassIgnoreCalibration"), kCFBooleanTrue);
-        if (!CFDictionaryContainsKey(d, CFSTR("LocationServicesEnabled")))
-            CFDictionarySetValue(d, CFSTR("LocationServicesEnabled"), kCFBooleanTrue);
-        if (CFDataRef out = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
-            for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
-            mkdir(dir.c_str(), 0755);
-            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
-            CFRelease(out);
-        }
+        d.set("CompassIgnoreCalibration", true);
+        if (!d.get("LocationServicesEnabled")) d.set("LocationServicesEnabled", true);
+        for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
+        mkdir(dir.c_str(), 0755);
+        plist::save(path, d, Format::Binary);
     }
-    CFRelease(dev);
-    CFRelease(d);
 }
 
 // iOS 6 GeoServices picks each service URL from a built-in pair by MobileGestalt InternalBuild (ReleaseType in
@@ -664,35 +545,31 @@ static void seed_geo_urls(const std::string& overlay) {
     for (const char* e : {"PURPLISH_MAPS", "IOSUSER_MAPS"})
         if (const char* v = getenv(e); v && !strcmp(v, "0")) return;
     const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.GEO.plist";
-    CFPropertyListRef pl = read_plist(path);
-    CFMutableDictionaryRef d = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)pl : nullptr;
-    if (!d) {
-        if (pl) CFRelease(pl);
-        d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    Value d;
+    bool keep = false;
+    if (!plist::load(path, &d, &keep) || d.type != Type::Dict) {
+        if (keep) return;
+        d = Value::dict();
     }
     bool changed = false;
-    auto set = [&](CFStringRef k, CFStringRef v) {
-        CFTypeRef cur = CFDictionaryGetValue(d, k);
-        if (!cur || !CFEqual(cur, v)) { CFDictionarySetValue(d, k, v); changed = true; }
+    auto set = [&](const char* k, const char* v) {
+        if (!str_is(d.get(k), v)) { d.set(k, v); changed = true; }
     };
-    set(CFSTR("GEOVoltaireResourceManifestURL"), CFSTR("http://gspa21.ls.apple.com/config/prod-resources-%@%@-20"));
-    set(CFSTR("GEOVoltaireSearchAttributionManifestURL"), CFSTR("http://gspa21.ls.apple.com/config/search-attribution-1"));
-    set(CFSTR("GEOLocalizedCategoriesURL"), CFSTR("http://gspa21.ls.apple.com/config/com.apple.GEO.BusinessLocalizedCategories-1.plist"));
+    set("GEOVoltaireResourceManifestURL", "http://gspa21.ls.apple.com/config/prod-resources-%@%@-20");
+    set("GEOVoltaireSearchAttributionManifestURL", "http://gspa21.ls.apple.com/config/search-attribution-1");
+    set("GEOLocalizedCategoriesURL", "http://gspa21.ls.apple.com/config/com.apple.GEO.BusinessLocalizedCategories-1.plist");
     // Search, completions and geocoding are protobuf POSTs (PBRequester) to https://gsp-ssl.ls.apple.com, which the
     // guest cannot trust any more; the stand-in answers them over plain HTTP (net/maps.h).
-    set(CFSTR("GEOVoltaireSearchURL"), CFSTR("http://gspa21.ls.apple.com/search.arpc"));
-    set(CFSTR("GEOVoltaireCompletionsURL"), CFSTR("http://gspa21.ls.apple.com/auto_complete.arpc"));
-    set(CFSTR("GEOForwardGeocoderURL"), CFSTR("http://gspa21.ls.apple.com/fwdgeo.arpc"));
-    set(CFSTR("GEOReverseGeocoderURL"), CFSTR("http://gspa21.ls.apple.com/revgeo.arpc"));
-    set(CFSTR("GEONetworkDefaultsURL"), CFSTR("https://configuration.apple.com/configurations/pep/config/geo/networkDefaults-5.plist"));
-    if (changed)
-        if (CFDataRef out = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
-            for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
-            mkdir(dir.c_str(), 0755);
-            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
-            CFRelease(out);
-        }
-    CFRelease(d);
+    set("GEOVoltaireSearchURL", "http://gspa21.ls.apple.com/search.arpc");
+    set("GEOVoltaireCompletionsURL", "http://gspa21.ls.apple.com/auto_complete.arpc");
+    set("GEOForwardGeocoderURL", "http://gspa21.ls.apple.com/fwdgeo.arpc");
+    set("GEOReverseGeocoderURL", "http://gspa21.ls.apple.com/revgeo.arpc");
+    set("GEONetworkDefaultsURL", "https://configuration.apple.com/configurations/pep/config/geo/networkDefaults-5.plist");
+    if (changed) {
+        for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
+        mkdir(dir.c_str(), 0755);
+        plist::save(path, d, Format::Binary);
+    }
 }
 
 // iOS 5 / 6 Siri: point assistantd at the ACE stand-in (net/siri.h). Mobile's com.apple.assistant domain
@@ -707,59 +584,47 @@ static void seed_assistant(const std::string& overlay) {
     for (const char* e : {"PURPLISH_SIRI", "IOSUSER_SIRI"})
         if (const char* x = getenv(e); x && !strcmp(x, "0")) return;
     const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.assistant.plist";
-    CFPropertyListRef pl = read_plist(path);
-    CFMutableDictionaryRef d = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)pl : nullptr;
-    if (!d) {
-        if (pl) CFRelease(pl);
-        d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    Value d;
+    bool keep = false;
+    if (!plist::load(path, &d, &keep) || d.type != Type::Dict) {
+        if (keep) return;
+        d = Value::dict();
     }
-    static const CFStringRef kUrl = CFSTR("http://guzzoni.apple.com:4443");
+    static const char* const kUrl = "http://guzzoni.apple.com:4443";
     bool changed = false;
-    auto set = [&](CFMutableDictionaryRef m, CFStringRef k, CFTypeRef val) {
-        CFTypeRef cur = CFDictionaryGetValue(m, k);
-        if (!cur || !CFEqual(cur, val)) { CFDictionarySetValue(m, k, val); changed = true; }
+    auto set = [&](Value& m, const char* k, const Value& val) {
+        const Value* cur = m.get(k);
+        if (!cur || !(*cur == val)) { m.set(k, val); changed = true; }
     };
-    set(d, CFSTR("Authentication Disabled"), kCFBooleanTrue);
-    if (v == '6') set(d, CFSTR("Server Override"), kUrl);
-    CFTypeRef accts = CFDictionaryGetValue(d, CFSTR("Accounts"));
-    if (v == '5' && (!accts || CFGetTypeID(accts) != CFDictionaryGetTypeID() || !CFDictionaryGetCount((CFDictionaryRef)accts))) {
+    set(d, "Authentication Disabled", true);
+    if (v == '6') set(d, "Server Override", kUrl);
+    Value* accts = d.get("Accounts");
+    if (v == '5' && (!accts || accts->type != Type::Dict || accts->d.empty())) {
         // iOS 5 keeps the account in memory (Hostname defaulting to https://guzzoni.apple.com, TLS) until a session
         // succeeds: start it with one that has our Hostname. assistantd creates the assistant (CreateAssistant).
-        static const CFStringRef kId = CFSTR("5C1D0000-5A5E-4D1D-9A11-000000000001");
-        CFMutableDictionaryRef a = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        CFDictionarySetValue(a, CFSTR("Hostname"), kUrl);
-        CFDictionarySetValue(a, CFSTR("Authentication Disabled"), kCFBooleanTrue);
-        CFMutableDictionaryRef m = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        CFDictionarySetValue(m, kId, a);
-        CFDictionarySetValue(d, CFSTR("Accounts"), m);
-        CFDictionarySetValue(d, CFSTR("Active Account"), kId);
-        CFRelease(a);
-        CFRelease(m);
+        static const char* const kId = "5C1D0000-5A5E-4D1D-9A11-000000000001";
+        Value a = Value::dict(), m = Value::dict();
+        a.set("Hostname", kUrl);
+        a.set("Authentication Disabled", true);
+        m.set(kId, a);
+        d.set("Accounts", m);
+        d.set("Active Account", kId);
         changed = true;
-        accts = nullptr;
-    }
-    if (accts && CFGetTypeID(accts) == CFDictionaryGetTypeID()) {
-        CFIndex n = CFDictionaryGetCount((CFDictionaryRef)accts);
-        std::vector<const void*> keys(n), vals(n);
-        CFDictionaryGetKeysAndValues((CFDictionaryRef)accts, keys.data(), vals.data());
-        for (CFIndex i = 0; i < n; i++)
-            if (vals[i] && CFGetTypeID(vals[i]) == CFDictionaryGetTypeID()) {
-                CFMutableDictionaryRef a = (CFMutableDictionaryRef)vals[i];   // mutable: read with MutableContainers
-                set(a, CFSTR("Authentication Disabled"), kCFBooleanTrue);
-                if (v == '5') set(a, CFSTR("Hostname"), kUrl);
+    } else if (accts && accts->type == Type::Dict) {
+        for (auto& [id, a] : accts->d)
+            if (a.type == Type::Dict) {
+                set(a, "Authentication Disabled", true);
+                if (v == '5') set(a, "Hostname", kUrl);
             }
     }
-    if (changed)
-        if (CFDataRef out = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
-            for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
-            mkdir(dir.c_str(), 0755);
-            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
-            CFRelease(out);
-        }
-    CFRelease(d);
+    if (changed) {
+        for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
+        mkdir(dir.c_str(), 0755);
+        plist::save(path, d, Format::Binary);
+    }
 }
 
-#ifdef IOS_USER_ROOTCA
+#ifdef SEED_SQLITE
 #include "truststore.inc"
 #endif
 
@@ -771,7 +636,7 @@ static void seed_assistant(const std::string& overlay) {
 // are kept, so the user's own roots stay. The built-in roots stay trusted too (they cannot be removed from here).
 // PURPLISH_ROOTCA=0 / IOSUSER_ROOTCA=0 skips the merge (rows added before stay).
 static void seed_truststore(const std::string& overlay) {
-#ifdef IOS_USER_ROOTCA
+#ifdef SEED_SQLITE
     if (profile::os().version[0] != '6') return;
     for (const char* e : {"PURPLISH_ROOTCA", "IOSUSER_ROOTCA"})
         if (const char* v = getenv(e); v && !strcmp(v, "0")) return;
@@ -816,42 +681,29 @@ static void seed_truststore(const std::string& overlay) {
 #endif
 }
 
-#ifdef IOS_USER_ROOTCA
+#ifdef SEED_SQLITE
 #include "kern/activation_identity.inc"
-// AES-GCM from libcommonCrypto (CommonCryptorSPI.h, not in the public SDK headers; exported on macOS and iOS).
-extern "C" CCCryptorStatus CCCryptorGCM(CCOperation op, CCAlgorithm alg, const void* key, size_t keyLength,
-                                        const void* iv, size_t ivLen, const void* aData, size_t aDataLen,
-                                        const void* dataIn, size_t dataInLength, void* dataOut, void* tag,
-                                        size_t* tagLength);
-
 // One keychain row in securityd's iOS 6 format (keychain-2(-debug).db, tversion 5). Blob columns hold the SHA-1
 // of the attribute value; the full attribute dictionary is a binary plist in `data`, sealed as ks_encrypt_data
 // does: u32 version 2, u32 class (6 = "ak"), u32 wrapped-key length, the wrapped key (our AppleKeyStore's wrap,
 // kern/iokit/registry.cpp: 8 bytes 0xA6 + the 32-byte key), then AES-256-GCM (no IV) ciphertext and 16-byte tag.
-struct KcCol { const char* name; CFTypeRef v; };
+struct KcCol { const char* name; Value v; };
 static bool kc_insert(sqlite3* db, const char* table, const std::vector<KcCol>& cols) {
-    CFMutableDictionaryRef d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    for (const KcCol& c : cols) {
-        CFStringRef k = CFStringCreateWithCString(nullptr, c.name, kCFStringEncodingUTF8);
-        CFDictionarySetValue(d, k, c.v);
-        CFRelease(k);
-    }
-    CFDataRef pl = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr);
-    CFRelease(d);
-    if (!pl) return false;
+    Value d = Value::dict();
+    for (const KcCol& c : cols) d.set(c.name, c.v);
+    std::string pl;
+    if (!plist::write(d, Format::Binary, &pl)) return false;
     uint8_t key[32];
     arc4random_buf(key, sizeof key);
-    const size_t n = (size_t)CFDataGetLength(pl);
+    const size_t n = pl.size();
     std::vector<uint8_t> blob(12 + 40 + n + 16);
     const uint32_t hdr[3] = {2, 6, 40};
     memcpy(blob.data(), hdr, 12);
     memset(blob.data() + 12, 0xA6, 8);
     memcpy(blob.data() + 20, key, 32);
-    size_t tl = 16;
-    CCCryptorStatus st = CCCryptorGCM(kCCEncrypt, kCCAlgorithmAES, key, 32, nullptr, 0, nullptr, 0, CFDataGetBytePtr(pl), n,
-                                      blob.data() + 52, blob.data() + 52 + n, &tl);
-    CFRelease(pl);
-    if (st != kCCSuccess || tl != 16) return false;
+    uint8_t tag[16];
+    if (!plat::crypto::aes_gcm_encrypt(key, 32, nullptr, 0, nullptr, 0, pl.data(), blob.data() + 52, n, tag)) return false;
+    memcpy(blob.data() + 52 + n, tag, sizeof tag);
 
     std::string names, qs;
     for (const KcCol& c : cols) {
@@ -864,29 +716,17 @@ static bool kc_insert(sqlite3* db, const char* table, const std::vector<KcCol>& 
     int i = 1;
     for (const KcCol& c : cols) {
         if (!strcmp(c.name, "v_Data")) continue;
-        CFTypeID t = CFGetTypeID(c.v);
-        if (t == CFNumberGetTypeID()) {
-            long long v = 0;
-            CFNumberGetValue((CFNumberRef)c.v, kCFNumberLongLongType, &v);
-            sqlite3_bind_int64(s, i++, v);
-        } else if (t == CFBooleanGetTypeID()) {
-            sqlite3_bind_int(s, i++, CFBooleanGetValue((CFBooleanRef)c.v) ? 1 : 0);
-        } else if (t == CFDateGetTypeID()) {
-            sqlite3_bind_double(s, i++, CFDateGetAbsoluteTime((CFDateRef)c.v));
+        if (c.v.type == Type::Integer) {
+            sqlite3_bind_int64(s, i++, c.v.i);
+        } else if (c.v.type == Type::Bool) {
+            sqlite3_bind_int(s, i++, c.v.b ? 1 : 0);
+        } else if (c.v.type == Type::Date) {
+            sqlite3_bind_double(s, i++, c.v.r);
         } else if (!strcmp(c.name, "agrp") || !strcmp(c.name, "pdmn")) {   // the two TEXT columns, stored as is
-            char buf[256] = "";
-            CFStringGetCString((CFStringRef)c.v, buf, sizeof buf, kCFStringEncodingUTF8);
-            sqlite3_bind_text(s, i++, buf, -1, SQLITE_TRANSIENT);
-        } else {   // blob attribute (CFData or CFString as UTF-8): its SHA-1
-            std::string bytes;
-            if (t == CFDataGetTypeID()) bytes.assign((const char*)CFDataGetBytePtr((CFDataRef)c.v), (size_t)CFDataGetLength((CFDataRef)c.v));
-            else {
-                char buf[256] = "";
-                CFStringGetCString((CFStringRef)c.v, buf, sizeof buf, kCFStringEncodingUTF8);
-                bytes = buf;
-            }
-            uint8_t h[CC_SHA1_DIGEST_LENGTH];
-            CC_SHA1(bytes.data(), (CC_LONG)bytes.size(), h);
+            sqlite3_bind_text(s, i++, c.v.s.c_str(), -1, SQLITE_TRANSIENT);
+        } else {   // blob attribute (data or a string as UTF-8): its SHA-1
+            uint8_t h[plat::crypto::kSha1Len];
+            plat::crypto::sha1(c.v.s.data(), c.v.s.size(), h);
             sqlite3_bind_blob(s, i++, h, sizeof h, SQLITE_TRANSIENT);
         }
     }
@@ -909,7 +749,7 @@ static bool kc_insert(sqlite3* db, const char* table, const std::vector<KcCol>& 
 // Push itself still does not work (Apple's courier rejects the certificate); only the alert goes.
 // IOSUSER_NO_ACTIVATION_IDENTITY=1 skips it (an identity added before stays).
 static void seed_activation_identity(const std::string& overlay) {
-#ifdef IOS_USER_ROOTCA
+#ifdef SEED_SQLITE
     if (profile::os().version[0] != '6') return;
     if (const char* v = getenv("IOSUSER_NO_ACTIVATION_IDENTITY"); v && !strcmp(v, "1")) return;
     const std::string path = overlay + "/private/var/Keychains/keychain-2-debug.db";
@@ -918,8 +758,8 @@ static void seed_activation_identity(const std::string& overlay) {
     sqlite3* db = nullptr;
     if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) { sqlite3_close(db); return; }
     static const char kLabel[] = "com.apple.lockdown.identity.activation", kGroup[] = "lockdown-identities";
-    uint8_t lh[CC_SHA1_DIGEST_LENGTH];
-    CC_SHA1(kLabel, (CC_LONG)strlen(kLabel), lh);
+    uint8_t lh[plat::crypto::kSha1Len];
+    plat::crypto::sha1(kLabel, strlen(kLabel), lh);
     // Present (ours or a real one) when a cert with the label exists in the group.
     sqlite3_stmt* q = nullptr;
     bool have = true;
@@ -934,34 +774,28 @@ static void seed_activation_identity(const std::string& overlay) {
     const uint8_t* c = kActIdentityCert;
     // Offsets into the certificate (openssl asn1parse): serial content 15..35, issuer Name content 52..82, subject
     // Name content 116..146, subject key id = SHA-1 of the RSAPublicKey (the public key hash) at 323..343.
-    auto data = [](const uint8_t* p, size_t n) { return CFDataCreate(nullptr, p, (CFIndex)n); };
-    auto num = [](int v) { return CFNumberCreate(nullptr, kCFNumberIntType, &v); };
-    CFDataRef cert = data(c, kActIdentityCert_len), keyd = data(kActIdentityKey, kActIdentityKey_len);
-    CFDataRef slnr = data(c + 15, 20), issr = data(c + 52, 30), subj = data(c + 116, 30), pkh = data(c + 323, 20);
-    CFDataRef empty = data(nullptr, 0);
-    CFStringRef labl = CFStringCreateWithCString(nullptr, kLabel, kCFStringEncodingUTF8);
-    CFStringRef agrp = CFStringCreateWithCString(nullptr, kGroup, kCFStringEncodingUTF8);
-    CFDateRef now = CFDateCreate(nullptr, CFAbsoluteTimeGetCurrent()), zero = CFDateCreate(nullptr, 0);
-    std::vector<CFTypeRef> own;
-    auto n = [&](int v) { CFNumberRef r = num(v); own.push_back(r); return (CFTypeRef)r; };
-    const CFTypeRef T = kCFBooleanTrue, F = kCFBooleanFalse;
+    auto data = [](const uint8_t* p, size_t n) { return Value::data(p, n); };
+    const Value cert = data(c, kActIdentityCert_len), keyd = data(kActIdentityKey, kActIdentityKey_len);
+    const Value slnr = data(c + 15, 20), issr = data(c + 52, 30), subj = data(c + 116, 30), pkh = data(c + 323, 20);
+    const Value empty = data(nullptr, 0), labl = kLabel, agrp = kGroup;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    const Value now = Value::date((double)ts.tv_sec - kEpoch2001 + ts.tv_nsec * 1e-9), zero = Value::date(0);
+    auto n = [](int v) { return Value(v); };
+    const Value T = true, F = false;
     std::vector<KcCol> crow = {
         {"cdat", now}, {"mdat", now}, {"ctyp", n(3)}, {"cenc", n(3)}, {"labl", labl}, {"subj", subj}, {"issr", issr},
-        {"slnr", slnr}, {"skid", pkh}, {"pkhh", pkh}, {"agrp", agrp}, {"pdmn", CFSTR("ak")}, {"v_Data", cert}};
+        {"slnr", slnr}, {"skid", pkh}, {"pkhh", pkh}, {"agrp", agrp}, {"pdmn", "ak"}, {"v_Data", cert}};
     std::vector<KcCol> krow = {
         {"cdat", now}, {"mdat", now}, {"kcls", n(1)}, {"labl", labl}, {"perm", T}, {"priv", T}, {"modi", T},
         {"klbl", pkh}, {"atag", empty}, {"crtr", n(0)}, {"type", n(42)}, {"bsiz", n(1024)}, {"esiz", n(1024)},
         {"sdat", zero}, {"edat", zero}, {"sens", F}, {"asen", F}, {"extr", T}, {"next", F}, {"encr", F}, {"decr", T},
         {"drve", T}, {"sign", T}, {"vrfy", F}, {"snrc", F}, {"vyrc", F}, {"wrap", F}, {"unwp", T},
-        {"agrp", agrp}, {"pdmn", CFSTR("ak")}, {"v_Data", keyd}};
+        {"agrp", agrp}, {"pdmn", "ak"}, {"v_Data", keyd}};
     sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr);
     bool ok = kc_insert(db, "cert", crow) && kc_insert(db, "keys", krow);
     sqlite3_exec(db, ok ? "COMMIT" : "ROLLBACK", nullptr, nullptr, nullptr);
     fprintf(stderr, "[seed] keychain: activation identity %s\n", ok ? "added" : "NOT added");
-    for (CFTypeRef r : own) CFRelease(r);
-    for (CFTypeRef r : {(CFTypeRef)cert, (CFTypeRef)keyd, (CFTypeRef)slnr, (CFTypeRef)issr, (CFTypeRef)subj, (CFTypeRef)pkh,
-                        (CFTypeRef)empty, (CFTypeRef)labl, (CFTypeRef)agrp, (CFTypeRef)now, (CFTypeRef)zero})
-        CFRelease(r);
     sqlite3_close(db);
 #else
     (void)overlay;
@@ -982,33 +816,29 @@ static std::string mg_cache_path(const std::string& overlay) {
                          "com.apple.MobileGestalt.plist";
     return overlay + "/private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist";
 }
+// The format CoreFoundation would report for these bytes, so that a rewrite keeps it. false for old-style text,
+// which it reads but cannot write: such a file is left alone.
+static bool load_cache(const std::string& path, Value* out, Format* f) {
+    std::string b;
+    if (plat::read_whole(path, &b) || !plist::parse(b.data(), b.size(), out)) return false;
+    if (b.rfind("bplist", 0) == 0) return *f = Format::Binary, true;
+    const size_t at = b.find_first_not_of(" \t\r\n", b.rfind("\xEF\xBB\xBF", 0) == 0 ? 3 : 0);
+    const bool utf16 = b.rfind("\xFF\xFE", 0) == 0 || b.rfind("\xFE\xFF", 0) == 0;
+    return *f = Format::Xml, utf16 || (at != std::string::npos && b[at] == '<');
+}
 static void seed_ios9_hactivate(const std::string& overlay) {
     if (!profile::ios9plus()) return;
     if (const char* v = getenv("IOSUSER_NO_HACTIVATE"); v && !strcmp(v, "1")) return;
     const std::string path = mg_cache_path(overlay);
-    std::string buf;
-    if (FILE* f = fopen(path.c_str(), "rb")) {
-        char tmp[16384];
-        for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
-        fclose(f);
+    Value pl;
+    Format fmt;
+    if (!load_cache(path, &pl, &fmt)) return;
+    const char* kKey = "a6vjPkzcRjrsXmniFsm0dg";   // ShouldHactivate
+    Value* extra = pl.get("CacheExtra");
+    if (extra && extra->type == Type::Dict && !is_true(extra->get(kKey))) {
+        extra->set(kKey, true);
+        if (plist::save(path, pl, fmt)) fprintf(stderr, "[seed] MobileGestalt: ShouldHactivate cached\n");
     }
-    if (buf.empty()) return;
-    CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
-    CFPropertyListFormat fmt = kCFPropertyListBinaryFormat_v1_0;
-    CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, &fmt, nullptr);
-    CFRelease(in);
-    if (!pl) return;
-    const CFStringRef kKey = CFSTR("a6vjPkzcRjrsXmniFsm0dg");   // ShouldHactivate
-    CFTypeRef extra = CFGetTypeID(pl) == CFDictionaryGetTypeID() ? CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("CacheExtra")) : nullptr;
-    if (extra && CFGetTypeID(extra) == CFDictionaryGetTypeID() && CFDictionaryGetValue((CFDictionaryRef)extra, kKey) != kCFBooleanTrue) {
-        CFDictionarySetValue((CFMutableDictionaryRef)extra, kKey, kCFBooleanTrue);
-        if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, fmt, 0, nullptr)) {
-            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
-            CFRelease(out);
-            fprintf(stderr, "[seed] MobileGestalt: ShouldHactivate cached\n");
-        }
-    }
-    CFRelease(pl);
 }
 
 // iOS 7+ boot logo colour: ProgressUI asks MobileGestalt DeviceColorMapPolicy (1 = black logo on white, the
@@ -1023,37 +853,20 @@ static void seed_device_color(const std::string& overlay) {
     if (!e || !*e) return;
     const int want = (int)strtol(e, nullptr, 0);
     const std::string path = mg_cache_path(overlay);
-    std::string buf;
-    if (FILE* f = fopen(path.c_str(), "rb")) {
-        char tmp[16384];
-        for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
-        fclose(f);
-    }
-    if (buf.empty()) return;   // no cache yet: MobileGestalt reads the DeviceTree
-    CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
-    CFPropertyListFormat fmt = kCFPropertyListBinaryFormat_v1_0;
-    CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, &fmt, nullptr);
-    CFRelease(in);
-    if (!pl) return;
-    const CFStringRef kKey = CFSTR("87sSAh2rboMI2TDvFBimkg");   // DeviceColorMapPolicy
-    CFTypeRef extra = CFGetTypeID(pl) == CFDictionaryGetTypeID() ? CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("CacheExtra")) : nullptr;
-    if (extra && CFGetTypeID(extra) == CFDictionaryGetTypeID()) {
-        CFTypeRef cur = CFDictionaryGetValue((CFDictionaryRef)extra, kKey);
-        int have = -1;
-        if (cur && CFGetTypeID(cur) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)cur, kCFNumberIntType, &have);
+    Value pl;
+    Format fmt;
+    if (!load_cache(path, &pl, &fmt)) return;   // no cache yet: MobileGestalt reads the DeviceTree
+    const char* kKey = "87sSAh2rboMI2TDvFBimkg";   // DeviceColorMapPolicy
+    Value* extra = pl.get("CacheExtra");
+    if (extra && extra->type == Type::Dict) {
+        const int have = int_of(extra->get(kKey), -1);
         if (have != want) {
-            CFNumberRef n = CFNumberCreate(nullptr, kCFNumberIntType, &want);
-            CFDictionarySetValue((CFMutableDictionaryRef)extra, kKey, n);
-            CFRelease(n);
-            CFDictionaryRemoveValue((CFMutableDictionaryRef)pl, CFSTR("CacheData"));
-            if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, fmt, 0, nullptr)) {
-                if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
-                CFRelease(out);
+            extra->set(kKey, want);
+            pl.erase("CacheData");
+            if (plist::save(path, pl, fmt))
                 fprintf(stderr, "[seed] MobileGestalt: DeviceColorMapPolicy %d -> %d (cache data dropped)\n", have, want);
-            }
         }
     }
-    CFRelease(pl);
 }
 
 // iOS 10: a MobileGestalt cache built while the DeviceTree still handed out iBoot templates as text (before
@@ -1063,29 +876,16 @@ static void seed_device_color(const std::string& overlay) {
 static void seed_ios10_dt_templates(const std::string& overlay) {
     if (!profile::ios10plus()) return;
     const std::string path = mg_cache_path(overlay);
-    CFPropertyListRef pl = nullptr;
-    CFPropertyListFormat fmt = kCFPropertyListBinaryFormat_v1_0;
-    if (FILE* f = fopen(path.c_str(), "rb")) {
-        std::string buf;
-        char tmp[16384];
-        for (size_t n; (n = fread(tmp, 1, sizeof tmp, f)) > 0;) buf.append(tmp, n);
-        fclose(f);
-        CFDataRef in = CFDataCreate(nullptr, (const UInt8*)buf.data(), (CFIndex)buf.size());
-        pl = CFPropertyListCreateWithData(nullptr, in, kCFPropertyListMutableContainers, &fmt, nullptr);
-        CFRelease(in);
-    }
-    if (!pl) return;
-    CFTypeRef extra = CFGetTypeID(pl) == CFDictionaryGetTypeID() ? CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("CacheExtra")) : nullptr;
-    CFTypeRef rmd = extra && CFGetTypeID(extra) == CFDictionaryGetTypeID() ? CFDictionaryGetValue((CFDictionaryRef)extra, CFSTR("97JDvERpVwO+GHtthIh7hA")) : nullptr;
-    if (rmd && CFGetTypeID(rmd) == CFStringGetTypeID() && CFStringHasPrefix((CFStringRef)rmd, CFSTR("syscfg/"))) {
-        CFDictionaryRemoveValue((CFMutableDictionaryRef)pl, CFSTR("CacheData"));
-        if (CFDataRef out = CFPropertyListCreateData(nullptr, pl, fmt, 0, nullptr)) {
-            if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
-            CFRelease(out);
+    Value pl;
+    Format fmt;
+    if (!load_cache(path, &pl, &fmt)) return;
+    Value* extra = pl.get("CacheExtra");
+    const Value* rmd = extra ? extra->get("97JDvERpVwO+GHtthIh7hA") : nullptr;
+    if (rmd && rmd->type == Type::String && rmd->s.rfind("syscfg/", 0) == 0) {
+        pl.erase("CacheData");
+        if (plist::save(path, pl, fmt))
             fprintf(stderr, "[seed] MobileGestalt: cache built from DeviceTree templates (cache data dropped)\n");
-        }
     }
-    CFRelease(pl);
 }
 
 // iOS 8+ lock screen: SpringBoard shows its internal-install legal notice (strings from a SpringBoard-Internal table
@@ -1097,25 +897,19 @@ static void seed_ios10_dt_templates(const std::string& overlay) {
 static void seed_no_legal_text(const std::string& overlay) {
     if (!profile::ios8plus()) return;
     const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.springboard.plist";
-    CFMutableDictionaryRef d = nullptr;
-    if (CFPropertyListRef cur = read_plist(path)) {
-        if (CFGetTypeID(cur) == CFDictionaryGetTypeID()) {
-            if (CFDictionaryContainsKey((CFDictionaryRef)cur, CFSTR("SBShowLegalTextOnLockScreen"))) { CFRelease(cur); return; }
-            d = CFDictionaryCreateMutableCopy(nullptr, 0, (CFDictionaryRef)cur);
-        }
-        CFRelease(cur);
-        if (!d) return;   // not a dictionary: leave it to cfprefsd
+    Value d;
+    bool keep = false;
+    if (plist::load(path, &d, &keep)) {
+        if (d.type != Type::Dict) return;   // not a dictionary: leave it to cfprefsd
+        if (d.get("SBShowLegalTextOnLockScreen")) return;
     } else {
-        d = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (keep) return;
+        d = Value::dict();
     }
-    CFDictionarySetValue(d, CFSTR("SBShowLegalTextOnLockScreen"), kCFBooleanFalse);
-    if (CFDataRef out = CFPropertyListCreateData(nullptr, d, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
-        for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
-        mkdir(dir.c_str(), 0755);
-        if (FILE* o = fopen(path.c_str(), "wb")) { fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), o); fclose(o); }
-        CFRelease(out);
-    }
-    CFRelease(d);
+    d.set("SBShowLegalTextOnLockScreen", false);
+    for (const char* p : {"/private", "/private/var", "/private/var/mobile", "/private/var/mobile/Library"}) mkdir((overlay + p).c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    plist::save(path, d, Format::Binary);
 }
 
 void seed_overlay(const std::string& root, const std::string& overlay) {
