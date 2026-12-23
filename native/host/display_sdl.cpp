@@ -532,7 +532,8 @@ private:
     }
     // mouse down|up|move X Y      (picture pixels)     wmouse down|up|move X Y   (window units)
     // finger down|up|move ID X Y  (picture pixels)     key down|up NAME          mod none|alt|ctrl|shift|alt+shift
-    // event focuslost|focusgained|minimize|restore|occluded|close|quit     window minimize|restore|hide|show|size W H
+    // event focuslost|focusgained|minimize|restore|occluded|devicelost|close|quit
+    // window minimize|restore|hide|show|destroy|size W H
     // shot PATH.png (what the window shows)            info
     void script_line(const std::string& line) {
         std::istringstream in(line);
@@ -588,6 +589,7 @@ private:
             else if (a == "minimize") push_window(SDL_EVENT_WINDOW_MINIMIZED);
             else if (a == "restore") push_window(SDL_EVENT_WINDOW_RESTORED);
             else if (a == "occluded") push_window(SDL_EVENT_WINDOW_OCCLUDED);
+            else if (a == "devicelost") push_window(SDL_EVENT_RENDER_DEVICE_LOST);
             else if (a == "close") push_window(SDL_EVENT_WINDOW_CLOSE_REQUESTED);
             else if (a == "quit") e.type = SDL_EVENT_QUIT, SDL_PushEvent(&e);
         } else if (cmd == "window") {
@@ -598,6 +600,7 @@ private:
             else if (a == "restore") ok = SDL_RestoreWindow(window_);
             else if (a == "hide") ok = SDL_HideWindow(window_);
             else if (a == "show") ok = SDL_ShowWindow(window_);
+            else if (a == "destroy") destroy_renderer(), SDL_DestroyWindow(window_), ok = true;   // as if lost
             else if (a == "size") SDL_SetWindowAspectRatio(window_, 0, 0), ok = SDL_SetWindowSize(window_, w, h);
             fprintf(stderr, "[display] script: window %s %s\n", a.c_str(), ok ? "ok" : SDL_GetError());
         } else if (cmd == "shot") {

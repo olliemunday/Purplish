@@ -7,6 +7,8 @@
 
 #if defined(PURPLISH_SDL) && !defined(__APPLE__)
 #include <SDL3/SDL.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cmath>
@@ -589,6 +591,24 @@ void check_sound(const char* dir) {
     printf("  disk driver wrote %.2f s of %.1f Hz at peak %d\n", secs, hz, peak);
 }
 
+// No device at first, one later (the disk driver with a folder that is not there yet): host_out tries again at the
+// next sound, and that try must work.
+void check_late_device() {
+    const std::string dir = "/tmp/sdl_demo-late-" + std::to_string((long long)plat::monotonic_ns());
+    const std::string path = dir + "/out.raw";
+    SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "disk", SDL_HINT_OVERRIDE);
+    SDL_SetHintWithPriority(SDL_HINT_AUDIO_DISK_OUTPUT_FILE, path.c_str(), SDL_HINT_OVERRIDE);
+    auto silence = [](void*, int16_t* out, uint32_t n, const audio::out::Timing&) { memset(out, 0, n * 4); };
+    CHECK(!audio::out::open(kRate, silence, nullptr), "opened without a folder");
+    CHECK(!audio::out::open(kRate, silence, nullptr), "opened without a folder, again");
+    CHECK(mkdir(dir.c_str(), 0700) == 0, "mkdir %s", dir.c_str());
+    auto dev = audio::out::open(kRate, silence, nullptr);
+    CHECK(dev && dev->start(), "not opened once it could be: %s", SDL_GetError());
+    SDL_Delay(100);
+    dev.reset();
+    remove(path.c_str()), rmdir(dir.c_str());
+}
+
 int selfcheck(const char* dir) {
     // Never a real window or real sound here.
     SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE);
@@ -599,6 +619,7 @@ int selfcheck(const char* dir) {
     check_window(dir);
     check_clock();
     check_sound(dir);
+    check_late_device();
     SDL_Quit();
     printf("%s: %d checks, %d failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
     return g_failed ? 1 : 0;
