@@ -193,8 +193,7 @@ Response Client::fetch(const Request& rq, const Sink& sink) {
         return r;
     }
     if (!global_init()) { r.error = "libcurl did not start"; return r; }
-    if (impl->h) curl_easy_reset(impl->h);   // keeps the connections, TLS sessions, DNS and cookies
-    else impl->h = curl_easy_init();
+    if (!impl->h) impl->h = curl_easy_init();   // reused: connections, TLS sessions, DNS and cookies
     CURL* h = impl->h;
     if (!h) { r.error = "libcurl: no handle"; return r; }
 
@@ -268,7 +267,7 @@ Response Client::fetch(const Request& rq, const Sink& sink) {
         if (!x.checked) x.check();
         if (x.fail.empty() && x.expect >= 0 && x.got != (uint64_t)x.expect) x.fail = "range: body shorter than Content-Range";
     }
-    curl_easy_setopt(h, CURLOPT_HTTPHEADER, nullptr);
+    curl_easy_reset(h);   // drops every pointer to this call's locals before the handle outlives them
     curl_slist_free_all(list);
 
     if (rc != CURLE_OK || !x.fail.empty()) {
