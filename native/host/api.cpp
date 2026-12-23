@@ -3,11 +3,18 @@
 // as the band of rows that changed since the frame it has (or the whole frame when it has none).
 #include "api.h"
 
-#include <CommonCrypto/CommonDigest.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#ifdef __APPLE__
 #include <sys/event.h>
+#else
+#include <poll.h>
+#include <signal.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/syscall.h>
+#endif
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -23,19 +30,27 @@
 #include <thread>
 #include <vector>
 
+#include "plat/crypto.h"
+
 namespace host::api {
 namespace {
 
 constexpr int kProtocol = 1;
 
 // ---- tiny JSON (requests are small flat objects; touches is an array of objects) ----
+// One object member. A std::pair holding the still incomplete J compiles with libc++ only.
+#ifdef __APPLE__
+template <class V> using Member = std::pair<std::string, V>;
+#else
+template <class V> struct Member { std::string first; V second; };
+#endif
 struct J {
     enum T { Null, Bool, Num, Str, Arr, Obj } t = Null;
     bool b = false;
     double n = 0;
     std::string s;
     std::vector<J> a;
-    std::vector<std::pair<std::string, J>> o;
+    std::vector<Member<J>> o;
     const J* get(const char* k) const {
         if (t != Obj) return nullptr;
         for (auto& kv : o)
@@ -174,18 +189,22 @@ std::string base64(const unsigned char* d, size_t n) {
 
 std::string accept_key(const std::string& key) {
     std::string k = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    unsigned char h[CC_SHA1_DIGEST_LENGTH];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    CC_SHA1(k.data(), (CC_LONG)k.size(), h);
-#pragma clang diagnostic pop
+    uint8_t h[plat::crypto::kSha1Len];
+    plat::crypto::sha1(k.data(), k.size(), h);
     return base64(h, sizeof h);
 }
+
+// A client that has gone must give EPIPE, not SIGPIPE: per socket on Apple (SO_NOSIGPIPE in serve), per call elsewhere.
+#ifdef __APPLE__
+constexpr int kSendFlags = 0;
+#else
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
 
 bool send_all(int fd, const void* buf, size_t n) {
     const char* p = (const char*)buf;
     while (n) {
-        ssize_t w = ::send(fd, p, n, 0);
+        ssize_t w = ::send(fd, p, n, kSendFlags);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return false;
         p += w;
@@ -533,7 +552,9 @@ std::string hello() {
 
 void serve(int fd) {
     int one = 1;
+#ifdef __APPLE__
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (!handshake(fd)) { close(fd); return; }
     auto c = std::make_shared<Client>();
@@ -566,8 +587,31 @@ void serve(int fd) {
     fprintf(stderr, "[api] client disconnected (%d)\n", g_nclients.load());
 }
 
+#ifndef __APPLE__
+// Returns when process `pid` has exited (kqueue's EVFILT_PROC knows no host pid off Apple). A pidfd on Linux; else,
+// and on Android (seccomp may kill pidfd_open), ask every 250 ms. Not PR_SET_PDEATHSIG: it follows the parent's
+// creating thread, and `pid` need not be our parent.
+void wait_exit(int pid) {
+    const bool child = getppid() == pid;   // a child is reparented the moment its parent dies, reaped or not
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SYS_pidfd_open)
+    const int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+    if (fd < 0 && errno == ESRCH) return;
+    if (fd >= 0) {
+        if (!child || getppid() == pid) {   // else it died before the open and the number may be another's
+            pollfd p{fd, POLLIN, 0};
+            while (poll(&p, 1, -1) < 0 && errno == EINTR) {}
+        }
+        close(fd);
+        return;
+    }
+#endif
+    while (child ? getppid() == pid : kill(pid, 0) == 0 || errno != ESRCH) usleep(250000);
+}
+#endif
+
 void watch_parent(int pid) {
     std::thread([pid] {
+#ifdef __APPLE__
         int kq = kqueue();
         struct kevent ev;
         EV_SET(&ev, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
@@ -577,6 +621,9 @@ void watch_parent(int pid) {
             struct kevent out;
             while (kevent(kq, nullptr, 0, &out, 1, nullptr) < 0 && errno == EINTR) {}
         }
+#else
+        wait_exit(pid);
+#endif
         fprintf(stderr, "ios-user: api parent %d exited\n", pid);
         if (g_hooks.quit) g_hooks.quit();
     }).detach();
