@@ -236,8 +236,11 @@ std::string vertex_shader(const Key &k) {
                  "  float size = u_point.x * inversesqrt(u_patt.x + u_patt.y * d + u_patt.z * d * d);\n";
         else
             s += "  float size = u_point.x;\n";
-        s += "  size = clamp(size, u_point.y, u_point.z);\n  gl_PointSize = size;\n";
-        if (p.smooth) s += "  v_psize = size;\n";
+        s += "  size = clamp(size, u_point.y, u_point.z);\n";
+        if (p.smooth)
+            s += "  gl_PointSize = size;\n  v_psize = size;\n";
+        else   // an aliased point is as wide as the nearest integer, which drivers leave to us
+            s += "  gl_PointSize = max(floor(size + 0.5), 1.0);\n";
     }
     s += "}\n";
     return s;
