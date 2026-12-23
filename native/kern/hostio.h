@@ -84,9 +84,11 @@ HOSTIO_FN int poll(pollfd* p, nfds_t n, int timeout_ms);
 #ifndef IOS_USER_HOSTIO_NO_KEVENT
 HOSTIO_FN int kqueue();
 HOSTIO_FN int kevent(int kq, const struct kevent* ch, int nch, struct kevent* ev, int nev, const timespec* to);
+#ifndef __APPLE__
 // A wait for events (no changes) that interrupt() cannot slip past: `kicked` is what the kicker sets before it calls
-// interrupt(), and true means do not wait.
+// interrupt(), and true means do not wait. Apple has no epoll_pwait to build it on and waits with kevent().
 template <class Kicked> inline int kevent_wait(int kq, struct kevent* ev, int nev, const timespec* to, Kicked kicked);
+#endif
 #endif
 // --- kick ---
 // Make a guest thread that may be blocked inside one of the calls above return EINTR
@@ -180,14 +182,10 @@ inline int kevent(int kq, const struct kevent* ch, int nch, struct kevent* ev, i
     perf::wait_end(t);
     return r;
 }
-#ifndef IOS_USER_HOSTIO_NO_KEVENT
+#if !defined(IOS_USER_HOSTIO_NO_KEVENT) && !defined(__APPLE__)
+// A kick between the look and the wait would be lost: hold SIGUSR2 across both. plat/linux/kqueue.cpp opens it again
+// atomically while it is blocked (epoll_pwait), so a signal sent in between ends the wait at once.
 template <class Kicked> inline int kevent_wait(int kq, struct kevent* ev, int nev, const timespec* to, Kicked kicked) {
-#ifdef __APPLE__
-    (void)kicked;
-    return hostio::kevent(kq, nullptr, 0, ev, nev, to);
-#else
-    // A kick between the look and the wait would be lost: hold SIGUSR2 across both. plat/linux/kqueue.cpp opens it
-    // again atomically while it is blocked (epoll_pwait), so a signal sent in between ends the wait at once.
     sigset_t usr2, old;
     sigemptyset(&usr2);
     sigaddset(&usr2, SIGUSR2);
@@ -197,7 +195,6 @@ template <class Kicked> inline int kevent_wait(int kq, struct kevent* ev, int ne
     pthread_sigmask(SIG_SETMASK, &old, nullptr);   // a kick still pending runs its (empty) handler here
     errno = err;
     return r;
-#endif
 }
 #endif
 inline void interrupt(pthread_t th) { pthread_kill(th, SIGUSR2); }

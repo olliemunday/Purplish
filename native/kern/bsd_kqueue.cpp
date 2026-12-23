@@ -29,7 +29,11 @@ namespace kern {
 namespace {
 
 constexpr uintptr_t kWakeIdent = 0x10c0de;
-constexpr int16_t kFiltMachPort = -8;
+constexpr int16_t kFiltMachPort = gabi::EVFILT_MACHPORT_;
+// Guest changes go to the host kqueue as they are, so <sys/event.h> (plat's off Apple) must have the guest's values.
+static_assert(EVFILT_READ == gabi::EVFILT_READ_ && EVFILT_WRITE == gabi::EVFILT_WRITE_ && EVFILT_VNODE == gabi::EVFILT_VNODE_);
+static_assert(EVFILT_TIMER == gabi::EVFILT_TIMER_ && EVFILT_USER == gabi::EVFILT_USER_ && NOTE_TRIGGER == gabi::NOTE_TRIGGER_);
+static_assert(EV_ADD == gabi::EV_ADD_ && EV_DELETE == gabi::EV_DELETE_ && EV_RECEIPT == gabi::EV_RECEIPT_ && EV_ERROR == gabi::EV_ERROR_);
 
 #pragma pack(push, 4)
 struct GKevent32 {  // armv7 struct kevent
@@ -64,7 +68,7 @@ struct MachKnote { uint32_t name; uint16_t flags; uint32_t fflags; uint64_t udat
 // EVFILT_SIGNAL / EVFILT_PROC: guest signals and pids are not host ones, so these are kept here
 // and fired by the kernel's signal and exit paths. EVFILT_VM (libdispatch DISPATCH_SOURCE_TYPE_VM, UIKit's
 // memory warning) too: guest memory pressure is the host app's, fired by kq_post_vm_pressure.
-constexpr int16_t kEVFILT_VM = -12;
+constexpr int16_t kEVFILT_VM = gabi::EVFILT_VM_;
 constexpr uint32_t kNOTE_VM_PRESSURE = 0x80000000u;
 struct SoftKnote {
     int16_t filter; uint64_t ident; uint16_t flags; uint32_t fflags; uint64_t udata; bool enabled = true;
@@ -86,8 +90,8 @@ constexpr uint16_t kEV_UDATA_SPECIFIC = 0x0100;
 // The error/receipt event of a change is the change itself with EV_ERROR added (xnu-3789 kevent_internal
 // kev.flags |= EV_ERROR; xnu-2050 replaced the flags): libdispatch 703 _dispatch_kevent_error only takes an
 // EINPROGRESS as a deferred delete when the event still has EV_DELETE|EV_UDATA_SPECIFIC.
-constexpr uint16_t kDispatch2 = EV_DISPATCH | kEV_UDATA_SPECIFIC;
-constexpr uint16_t kDelFake = EV_DELETE | kDispatch2 | EV_ONESHOT;
+constexpr uint16_t kDispatch2 = gabi::EV_DISPATCH_ | kEV_UDATA_SPECIFIC;
+constexpr uint16_t kDelFake = gabi::EV_DELETE_ | kDispatch2 | gabi::EV_ONESHOT_;
 inline bool xnu3789() { return profile::ios10plus(); }
 // Deferred delete is older than xnu-3789: xnu-3248 has it too. Without it iOS 9's libdispatch freed a source whose event
 // another thread still held (launchd / notifyd segfaults, launchd's stopping iOS). Its change-error receipt differs
@@ -233,17 +237,17 @@ void soft_ready(Kq& kq, std::vector<GKevent>& out, size_t max) {
         }
         if (!kn.enabled || !kn.pending || out.size() >= max) continue;
         uint16_t fl = kn.flags;
-        if (kn.filter == EVFILT_PROC && (kn.pend_fflags & NOTE_EXIT)) fl |= EV_EOF;
+        if (kn.filter == gabi::EVFILT_PROC_ && (kn.pend_fflags & gabi::NOTE_EXIT_)) fl |= gabi::EV_EOF_;
         out.push_back(GKevent{kn.ident, kn.filter, fl, kn.pend_fflags, kn.data, kn.udata});
         if (kn.filter == kEVFILT_VM && kq.owner)   // rare: one per memory warning a task takes
             fprintf(stderr, "[vm] pid %d (%s) took the memory pressure note\n", kq.owner->pid, kq.owner->exe.c_str());
         kn.pending = false;
         kn.pend_fflags = 0;
         kn.data = 0;
-        if (kn.flags & (EV_ONESHOT | EV_DISPATCH)) kn.enabled = false;
-        if ((kn.flags & EV_ONESHOT) && (kn.flags & kDispatch2) == kDispatch2 && xnu_deferdel()) kn.deferdel = true;   // knote_process: defer the drop
+        if (kn.flags & (gabi::EV_ONESHOT_ | gabi::EV_DISPATCH_)) kn.enabled = false;
+        if ((kn.flags & gabi::EV_ONESHOT_) && (kn.flags & kDispatch2) == kDispatch2 && xnu_deferdel()) kn.deferdel = true;   // knote_process: defer the drop
     }
-    kq.soft.erase(std::remove_if(kq.soft.begin(), kq.soft.end(), [](const SoftKnote& n) { return (n.flags & EV_ONESHOT) && !n.enabled && !n.deferdel; }), kq.soft.end());
+    kq.soft.erase(std::remove_if(kq.soft.begin(), kq.soft.end(), [](const SoftKnote& n) { return (n.flags & gabi::EV_ONESHOT_) && !n.enabled && !n.deferdel; }), kq.soft.end());
 }
 
 // The data area of a kevent_qos call (a[5] data_out, a[6] data_available), where iOS 10's direct Mach receives land when
@@ -326,9 +330,9 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
             }
         }
         out.push_back(ev);
-        if (kn.flags & EV_ONESHOT) kn.enabled = false;
-        if (kn.flags & EV_DISPATCH) kn.enabled = false;
-        if ((kn.flags & EV_ONESHOT) && (kn.flags & kDispatch2) == kDispatch2 && xnu_deferdel()) kn.deferdel = true;   // knote_process: defer the drop
+        if (kn.flags & gabi::EV_ONESHOT_) kn.enabled = false;
+        if (kn.flags & gabi::EV_DISPATCH_) kn.enabled = false;
+        if ((kn.flags & gabi::EV_ONESHOT_) && (kn.flags & kDispatch2) == kDispatch2 && xnu_deferdel()) kn.deferdel = true;   // knote_process: defer the drop
     }
 }
 
@@ -456,8 +460,8 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
     // The error/receipt event for change c (see kDispatch2).
     auto errev = [&](const GKevent& c, int32_t host_err) {
         const int32_t err = plat::darwin_errno(host_err);   // the guest reads `data`; `fatal` stays a host errno
-        if (!xnu3789()) return GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, err, c.udata};
-        GKevent e = c; e.flags = (uint16_t)((c.flags & ~EV_SYSFLAGS) | EV_ERROR); e.data = err; return e;
+        if (!xnu3789()) return GKevent{c.ident, c.filter, (uint16_t)gabi::EV_ERROR_, 0, err, c.udata};
+        GKevent e = c; e.flags = (uint16_t)((c.flags & ~gabi::EV_SYSFLAGS_) | gabi::EV_ERROR_); e.data = err; return e;
     };
     auto emit = [&](const GKevent& ev, int32_t err) {
         if (out.size() < max) { out.push_back(ev); return true; }
@@ -481,15 +485,15 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
                 // other change only a knote that is not udata-specific.
                 auto it = xnu3789() ? std::find_if(v.begin(), v.end(), [&](const MachKnote& n) { return n.name == c.ident && (us ? n.uspec && n.udata == c.udata : !n.uspec); })
                                     : std::find_if(v.begin(), v.end(), [&](const MachKnote& n) { return n.name == c.ident && (!us || !(n.flags & kEV_UDATA_SPECIFIC) || n.udata == c.udata); });
-                if (c.flags & EV_DELETE) {
+                if (c.flags & gabi::EV_DELETE_) {
                     if (it == v.end()) err = ENOENT;
-                    else if (xnu_deferdel() && !(c.flags & EV_ENABLE) && (it->flags & kDispatch2) == kDispatch2 && !it->enabled) { it->deferdel = true; err = EINPROGRESS; }
+                    else if (xnu_deferdel() && !(c.flags & gabi::EV_ENABLE_) && (it->flags & kDispatch2) == kDispatch2 && !it->enabled) { it->deferdel = true; err = EINPROGRESS; }
                     else v.erase(it);
                 } else if (it != v.end() && it->deferdel) {
-                    if (c.flags & EV_ENABLE) it->enabled = true;   // re-enabling a deferred-delete knote: its last event is the fake EV_DELETE
+                    if (c.flags & gabi::EV_ENABLE_) it->enabled = true;   // re-enabling a deferred-delete knote: its last event is the fake EV_DELETE
                 } else {
                     if (it == v.end()) {
-                        if (!(c.flags & EV_ADD)) err = ENOENT;
+                        if (!(c.flags & gabi::EV_ADD_)) err = ENOENT;
                         else { v.push_back(MachKnote{(uint32_t)c.ident, c.flags, c.fflags, c.udata, true}); it = v.end() - 1; it->uspec = us; }
                     }
                     if (!err) {
@@ -499,21 +503,21 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
                         // EV_UDATA_SPECIFIC stays in the knote's flags and comes back in every event, as in
                         // xnu-3789 (kn_kevent keeps it): libdispatch 703 _dispatch_mach_kevent_merge treats a
                         // machport event without it as an error (data = the port name, "enable: Unknown error").
-                        it->flags = c.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH | kEV_UDATA_SPECIFIC);
-                        if (c.flags & EV_DISABLE) it->enabled = false;
-                        if (c.flags & (EV_ENABLE | EV_ADD)) it->enabled = !(c.flags & EV_DISABLE);
+                        it->flags = c.flags & (gabi::EV_ONESHOT_ | gabi::EV_CLEAR_ | gabi::EV_DISPATCH_ | kEV_UDATA_SPECIFIC);
+                        if (c.flags & gabi::EV_DISABLE_) it->enabled = false;
+                        if (c.flags & (gabi::EV_ENABLE_ | gabi::EV_ADD_)) it->enabled = !(c.flags & gabi::EV_DISABLE_);
                         // libdispatch 703 re-arms a delivered EV_DISPATCH machport knote with a plain update
                         // (EV_DISPATCH|EV_UDATA_SPECIFIC, no EV_ENABLE): a non-disabling update re-enables it.
-                        else if ((c.flags & kEV_UDATA_SPECIFIC) && (c.flags & EV_DISPATCH) && !(c.flags & EV_DISABLE)) it->enabled = true;
+                        else if ((c.flags & kEV_UDATA_SPECIFIC) && (c.flags & gabi::EV_DISPATCH_) && !(c.flags & gabi::EV_DISABLE_)) it->enabled = true;
                     }
                 }
             }
-            if ((err || (c.flags & EV_RECEIPT)) && !emit(errev(c, err), err)) break;
+            if ((err || (c.flags & gabi::EV_RECEIPT_)) && !emit(errev(c, err), err)) break;
             continue;
         }
-        if (c.filter == EVFILT_PROC || c.filter == EVFILT_SIGNAL || c.filter == kEVFILT_VM) {
+        if (c.filter == gabi::EVFILT_PROC_ || c.filter == gabi::EVFILT_SIGNAL_ || c.filter == kEVFILT_VM) {
             int32_t err = 0;
-            if (c.filter == EVFILT_PROC && (c.flags & EV_ADD)) {
+            if (c.filter == gabi::EVFILT_PROC_ && (c.flags & gabi::EV_ADD_)) {
                 std::lock_guard<std::mutex> g(k.ipc.mu);
                 Task* t = k.find_task((int)(uint32_t)c.ident);
                 if (!t || t->zombie) err = ESRCH;
@@ -525,26 +529,26 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
                 auto it = std::find_if(v.begin(), v.end(), [&](const SoftKnote& n) {
                     return n.filter == c.filter && n.ident == c.ident && n.uspec == us && (!us || n.udata == c.udata);
                 });
-                if (c.flags & EV_DELETE) {
+                if (c.flags & gabi::EV_DELETE_) {
                     if (it == v.end()) err = ENOENT;
-                    else if (xnu_deferdel() && !(c.flags & EV_ENABLE) && (it->flags & kDispatch2) == kDispatch2 && !it->enabled) { it->deferdel = true; err = EINPROGRESS; }
+                    else if (xnu_deferdel() && !(c.flags & gabi::EV_ENABLE_) && (it->flags & kDispatch2) == kDispatch2 && !it->enabled) { it->deferdel = true; err = EINPROGRESS; }
                     else v.erase(it);
                 } else if (it != v.end() && it->deferdel) {
-                    if (c.flags & EV_ENABLE) { it->enabled = true; wake_one(kqfd); }   // its last event is the fake EV_DELETE
+                    if (c.flags & gabi::EV_ENABLE_) { it->enabled = true; wake_one(kqfd); }   // its last event is the fake EV_DELETE
                 } else {
-                    if (it == v.end() && (c.flags & EV_ADD)) { v.push_back(SoftKnote{c.filter, c.ident}); it = v.end() - 1; it->uspec = us; }
+                    if (it == v.end() && (c.flags & gabi::EV_ADD_)) { v.push_back(SoftKnote{c.filter, c.ident}); it = v.end() - 1; it->uspec = us; }
                     if (it != v.end()) {
-                        it->flags = c.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH | kEV_UDATA_SPECIFIC);
-                        if (c.filter == kEVFILT_VM) it->flags |= EV_CLEAR;   // xnu filt_vmattach
+                        it->flags = c.flags & (gabi::EV_ONESHOT_ | gabi::EV_CLEAR_ | gabi::EV_DISPATCH_ | kEV_UDATA_SPECIFIC);
+                        if (c.filter == kEVFILT_VM) it->flags |= gabi::EV_CLEAR_;   // xnu filt_vmattach
                         it->fflags = c.fflags;
                         it->udata = c.udata;
-                        if (c.flags & EV_DISABLE) it->enabled = false;
-                        if (c.flags & (EV_ENABLE | EV_ADD)) it->enabled = !(c.flags & EV_DISABLE);
+                        if (c.flags & gabi::EV_DISABLE_) it->enabled = false;
+                        if (c.flags & (gabi::EV_ENABLE_ | gabi::EV_ADD_)) it->enabled = !(c.flags & gabi::EV_DISABLE_);
                     } else err = ENOENT;
                 }
             }
             if (k.trace) fprintf(stderr, "[kq] %d soft knote %s %llu flags 0x%x fflags 0x%x -> %d\n", k.task().pid, c.filter == EVFILT_PROC ? "proc" : c.filter == kEVFILT_VM ? "vm" : "signal", (unsigned long long)c.ident, c.flags, c.fflags, err);
-            if ((err || (c.flags & EV_RECEIPT)) && !emit(errev(c, err), err)) break;
+            if ((err || (c.flags & gabi::EV_RECEIPT_)) && !emit(errev(c, err), err)) break;
             continue;
         }
         uintptr_t ident = c.ident;
@@ -568,22 +572,22 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
         if (fd_filter(c.filter)) {
             auto& regs = g_kqs[kqfd].regs;
             auto it = std::find_if(regs.begin(), regs.end(), [&](const FdReg& r) { return r.gfd == (int)(uint32_t)c.ident && r.filter == c.filter; });
-            if (c.flags & EV_DELETE) { if (it != regs.end() && err != EINPROGRESS) regs.erase(it); }   // EINPROGRESS: the host defers it (kDispatch2)
+            if (c.flags & gabi::EV_DELETE_) { if (it != regs.end() && err != EINPROGRESS) regs.erase(it); }   // EINPROGRESS: the host defers it (kDispatch2)
             else if (!err) {
-                if (it == regs.end() && (c.flags & EV_ADD)) { regs.push_back(FdReg{(int)(uint32_t)c.ident, c.filter, (int)ident}); it = regs.end() - 1; }
+                if (it == regs.end() && (c.flags & gabi::EV_ADD_)) { regs.push_back(FdReg{(int)(uint32_t)c.ident, c.filter, (int)ident}); it = regs.end() - 1; }
                 if (it != regs.end()) {
                     it->hfd = (int)ident;
-                    it->flags = c.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH);
+                    it->flags = c.flags & (gabi::EV_ONESHOT_ | gabi::EV_CLEAR_ | gabi::EV_DISPATCH_);
                     it->fflags = c.fflags;
                     it->data = c.data;
                     it->udata = c.udata;
-                    if (c.flags & EV_DISABLE) it->enabled = false;
-                    else if (c.flags & (EV_ENABLE | EV_ADD)) it->enabled = true;
+                    if (c.flags & gabi::EV_DISABLE_) it->enabled = false;
+                    else if (c.flags & (gabi::EV_ENABLE_ | gabi::EV_ADD_)) it->enabled = true;
                 }
             }
         }
         if (reg_lk.owns_lock()) reg_lk.unlock();
-        if ((err || (c.flags & EV_RECEIPT)) && !emit(errev(c, err), err)) break;
+        if ((err || (c.flags & gabi::EV_RECEIPT_)) && !emit(errev(c, err), err)) break;
     }
     if (fatal) {
         for (size_t i = 0; i < out.size(); i++) kev_write(k, lay, a[3], slot(i), out[i]);
@@ -725,7 +729,11 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
                 w = g_kqs[kqfd].w;
             }
             struct kevent wev[4];
+#ifdef __APPLE__
+            hostio::kevent(w, nullptr, 0, wev, 4, tp);
+#else
             hostio::kevent_wait(w, wev, 4, tp, [&] { return t.exiting || k.thread().kicked; });   // kicks set these first
+#endif
         }
         if (!out.empty() || t.exiting) break;
         if (k.thread().kicked) return Ret::fail(EINTR);
@@ -841,9 +849,9 @@ int64_t kq_workq_changes(Kernel& k, uint32_t changes, uint32_t nchanges, uint32_
             if (fd < 0) return -EMFILE;
             uint32_t v[8] = {0, tmp, 1, events + nout * 72, nevents - (uint32_t)nout, 0, 0, 0};
             Ret r = kevent_on(k, fd, v, kLayQos, (qflags & kKevStackEvents) | kKevImmediate | kKevErrorEvents);
-            if (r.err == ENOENT && !(cflags & EV_ADD) && !attempt) continue;   // no event slot: the error is the errno
+            if (r.err == ENOENT && !(cflags & gabi::EV_ADD_) && !attempt) continue;   // no event slot: the error is the errno
             if (r.err) return -(int64_t)r.err;
-            if (r.val == 1 && !(cflags & EV_ADD) && !attempt) {
+            if (r.val == 1 && !(cflags & gabi::EV_ADD_) && !attempt) {
                 int64_t data = 0;
                 k.mem().read(events + nout * 72 + 32, &data, 8);
                 if ((int32_t)data == gabi::ENOENT_) continue;
@@ -999,7 +1007,7 @@ void kq_post_signal(Task& t, int sig) {
         if (kq.owner != &t) continue;
         bool hit = false;
         for (auto& kn : kq.soft)
-            if (kn.filter == EVFILT_SIGNAL && kn.ident == (uint32_t)sig) { kn.pending = true; kn.data++; hit = true; }
+            if (kn.filter == gabi::EVFILT_SIGNAL_ && kn.ident == (uint32_t)sig) { kn.pending = true; kn.data++; hit = true; }
         if (hit) wake_one(fd);
     }
 }
@@ -1009,7 +1017,7 @@ void kq_post_proc(int pid, uint32_t note, int32_t data) {
     for (auto& [fd, kq] : g_kqs) {
         bool hit = false;
         for (auto& kn : kq.soft)
-            if (kn.filter == EVFILT_PROC && kn.ident == (uint32_t)pid && (kn.fflags & note)) {
+            if (kn.filter == gabi::EVFILT_PROC_ && kn.ident == (uint32_t)pid && (kn.fflags & note)) {
                 kn.pending = true; kn.pend_fflags |= note; kn.data = data; hit = true;
             }
         if (hit) wake_one(fd);
