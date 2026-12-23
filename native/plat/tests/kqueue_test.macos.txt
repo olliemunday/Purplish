@@ -356,3 +356,14 @@
   SA_RESTART 1: -1 EINTR
   change and wait, interrupted: -1 EINTR
   the change was applied: 1 {#2 USER ADD ff=0x0 data=0 ud=7}
+== order
+  socket, socket, user, one a call: 1 2 3
+  enabled again, data left: 1
+  user, then socket: 3 1
+  socket, user, socket drained: 3
+  timer expired, then user: 4 3
+  user, then timer: 3 4
+  add a readable socket and trigger together: 2 3
+  poll kqueue after both: readable
+  socket, user: 1 3
+  poll kqueue after taking: not readable

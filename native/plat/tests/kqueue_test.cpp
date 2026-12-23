@@ -1451,6 +1451,84 @@ void test_waiting() {
     xclose(kq);
 }
 
+// W() sorts; this prints the events as delivered, `max` a call, until nothing comes.
+void in_order(int kq, const char* label, int max = 8) {
+    struct kevent ev[8];
+    struct timespec t = ts_ms(40);
+    printf("  %s:", label);
+    for (int calls = 0; calls < 8; calls++) {
+        const int n = kevent(kq, nullptr, 0, ev, max, &t);
+        if (n <= 0) break;
+        for (int i = 0; i < n; i++) printf(" %llu", (unsigned long long)(uintptr_t)ev[i].udata);
+        t = ts_ms(0);
+    }
+    printf("\n");
+}
+
+// Events come out in the order they became ready, across filters (xnu queues a knote when it is activated).
+void test_order() {
+    section("order");
+    int kq = new_kq("kq"), a[2], b[2];
+    mksock(a);
+    mksock(b);
+    const unsigned once = EV_ADD | EV_DISPATCH;
+    C(kq, 7, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 3);
+    C(kq, a[0], EVFILT_READ, once, 0, 0, 1);
+    C(kq, b[0], EVFILT_READ, once, 0, 0, 2);
+    put(a[1], "x");
+    put(b[1], "y");
+    C(kq, 7, EVFILT_USER, 0, NOTE_TRIGGER, 0, 3);
+    in_order(kq, "socket, socket, user, one a call", 1);
+
+    C(kq, a[0], EVFILT_READ, EV_ENABLE | EV_DISPATCH, 0, 0, 1);
+    in_order(kq, "enabled again, data left");
+    C(kq, a[0], EVFILT_READ, EV_DELETE);
+    C(kq, b[0], EVFILT_READ, EV_DELETE);
+    take(a[0], 1);
+    take(b[0], 1);
+
+    C(kq, a[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 1);
+    C(kq, 7, EVFILT_USER, 0, NOTE_TRIGGER, 0, 3);
+    put(a[1], "x");
+    in_order(kq, "user, then socket");
+
+    put(a[1], "x");
+    C(kq, 7, EVFILT_USER, 0, NOTE_TRIGGER, 0, 3);
+    take(a[0], 2);
+    in_order(kq, "socket, user, socket drained");
+
+    C(kq, 9, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, 5, 4);
+    msleep(30);
+    C(kq, 7, EVFILT_USER, 0, NOTE_TRIGGER, 0, 3);
+    in_order(kq, "timer expired, then user");
+
+    C(kq, 9, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, 30, 4);
+    C(kq, 7, EVFILT_USER, 0, NOTE_TRIGGER, 0, 3);
+    msleep(60);
+    in_order(kq, "user, then timer");
+
+    // data that is there when the knote is added, then a trigger, in one change list
+    put(b[1], "y");
+    struct kevent c[2];
+    EV_SET(&c[0], b[0], EVFILT_READ, once, 0, 0, (void*)2);
+    EV_SET(&c[1], 7, EVFILT_USER, 0, NOTE_TRIGGER, 0, (void*)3);
+    if (kevent(kq, c, 2, nullptr, 0, nullptr)) printf("  change: -1 %s\n", err_name(errno));
+    in_order(kq, "add a readable socket and trigger together");
+    take(b[0], 1);
+
+    C(kq, b[0], EVFILT_READ, EV_DELETE);
+    put(a[1], "x");
+    C(kq, 7, EVFILT_USER, 0, NOTE_TRIGGER, 0, 3);
+    poll_line("poll kqueue after both", kq);
+    in_order(kq, "socket, user");
+    poll_line("poll kqueue after taking", kq);
+    xclose(kq);
+    xclose(a[0]);
+    xclose(a[1]);
+    xclose(b[0]);
+    xclose(b[1]);
+}
+
 void common_log() {
     test_pipe_read();
     test_pipe_write();
@@ -1476,6 +1554,7 @@ void common_log() {
     test_user();
     test_nested();
     test_waiting();
+    test_order();
 }
 
 // --- Linux only --------------------------------------------------------------------------------

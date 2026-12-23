@@ -131,6 +131,7 @@ struct KQ {
     bool evset = false, dead = false;
     int watches = 0;   // inotify watches its knotes use
     bool orphans = false;   // the last harvest met a registration no knote owns
+    size_t user_notes = 0;   // EVFILT_USER knotes among `notes`: epoll knows nothing of them
     uint64_t epoch = 1;
     std::vector<int> subs;
     std::map<Key, std::unique_ptr<Knote>> notes;
@@ -195,6 +196,17 @@ void activate(KQ& kq, Knote& kn) {
     if (kn.queued) return;
     kn.queued = true;
     kq.active.push_back(kn.serial);
+}
+
+void catch_up(KQ& kq);
+
+// A change that makes a knote ready by itself (a trigger, a file, an enable). Darwin queues events in the
+// order they happen, and readiness only reaches our list when epoll is asked: ask before joining the queue,
+// or a user event overtakes a socket that became readable first.
+void activate_by_change(KQ& kq, Knote& kn) {
+    if (kn.queued) return;
+    catch_up(kq);
+    activate(kq, kn);
 }
 
 void unqueue(KQ& kq, Knote& kn) {
@@ -360,10 +372,10 @@ void watch_parent(KQ& kq, Knote& kn) {
 
 void vnode_hint(KQ& kq, Knote& kn, uint32_t hint) {
     if (kn.kind == Kind::File) {
-        if (kn.enabled) activate(kq, kn);
+        if (kn.enabled) activate_by_change(kq, kn);
     } else {
         kn.pending |= hint & kn.sfflags;
-        if (kn.enabled && kn.pending) activate(kq, kn);
+        if (kn.enabled && kn.pending) activate_by_change(kq, kn);
     }
     sync_event(kq);
 }
@@ -453,6 +465,7 @@ void delete_knote(KQ& kq, Knote& kn) {
     if (kn.kind == Kind::File) kq.files.erase(std::remove(kq.files.begin(), kq.files.end(), kn.serial), kq.files.end());
     if (pipe_clear_read(kn)) kq.pipes.erase(std::remove(kq.pipes.begin(), kq.pipes.end(), kn.serial), kq.pipes.end());
     kq.by_serial.erase(kn.serial);
+    if (kn.kind == Kind::User) kq.user_notes--;
     const Key key = kn.key;
     kq.notes.erase(key);
 }
@@ -586,6 +599,7 @@ int create(KQ& kq, const Key& key, const struct kevent& c) {
     default: kn.kind = Kind::Inert; break;
     }
     auto put = [&] {
+        if (kn.kind == Kind::User) kq.user_notes++;
         kq.by_serial[kn.serial] = &kn;
         kq.notes[key] = std::move(owned);
         if (kn.fd_filter()) {
@@ -624,7 +638,7 @@ int create(KQ& kq, const Key& key, const struct kevent& c) {
             const int wd = watch_add(kq, kn, proc_fd((int)kn.key.ident).c_str(), false);
             if (wd >= 0) kn.wd = wd;
         }
-        if (kn.enabled) activate(kq, kn);
+        if (kn.enabled) activate_by_change(kq, kn);
         return 0;
     case Kind::Vnode: {
         drain_inotify();   // what happened before this knote is not for it
@@ -652,7 +666,7 @@ int create(KQ& kq, const Key& key, const struct kevent& c) {
     }
     case Kind::User:
         put();
-        if (kn.enabled && kn.triggered) activate(kq, kn);
+        if (kn.enabled && kn.triggered) activate_by_change(kq, kn);
         return 0;
     default:
         put();
@@ -698,7 +712,7 @@ int apply(KQ& kq, const struct kevent& c) {
         if (c.flags & EV_ENABLE) {
             kn.enabled = true;
             disarm(kn);
-            activate(kq, kn);
+            activate_by_change(kq, kn);
         }
         return 0;
     }
@@ -725,7 +739,7 @@ int apply(KQ& kq, const struct kevent& c) {
     }
     case Kind::File:
         kn.sfflags = c.fflags;
-        if (kn.enabled) activate(kq, kn);
+        if (kn.enabled) activate_by_change(kq, kn);
         else unqueue(kq, kn);
         return 0;
     case Kind::Vnode:
@@ -734,7 +748,7 @@ int apply(KQ& kq, const struct kevent& c) {
             struct stat st;
             if (!fstat((int)kn.key.ident, &st) && S_ISDIR(st.st_mode)) watch_parent(kq, kn);
         }
-        if (kn.enabled && (kn.pending & kn.sfflags)) activate(kq, kn);
+        if (kn.enabled && (kn.pending & kn.sfflags)) activate_by_change(kq, kn);
         else unqueue(kq, kn);
         return 0;
     case Kind::Timer: {   // any change starts the timer again
@@ -747,7 +761,7 @@ int apply(KQ& kq, const struct kevent& c) {
     }
     case Kind::User:
         user_touch(kn, c);
-        if (kn.enabled && kn.triggered) activate(kq, kn);
+        if (kn.enabled && kn.triggered) activate_by_change(kq, kn);
         else unqueue(kq, kn);
         return 0;
     case Kind::Inert:
@@ -955,6 +969,14 @@ void harvest(KQ& kq, const epoll_event* evs, int n) {
             activate(kq, kn);
         }
     }
+}
+
+// Queue what epoll has ready now, behind what is queued already. Nothing to ask when only user knotes exist.
+void catch_up(KQ& kq) {
+    if (kq.notes.size() == kq.user_notes) return;
+    epoll_event evs[64];
+    const int m = epoll_wait(kq.ep, evs, 64, 0);
+    harvest(kq, evs, m);
 }
 
 void activate_read_pipes(KQ& kq) {

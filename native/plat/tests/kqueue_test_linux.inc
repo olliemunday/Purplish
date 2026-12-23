@@ -526,6 +526,17 @@ int bench() {
         });
         change1(kq, 1, EVFILT_USER, EV_DELETE);
     }
+    if (on("userfd")) {   // the same beside an armed fd knote, which a trigger has to look at first
+        change1(kq, s[0], EVFILT_READ, EV_ADD);
+        change1(kq, 1, EVFILT_USER, EV_ADD | EV_CLEAR);
+        EV_SET(&c, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        timed("user trigger beside an idle read knote, then take it", N, [&] {
+            kevent(kq, &c, 1, nullptr, 0, nullptr);
+            if (kevent(kq, nullptr, 0, &e, 1, &zero) != 1) abort();
+        });
+        change1(kq, 1, EVFILT_USER, EV_DELETE);
+        change1(kq, s[0], EVFILT_READ, EV_DELETE);
+    }
     if (on("adddel"))
         timed("add a read knote and delete it", N / 2, [&] {
             change1(kq, s[0], EVFILT_READ, EV_ADD);
