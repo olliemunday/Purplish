@@ -1,5 +1,6 @@
 // iOS 10.x (xnu-3789) syscall table: the iOS 9 table plus the xnu-3789 deltas. Numbers and arguments from
 // xnu-3789.x (macOS 10.12) bsd/kern/syscalls.master, which iOS 10 shares.
+#include "plat/clock.h"
 #include "kern/kernel.h"
 #include "kern/task.h"
 #include "kern/hostio.h"
@@ -97,7 +98,7 @@ Ret sys_gettimeofday10(Kernel& k, const uint32_t* a) {
     gettimeofday(&tv, nullptr);
     if (a[0]) { int32_t v[2] = {(int32_t)tv.tv_sec, (int32_t)tv.tv_usec}; if (!k.mem().write(a[0], v, 8)) return Ret::fail(EFAULT); }
     if (a[1]) { int32_t tz[2] = {0, 0}; k.mem().write(a[1], tz, 8); }
-    if (a[2]) { uint64_t m = mach_absolute_time(); k.mem().write(a[2], &m, 8); }
+    if (a[2]) { uint64_t m = plat::ticks(); k.mem().write(a[2], &m, 8); }
     return Ret::ok(0);
 }
 

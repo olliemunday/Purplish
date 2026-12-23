@@ -1,3 +1,4 @@
+#include "plat/clock.h"
 #include "kern/sync.h"
 
 #include "kern/host_time.h"
@@ -205,7 +206,7 @@ static uint64_t ticks_to_ns(uint64_t t) {
 void TimerService::loop() {
     std::unique_lock<std::mutex> lk(k_.ipc.mu);
     while (!quit_) {
-        uint64_t now = mach_absolute_time();
+        uint64_t now = plat::ticks();
         uint64_t next = UINT64_MAX;
         if (deliver_due(now, next)) continue;
         if (next == UINT64_MAX) cv_.wait(lk);
@@ -260,10 +261,10 @@ int32_t TimerService::arm(Task& t, uint32_t name, uint64_t deadline) {
     cv_.notify_all();
 #ifdef IOS_USER_COOPERATIVE
     // S9: one scheduler timer per arm (mach ticks = steady ns on web). A stale one finds nothing due.
-    timerq::run_at(deadline, mach_absolute_time, [this](uint64_t) -> uint64_t {
+    timerq::run_at(deadline, plat::ticks, [this](uint64_t) -> uint64_t {
         std::lock_guard<std::mutex> g(k_.ipc.mu);
         uint64_t next = UINT64_MAX;
-        deliver_due(mach_absolute_time(), next);
+        deliver_due(plat::ticks(), next);
         return 0;
     });
 #endif
@@ -274,7 +275,7 @@ std::string TimerService::describe(const ipc::Port* p) const {
     auto it = timers_.find(const_cast<ipc::Port*>(p));
     if (it == timers_.end()) return "";
     if (!it->second.armed) return " idle";
-    const uint64_t now = mach_absolute_time(), d = it->second.deadline;
+    const uint64_t now = plat::ticks(), d = it->second.deadline;
     char b[48];
     snprintf(b, sizeof b, " armed %s%.1fms", d >= now ? "+" : "-", (double)ticks_to_ns(d >= now ? d - now : now - d) / 1e6);
     return b;

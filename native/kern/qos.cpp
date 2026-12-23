@@ -1,4 +1,5 @@
 // R5b: raise-only host QoS for render-critical guest tasks. See kern/qos.h.
+#include "plat/thread.h"
 #include "kern/qos.h"
 
 #include <sys/resource.h>
@@ -83,7 +84,7 @@ double cpu_s() {
 }
 void lower_watch() {
     std::thread([] {
-        pthread_setname_np("qos lower gate");
+        plat::set_thread_name("qos lower gate");
         const double idle = env_int("PURPLISH_QOS_LOWER_IDLE_PCT", "IOSUSER_QOS_LOWER_IDLE_PCT", 60) / 100.0;
         const uint64_t max_ns = (uint64_t)env_int("PURPLISH_QOS_LOWER_MAX_S", "IOSUSER_QOS_LOWER_MAX_S", 300) * 1000000000ull;
         int quiet = 0;

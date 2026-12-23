@@ -30,6 +30,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 
+#include "plat/clock.h"
 #include "cpu/dynarmic_a32.h"
 #include "gfx/gfx.h"
 #include "bio/mesa.h"
@@ -1025,7 +1026,11 @@ int main(int argc, char** argv) {
         // Counters first, then the slower walks.
         double wall = since_start(), cpu = cpu_seconds() - cpu0;
         uint64_t ins = stats::insns.load(), sv = stats::svc80.load(), svall = stats::svc.load(), cr = stats::code_reads.load();
+#ifdef __APPLE__
         double self = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 1e9;
+#else
+        double self = plat::thread_cpu_ns() / 1e9;
+#endif
         size_t lt = 0, lth = 0; uint64_t mapped = 0;
         if (full) live_counts(lt, lth, mapped);
         uint64_t fp, rs; host_mem(fp, rs);

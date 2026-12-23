@@ -20,6 +20,8 @@
 #include <pthread.h>
 #endif
 
+#include "plat/clock.h"
+#include "plat/thread.h"
 #include "gfx.h"
 #include "host/perf.h"
 #include "kern/qos.h"
@@ -55,7 +57,7 @@ Gfx::Gfx(Config c) : cfg(std::move(c)), screen(cfg.width * cfg.height, 0xff00000
     if (e ? atoi(e) != 0 : kPaceDefault) scan_ = std::make_unique<Scanout>(this);
     if (cfg.v1)
         v1scan_ = std::thread([this] {
-            pthread_setname_np("v1-scanout");
+            plat::set_thread_name("v1-scanout");
             // The display controller scans the swapped layers out every refresh, so pixels the render
             // server writes after SwapEnd still reach the screen. Before the first swap: the framebuffer (id 1).
             Layer fb[3] = {};
@@ -160,9 +162,7 @@ struct Gfx::Scanout {
         return true;
     }
     void run() {
-#ifdef __APPLE__
-        pthread_setname_np("scanout");
-#endif
+        plat::set_thread_name("scanout");
         kern::qos::host_thread_ui("scanout");
         std::unique_lock<std::mutex> lk(m);
         for (;;) {
@@ -225,7 +225,7 @@ std::pair<uint64_t, uint64_t> Gfx::now() {
 #else
     static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t; mach_timebase_info(&t); return t; }();
 #endif
-    return {mach_absolute_time(), (uint64_t)(1e9 * tb.denom / tb.numer)};
+    return {plat::ticks(), (uint64_t)(1e9 * tb.denom / tb.numer)};
 }
 
 std::shared_ptr<Surface> Gfx::find(uint32_t id) {

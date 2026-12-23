@@ -15,6 +15,7 @@
 #include <pthread.h>
 #endif
 
+#include "plat/thread.h"
 #include "gfx.h"
 #include "host/perf.h"
 #include "kern/qos.h"
@@ -196,7 +197,7 @@ struct ClcdClient : UserClient {
     // falls back to the timer: app inactive or in the background, headless, Mac. PURPLISH_HOSTVSYNC=0: timer only.
     // Measured on the iPhone 16 Pro (perf-flow.script): missed host ticks -49%, 17-25 ms swap gaps -60%.
     static void vsyncLoop(std::shared_ptr<VState> v, std::shared_ptr<Gfx> g) {
-        pthread_setname_np("vsync");   // host thread name (perf top threads)
+        plat::set_thread_name("vsync");   // host thread name (perf top threads)
         kern::qos::host_thread_ui("vsync");   // R5b: host-only thread, raised from the start when PURPLISH_QOS_RAISE is on
         using clk = std::chrono::steady_clock;
         // hz: this client's rate = the panel rate (vsync_hz) or its cap (set_vsync_cap, rechecked every 0.25 s).

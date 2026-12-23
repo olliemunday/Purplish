@@ -22,6 +22,7 @@
 #include <os/proc.h>
 #include <sys/mman.h>
 #include <TargetConditionals.h>
+#include "plat/thread.h"
 #include "plat/platform.h"
 void pcprof_start();
 #include <atomic>
@@ -997,7 +998,7 @@ void gov_start() {
     started = true;
     pcprof_start();   // pcprof.cpp: idle until Documents/pcprof appears
     if (const char* e = getenv("IOSUSER_JIT_GOVERNOR"); e && atoi(e) == 0) return;
-    std::thread([] { pthread_setname_np("jit governor"); gov_loop(); }).detach();
+    std::thread([] { plat::set_thread_name("jit governor"); gov_loop(); }).detach();
 }
 
 #if TARGET_OS_IPHONE

@@ -23,6 +23,8 @@
 #include "kern/stats.h"
 #include "kern/hostio.h"
 #include "host/perf.h"
+#include "plat/thread.h"
+#include "plat/clock.h"
 #include "plat/platform.h"
 #include "kern/qos.h"
 namespace gfx { void y420_shadow(uint32_t id); }   // gfx/surface.cpp
@@ -779,15 +781,15 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
         // boot, timing-dependent). Detached, 8 MB stack.
         auto* body = new std::function<void()>([this, raw, setup] {
             { std::lock_guard<std::mutex> g(ipc.mu); }  // the creator holds the lock until it has finished (thread port name...)
-#ifdef __APPLE__
             {   // host thread name <pid>.<exe>.<tid> (Instruments, perf top threads, crash logs)
                 const std::string& exe = raw->task->exe;
                 size_t sl = exe.rfind('/');
                 char nm[64];
                 snprintf(nm, sizeof nm, "%d.%.40s.%llu", raw->task->pid, exe.c_str() + (sl == std::string::npos ? 0 : sl + 1),
                          (unsigned long long)raw->tid);
-                pthread_setname_np(nm);
+                plat::set_thread_name(nm);
             }
+#ifdef __APPLE__
             qos::birth(*raw);   // R5b: a raised creator does not hand its class to another task's thread
 #endif
             if (setup()) run_current(*raw);
@@ -1956,7 +1958,7 @@ void Kernel::on_svc(uint32_t imm) {
     // Either it sees 0 (and waits for this thread to gate at the block end), or this thread sees the gate.
     struct Clear { Kernel& k; Thread& t; ~Clear() { t.in_sys.store(0); if (t.task->fork_gate.load()) k.fork_gate_wait(t); } } clear{*this, cur};
     if (r12 < 0) {
-        if (c.is64() && r12 == -3) { c.set_xreg(0, mach_absolute_time()); return; }   // one 64-bit register, not r0:r1
+        if (c.is64() && r12 == -3) { c.set_xreg(0, plat::ticks()); return; }   // one 64-bit register, not r0:r1
         mach_trap(r12);
 #ifdef IOS_USER_COOPERATIVE
         if (ipc.cv.parked()) return;   // restarting: no signals on a rewound svc

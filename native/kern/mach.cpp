@@ -1,5 +1,6 @@
 // Mach traps and the kernel MIG server for task / thread / host / clock ports
 // (mach_port_*, task_*, mach_vm_*, host_*, semaphore_create, thread_*).
+#include "plat/clock.h"
 #include "kern/host_time.h"
 #include <sys/time.h>
 
@@ -301,7 +302,7 @@ void Kernel::mach_trap(int num) {
             fprintf(stderr, "[mach] t%llu %u fast traps (last %d) pc=0x%08x lr=0x%08x\n", (unsigned long long)thread().tid, fast, num, c.reg(15), c.reg(14));
     }
     if (num == -3) {  // mach_absolute_time -> r0:r1
-        uint64_t t = mach_absolute_time();
+        uint64_t t = plat::ticks();
         if (c.is64()) { c.set_xreg(0, t); return; }   // A64: the whole u64 in x0
         c.set_reg(0, (uint32_t)t);
         c.set_reg(1, (uint32_t)(t >> 32));
@@ -449,7 +450,7 @@ void Kernel::mach_trap(int num) {
         break;
     }
     case -90: {  // mach_wait_until_trap(u64 deadline, in mach absolute time)
-        uint64_t dl = c.is64() ? c.xreg(0) : ((uint64_t)r0 | ((uint64_t)c.reg(1) << 32)), now = mach_absolute_time();
+        uint64_t dl = c.is64() ? c.xreg(0) : ((uint64_t)r0 | ((uint64_t)c.reg(1) << 32)), now = plat::ticks();
         if (dl <= now) break;
         kern::HostTimebase tb;
         mach_timebase_info(&tb);

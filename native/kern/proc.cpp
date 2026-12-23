@@ -5,6 +5,7 @@
 // copy-on-write (one mach_vm_remap of the 4 GB reservation; MAP_SHARED regions stay shared),
 // shares the open file descriptions, and carries only the special ports over (XNU rules).
 #include <fcntl.h>
+#include "plat/thread.h"
 #include "plat/platform.h"
 #if defined(__APPLE__) && !defined(IOS_USER_COOPERATIVE)
 #include <pthread.h>
@@ -425,7 +426,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         size_t sl = t.exe.rfind('/');
         char nm[64];
         snprintf(nm, sizeof nm, "%d.%.40s.%llu", t.pid, t.exe.c_str() + (sl == std::string::npos ? 0 : sl + 1), (unsigned long long)me.tid);
-        pthread_setname_np(nm);
+        plat::set_thread_name(nm);
     }
 #endif
     psynch_forget_task(k, t);
