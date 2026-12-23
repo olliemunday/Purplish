@@ -1,0 +1,686 @@
+// apprt/shared/host_*: packages, overlays, erase, switching devices, interrupted work, downloads. Everything happens
+// in a new folder under $TMPDIR with made-up packages; the builder is a stand-in, so no IPSW is needed. The HTTP
+// server for the downloads is in here (127.0.0.1).
+//   host_logic_test [--keep]
+#include <arpa/inet.h>
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <netinet/in.h>
+#include <string>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "../../../apprt/shared/host_boot.h"
+#include "../xattr.h"
+
+using namespace purplish;
+namespace fs = purplish::fsutil;
+
+static int g_pass = 0, g_fail = 0;
+#define CHECK(c)                                                  \
+    do {                                                          \
+        if (c) g_pass++;                                          \
+        else {                                                    \
+            g_fail++;                                             \
+            printf("FAIL line %d: %s\n", __LINE__, #c);           \
+        }                                                         \
+    } while (0)
+
+static std::string g_base;   // the real path of this run's folder; every state folder is inside it
+static std::string g_log;
+
+static void put(const std::string& path, const std::string& data) {
+    std::string err;
+    fs::make_dirs(path.substr(0, path.rfind('/')), &err);
+    if (!fs::write_file(path, data, &err)) {
+        printf("cannot write %s: %s\n", path.c_str(), err.c_str());
+        exit(1);
+    }
+}
+static std::string get(const std::string& path) {
+    std::string s;
+    return fs::read_file(path, &s) ? s : "<missing>";
+}
+
+static Device dev(const char* id) {
+    Device d;
+    if (!find_device(id, &d)) {
+        printf("no device %s\n", id);
+        exit(1);
+    }
+    return d;
+}
+
+static Host host(const std::string& name) {
+    const std::string dir = g_base + "/" + name;
+    if (dir.compare(0, g_base.size() + 1, g_base + "/") != 0 || name.find("..") != std::string::npos) exit(1);
+    Host h;
+    h.state_dir = dir + "/state";
+    h.ipsw_dirs = {dir + "/ipsw"};
+    h.resource_dirs = {dir + "/resources"};
+    h.log = [](const std::string& l) { g_log += l + "\n"; };
+    h.free_space = [](const std::string&) { return (uint64_t)1 << 50; };
+    return h;
+}
+
+// Stops at the nth time `point` is reached, as a kill there would.
+static void stop_at(Host& h, const std::string& point, int nth = 1) {
+    static int seen;
+    seen = 0;
+    h.stop_at = [point, nth](const char* p) { return point == p && ++seen == nth; };
+}
+
+static void put_ipsw(const Host& h, const Device& d) { put(h.ipsw_dirs[0] + "/" + d.filename, "not really an IPSW"); }
+
+// What ipsw::build_package leaves, with a mark to tell builds apart.
+static BuildFn fake(const std::string& mark = "one", const std::string& build_override = "", bool succeed = true) {
+    return [=](const Host&, const Device& d, const std::string&, const std::string& pkg, const ProgressFn& progress,
+               std::string* err) {
+        const std::string build = build_override.empty() ? d.build : build_override;
+        put(pkg + "/rootfs/sbin/launchd", mark);
+        put(pkg + "/rootfs/System/Library/CoreServices/SystemVersion.plist",
+            "<plist><dict><key>ProductBuildVersion</key>\n\t<string>" + build + "</string></dict></plist>");
+        put(pkg + "/DeviceTree.bin", "tree");
+        put(pkg + "/overlay-base/private/var/mobile/base.txt", "from " + mark);
+        put(pkg + "/overlay-base/System/Library/Frameworks/OpenGLES.framework/OpenGLES", "gl old");
+        put(pkg + "/.purplish-package", "version\t4\nipsw\tfake.ipsw\nboard\t" + d.board + "\n");
+        Progress p;
+        p.stage = "unzip";
+        p.fraction = 0.5;
+        const bool go_on = progress(p);
+        if (!go_on) *err = "cancelled";
+        else if (!succeed) *err = "disk on fire";
+        return go_on && succeed;
+    };
+}
+
+static InstallResult install_fake(const Host& h, const Device& d, const std::string& mark = "one", bool rebuild = false) {
+    InstallOptions o;
+    o.build = fake(mark);
+    o.rebuild = rebuild;
+    return install(h, d, o);
+}
+
+static BootPlan boot(const Host& h, const Device& d, const BootOptions& o = {}) {
+    DeviceLock lock(h, d);
+    return prepare_boot(h, d, lock, o);
+}
+
+static std::string arg(const BootPlan& p, const char* name) {
+    for (size_t i = 0; i + 1 < p.argv.size(); i++)
+        if (p.argv[i] == name) return p.argv[i + 1];
+    return "";
+}
+static const EnvVar* env_of(const BootPlan& p, const char* name) {
+    for (const EnvVar& e : p.env)
+        if (e.name == name) return &e;
+    return nullptr;
+}
+
+static bool nothing_left(const Host& h, const Device& d) {
+    const std::string p = h.state_dir + "/" + d.package;
+    for (const char* s : {".new", ".new.building", ".old", ".gone", ".work"})
+        if (fs::exists(p + s)) return false;
+    return true;
+}
+
+static void test_devices() {
+    const std::vector<Device> all = devices();
+    CHECK(all.size() > 10);
+    for (size_t i = 0; i < all.size(); i++) {
+        for (size_t j = i + 1; j < all.size(); j++) {
+            CHECK(all[i].package != all[j].package);
+            CHECK(all[i].id != all[j].id);
+        }
+        Device d;
+        CHECK(find_device(all[i].id, &d) && d.package == all[i].package);
+        CHECK(find_device_by_ipsw("/a b/" + all[i].filename, &d) && d.filename == all[i].filename);
+    }
+    CHECK(dev("ios6.1.3").id == "ios6.1.3:n90ap");
+    CHECK(dev("ios6.1.3").package == "ios6-ipsw");
+    CHECK(dev("ios6.1.3:N41AP").package == "ios6-ipsw-n41ap");
+    CHECK(!find_device("ios99", nullptr));
+    CHECK(version_major(dev("ios6.1.3")) == 6);
+}
+
+static void test_build() {
+    Host h = host("build");
+    const Device d = dev("ios3.1.3:n45ap");
+    CHECK(status(h, d).state == PackageState::Missing);
+    // A file that is not there. (Without a source and without a file, install() would download from the device's URL:
+    // every other call here has an IPSW file in place.)
+    InstallOptions gone;
+    gone.source = g_base + "/build/no such file.ipsw";
+    gone.build = fake();
+    CHECK(install(h, d, gone).code == InstallResult::Failed);
+    put_ipsw(h, d);
+
+    // Too little space: nothing is made.
+    h.free_space = [](const std::string&) { return (uint64_t)1000000; };
+    InstallResult r = install_fake(h, d);
+    CHECK(r.code == InstallResult::NoSpace && r.error.find("free space") != std::string::npos);
+    CHECK(status(h, d).state == PackageState::Missing && nothing_left(h, d));
+    h.free_space = [](const std::string&) { return (uint64_t)1 << 50; };
+
+    // A build that fails, and one that is cancelled, leave nothing that looks like a package.
+    InstallOptions o;
+    o.build = fake("x", "", false);
+    r = install(h, d, o);
+    CHECK(r.code == InstallResult::Failed && r.error == "disk on fire");
+    CHECK(status(h, d).state == PackageState::Missing && nothing_left(h, d));
+    o.build = fake();
+    o.progress = [](const Progress&) { return false; };
+    CHECK(install(h, d, o).code == InstallResult::Cancelled);
+    CHECK(status(h, d).state == PackageState::Missing && nothing_left(h, d));
+    o.progress = {};
+    o.build = fake("x", "9Z999");
+    r = install(h, d, o);
+    CHECK(r.code == InstallResult::Failed && r.error.find("9Z999") != std::string::npos);
+    CHECK(status(h, d).state == PackageState::Missing && nothing_left(h, d));
+
+    // Killed at each point of a first build.
+    for (const char* point : {"marked", "built", "stamped", "moved-new"}) {
+        Host k = host(std::string("kill-") + point);
+        put_ipsw(k, d);
+        stop_at(k, point);
+        CHECK(!install_fake(k, d).ok());
+        const bool complete = !strcmp(point, "stamped") || !strcmp(point, "moved-new");
+        CHECK((status(k, d).state == PackageState::Ready) == !strcmp(point, "moved-new"));
+        k.stop_at = {};
+        r = install_fake(k, d, "two");
+        CHECK(r.code == (complete ? InstallResult::AlreadyReady : InstallResult::Ok));
+        CHECK(status(k, d).state == PackageState::Ready && nothing_left(k, d));
+        CHECK(get(k.state_dir + "/" + d.package + "/rootfs/sbin/launchd") == (complete ? "one" : "two"));
+    }
+
+    CHECK(install_fake(h, d).code == InstallResult::Ok);
+    CHECK(status(h, d).state == PackageState::Ready);
+    CHECK(install_fake(h, d).code == InstallResult::AlreadyReady);
+    CHECK(stamp_value(h.state_dir + "/" + d.package, "build") == d.build);
+}
+
+static void test_rebuild() {
+    const Device d = dev("ios3.1.3:n45ap");
+    const char* points[] = {"built", "stamped", "moved-old", "moved-new", "moved-user-state", "carried"};
+    for (const char* point : points) {
+        for (int nth = 1; nth <= 2; nth++) {
+            if (nth == 2 && strcmp(point, "moved-user-state") != 0) continue;
+            Host h = host(std::string("rebuild-") + point + std::to_string(nth));
+            put_ipsw(h, d);
+            CHECK(install_fake(h, d).ok());
+            const Layout l = layout(h, d);
+            put(l.overlay + "/private/var/mobile/photo.jpg", "mine");
+            put(l.safemode_flag, "");
+            stop_at(h, point, nth);
+            CHECK(!install_fake(h, d, "two", true).ok());
+            h.stop_at = {};
+            // The next start puts things right, whatever the step.
+            {
+                DeviceLock lock(h, d);
+                std::string err;
+                CHECK(recover(h, d, lock, &err));
+            }
+            const bool new_one = strcmp(point, "built") != 0;
+            CHECK(status(h, d).state == PackageState::Ready && nothing_left(h, d));
+            CHECK(get(l.rootfs + "/sbin/launchd") == (new_one ? "two" : "one"));
+            CHECK(get(l.overlay + "/private/var/mobile/photo.jpg") == "mine");
+            CHECK(fs::exists(l.safemode_flag));
+        }
+    }
+
+    // Room for one package only: the old one and the phone's data stay.
+    Host h = host("rebuild-space");
+    put_ipsw(h, d);
+    CHECK(install_fake(h, d).ok());
+    const Layout l = layout(h, d);
+    put(l.overlay + "/keep", "mine");
+    h.free_space = [](const std::string&) { return (uint64_t)1000; };
+    CHECK(install_fake(h, d, "two", true).code == InstallResult::NoSpace);
+    CHECK(get(l.rootfs + "/sbin/launchd") == "one" && get(l.overlay + "/keep") == "mine");
+    h.free_space = {};
+    CHECK(fs::free_bytes(h.state_dir + "/not/there/yet") > 0);
+    h.free_space = [](const std::string&) { return (uint64_t)1 << 50; };
+
+    // A failed rebuild keeps the old package.
+    InstallOptions o;
+    o.rebuild = true;
+    o.build = fake("x", "", false);
+    CHECK(!install(h, d, o).ok());
+    CHECK(status(h, d).state == PackageState::Ready && get(l.overlay + "/keep") == "mine" && nothing_left(h, d));
+
+    // User data of another build is never carried, never deleted.
+    put(l.rootfs + "/System/Library/CoreServices/SystemVersion.plist",
+        "<key>ProductBuildVersion</key><string>7A000</string>");
+    const InstallResult r = install_fake(h, d, "two");
+    CHECK(r.code == InstallResult::Failed && r.error.find("7A000") != std::string::npos);
+    CHECK(get(l.overlay + "/keep") == "mine");
+
+    // Folders with our reserved names that we did not make are left alone.
+    Host n = host("not-ours");
+    put_ipsw(n, d);
+    put(n.state_dir + "/" + d.package + ".old/precious", "x");
+    CHECK(install_fake(n, d).code == InstallResult::Failed);
+    std::string err;
+    CHECK(erase_device(n, d, &err) == Erase::Nothing);
+    CHECK(get(n.state_dir + "/" + d.package + ".old/precious") == "x");
+    // Nor is a folder in the package's place that has no stamp.
+    Host m = host("unstamped");
+    put_ipsw(m, d);
+    put(m.state_dir + "/" + d.package + "/rootfs/sbin/launchd", "someone's");
+    CHECK(install_fake(m, d).code == InstallResult::Failed);
+    CHECK(get(m.state_dir + "/" + d.package + "/rootfs/sbin/launchd") == "someone's");
+    CHECK(status(m, d).state == PackageState::Incomplete);
+    CHECK(!boot(m, d).ok);
+}
+
+static void test_boot() {
+    Host h = host("boot");
+    const Device d = dev("ios3.1.3:n45ap");
+    put_ipsw(h, d);
+    CHECK(!boot(h, d).ok);
+    CHECK(install_fake(h, d).ok());
+    const Layout l = layout(h, d);
+
+    // Things in overlay-base that the copy has to keep.
+    const std::string outside = g_base + "/boot/outside";
+    put(outside + "/victim.pid", "1");
+    put(outside + "/OpenGLES.framework/OpenGLES", "elsewhere");
+    CHECK(symlink(outside.c_str(), (l.overlay_base + "/private/var/away").c_str()) == 0);
+    put(l.overlay_base + "/private/var/run/daemon.pid", "42");
+    put(l.overlay_base + "/private/var/mobile/note.pid", "not in run");
+    put(l.overlay_base + "/private/var/mobile/ro", "read only");
+    chmod((l.overlay_base + "/private/var/mobile/ro").c_str(), 0400);
+    const std::string base_txt = l.overlay_base + "/private/var/mobile/base.txt";
+    const plat::XattrTarget t{base_txt.c_str(), -1, false};
+    const bool xattrs = plat::xattr_set(t, "org.purplish.test", "v\0w", 3) == 0;
+    if (!xattrs) printf("note: no extended attributes here; their copy is not checked\n");
+    {
+        char cwd[4096];
+        CHECK(getcwd(cwd, sizeof cwd) != nullptr);
+        CHECK(chdir((l.overlay_base + "/private/var").c_str()) == 0);
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        strcpy(a.sun_path, "sock");
+        const int s = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(bind(s, (sockaddr*)&a, sizeof a) == 0);
+        close(s);
+        CHECK(chdir(cwd) == 0);
+    }
+
+    // A copy cut off half way is not the phone's overlay.
+    stop_at(h, "overlay-copied");
+    CHECK(!boot(h, d).ok && !fs::exists(l.overlay));
+    h.stop_at = {};
+
+    BootPlan p = boot(h, d);
+    CHECK(p.ok && p.new_install);
+    CHECK(p.argv.size() > 2 && p.argv.front() == "ios-user" && p.argv.back() == "/sbin/launchd");
+    CHECK(arg(p, "--root") == l.rootfs && arg(p, "--overlay") == l.overlay && arg(p, "--devicetree") == l.devicetree);
+    CHECK(arg(p, "--profile") == "ios3.1.3:n45ap" && arg(p, "--on-reboot") == "warm");
+    CHECK(arg(p, "--net") == "on" && arg(p, "--gl") == "on");
+    CHECK(get(l.overlay + "/private/var/mobile/base.txt") == "from one");
+    CHECK(get(l.overlay + "/private/var/mobile/ro") == "read only");
+    struct stat st;
+    CHECK(stat((l.overlay + "/private/var/mobile/ro").c_str(), &st) == 0 && (st.st_mode & 0777) == 0400);
+    CHECK(lstat((l.overlay + "/private/var/away").c_str(), &st) == 0 && S_ISLNK(st.st_mode));
+    if (xattrs) {
+        const std::string copy = l.overlay + "/private/var/mobile/base.txt";
+        char v[8];
+        CHECK(plat::xattr_get({copy.c_str(), -1, false}, "org.purplish.test", v, sizeof v) == 3 && !memcmp(v, "v\0w", 3));
+    }
+    CHECK(!fs::exists(l.overlay + "/private/var/sock"));
+    CHECK(!fs::exists(l.overlay + "/private/var/run/daemon.pid"));
+    CHECK(fs::exists(l.overlay + "/private/var/mobile/note.pid"));
+    CHECK(fs::exists(outside + "/victim.pid"));
+    const EnvVar* e = env_of(p, "IOSUSER_JIT_PCACHE");
+    CHECK(e && !e->set);
+    CHECK(env_of(p, "PURPLISH_APPTAPP_DIR"));
+    CHECK(!boot(h, d).new_install);
+
+    // A newer GL override reaches the overlay; a guest's link in its place is not followed.
+    put(h.resource_dirs[0] + "/OpenGLES.guest", "gl new!");
+    const std::string gl = "/System/Library/Frameworks/OpenGLES.framework/OpenGLES";
+    CHECK(boot(h, d).ok);
+    CHECK(get(l.overlay + gl) == "gl new!" && get(l.overlay_base + gl) == "gl new!");
+    std::string err;
+    CHECK(fs::remove_tree(l.overlay + "/System/Library/Frameworks", &err));
+    CHECK(symlink(outside.c_str(), (l.overlay + "/System/Library/Frameworks").c_str()) == 0);
+    CHECK(boot(h, d).ok);
+    CHECK(get(outside + "/OpenGLES.framework/OpenGLES") == "elsewhere");
+    CHECK(fs::remove_tree(l.overlay + "/System/Library/Frameworks", &err) && fs::exists(outside + "/victim.pid"));
+    CHECK(boot(h, d).ok && get(l.overlay + gl) == "gl new!");   // restored, as after half an erase
+
+    // Settings: the device's own over the global ones, the caller's environment over both.
+    CHECK(set_setting(h, nullptr, "PURPLISH_GL", "off", &err) && set_setting(h, nullptr, "PURPLISH_PERF", "1", &err));
+    CHECK(arg(boot(h, d), "--gl") == "off");
+    CHECK(set_setting(h, &d, "PURPLISH_GL", "on", &err) && set_setting(h, &d, "PURPLISH_PCACHE", "1", &err));
+    p = boot(h, d);
+    CHECK(arg(p, "--gl") == "on" && env_of(p, "PURPLISH_PERF"));
+    e = env_of(p, "IOSUSER_JIT_PCACHE");
+    CHECK(e && e->set && e->value == l.pcache);
+    BootOptions o;
+    o.env = {{"PURPLISH_GL", "off"}, {"IOSUSER_JIT_PCACHE", "/mine"}};
+    o.png_dir = g_base + "/boot/png shots";
+    o.png_every = 2;
+    o.extra_args = {"--verbose"};
+    o.seed_apps = [](const BootContext&, std::vector<EnvVar>& env) { env.push_back({"SEEDED", "1", true}); };
+    p = boot(h, d, o);
+    CHECK(arg(p, "--gl") == "off" && env_of(p, "IOSUSER_JIT_PCACHE")->value == "/mine");
+    CHECK(arg(p, "--png-dir") == o.png_dir && env_of(p, "SEEDED") && p.argv[p.argv.size() - 2] == "--verbose");
+    CHECK(set_setting(h, &d, "PURPLISH_GL", "", &err) && arg(boot(h, d), "--gl") == "off");
+    CHECK(!set_setting(h, &d, "A=B", "x", &err) && !set_setting(h, &d, "A", "x\ny", &err));
+
+    // Safe mode and jailbreak use the apps' flag files.
+    CHECK(request_safe_mode(h, d, &err) && fs::exists(l.safemode_flag) && status(h, d).safe_mode_queued);
+    CHECK(boot(h, d).ok && !fs::exists(l.safemode_flag));
+    CHECK(!request_jailbreak(h, dev("ios1.1:n45ap"), "", {}, &err) && err.find("1.1") != std::string::npos);
+    put(l.jailbreak_flag, "");
+    CHECK(status(h, d).jailbreak == JailbreakState::Queued);
+    CHECK(cancel_jailbreak(h, d, &err) && status(h, d).jailbreak == JailbreakState::None);
+
+    // A ready-made package is used and never written into.
+    Host x = host("external");
+    const std::string pkg = l.package;
+    const std::string before = get(pkg + "/.purplish-package");
+    put(x.resource_dirs[0] + "/OpenGLES", "gl of x");
+    BootOptions ext;
+    ext.external = pkg;
+    p = boot(x, d, ext);
+    CHECK(p.ok && arg(p, "--root") == l.rootfs && arg(p, "--overlay").rfind(x.state_dir + "/external/", 0) == 0);
+    CHECK(get(l.overlay_base + gl) == "gl new!" && get(pkg + "/.purplish-package") == before);
+    CHECK(get(arg(p, "--overlay") + gl) == "gl of x");
+}
+
+static void test_erase_and_switch() {
+    Host h = host("switch");
+    const Device a = dev("ios3.1.3:n45ap"), b = dev("ios6.1.3:n90ap"), c = dev("ios6.1.3:n41ap");
+    for (const Device& d : {a, b, c}) put_ipsw(h, d);
+    std::string err;
+    CHECK(selected_device(h).id == b.id);
+    CHECK(select_device(h, a, &err) && selected_device(h).id == a.id);
+    CHECK(install_fake(h, a, "A").ok() && boot(h, a).ok);
+    put(layout(h, a).overlay + "/private/var/mobile/a.txt", "A's");
+    CHECK(set_setting(h, &a, "MINE", "a", &err));
+
+    CHECK(select_device(h, b, &err) && install_fake(h, b, "B").ok() && boot(h, b).ok);
+    put(layout(h, b).overlay + "/private/var/mobile/b.txt", "B's");
+    CHECK(select_device(h, a, &err) && boot(h, a).ok);
+    CHECK(get(layout(h, a).overlay + "/private/var/mobile/a.txt") == "A's");
+    CHECK(!fs::find_value(settings(h, &b), "MINE") && *fs::find_value(settings(h, &a), "MINE") == "a");
+    CHECK(install_fake(h, c, "C").ok() && boot(h, c).ok);
+
+    // Erase iPhone: data goes, the package stays, the next start is a new install.
+    CHECK(erase_user_data(h, a, &err) == Erase::Done);
+    CHECK(!fs::exists(layout(h, a).overlay) && status(h, a).state == PackageState::Ready);
+    CHECK(get(layout(h, b).overlay + "/private/var/mobile/b.txt") == "B's");
+    CHECK(erase_user_data(h, a, &err) == Erase::Nothing);
+    BootPlan p = boot(h, a);
+    CHECK(p.ok && p.new_install && !fs::exists(layout(h, a).overlay + "/private/var/mobile/a.txt"));
+
+    // While it runs: erase waits for the next start, the device cannot be removed or rebuilt.
+    put(layout(h, a).overlay + "/private/var/mobile/a.txt", "again");
+    {
+        DeviceLock running(h, a);
+        CHECK(running.held());
+        CHECK(status(h, a).busy && !status(h, b).busy);
+        CHECK(erase_user_data(h, a, &err) == Erase::Queued && status(h, a).erase_queued);
+        CHECK(erase_device(h, a, &err) == Erase::Refused && err.find("in use") != std::string::npos);
+        CHECK(install_fake(h, a, "A2", true).code == InstallResult::Busy);
+        CHECK(fs::exists(layout(h, a).overlay + "/private/var/mobile/a.txt"));
+    }
+    p = boot(h, a);
+    CHECK(p.ok && p.new_install && !status(h, a).erase_queued);
+    CHECK(!fs::exists(layout(h, a).overlay + "/private/var/mobile/a.txt"));
+
+    // Killed in the middle of erasing the data.
+    put(layout(h, a).overlay + "/private/var/mobile/a.txt", "third");
+    stop_at(h, "erase-renamed");
+    CHECK(erase_user_data(h, a, &err) != Erase::Done);
+    h.stop_at = {};
+    p = boot(h, a);
+    CHECK(p.ok && p.new_install && !fs::exists(layout(h, a).overlay + ".gone"));
+    CHECK(!fs::exists(layout(h, a).overlay + "/private/var/mobile/a.txt"));
+
+    // Erase Device: only that one. A link inside points at another device; a read-only folder is in the way.
+    const std::string bpkg = h.state_dir + "/" + b.package;
+    CHECK(symlink(bpkg.c_str(), (layout(h, a).overlay + "/to-b").c_str()) == 0);
+    CHECK(symlink(bpkg.c_str(), (layout(h, a).package + "/rootfs/to-b").c_str()) == 0);
+    put(layout(h, a).overlay + "/locked/f", "x");
+    chmod((layout(h, a).overlay + "/locked").c_str(), 0500);
+    CHECK(erase_device(h, a, &err) == Erase::Done);
+    CHECK(status(h, a).state == PackageState::Missing && nothing_left(h, a));
+    CHECK(status(h, b).state == PackageState::Ready && get(bpkg + "/rootfs/sbin/launchd") == "B");
+    CHECK(get(layout(h, b).overlay + "/private/var/mobile/b.txt") == "B's");
+    CHECK(status(h, c).state == PackageState::Ready);
+    CHECK(*fs::find_value(settings(h, &a), "MINE") == "a");
+    CHECK(erase_device(h, a, &err) == Erase::Nothing);
+
+    // Killed in the middle of removing a device.
+    stop_at(h, "erase-renamed");
+    CHECK(erase_device(h, c, &err) == Erase::Refused);
+    CHECK(status(h, c).state == PackageState::Missing);
+    h.stop_at = {};
+    CHECK(install_fake(h, c, "C again").ok() && nothing_left(h, c));
+    CHECK(get(layout(h, c).rootfs + "/sbin/launchd") == "C again");
+
+    // Refused: a link as the package, a folder without a stamp, another board's package.
+    const std::string apkg = h.state_dir + "/" + a.package;
+    CHECK(symlink(bpkg.c_str(), apkg.c_str()) == 0);
+    CHECK(erase_device(h, a, &err) == Erase::Refused && erase_user_data(h, a, &err) == Erase::Refused);
+    CHECK(status(h, a).state == PackageState::Incomplete && !boot(h, a).ok);
+    CHECK(!install_fake(h, a).ok());
+    CHECK(fs::exists(bpkg + "/rootfs/sbin/launchd") && fs::exists(layout(h, b).overlay));
+    CHECK(unlink(apkg.c_str()) == 0);
+    put(apkg + "/holiday.txt", "not a package");
+    CHECK(erase_device(h, a, &err) == Erase::Refused && erase_user_data(h, a, &err) == Erase::Refused);
+    put(apkg + "/.purplish-package", "version\t4\nboard\tn41ap\n");
+    CHECK(erase_device(h, a, &err) == Erase::Refused && get(apkg + "/holiday.txt") == "not a package");
+
+    // A half downloaded IPSW goes with its device, and only with it.
+    put(h.state_dir + "/downloads/" + b.filename + ".part", "12345");
+    put(h.state_dir + "/downloads/" + c.filename + ".part", "1");
+    CHECK(status(h, b).partial_download == 5);
+    CHECK(erase_device(h, b, &err) == Erase::Done);
+    CHECK(!fs::exists(h.state_dir + "/downloads/" + b.filename + ".part"));
+    CHECK(fs::exists(h.state_dir + "/downloads/" + c.filename + ".part") && status(h, c).state == PackageState::Ready);
+}
+
+// --- a small HTTP server with Range, one request a connection -------------------------------------------------------
+
+struct Server {
+    std::string body, etag = "\"1\"";
+    std::atomic<long> cut_after{-1};   // close after this many bytes of the body, once
+    std::atomic<bool> ranges{true};
+    std::atomic<long> resumed_from{-1};   // the first byte of the last request that did not start at 0
+    int fd = -1, port = 0;
+    std::thread thread;
+
+    void start() {
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t n = sizeof a;
+        if (bind(fd, (sockaddr*)&a, sizeof a) || listen(fd, 8) || getsockname(fd, (sockaddr*)&a, &n)) exit(1);
+        port = ntohs(a.sin_port);
+        thread = std::thread([this] {
+            for (;;) {
+                const int c = accept(fd, nullptr, nullptr);
+                if (c < 0) return;
+                serve(c);
+                close(c);
+            }
+        });
+    }
+    void stop() {
+        shutdown(fd, SHUT_RDWR);
+        close(fd);
+        thread.join();
+    }
+    static bool send_all(int c, const char* p, size_t n) {
+        while (n) {
+            const ssize_t w = send(c, p, n, 0);
+            if (w <= 0) return false;
+            p += w;
+            n -= (size_t)w;
+        }
+        return true;
+    }
+    void serve(int c) {
+        std::string rq;
+        char buf[2048];
+        while (rq.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t n = recv(c, buf, sizeof buf, 0);
+            if (n <= 0 || rq.size() > 16384) return;
+            rq.append(buf, (size_t)n);
+        }
+        long long from = 0, to = (long long)body.size() - 1;
+        const size_t r = rq.find("Range: bytes=");
+        const bool ranged = ranges && r != std::string::npos;
+        if (ranged) {
+            char* end = nullptr;
+            from = strtoll(rq.c_str() + r + 13, &end, 10);
+            if (*end == '-' && end[1] >= '0' && end[1] <= '9') to = strtoll(end + 1, nullptr, 10);
+            if (from > 0 && resumed_from < 0) resumed_from = (long)from;
+        }
+        if (to >= (long long)body.size()) to = (long long)body.size() - 1;
+        const long long len = to - from + 1;
+        std::string head = ranged ? "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + std::to_string(from) + "-" +
+                                        std::to_string(to) + "/" + std::to_string(body.size()) + "\r\n"
+                                  : "HTTP/1.1 200 OK\r\n";
+        head += "ETag: " + etag + "\r\nContent-Length: " + std::to_string(len) + "\r\nConnection: close\r\n\r\n";
+        if (!send_all(c, head.data(), head.size())) return;
+        long long n = len;
+        const long cut = cut_after;
+        if (cut >= 0 && n > cut) {
+            n = cut;
+            cut_after = -1;
+        }
+        send_all(c, body.data() + from, (size_t)n);
+    }
+    std::string url(const std::string& name) const { return "http://127.0.0.1:" + std::to_string(port) + "/" + name; }
+};
+
+static void test_download() {
+    Host h = host("download");
+    const std::string dir = g_base + "/download/files";
+    std::string err;
+    CHECK(fs::make_dirs(dir, &err));
+    Server s;
+    for (size_t i = 0; i < 3500000; i++) s.body.push_back((char)(i * 31 + (i >> 11)));
+    s.start();
+    const std::string dest = dir + "/file.ipsw", part = dest + ".part";
+
+    CHECK(download(s.url("file.ipsw"), dest, s.body.size(), {}, &err));
+    CHECK(err.empty() && !fs::exists(part) && !fs::exists(part + ".info"));
+    std::string got;
+    CHECK(fs::read_file(dest, &got, 8 << 20) && got == s.body);
+    unlink(dest.c_str());
+    CHECK(!download(s.url("file.ipsw"), dest, 1234, {}, &err) && !fs::exists(dest));
+
+    // Cancelled half way, then carried on from where it stopped.
+    int calls = 0;
+    const ProgressFn half = [&](const Progress& p) {
+        calls++;
+        return p.done < s.body.size() / 2;
+    };
+    CHECK(!download(s.url("file.ipsw"), dest, 0, half, &err) && err == "cancelled" && calls > 0);
+    const uint64_t have = fs::file_size(part);
+    CHECK(have > 0 && have < s.body.size() && !fs::exists(dest));
+    s.resumed_from = -1;
+    CHECK(download(s.url("file.ipsw"), dest, 0, {}, &err));
+    CHECK(s.resumed_from == (long)have);
+    CHECK(fs::read_file(dest, &got, 8 << 20) && got == s.body);
+    unlink(dest.c_str());
+
+    // The connection drops: the same call carries on.
+    s.cut_after = 700000;
+    s.resumed_from = -1;
+    CHECK(download(s.url("file.ipsw"), dest, 0, {}, &err));
+    CHECK(s.resumed_from > 0 && fs::read_file(dest, &got, 8 << 20) && got == s.body);
+    unlink(dest.c_str());
+
+    // The file on the server changed between two runs: start again, no mixture.
+    CHECK(!download(s.url("file.ipsw"), dest, 0, half, &err) && fs::file_size(part) > 0);
+    s.etag = "\"2\"";
+    for (char& c : s.body) c ^= 0x5a;
+#ifdef __APPLE__
+    unlink(part.c_str());   // ipsw's reader gives no tag: there only the URL and the size are compared
+#endif
+    s.resumed_from = -1;
+    CHECK(download(s.url("file.ipsw"), dest, 0, {}, &err));
+#ifndef __APPLE__
+    CHECK(s.resumed_from == -1);
+#endif
+    CHECK(fs::read_file(dest, &got, 8 << 20) && got == s.body);
+    unlink(dest.c_str());
+
+#ifndef __APPLE__
+    // A server without ranges: the whole file, or nothing.
+    s.ranges = false;
+    CHECK(download(s.url("file.ipsw"), dest, s.body.size(), {}, &err));
+    CHECK(fs::read_file(dest, &got, 8 << 20) && got == s.body);
+    unlink(dest.c_str());
+    s.ranges = true;
+#endif
+
+    // Through install(): downloaded, built, and the download dropped (or kept).
+    const Device d = dev("ios3.1.3:n45ap");
+    InstallOptions o;
+    o.source = s.url(d.filename);
+    o.build = fake("web");
+    double last = 0;
+    bool forward = true;
+    o.progress = [&](const Progress& p) {
+        forward = forward && p.fraction >= last - 0.001 && p.fraction <= 1.0001;
+        last = p.fraction;
+        return true;
+    };
+    InstallResult r = install(h, d, o);
+    CHECK(r.ok() && forward && last > 0.5);
+    CHECK(status(h, d).state == PackageState::Ready && !fs::exists(h.state_dir + "/downloads/" + d.filename));
+    o.rebuild = true;
+    o.keep_download = true;
+    o.progress = {};
+    CHECK(install(h, d, o).ok() && fs::file_size(h.state_dir + "/downloads/" + d.filename) == s.body.size());
+    s.stop();
+    // Nobody there any more: an error, and the package still stands.
+    o.source = s.url("gone");
+    unlink((h.state_dir + "/downloads/" + d.filename).c_str());
+    r = install(h, d, o);
+    CHECK(r.code == InstallResult::Failed && !r.error.empty());
+    CHECK(status(h, d).state == PackageState::Ready);
+}
+
+int main(int argc, char** argv) {
+    signal(SIGPIPE, SIG_IGN);
+    const char* tmp = getenv("TMPDIR");
+    std::string made = std::string(tmp && *tmp ? tmp : "/tmp") + "/host_logic.XXXXXX";
+    if (!mkdtemp(made.data())) return perror("mkdtemp"), 1;
+    char* real = realpath(made.c_str(), nullptr);
+    if (!real) return perror("realpath"), 1;
+    // Spaces and non-ASCII names all the way down.
+    g_base = std::string(real) + "/état – my devices ü 端末";
+    free(real);
+    std::string err;
+    if (!fs::make_dirs(g_base, &err)) return printf("%s\n", err.c_str()), 1;
+
+    test_devices();
+    test_build();
+    test_rebuild();
+    test_boot();
+    test_erase_and_switch();
+    test_download();
+
+    printf("host_logic_test: %d passed, %d failed\n", g_pass, g_fail);
+    if (g_fail || (argc > 1 && !strcmp(argv[1], "--keep"))) printf("folder: %s\n%s", g_base.c_str(), g_log.c_str());
+    else if (!fs::remove_tree(g_base.substr(0, g_base.rfind('/')), &err)) printf("%s\n", err.c_str());
+    return g_fail ? 1 : 0;
+}
