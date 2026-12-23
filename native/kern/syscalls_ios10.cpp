@@ -98,7 +98,12 @@ Ret sys_ulock_wake(Kernel& k, const uint32_t* a) {
 Ret sys_gettimeofday10(Kernel& k, const uint32_t* a) {
     struct timeval tv;
     gettimeofday(&tv, nullptr);
-    if (a[0]) { int32_t v[2] = {(int32_t)tv.tv_sec, (int32_t)tv.tv_usec}; if (!k.mem().write(a[0], v, 8)) return Ret::fail(EFAULT); }
+    if (a[0]) {   // struct timeval: {long sec; int usec}, 16 bytes for arm64
+        const int32_t v32[2] = {(int32_t)tv.tv_sec, (int32_t)tv.tv_usec};
+        const int64_t v64[2] = {(int64_t)tv.tv_sec, (int64_t)tv.tv_usec};
+        const bool w = k.mem().is64;
+        if (!k.mem().write(a[0], w ? (const void*)v64 : v32, w ? 16 : 8)) return Ret::fail(EFAULT);
+    }
     if (a[1]) { int32_t tz[2] = {0, 0}; k.mem().write(a[1], tz, 8); }
     if (a[2]) { uint64_t m = plat::ticks(); k.mem().write(a[2], &m, 8); }
     return Ret::ok(0);
@@ -113,6 +118,19 @@ Ret sys_fsetattrlist(Kernel& k, const uint32_t* a) {
 // persona(op, flags, info, id, idlen): no personas here. xnu-3789 reports a process without one as ESRCH, which
 // libdispatch tolerates (ENOSYS made it log "BUG in libdispatch ... 0x4e").
 Ret sys_persona(Kernel&, const uint32_t*) { return Ret::fail(ESRCH); }
+
+// terminate_with_payload(pid, namespace, code u64, payload, size, reason, flags) / abort_with_payload(namespace, code,
+// payload, size, reason, flags): dyld and libc die through these. A 64-bit code takes one register, else two.
+void exit_reason(Kernel& k, const char* call, uint32_t ns, uint64_t code, uint32_t reason) {
+    fprintf(stderr, "[proc] pid %d %s namespace %u code %llu: %s\n", k.task().pid, call, ns, (unsigned long long)code,
+            reason ? k.str(reason).c_str() : "");
+}
+Ret sys_abort_with_payload(Kernel& k, const uint32_t* a) {
+    const bool w = k.mem().is64;
+    exit_reason(k, "abort_with_payload", a[0], w ? a[1] : a[1] | (uint64_t)a[2] << 32, a[w ? 4 : 5]);
+    k.exit_task(k.task(), 128 + 6);
+    return Ret::ok(0);
+}
 
 // --- NECP client fds (xnu-3789 bsd/net/necp_client.c) ---------------------------------------------------------
 // necp_open(flags) makes a DTYPE_NETPOLICY fd (exec- and fork-close); necp_client_action(fd, action, client_id,
@@ -417,6 +435,16 @@ const SyscallTable& ios10_table() {
         s.bsd_names[501] = "necp_open";
         s.bsd[502] = sys_necp_client_action;
         s.bsd_names[502] = "necp_client_action";
+        s.bsd[520] = [](Kernel& k, const uint32_t* a) {
+            const bool w = k.mem().is64;
+            exit_reason(k, "terminate_with_payload", a[1], w ? a[2] : a[2] | (uint64_t)a[3] << 32, a[w ? 5 : 6]);
+            if ((int)a[0] == k.task().pid) { k.exit_task(k.task(), 128 + 9); return Ret::ok(0); }
+            const uint32_t kill[8] = {a[0], 9, 1};
+            return ios9_table().bsd.at(37)(k, kill);
+        };
+        s.bsd_names[520] = "terminate_with_payload";
+        s.bsd[521] = sys_abort_with_payload;
+        s.bsd_names[521] = "abort_with_payload";
         // csrctl (483): CONFIG_CSR is not in iOS kernel configs, so syscalls.master makes it enosys (no SIGSYS).
         s.bsd[483] = [](Kernel&, const uint32_t*) { return Ret::fail(ENOSYS); };
         s.bsd_names[483] = "csrctl";

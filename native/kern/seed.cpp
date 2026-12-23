@@ -484,6 +484,18 @@ static void seed_camera_plugin(const std::string& root, const std::string& overl
 #ifdef IOS_USER_GUEST_VD
     if (profile::camera_plugin9()) {   // iPhone 6s, iOS 9: arm64 H6ISP stand-in, found through DYLD_VERSIONED_LIBRARY_PATH (proc.cpp)
         seed_no_quadra(root, overlay);
+        // iOS 10: a Live Photo records a movie with the hardware video encoder, which is not there (mediaserverd faults in
+        // BWVideoCompressorNode on the shutter). Camera starts with Live Photo off; 10.2 forces it on once unless marked.
+        if (profile::ios10plus()) {
+            const std::string prefs = overlay + "/private/var/mobile/Library/Preferences/com.apple.camera.plist";
+            if (access(prefs.c_str(), F_OK) != 0)
+                if (FILE* f = fopen(prefs.c_str(), "wb")) {
+                    fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>"
+                          "<key>CAMUserPreferenceDesiredIrisMode</key><integer>0</integer>"
+                          "<key>CAMUserPreferenceForcedLivePhotoOnTenTwo</key><true/></dict></plist>\n", f);
+                    fclose(f);
+                }
+        }
         std::string dir = overlay;
         for (const char* d : {"/System", "/System/Library", "/System/Library/PurplishCam"}) { dir = overlay + d; mkdir(dir.c_str(), 0755); }
         std::string path = dir + "/H6ISP.mediacapture";

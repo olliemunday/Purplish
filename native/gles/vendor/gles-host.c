@@ -1763,6 +1763,7 @@ static uint32_t gles_type_size(uint32_t type)
     case GL_UNSIGNED_BYTE:  return 1;
     case GL_SHORT:
     case GL_UNSIGNED_SHORT: return 2;
+    case 0x140B:            return 2;   /* GL_HALF_FLOAT (ES 3): iOS 10 CA on A9 sends vertex colours so */
     case GL_FLOAT:          return 4;
     /* GL_FIXED is an ES 1.1 type with no desktop equivalent, so the enum is
      * spelled out. Its 16.16 data would still need converting before a desktop

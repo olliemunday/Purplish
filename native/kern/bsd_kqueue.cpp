@@ -304,7 +304,7 @@ void mach_ready(Kernel& k, Kq& kq, std::vector<GKevent>& out, size_t max, std::u
             if (kr == ipc::RCV_TIMED_OUT) continue;
             ev.fflags = (uint32_t)kr;
             ev.data = 0;
-            if (kbuf) ev.ext0 = buf;
+            if (kbuf) ev.ext0 = abi64::out(*t.mem, buf);   // a 64-bit task gets the full address
             // xnu-3789 thread->ith_msize = msgh_size + the requested trailer: libdispatch 703 copies ext[1] bytes and then
             // reads the context from the trailer of the copy (libxpc: a short copy gave it heap garbage as the connection).
             static const uint32_t kTrailer[16] = {8, 12, 20, 52, 60, 64, 64, 64, 68, 68, 68, 68, 68, 68, 68, 68};

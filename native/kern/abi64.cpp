@@ -13,7 +13,7 @@ namespace abi64 {
 uint64_t out(const mem::GuestMem& m, uint64_t off) { return m.is64 && off ? kBias + (uint32_t)off : off; }
 
 bool unmapped_read(Kernel& k, uint64_t va, int size, uint64_t& out) {
-    for (uint64_t base : {kCommPage64, kCommPage64New})
+    for (uint64_t base : {kCommPage64, kCommPage64New, kCommPage64Ios10})
         if (va >= base && va + (uint64_t)size <= base + 0x1000)
             return k.on_unmapped_read(profile::os().comm_base + (uint32_t)(va - base), size, out);
     return false;

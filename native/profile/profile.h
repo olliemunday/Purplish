@@ -163,7 +163,7 @@ inline bool camera_plugin() {
 // has no camera: Celestial asserts defaultActiveFormat != nil on Camera open.
 inline bool camera_plugin9() {
     const char* e = getenv("PURPLISH_CAM9");
-    return !(e && !atoi(e)) && os().version[0] == '9' && os().version[1] == '.' && !strcmp(dev().id, "n71ap");
+    return !(e && !atoi(e)) && ((os().version[0] == '9' && os().version[1] == '.') || ios10plus()) && !strcmp(dev().id, "n71ap");
 }
 // 64-bit MIG layouts: iOS 6+ (commpage moved off 0x40000000) or Os::mig64.
 inline bool mig64() { return os().comm_base != 0x40000000 || os().mig64; }

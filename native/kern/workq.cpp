@@ -45,7 +45,10 @@ constexpr uint32_t kFlagKevent = 0x80000, kFlagEventMgr = 0x100000;
 constexpr uint32_t kQosEventMgr = 0x02000000;   // _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG
 constexpr uint32_t kEvBufOff = 0x100, kEvMax = 16, kDataOff = 0x2000, kDataSize = 0x20000;   // event list, then the data area (Mach messages)   // event list at the low end of the thread's stack
 static const int kMaxKevThreads = getenv("IOSUSER_KEVCAP") ? atoi(getenv("IOSUSER_KEVCAP")) : 64;   // a handler that blocks on a reply needing another kevent thread must not starve the queue (xnu spawns on demand)
-constexpr uint32_t kStackSize = 512 * 1024, kGuard = 0x1000;
+constexpr uint32_t kStackSize = 512 * 1024;
+// The guard is one guest page: libpthread's exit frees from vm_page_size below the stack, 16K on arm64 (with a 4K
+// guard it unmapped 12K of whatever lay below).
+static uint32_t guard_size(const Task& t) { return t.mem->is64 ? 0x4000 : 0x1000; }
 constexpr int kMaxWqThreads = 512;   // WORKQUEUE_MAXTHREADS
 constexpr int kWqNumPrios = 4;       // WORKQUEUE_NUMPRIOS
 constexpr uint32_t kWqOvercommit = 0x10000;   // WORKQUEUE_OVERCOMMIT
@@ -243,6 +246,7 @@ bool spawn_wq_thread(Kernel& k, Task& t, uint32_t item, int prio = 0) {
     ensure_spawn_retry_thread(k);
     uint32_t pth = (t.pthsize + mem::kPageMask) & ~mem::kPageMask;
     int err;
+    const uint32_t kGuard = guard_size(t);
     uint32_t base = k.do_mmap(t, 0, kGuard + kStackSize + pth, 3, 0x1002, -1, 0, err);
     if (err) return false;
     t.mem->protect(base, kGuard, 0);
@@ -316,6 +320,7 @@ bool spawn_kev_thread(Kernel& k, Task& t, int which) {
     g_wqstat[4]++;
     uint32_t pth = (t.pthsize + mem::kPageMask) & ~mem::kPageMask;
     int err;
+    const uint32_t kGuard = guard_size(t);
     uint32_t base = k.do_mmap(t, 0, kGuard + kStackSize + pth, 3, 0x1002, -1, 0, err);
     if (err) return false;
     t.mem->protect(base, kGuard, 0);

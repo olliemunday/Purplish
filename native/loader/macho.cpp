@@ -34,6 +34,7 @@ constexpr uint32_t CPU_TYPE_ARM64 = 0x0100000c;
 constexpr uint32_t LC_SEGMENT_64 = 0x19;
 constexpr uint32_t MH_PIE = 0x200000;
 constexpr uint64_t kWin = 1ull << 32;   // 64-bit task window (kern/abi64.h)
+constexpr uint64_t kDyldBase64 = 0x20000000;
 uint64_t le64(const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 uint32_t be32(const uint8_t* p) { return (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
@@ -179,9 +180,18 @@ bool load_macho(mem::GuestMem& m, const std::string& path, Image& out, std::stri
 }
 
 // arm64 Mach-O at window offsets (vmaddr - 4 GB + slide). LC_SEGMENT_64, LC_UNIXTHREAD (ARM_THREAD_STATE64), LC_MAIN.
-static bool load_macho64(mem::GuestMem& m, const uint8_t* h, size_t size, Image& out, std::string& err, uint32_t slide) {
+static bool load_macho64(mem::GuestMem& m, const uint8_t* h, size_t size, Image& out, std::string& err, uint32_t slide32) {
     if (size < 32 || le32(h) != MH_MAGIC_64 || le32(h + 4) != CPU_TYPE_ARM64) { err = "not an arm64 Mach-O"; return false; }
-    if (!(le32(h + 24) & MH_PIE)) slide = 0;
+    uint64_t slide = (le32(h + 24) & MH_PIE) ? slide32 : 0;
+    // iOS 10 arm64 dyld links at 0 and the kernel places it; iOS 7-9 dyld links at 0x120000000, so it goes there.
+    if (le32(h + 12) == 7 /* MH_DYLINKER */) {
+        const uint8_t* c = h + 32;
+        for (uint32_t i = 0; i < le32(h + 16) && c + 72 <= h + size && le32(c + 4); c += le32(c + 4), i++)
+            if (le32(c) == LC_SEGMENT_64 && !strncmp((const char*)c + 8, "__TEXT", 16)) {
+                if (le64(c + 24) == 0) slide = kWin + kDyldBase64;
+                break;
+            }
+    }
     out.is64 = true;
     uint32_t ncmds = le32(h + 16);
     const uint8_t* lc = h + 32;
@@ -248,9 +258,9 @@ static void note_sc_text(uint64_t addr, uint64_t sz, uint32_t initprot) {
     if (addr + sz > hi) mem::GuestMem::sc_text_hi = (uint32_t)(addr + sz);
 }
 
-// iOS 10 armv7 caches carry dyld_cache_slide_info2: the DATA mapping's pointers are stored encoded (a chain delta in the
+// iOS 10 armv7 and arm64 caches carry dyld_cache_slide_info2: the DATA mapping's pointers are stored encoded (a chain delta in the
 // high bits). The kernel's shared_region_map_and_slide_np decodes them (and adds the slide, 0 here); decode in place.
-static void apply_slide_v2(mem::GuestMem& m, int fd, const uint8_t* hdr) {
+static void apply_slide_v2(mem::GuestMem& m, int fd, const uint8_t* hdr, bool ptr64) {
     uint32_t mo = le32(hdr + 16), mc = le32(hdr + 20);
     uint64_t so = le64(hdr + 0x38), ssz = le64(hdr + 0x40);
     if (mc < 2 || le32(hdr + 0x14) == 0 || mo > 0x1d0 || (so == 0 || ssz < 40) || ssz > (64u << 20)) return;
@@ -269,18 +279,21 @@ static void apply_slide_v2(mem::GuestMem& m, int fd, const uint8_t* hdr) {
     }
     if (!base) return;
     const unsigned shift = __builtin_ctzll(delta_mask) - 2;
-    const uint32_t vmask = (uint32_t)~delta_mask;
+    const uint64_t vmask = ~delta_mask;
     auto h16 = [&](uint32_t off) { return (uint32_t)(si[off] | si[off + 1] << 8); };
     const bool was = m.host_loading;
     m.host_loading = true;
     auto chain = [&](uint32_t page, uint32_t first) {
         uint32_t loc = base + page * page_size + first;
         for (;;) {
-            uint32_t raw = m.r32(loc);
+            uint64_t raw = 0;
+            if (ptr64) m.read(loc, &raw, 8);
+            else raw = m.r32(loc);
             uint32_t delta = (uint32_t)((raw & delta_mask) >> shift);
-            uint32_t v = raw & vmask;
-            if (v) v += (uint32_t)value_add;
-            m.w32(loc, v);
+            uint64_t v = raw & vmask;
+            if (v) v += value_add;
+            if (ptr64) m.write(loc, &v, 8);
+            else m.w32(loc, (uint32_t)v);
             if (!delta) break;
             loc += delta;
         }
@@ -333,6 +346,7 @@ uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string
             m.protect(o, (uint32_t)sz, vmprot(le32(e + 28)));
             note_sc_text(addr, sz, le32(e + 28));
         }
+        apply_slide_v2(m, fd, hdr, true);
         if (hi && (uint32_t)(hi64 - kWin) > *hi) *hi = (uint32_t)(hi64 - kWin);
         close(fd);
         return (uint32_t)(lo - kWin);
@@ -365,7 +379,7 @@ uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string
                 if (addr + sz > top) top = (uint32_t)(addr + sz);
             }
             if (hi && top > *hi) *hi = top;
-            apply_slide_v2(m, fd, hdr);
+            apply_slide_v2(m, fd, hdr, false);
             close(fd);
             return (uint32_t)a0;
         }
@@ -385,7 +399,7 @@ uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string
         if (i == 0) base = (uint32_t)addr;
         if (hi && addr + sz > *hi) *hi = (uint32_t)(addr + sz);
     }
-    apply_slide_v2(m, fd, hdr);
+    apply_slide_v2(m, fd, hdr, false);
     close(fd);
     return base;
 }

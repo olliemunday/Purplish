@@ -384,8 +384,10 @@ void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
         // records from +0x48: +0 width, +4 height, +0xc offset, +0x10 bytes per row, +0x18 bpe (u16), +0x1a / +0x1b
         // elem w / h. 32 records: 968 bytes.
         memset(o, 0, kInfoSizeV10);
-        put32(o + 0x00, addr);
-        put32(o + 0x08, state);
+        // arm64 has the same layout with 64-bit address and state pointers at +0 / +8.
+        const bool a64 = host && host->is64;
+        put_addr(o + 0x00, addr, a64);
+        put_addr(o + 0x08, state, a64);
         put32(o + 0x10, s.id);
         put32(o + 0x14, s.allocSize);
         put32(o + 0x18, s.width);

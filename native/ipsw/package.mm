@@ -118,6 +118,14 @@ static const Firmware kFirmware[] = {
      "788e9d563c15933bbff63e9ca13853df7e63e81d8ae256c515e0cbedcc5032d8effc6154",
      "d3b702ca9bc1b02fd242a578881cb9b622300f5e0698126e1b4aa19b61dda4bc",
      "1c0426360a5dae04ff8d3f5004c5dd34"},
+    // iOS 10.3.3 on the iPhone 6s (iPhone8,1, n71ap), bring-up. The RootFS is APFS, which this library cannot read
+    // yet, so building a package from this row fails (use native/tools/apfs2root.py). No keys, as iPhone5,1 14G60: the RootFS
+    // (058-75017-062.dmg) is not encrcdsa and DeviceTree.n71ap.im4p is plain. URL, size, SHA-1
+    // (c5e6caabd61022ed5580301cd8fec3c6c4bb4abf) from api.ipsw.me/v4/ipsw/iPhone8,1/14G60. Needs GL.
+    {"ios10.3.3", "iPhone8,1", "10.3.3", "14G60", "n71ap",
+     "http://appldnld.apple.com/ios10.3.3/091-23441-20170719-CA9B0570-6977-11E7-95CC-3F9100BA0AE3/iPhone_4.7_10.3.3_14G60_Restore.ipsw",
+     "iPhone8,1_10.3.3_14G60_Restore.ipsw", 2622984304ull,
+     "", "", ""},
     // iOS 7.1.2 on the iPhone 4, bring-up, incomplete (branch ios-versions). "Keys:Sochi_11D257_(iPhone3,1)"; URL, size, SHA-1
     // (81da17b3e893a61508fe203849b7e1f60e2127b1) from api.ipsw.me.
     {"ios7.1.2", "iPhone3,1", "7.1.2", "11D257", "n90ap",

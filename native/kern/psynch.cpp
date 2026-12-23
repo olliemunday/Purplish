@@ -3,13 +3,13 @@
 // truth and the kernel only counts handoffs (mutex grants, condvar wakeups) per (task, address).
 #include <cerrno>
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <utility>
+#include <vector>
 
 #include "kern/kernel.h"
 
@@ -76,8 +76,16 @@ Ret sys_psynch_mutexdrop(Kernel& k, const uint32_t* a) {
 // libpthread counts waiters in user space (lgen up on every wait, ugen up by the updateval the
 // kernel returns): a woken waiter gets 0x100 (one wait released). A timeout or interrupt returns
 // -1 and libpthread adds the 0x100 itself. A signal with nobody blocked yet (the waiter bumped
-// lgen but has not entered the kernel) is kept as a prepost credit, bounded by the number of
-// waits libpthread says are outstanding, so no wakeup is lost.
+// lgen but has not entered the kernel) is kept as a prepost: a credit that carries the signaller's
+// L, for a wait that had begun by then. As in xnu's ksyn_queue_find_cvpreposeq, a wait takes the
+// lowest credit at or above its own sequence and never one below it. (A plain count let a thread
+// that signalled and then waited on the same cv take its own signal before the other thread arrived;
+// both then slept forever.)
+// A broadcast credits every wait begun by its L that has not returned: L - S, not L - U. libpthread
+// raises U before the signal's syscall gets here, so U can count a signal still on its way, and a wait
+// left out for it sleeps forever. xnu instead leaves an entry that lets any number of waits through
+// until L == S. A count errs on the high side here (S rises when the woken thread is back in user space), and
+// what is left over cannot wake wait after wait on a cv made again at the same address.
 // Each waiter queues with its sequence (L after its own bump). A signal goes to a chosen waiter as in
 // xnu-2050 psynch_cvsignal / ksyn_queue_find_signalseq: signalseq = U + 0x100 is the oldest wait not yet
 // released, so the lowest waiter at or above it (and at or below the signaller's L) is woken; if only
@@ -85,7 +93,8 @@ Ret sys_psynch_mutexdrop(Kernel& k, const uint32_t* a) {
 // first let a signal meant for an older waiter go to a newer one, and the older one slept forever:
 // Cydia's main thread hung behind a worker in pthread_cond_wait while installing WinterBoard.)
 struct CvW { uint32_t seq; bool woken = false; };
-struct Cv { std::deque<CvW*> q; int pre = 0; };
+struct CvPre { uint32_t upto; int n; bool all; };   // all: from a broadcast, n covers every wait still on its way
+struct Cv { std::deque<CvW*> q; std::vector<CvPre> pre; uint32_t expired = 0; };   // both sorted by sequence; expired: the newest wait that timed out
 std::map<std::pair<Task*, uint32_t>, Cv> g_cvs;
 inline bool cv_lower(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
 
@@ -94,9 +103,42 @@ void cv_wake(Kernel& k, Cv& cv, CvW* w) {
     cv.q.erase(std::remove(cv.q.begin(), cv.q.end(), w), cv.q.end());
     k.ipc.cv.notify_key(w);
 }
-void cv_wake_all(Kernel& k, Cv& cv) {
-    for (CvW* w : cv.q) { w->woken = true; k.ipc.cv.notify_key(w); }
-    cv.q.clear();
+auto cv_pre_at(Cv& cv, uint32_t seq) {   // the first credit at or above seq
+    return std::find_if(cv.pre.begin(), cv.pre.end(), [&](const CvPre& p) { return !cv_lower(p.upto, seq); });
+}
+void cv_credit(Cv& cv, uint32_t upto, int n, bool all) {
+    // A credit whose wait timed out on its way out is never used. psynch_cvwait drops it once no earlier
+    // wait is left; on a cv that is never idle it goes after a million waits, long before the sequence wraps.
+    auto live = std::find_if(cv.pre.begin(), cv.pre.end(), [&](const CvPre& p) { return !cv_lower(p.upto, upto - (1u << 28)); });
+    cv.pre.erase(cv.pre.begin(), live);
+    auto it = cv_pre_at(cv, upto);
+    if (it != cv.pre.end() && it->upto == upto) { it->n += n; it->all |= all; }
+    else cv.pre.insert(it, CvPre{upto, n, all});
+}
+// The waits begun by `upto` that have not returned. The caller reads L before S: a newer wait that timed out in
+// between is counted in S, so then every wait up to that one is counted.
+int cv_unreturned(const Cv& cv, uint32_t upto, uint32_t sgen) {
+    return std::max(outstanding(upto, sgen), outstanding(cv.expired, sgen));
+}
+bool cv_take_credit(Cv& cv, uint32_t seq, uint32_t sgen) {
+    auto it = cv_pre_at(cv, seq);
+    if (it == cv.pre.end()) return false;
+    it->n--;
+    if (it->upto != seq && !it->all) {
+        // Meant for a newer wait, whose own signal may be on its way with a lower L: like xnu, make it a broadcast.
+        it->n = std::max(it->n, cv_unreturned(cv, it->upto, sgen) - 1);
+        it->all = true;
+    }
+    if (it->n <= 0) cv.pre.erase(it);
+    return true;
+}
+// Releases every wait begun by lgen: the blocked ones now, the ones still on their way by credit.
+void cv_broadcast(Kernel& k, Cv& cv, uint32_t lgen, uint32_t sgen) {
+    const uint32_t upto = lgen & ~0xffu;
+    int late = cv_unreturned(cv, upto, sgen);
+    while (!cv.q.empty() && !cv_lower(upto, cv.q.front()->seq)) { cv_wake(k, cv, cv.q.front()); late--; }
+    cv.pre.erase(cv.pre.begin(), cv_pre_at(cv, upto + 0x100));   // `late` counts their waits too
+    if (late > 0) cv_credit(cv, upto, late, true);
 }
 
 // psynch_cvwait(cv, lsgen_lo, lsgen_hi, ugen, mutex, mugen_lo, mugen_hi | stack: flags, sec_lo, sec_hi, nsec)
@@ -110,11 +152,15 @@ Ret sys_psynch_cvwait(Kernel& k, const uint32_t* a) {
     // The mutex: libpthread already did the unlock and passes it only when a waiter needs the
     // handoff (a[5], a[6] = its L and U after the unlock).
     if (a[4]) mutex_grant(k, t, a[4], a[5], a[6]);
-    if (g_mx_trace) fprintf(stderr, "[cv] wait p%d t%llu cv=%x L=%x U=%x sec=%u nsec=%u pre=%d qn=%zu\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[3], sec, nsec, cv.pre, cv.q.size());
-    if (cv.pre > 0) { cv.pre--; return Ret::ok(0x100); }
+    if (g_mx_trace) fprintf(stderr, "[cv] wait p%d t%llu cv=%x L=%x S=%x U=%x sec=%u nsec=%u pre=%zu qn=%zu\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[2], a[3], sec, nsec, cv.pre.size(), cv.q.size());
+    const uint32_t seq = a[1] & ~0xffu;
+    const bool alone = outstanding(seq, a[2]) == 1;   // every earlier wait has returned
+    if (alone) cv.pre.erase(cv.pre.begin(), cv_pre_at(cv, seq));
+    if (alone && cv.q.empty()) cv.expired = seq;
+    if (cv_take_credit(cv, seq, a[2])) return Ret::ok(0x100);
     bool timed = sec || nsec;
     Clock::time_point d = timed ? Clock::now() + std::chrono::seconds(sec) + std::chrono::nanoseconds(nsec) : Clock::time_point::max();
-    CvW w{a[1] & ~0xffu};
+    CvW w{seq};
     auto it = cv.q.begin();
     while (it != cv.q.end() && !cv_lower(w.seq, (*it)->seq)) ++it;
     cv.q.insert(it, &w);
@@ -122,6 +168,7 @@ Ret sys_psynch_cvwait(Kernel& k, const uint32_t* a) {
         if (w.woken) return Ret::ok(0x100);
         bool intr = t.exiting || k.thread().kicked, to = timed && Clock::now() >= d;
         if (intr || to) {
+            if (cv_lower(cv.expired, seq)) cv.expired = seq;
             cv.q.erase(std::remove(cv.q.begin(), cv.q.end(), &w), cv.q.end());
             return Ret::fail(intr ? EINTR : ETIMEDOUT);
         }
@@ -135,17 +182,17 @@ Ret sys_psynch_cvsignal(Kernel& k, const uint32_t* a) {
     std::lock_guard<std::mutex> g(k.ipc.mu);
     Cv& cv = g_cvs[{&t, a[0]}];
     const uint32_t upto = a[1] & ~0xffu, sigseq = (a[3] & ~0xffu) + 0x100;
-    if (g_mx_trace) fprintf(stderr, "[cv] signal p%d t%llu cv=%x L=%x U=%x port=%x qn=%zu pre=%d\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[3], a[4], cv.q.size(), cv.pre);
-    CvW* older = nullptr;
+    if (g_mx_trace) fprintf(stderr, "[cv] signal p%d t%llu cv=%x L=%x S=%x U=%x port=%x qn=%zu pre=%zu\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[2], a[3], a[4], cv.q.size(), cv.pre.size());
+    bool older = false;
     for (CvW* w : cv.q) {   // sorted by seq
         if (cv_lower(upto, w->seq)) break;
         if (!cv_lower(w->seq, sigseq) && !a[4]) { cv_wake(k, cv, w); return Ret::ok(0); }
-        if (!older) older = w;
+        older = true;
     }
     // A specific thread (pthread_cond_signal_thread_np) or only older waiters: xnu broadcasts.
-    if (older || (a[4] && !cv.q.empty())) { cv_wake_all(k, cv); return Ret::ok(0); }
+    if (older || a[4]) cv_broadcast(k, cv, a[1], a[2]);
     // Nobody in the kernel yet: keep a credit for a waiter that bumped L but has not arrived.
-    if (cv.pre < outstanding(a[1], a[3])) cv.pre++;
+    else cv_credit(cv, upto, 1, false);
     return Ret::ok(0);
 }
 
@@ -155,30 +202,21 @@ Ret sys_psynch_cvsignal(Kernel& k, const uint32_t* a) {
 // was 0 for a fresh cv (L 0x100, diffgen 0x100): a broadcast that beat its waiter into the kernel
 // left no prepost and the waiter slept forever (Epic Citadel splash hang: game thread in an untimed
 // cvwait on lgen 0x100). On small busy cvs it handed out ~U/0x100 bogus credits instead.
-std::atomic<uint32_t> g_cv_rescues{0};   // broadcasts where only the corrected count left a prepost
 Ret sys_psynch_cvbroad(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
     std::lock_guard<std::mutex> g(k.ipc.mu);
     Cv& cv = g_cvs[{&t, a[0]}];
-    if (g_mx_trace) fprintf(stderr, "[cv] broad p%d t%llu cv=%x lgen=%x sgen=%x diff=%x ugen=%x qn=%zu pre=%d\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[2], a[3], a[4], cv.q.size(), cv.pre);
-    const int queued = (int)cv.q.size();
-    cv_wake_all(k, cv);
-    int late = outstanding(a[1], a[4]) - queued - cv.pre;
-    if (late > 0) {
-        if (outstanding(a[1], a[3]) - queued - cv.pre <= 0) {   // the old formula would have dropped it
-            uint32_t n = g_cv_rescues.fetch_add(1, std::memory_order_relaxed);
-            if (n < 20 || n % 1000 == 0) fprintf(stderr, "[cv] broad-rescue #%u p%d %s cv=%x lgen=%x ugen=%x late=%d\n", n + 1, t.pid, t.exe.c_str(), a[0], a[1], a[4], late);
-        }
-        cv.pre += late;
-    }
+    if (g_mx_trace) fprintf(stderr, "[cv] broad p%d t%llu cv=%x lgen=%x sgen=%x diff=%x ugen=%x qn=%zu pre=%zu\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[2], a[3], a[4], cv.q.size(), cv.pre.size());
+    cv_broadcast(k, cv, a[1], a[2]);
     return Ret::ok(0);
 }
 
-// psynch_cvclrprepost(cv, ...)
+// psynch_cvclrprepost(cv, cvgen, cvugen, cvsgen, prepocnt, preposeq, flags): drops credits up to preposeq.
 Ret sys_psynch_cvclrprepost(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
     std::lock_guard<std::mutex> g(k.ipc.mu);
-    g_cvs[{&t, a[0]}].pre = 0;
+    auto& pre = g_cvs[{&t, a[0]}].pre;
+    pre.erase(std::remove_if(pre.begin(), pre.end(), [&](const CvPre& p) { return !cv_lower(a[5] & ~0xffu, p.upto); }), pre.end());
     return Ret::ok(0);
 }
 

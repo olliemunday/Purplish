@@ -1640,6 +1640,14 @@ void fake_root_statfs(Kernel& k, fa::GStatfs& f) {
     fa::host_statfs(k.vfs.root.c_str(), &f);
     f.f_fsid.val[0] = (int32_t)k.vfs.guest_dev("/"); f.f_fsid.val[1] = 0x11;   // as getattrlist FSID (mount dev, HFS)
     strlcpy(f.f_mntonname, "/", sizeof f.f_mntonname);
+    // A rootfs that is a plain directory reports the host drive's size. iOS 10 MobileGestalt's DiskUsage takes the
+    // root's used bytes off the data partition: a 1 TB host left 0 available (Camera: "iPhone Storage Full"). Then:
+    // a 3 GiB system volume, 200 MiB free. (A mounted rootfs image reports its own, small size.)
+    if (profile::ios10plus() && (uint64_t)f.f_blocks * f.f_bsize > (14ull << 30)) {
+        f.f_bsize = 4096;
+        f.f_blocks = (3ull << 30) / 4096;
+        f.f_bfree = f.f_bavail = (200ull << 20) / 4096;
+    }
     strlcpy(f.f_mntfromname, "/dev/disk0s1", sizeof f.f_mntfromname);
     strlcpy(f.f_fstypename, "hfs", sizeof f.f_fstypename);
     f.f_flags = gabi::MNT_RDONLY_ | gabi::MNT_ROOTFS_ | gabi::MNT_LOCAL_;
@@ -1711,7 +1719,15 @@ Ret sys_fstatfs64(Kernel& k, const uint32_t* a) {
 }
 Ret sys_statfs64(Kernel& k, const uint32_t* a) {
     fa::GStatfs f;
-    if (is_data_path(k.vfs.canonical(k.gpath(a[0]), "/"))) fake_data_statfs(k, f); else fake_root_statfs(k, f);
+    const std::string g = k.gpath(a[0]);
+    // A path that is not there is ENOENT, as XNU's lookup says: iOS 10 MobileGestalt probes statfs("/mnt4") for a
+    // second data volume before it looks at /private/var; answered, its DiskUsage had no data space ("iPhone Storage
+    // Full" in Camera).
+    struct stat st;
+    st.st_ino = 0;
+    stat_guest(k, g.empty() ? g : k.vfs.normalize(g, k.cwd()), &st);
+    if (st.st_ino == 0) return Ret::fail(ENOENT);
+    if (is_data_path(k.vfs.canonical(g, "/"))) fake_data_statfs(k, f); else fake_root_statfs(k, f);
     k.mem().write(a[1], &f, sizeof f);
     return Ret::ok(0);
 }

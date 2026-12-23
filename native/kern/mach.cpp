@@ -502,6 +502,50 @@ void Kernel::mach_trap(int num) {
         // MACH_RCV_TOO_LARGE consumed the reply, check-in returned NULL and UserEventAgent os_crash'ed (10.3.3 and 9.3.5,
         // every few seconds after an app or Setup exits). Another task, a 64-bit caller or iOS 5/6 (-15 is
         // vm_protect on iOS 5): the MIG fallback as before.
+        if (profile::ios10plus() && c.is64()) {
+            // The same traps for an arm64 task: (target, address, size x2, ...), one register per argument, full VAs.
+            Entry* e = t.space.find(r0);
+            TaskObj* to = (e && e->port) ? dynamic_cast<TaskObj*>(e->port->kobj.get()) : nullptr;
+            if (to && to->t == &t && !t.zombie && t.mem) {
+                constexpr uint64_t kWin = 1ull << 32, gpm = 0x3fff;
+                if (num == -12) {
+                    const uint64_t a64 = c.xreg(1), sz64 = c.xreg(2);
+                    if (sz64) {   // trunc / round in 64 bits (launchd passes negative sizes), then clip to the window
+                        uint64_t s0 = a64 & ~gpm, e0 = (a64 + sz64 + gpm) & ~gpm;
+                        s0 = std::max(s0, kWin); e0 = std::min(e0, 2 * kWin);
+                        if (e0 > s0) {
+                            const uint32_t addr = (uint32_t)(s0 - kWin), size = (uint32_t)(e0 - s0);
+                            check_stack_unmap(t, addr, size, "vm_deallocate");
+                            t.mem->unmap(addr, size);
+                            invalidate(t, addr, size, Inval::VmDealloc);
+                        }
+                    }
+                    ret = KERN_SUCCESS;
+                    break;
+                }
+                uint64_t va = 0;
+                if (!mem().read(c.reg(1), &va, 8)) { ret = KERN_INVALID_ARGUMENT; break; }
+                const uint32_t flags = (uint32_t)(num == -10 ? c.xreg(3) : c.xreg(4));
+                const bool anywhere = flags & 1;   // ignores the passed address
+                if ((!anywhere && va && (va < kWin || va >= 2 * kWin)) || c.xreg(2) > 0xffffc000ull) { ret = KERN_NO_SPACE; break; }
+                const uint32_t size = (uint32_t)c.xreg(2);
+                uint32_t addr = anywhere || !va ? 0 : (uint32_t)(va - kWin), where = 0;
+                int err = 0;
+                if (num == -10) {
+                    addr &= ~(uint32_t)gpm;
+                    if (size == 0) {}
+                    else if (!anywhere && va == 0) err = 1;
+                    else if (!anywhere && !(flags & 0x4000)) where = map_fixed_if_free(*this, t, addr, size, err);
+                    else where = do_mmap(t, addr, size, 3, anywhere ? 0x1002 : 0x1012, -1, 0, err);
+                } else {
+                    where = vm_map_anon(*this, t, addr, size, (uint32_t)c.xreg(3), flags, err);
+                }
+                if (err) { ret = KERN_NO_SPACE; break; }
+                const uint64_t out = abi64::out(mem(), where);
+                ret = mem().write(c.reg(1), &out, 8) ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
+                break;
+            }
+        }
         if (profile::ios7plus() && !c.is64()) {
             Entry* e = t.space.find(r0);
             TaskObj* to = (e && e->port) ? dynamic_cast<TaskObj*>(e->port->kobj.get()) : nullptr;

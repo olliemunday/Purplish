@@ -160,11 +160,19 @@ static int load(void) {
 static CFTypeRef str(const char* s) { return F.CFStringCreateWithCString(0, s, 0x08000100); }
 static CFTypeRef num(i32 v) { return F.CFNumberCreate(0, 3 /* kCFNumberSInt32Type */, &v); }
 // An exported CFStringRef constant, or null.
+static int same(const char* a, const char* b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
 static CFTypeRef konst(void* image, const char* name) {
     const CFTypeRef* p = dlsym(image, name);
     // iOS 9 moved some Fig constants between CoreMedia and MediaToolbox: dlsym on one handle misses re-exports.
     if (!p && F.cm && image != F.cm) p = dlsym(F.cm, name);
     if (!p && F.mt && image != F.mt) p = dlsym(F.mt, name);
+    // iOS 10 renamed two constants (CFRetain(NULL) in mediaserverd with the old port type).
+    if (!p && same(name, "kFigCapturePortType_Camera")) return konst(image, "kFigCapturePortType_BackFacingCamera");
+    if (!p && same(name, "kFigCaptureStreamSampleBufferAttachmentKey_MetadataDictionary"))
+        return konst(image, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
 #ifdef CAM_TRACE
     if (!p) { extern void cam_log_missing(const char*); cam_log_missing(name); }
 #endif
@@ -853,6 +861,7 @@ static OSStatus device_copy(CFTypeRef base, CFTypeRef key, CFTypeRef alloc, CFTy
     host_log("device get", key);
 #endif
     if (is(key, "kFigCaptureDeviceProperty_StreamArray")) *out = F.CFRetain(d->streams);
+    else if (named(key, "SupportedPropertiesDictionary")) *out = F.CFDictionaryCreateMutable(0, 0, F.keyCB, F.valCB);   // iOS 10
     else if (is(key, "kFigCaptureDeviceProperty_Clock")) *out = F.CFRetain(d->clock);
     else {
         host_log("device copy?", key);

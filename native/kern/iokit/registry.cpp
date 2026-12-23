@@ -1195,6 +1195,16 @@ void Registry::load_device_tree(const std::string& path) {
                                                      0xe9, 0x1d, 0xcf, 0xe6, 0x32, 0xa4, 0x36, 0xff, 0xd6, 0xfb};
                 c->set("product-id", Value::d(std::string((const char*)id, 20)));
             }
+    // 64-bit iOS 10: the DeviceTree's product node names a Metal GPU (graphics-featureset-class "MTL3,2"); there is
+    // none here (GL ES only). From it MobileGestalt answers DeviceSupportsASTC, SpringBoard caches its wallpaper as
+    // ASTC, and ImageIO's un-tiling of that file needs an MTLDevice: it got 0 bytes and decoded past them (SpringBoard
+    // crashes in libate), and CoreAnimation had no upload for it (black wallpaper). Say what there is.
+    if (profile::ios10plus() && profile::dev().arm64)
+        for (auto& c : pe->children)
+            if (c->dt_name == "product") {
+                c->set("graphics-featureset-class", Value::d(std::string("GLES2,0", 8)));
+                c->set("graphics-featureset-fallbacks", Value::d(std::string("GLES2,0", 8)));
+            }
     // iOS 8/9 IPSW DeviceTrees ship product/product-id non-zero, but as five big-endian words: libMobileGestalt's
     // MGGetProductType (a 20-byte table keyed by "product-id") matches the bytes of each word
     // swapped, as iBoot hands them over. Unswapped, the product type is -1 and VirtualAudio logs "Unknown device!"
