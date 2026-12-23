@@ -23,6 +23,7 @@ int main() { puts("names_test: nothing to test on an Apple host"); return 0; }
 #include <vector>
 
 #include "kern/vfs.h"
+#include "kern/vfs_nfd.h"
 #include "profile/profile.h"
 
 // vfs.cpp reads the profile for the guest's device numbers only.
@@ -130,28 +131,44 @@ static void basics(const std::string& dir, bool fallback) {
     write_file("/d2/p", "pp");
     CK(v.make_link("/d2/p", "/d2/q") == 0 && rename_g("/d2/q", "/d2/n2") == 0);
     CK(read_file("/d2/n2") == "pp" && read_file("/d2/m2") == "mm" && nlink_of("/d2/m2") == 1 && nlink_of("/d2/n2") == 2);
+    // a name of one linked file renamed over a name of another: each keeps its own
+    write_file("/d2/r", "rr");
+    write_file("/d2/s", "ss");
+    CK(v.make_link("/d2/r", "/d2/r2") == 0 && v.make_link("/d2/s", "/d2/s2") == 0);
+    CK(rename_g("/d2/r", "/d2/s") == 0 && !exists("/d2/r"));
+    CK(read_file("/d2/s") == "rr" && read_file("/d2/r2") == "rr" && read_file("/d2/s2") == "ss");
+    CK(nlink_of("/d2/s") == 2 && nlink_of("/d2/r2") == 2 && nlink_of("/d2/s2") == 1);
 }
 
-// The file under the names a, b, c while a child keeps linking, renaming and unlinking and is killed:
-// every name that exists must read the file, and one must exist.
+// Two files, "one" under a, b, c and "two" under x, y, z, while a child keeps linking, renaming and
+// unlinking and is killed: a name that exists reads one of the two, and each file keeps a name until a
+// rename replaces its last one.
+static const char* kNames[] = {"/d/a", "/d/b", "/d/c", "/d/x", "/d/y", "/d/z"};
 static void churn() {
-    static const char* n[] = {"/d/a", "/d/b", "/d/c"};
     unsigned r = (unsigned)getpid();
     for (;;) {
         r = r * 1103515245 + 12345;
-        const char* x = n[(r >> 8) % 3];
-        const char* y = n[(r >> 16) % 3];
-        const int have = exists(n[0]) + exists(n[1]) + exists(n[2]);
+        const char* x = kNames[(r >> 8) % 6];
+        const char* y = kNames[(r >> 16) % 6];
+        if (!exists(x)) continue;
+        const std::string mine = read_file(x);
+        int names = 0, other = 0;   // of the file under x, and of the file a rename would replace
+        for (const char* g : kNames) {
+            if (!exists(g)) continue;
+            names += read_file(g) == mine;
+            other += exists(y) && read_file(g) == read_file(y);
+        }
         switch ((r >> 24) % 3) {
-            case 0: if (exists(x) && !exists(y)) v.make_link(x, y); break;
-            case 1: if (exists(x)) rename_g(x, y); break;
-            default: if (have > 1 && exists(x)) unlink_g(x); break;
+            case 0: if (!exists(y)) v.make_link(x, y); break;
+            case 1: if (!exists(y) || read_file(y) == mine || other > 1) rename_g(x, y); break;
+            default: if (names > 1) unlink_g(x); break;
         }
     }
 }
 static void kills(const std::string& dir, int seconds) {
     wipe(dir);
-    write_file("/d/a", "data");
+    write_file("/d/a", "one");
+    write_file("/d/x", "two");
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     int rounds = 0, bad = 0;
     while (std::chrono::steady_clock::now() < end && !bad) {
@@ -163,16 +180,43 @@ static void kills(const std::string& dir, int seconds) {
         waitpid(c, nullptr, 0);
         rounds++;
         remount(dir);
-        int names = 0;
-        for (const char* g : {"/d/a", "/d/b", "/d/c"})
-            if (exists(g)) {
-                names++;
-                if (read_file(g) != "data") { bad++; printf("after %d kills %s reads '%s'\n", rounds, g, read_file(g).c_str()); }
-            }
-        if (!names) { bad++; printf("after %d kills no name is left\n", rounds); }
+        int one = 0, two = 0;
+        for (const char* g : kNames) {
+            if (!exists(g)) continue;
+            const std::string got = read_file(g);
+            one += got == "one";
+            two += got == "two";
+            if (got != "one" && got != "two") { bad++; printf("after %d kills %s reads '%s'\n", rounds, g, got.c_str()); }
+        }
+        if (!one || !two) { bad++; printf("after %d kills a file has no name (%d, %d)\n", rounds, one, two); }
     }
     printf("kill loop: %d kills, %d bad\n", rounds, bad);
     CK(bad == 0);
+}
+
+// One name in two Unicode forms is one file, listed decomposed as on HFS+.
+static void unicode(const std::string& dir) {
+    wipe(dir);
+    const std::string nfc = "/d/caf\xc3\xa9 \xed\x95\x9c", nfd = "/d/cafe\xcc\x81 \xe1\x84\x92\xe1\x85\xa1\xe1\x86\xab";
+    CK(kern::hfs_name(nfc) == nfd && kern::hfs_name(nfd) == nfd);
+    CK(kern::hfs_name("plain") == "plain" && kern::hfs_name("\xff\xfe") == "\xff\xfe");
+    CK(kern::hfs_name("\xe2\x84\xab") == "\xe2\x84\xab");   // U+212B is in a range HFS+ leaves alone
+    CK(kern::hfs_name("a\xcc\x81\xcc\xa3") == "a\xcc\xa3\xcc\x81");   // marks by combining class
+    write_file(nfc, "u");
+    CK(read_file(nfc) == "u" && read_file(nfd) == "u");
+    int entries = 0;
+    DIR* d = opendir((v.overlay + "/d").c_str());
+    while (dirent* e = d ? readdir(d) : nullptr)
+        if (e->d_name[0] != '.') { entries++; CK("/d/" + std::string(e->d_name) == nfd); }
+    if (d) closedir(d);
+    CK(entries == 1);
+    write_file(nfd, "v");
+    CK(read_file(nfc) == "v" && unlink_g(nfc) == 0 && !exists(nfd));
+    // a rootfs name deleted by the other form stays deleted, also after a restart
+    if (system(("printf r > '" + dir + "/root/cafe\xcc\x81'").c_str())) exit(2);
+    CK(read_file("/caf\xc3\xa9") == "r" && unlink_g("/caf\xc3\xa9") == 0);
+    remount(dir);
+    CK(!exists("/cafe\xcc\x81") && !exists("/caf\xc3\xa9"));
 }
 
 static void threads(const std::string& dir, int seconds) {
@@ -210,6 +254,7 @@ int main(int argc, char** argv) {
     const bool fallback = off && *off && *off != '0';
     printf("real links: %s\n", fallback ? "off" : "on");
     basics(dir, fallback);
+    unicode(dir);
     if (argc > 2 && atoi(argv[2])) kills(dir, atoi(argv[2]));
     if (argc > 3 && atoi(argv[3])) threads(dir, atoi(argv[3]));
     printf("%d checks, %d failed\n", checks, failed);

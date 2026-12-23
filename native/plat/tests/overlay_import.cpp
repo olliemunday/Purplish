@@ -12,10 +12,31 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #include "kern/gattr.h"
 #ifndef __APPLE__
+#include <filesystem>
+
+#include "kern/vfs_nfd.h"
 #include "plat/xattr.h"
+
+// A Mac finds a name in either Unicode form and keeps the one the guest typed. Linux compares bytes and the
+// emulator asks for HFS+'s decomposed form, so the copy's names are changed to that, the deepest first.
+static void decompose_names(const std::filesystem::path& dir, int& renamed, int& bad) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> entries;
+    for (auto& e : std::filesystem::directory_iterator(dir, ec)) entries.push_back(e.path());
+    for (auto& p : entries) {
+        if (std::filesystem::is_directory(std::filesystem::symlink_status(p, ec))) decompose_names(p, renamed, bad);
+        const std::string name = p.filename().string(), want = kern::hfs_name(name);
+        if (want == name) continue;
+        const auto to = p.parent_path() / want;
+        if (std::filesystem::exists(std::filesystem::symlink_status(to, ec))) { fprintf(stderr, "%s: both forms exist\n", p.c_str()); bad++; continue; }
+        std::filesystem::rename(p, to, ec);
+        if (ec) { fprintf(stderr, "%s: %s\n", p.c_str(), ec.message().c_str()); bad++; } else renamed++;
+    }
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -27,6 +48,11 @@ int main(int argc, char** argv) {
     plat::xattr_sidecar_open((overlay + "/.ios-user-xattr").c_str());
 #endif
     int done = 0, missing = 0, bad = 0, line_no = 0;
+#ifndef __APPLE__
+    int renamed = 0;
+    decompose_names(overlay, renamed, bad);
+    if (renamed) printf("%d names decomposed\n", renamed);
+#endif
     std::string line;
     while (std::getline(tsv, line)) {
         line_no++;
@@ -42,7 +68,11 @@ int main(int argc, char** argv) {
         uint32_t v[3] = {0, 0, 0};
         for (int i = 0; i < 12; i++) v[i / 4] |= (uint32_t)std::stoul(hex.substr(2 * i, 2), nullptr, 16) << (8 * (i % 4));
         const kern::GAttr a{v[0], v[1], v[2]};
+#ifdef __APPLE__
         const std::string path = overlay + "/" + rel;
+#else
+        const std::string path = overlay + "/" + kern::hfs_name(rel);
+#endif
         struct stat st;
         if (lstat(path.c_str(), &st) != 0) { missing++; continue; }
         const bool dir = S_ISDIR(st.st_mode);

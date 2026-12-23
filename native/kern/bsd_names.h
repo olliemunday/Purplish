@@ -37,6 +37,9 @@ static void attr_change(const std::string& h, int fd, int64_t mode, int64_t uid,
     GAttr a;
     bool had = attr_read(h, fd, a);
     if (!had) a.mode = st.st_mode & 07777;
+#ifndef __APPLE__
+    if (!had && S_ISLNK(st.st_mode)) a.mode = 0755;   // Linux says 0777; the guest's links are 0755
+#endif
     if (mode >= 0) a.mode = (uint32_t)mode & 07777;
     if (uid >= 0) a.uid = (uint32_t)uid;
     if (gid >= 0) a.gid = (uint32_t)gid;

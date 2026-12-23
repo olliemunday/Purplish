@@ -124,15 +124,15 @@ private:
     mutable std::atomic<bool> ln_any{false};
     mutable std::unordered_map<std::string, LinkGroup> ln;
     void ln_load() const;
+    void ln_parse(const std::string& index) const;
+    std::string ln_dump() const;
     void ln_save() const;
     void ln_add(const LinkGroup& g, const std::string& name) const;
     void ln_drop(const std::string& name) const;
     std::string ln_content(const std::vector<std::string>& g) const;
-    bool ln_member(const std::string& canon) const;
-    void ln_moving(const std::string& from, const std::string& to) const;   // before a host rename
-    void ln_moved(const std::string& from, const std::string& to) const;    // after it succeeded
+    std::string ln_name_path(const std::string& canon, const std::string& host) const;
     void forget_suid(const std::string& h) const;
-    void ln_release_locked(const std::string& canon) const;
+    bool ln_release_locked(const std::string& canon) const;
 #endif
 };
 
