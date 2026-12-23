@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "kern/abi64.h"
+#include "kern/cmsg_check.h"
 #include "kern/kernel.h"
 #include "kern/pty.h"
 #include "kern/hostio.h"
@@ -673,9 +674,16 @@ Ret sys_sendmsg(Kernel& k, const uint32_t* a) {
     auto v = iovs(k, g.iov, g.iovlen, sp, false);
     m.msg_iov = v.data();
     m.msg_iovlen = (int)g.iovlen;
-    std::vector<uint8_t> ctl(g.controllen);
-    if (g.controllen) {
-        k.mem().read(g.control, ctl.data(), g.controllen);
+    std::vector<uint8_t> ctl;
+    if (g.control && g.controllen) {
+        if (g.controllen > cmsg::kMaxControl) return Ret::fail(EINVAL);
+        ctl.resize(g.controllen);
+        if (!k.mem().read(g.control, ctl.data(), g.controllen)) return Ret::fail(EFAULT);
+        const cmsg::Check chk = cmsg::check_send(ctl.data(), ctl.size());
+        if (chk == cmsg::Check::Invalid) return Ret::fail(EINVAL);
+        if (chk == cmsg::Check::Drop) ctl.clear();
+    }
+    if (!ctl.empty()) {
         for (cmsghdr* c = (cmsghdr*)ctl.data(); (uint8_t*)c + sizeof(cmsghdr) <= ctl.data() + ctl.size() && c->cmsg_len >= sizeof(cmsghdr);
              c = (cmsghdr*)((uint8_t*)c + ((c->cmsg_len + 3) & ~3u))) {
             if (c->cmsg_level == gabi::SOL_SOCKET_ && c->cmsg_type == gabi::SCM_RIGHTS_) {
@@ -691,7 +699,7 @@ Ret sys_sendmsg(Kernel& k, const uint32_t* a) {
             }
         }
         m.msg_control = ctl.data();
-        m.msg_controllen = g.controllen;
+        m.msg_controllen = (socklen_t)ctl.size();
     }
     ssize_t n = hostio::sendmsg(s, &m, (int)a[2]);
     if (n < 0) { int e = errno; sigpipe_on_epipe(k, s, e); return Ret::fail(e); }
@@ -712,8 +720,9 @@ Ret sys_recvmsg(Kernel& k, const uint32_t* a) {
     auto v = iovs(k, g.iov, g.iovlen, sp, true);
     m.msg_iov = v.data();
     m.msg_iovlen = (int)g.iovlen;
-    std::vector<uint8_t> ctl(g.controllen + 64);
-    if (g.controllen) { m.msg_control = ctl.data(); m.msg_controllen = g.controllen; }
+    const uint32_t ctl_cap = std::min<uint32_t>(g.controllen, 65536);   // more than the host ever returns
+    std::vector<uint8_t> ctl(ctl_cap + 64);
+    if (ctl_cap) { m.msg_control = ctl.data(); m.msg_controllen = ctl_cap; }
     ssize_t n = hostio::recvmsg(s, &m, (int)a[2]);
     if (n >= 0) net::rewrite_from(&sa, m.msg_namelen);
     if (n > 0 && g.iovlen && (size_t)n <= v[0].iov_len)   // one-buffer datagram (mDNSResponder): update hosts -> NXDOMAIN
@@ -729,7 +738,7 @@ Ret sys_recvmsg(Kernel& k, const uint32_t* a) {
         for (cmsghdr* c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
             if (c->cmsg_level == gabi::SOL_SOCKET_ && c->cmsg_type == gabi::SCM_RIGHTS_) {
                 int* fds = (int*)CMSG_DATA(c);
-                size_t cnt = (c->cmsg_len - sizeof(cmsghdr)) / 4;
+                size_t cnt = cmsg::rights_count(c->cmsg_len, (size_t)(ctl.data() + m.msg_controllen - (uint8_t*)fds));
                 for (size_t i = 0; i < cnt; i++) {
                     nosigpipe_set(fds[i], false);   // a host dup: the guest flag does not travel
                     int gfd = k.new_fd(fds[i]);

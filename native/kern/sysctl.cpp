@@ -142,7 +142,6 @@ Node& rwstr(Node& p, int id, const char* name, const std::string& init, size_t m
 }
 
 timeval g_boot_tv = [] { timeval x; gettimeofday(&x, nullptr); return x; }();   // boot start (Kernel ctor resets it)
-bool g_tree_stale = false;                                                       // rebuild for the next firmware
 timeval boot_time() { return g_boot_tv; }
 
 std::string fmt_uuid(uint64_t a, uint64_t b) {
@@ -207,13 +206,7 @@ int procargs(Ctx& c, Out& o, bool with_argc) {
     return 0;
 }
 
-Node& build_tree() {
-    static Node root;
-    static bool done = false;
-    if (done && g_tree_stale) { root = Node{}; done = false; g_tree_stale = false; }   // new Kernel: another profile
-    if (done) return root;
-    done = true;
-
+void build_tree(Node& root) {
     // CTL_UNSPEC: sysctl.* introspection (dispatched before the tree; listed so name2oid("sysctl.name2oid") works)
     Node& sy = nd(root, 0, "sysctl");
     lstr(sy, 1, "debug", [] { return std::string(); }, F_RD | F_MASKED);
@@ -504,7 +497,20 @@ Node& build_tree() {
 
     // ---- machdep (7): nothing on ARM in iOS 6 ----
     nd(root, 7, "machdep");
-    return root;
+}
+
+// The tree of this boot, built at its first use. Callers keep the pointer while they use the nodes: a new boot
+// (sysctl_new_boot) drops the tree, and guest threads of the old one may still be reading it.
+std::mutex g_tree_mu;
+std::shared_ptr<Node> g_tree;
+std::shared_ptr<Node> tree() {
+    std::lock_guard<std::mutex> g(g_tree_mu);
+    if (!g_tree) {
+        auto t = std::make_shared<Node>();
+        build_tree(*t);
+        g_tree = std::move(t);
+    }
+    return g_tree;
 }
 
 std::mutex g_log_mu;
@@ -568,7 +574,8 @@ std::string mib_str(const int* mib, uint32_t n) {
 Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a);
 // Name -> oid (name2oid, sysctlbyname). False if a component is unknown.
 bool sysctl_name2oid(const std::string& name, std::vector<int>& ids) {
-    Node* cur = &build_tree();
+    const std::shared_ptr<Node> root = tree();
+    Node* cur = root.get();
     size_t pos = 0;
     if (name.empty()) return false;
     while (pos <= name.size()) {
@@ -594,7 +601,8 @@ Ret sysctl_dispatch(Kernel& k, const uint32_t* a) {
 
 // a[2..5] = oldp, oldlenp, newp, newlen (a[0], a[1] unused: the oid is mib[0..namelen)).
 Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint32_t* a) {
-    Node& root = build_tree();
+    const std::shared_ptr<Node> held = tree();
+    Node& root = *held;
     if (namelen < 1 || namelen > 12) return Ret::fail(EINVAL);
     const uint32_t oldp = a[2], oldlenp = a[3], newp = a[4], newlen = a[5];
 
@@ -698,7 +706,8 @@ Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint3
 // specific oids) and kern.boottime is that boot's, so both are redone.
 void sysctl_new_boot() {
     gettimeofday(&g_boot_tv, nullptr);
-    g_tree_stale = true;
+    std::lock_guard<std::mutex> g(g_tree_mu);
+    g_tree.reset();
 }
 
 }  // namespace kern
