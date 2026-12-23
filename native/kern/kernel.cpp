@@ -1046,9 +1046,6 @@ void Kernel::kick(Thread& th) {
 #else
     if (&th != current() && th.hthread) hostio::interrupt(th.hthread);
 #endif
-#ifndef __APPLE__
-    kq_wake_all();   // a SIGUSR2 just before epoll_wait is lost; this wake stays until the waiter sees `kicked`
-#endif
     // XNU thread_abort -> clear_wait_internal(thread): only that thread's wait. Plus its task's unkeyed waiters:
     // post_signal marks the signal pending on the task and kicks one target, and a sibling in sigsuspend /
     // __sigwait (unkeyed) may be the one to take it. IOSUSER_TARGETED_WAKE=0: broadcast.

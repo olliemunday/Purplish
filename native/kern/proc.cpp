@@ -27,6 +27,7 @@
 
 #include "kern/qos.h"
 #include "kern/abi64.h"
+#include "kern/file_abi.h"
 #include "kern/guest_abi.h"
 #include "kern/kernel.h"
 #include "kern/hostio.h"
@@ -464,26 +465,6 @@ constexpr uint16_t kPS_RESETIDS = 0x1, kPS_SETPGROUP = 0x2, kPS_SETSIGDEF = 0x4,
                    kPS_START_SUSPENDED = 0x80, kPS_CLOEXEC_DEFAULT = 0x4000;
 
 // File actions, in order, on `fds` (the child's table, or a copy of the caller's for SETEXEC). 0 or the
-// The host open() flags for a file action's guest flags, without O_CLOEXEC (kept in the guest's fd table).
-static inline int spawn_open_flags(int g) {
-#ifdef __APPLE__
-    return g & ~O_CLOEXEC;
-#else
-    int h = g & gabi::O_ACCMODE_;
-    if (g & gabi::O_NONBLOCK_) h |= O_NONBLOCK;
-    if (g & gabi::O_APPEND_) h |= O_APPEND;
-    if (g & gabi::O_SYNC_) h |= O_SYNC;
-    if (g & gabi::O_DSYNC_) h |= O_DSYNC;
-    if (g & gabi::O_NOFOLLOW_) h |= O_NOFOLLOW;
-    if (g & gabi::O_CREAT_) h |= O_CREAT;
-    if (g & gabi::O_EXCL_) h |= O_EXCL;
-    if (g & gabi::O_TRUNC_) h |= O_TRUNC;
-    if (g & gabi::O_NOCTTY_) h |= O_NOCTTY;
-    if (g & gabi::O_DIRECTORY_) h |= O_DIRECTORY;
-    return h;
-#endif
-}
-
 // errno of the first failing action (xnu: posix_spawn returns it and no child exists).
 int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t umask, uint32_t fap, uint32_t fa_size) {
     if (!fap) return 0;
@@ -508,13 +489,8 @@ int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t
 #else
             std::string hp = wr ? open_write_path(k, gp, cwd, oflag) : k.vfs.resolve(gp, cwd);   // copy-up, as open() does
 #endif
-#ifdef __APPLE__
-            int hfd = open(hp.c_str(), spawn_open_flags(oflag), (unsigned)(mode & ~umask & 07777));
-#else
-            // Linux would reopen stderr's file at offset 0 (and truncate it): hand out the descriptor, as Darwin does.
-            int hfd = hp == "/dev/stderr" ? dup(STDERR_FILENO)
-                                           : open(hp.c_str(), spawn_open_flags(oflag), (unsigned)(mode & ~umask & 07777));
-#endif
+            // Without O_CLOEXEC, which is kept in the guest's fd table.
+            int hfd = fileabi::open_guest(hp.c_str(), oflag & ~gabi::O_CLOEXEC_, (unsigned)(mode & ~umask & 07777));
             // /dev/console -> host /dev/stderr, as sys_open: a read open of a write-only log redirect fails, and the
             // guest console is ours to give (iOS 8 launchd spawns its boot tasks with stdin = /dev/console).
             if (hfd < 0 && (errno == EACCES || errno == ENOENT || errno == EPERM) && hp == "/dev/stderr") {
