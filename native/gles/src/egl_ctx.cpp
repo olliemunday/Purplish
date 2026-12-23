@@ -1,13 +1,262 @@
-// T03 stub for egl_ctx.h. Owner: T17.
-#include "egl_ctx.h"
-#include "plat/linux/stub.h"
+/*
+ * EGL + OpenGL ES contexts for the GL bridge off Apple (see egl_ctx.h). No window system: contexts are
+ * made current without a surface (EGL_KHR_surfaceless_context), or on a 1x1 pbuffer of their own where
+ * that is missing (PURPLISH_GL_EGL_PBUFFER=1 forces it).
+ *
+ * OpenGL ES 1.1 is the host driver's own, as on iPhone (kEAGLRenderingAPIOpenGLES1); the choice is in
+ * gles_egl_create alone. Android's drivers (or ANGLE) and Mesa builds with GLES1 have it; some Mesa
+ * packages are built without, and then only ES 2.0 guests get contexts.
+ *
+ * EGL has no sharegroup object: a group here is a context that is never made current, which every
+ * context of the group shares with, so the group's objects outlive any one context.
+ *
+ * License: GPL-2.0-or-later (links against qemu-ios's gles-host.c; see vendor/COPYING).
+ */
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
 
-void* gles_egl_create(bool, void*, void**) { PLAT_STUB_ONCE("T17"); return nullptr; }
-bool gles_egl_set_current(void*) { return false; }
-void* gles_egl_get_current(void) { return nullptr; }
-void gles_egl_release_thread(void) {}
-void gles_egl_release(void*) {}
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "egl_ctx.h"
+
+#ifndef EGL_PLATFORM_SURFACELESS_MESA
+#define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
+#endif
+#ifndef EGL_OPENGL_ES3_BIT_KHR
+#define EGL_OPENGL_ES3_BIT_KHR 0x0040
+#endif
+
+namespace {
+
+constexpr uint32_t kContextTag = 0x45474c43, kGroupTag = 0x45474c47;   // gles_egl_release takes either
+
+struct Group {
+    uint32_t tag = kGroupTag;
+    std::atomic<int> refs{1};
+    EGLContext root = EGL_NO_CONTEXT;
+    bool es2 = false;
+};
+
+struct Context {
+    uint32_t tag = kContextTag;
+    EGLContext ctx = EGL_NO_CONTEXT;
+    EGLSurface surface = EGL_NO_SURFACE;
+    Group* group = nullptr;
+    bool fresh = true;
+    std::atomic<bool> lost{false};
+};
+
+bool env_on(const char* name) {
+    const char* e = getenv(name);
+    return e && atoi(e) != 0;
+}
+
+bool has_word(const char* list, const char* word) {
+    size_t n = strlen(word);
+    for (const char* p = list; p && (p = strstr(p, word)); p += n)
+        if ((p == list || p[-1] == ' ') && (!p[n] || p[n] == ' ')) return true;
+    return false;
+}
+
+struct Display {
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    bool surfaceless = false;
+
+    Display() {
+        const char* client = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+        EGLint major = 0, minor = 0;
+        if (has_word(client, "EGL_MESA_platform_surfaceless") && has_word(client, "EGL_EXT_platform_base")) {
+            auto get = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+            EGLDisplay d = get ? get(EGL_PLATFORM_SURFACELESS_MESA, (void*)EGL_DEFAULT_DISPLAY, nullptr) : EGL_NO_DISPLAY;
+            if (d != EGL_NO_DISPLAY && eglInitialize(d, &major, &minor)) dpy = d;
+        }
+        if (dpy == EGL_NO_DISPLAY) {
+            EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+            if (d != EGL_NO_DISPLAY && eglInitialize(d, &major, &minor)) dpy = d;
+        }
+        if (dpy == EGL_NO_DISPLAY) {
+            fprintf(stderr, "[gles-egl] no EGL display (0x%x)\n", eglGetError());
+            return;
+        }
+        surfaceless = has_word(eglQueryString(dpy, EGL_EXTENSIONS), "EGL_KHR_surfaceless_context") &&
+                      !env_on("PURPLISH_GL_EGL_PBUFFER");
+        fprintf(stderr, "[gles-egl] EGL %d.%d (%s), %s\n", major, minor, eglQueryString(dpy, EGL_VENDOR),
+                surfaceless ? "surfaceless" : "1x1 pbuffers");
+    }
+};
+
+Display& display() {
+    static Display d;
+    return d;
+}
+
+// An 8888 config for the API; the colour depth only matters to the pbuffer, which nothing draws to.
+bool choose_config(const Display& d, bool es2, EGLConfig* out) {
+    const EGLint attribs[] = {EGL_SURFACE_TYPE, d.surfaceless ? 0 : EGL_PBUFFER_BIT,   // not the default, WINDOW
+                              EGL_RENDERABLE_TYPE, es2 ? EGL_OPENGL_ES3_BIT_KHR : EGL_OPENGL_ES_BIT,
+                              EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+    EGLConfig configs[256];
+    EGLint n = 0;
+    if (!eglChooseConfig(d.dpy, attribs, configs, 256, &n) || n <= 0) return false;
+    *out = configs[0];
+    for (EGLint i = 0; i < n; i++) {   // eglChooseConfig sorts deeper colour first: prefer an exact 8
+        EGLint red = 0;
+        if (eglGetConfigAttrib(d.dpy, configs[i], EGL_RED_SIZE, &red) && red == 8) {
+            *out = configs[i];
+            break;
+        }
+    }
+    return true;
+}
+
+struct Thread {
+    Context* current = nullptr;
+    bool used = false;
+    ~Thread() {
+        if (used) eglReleaseThread();
+    }
+};
+thread_local Thread t_thread;
+
+void group_unref(Group* g) {
+    if (--g->refs) return;
+    eglDestroyContext(display().dpy, g->root);
+    delete g;
+}
+
+}  // namespace
+
+extern "C" {
+
+void* gles_egl_create(bool es2, void* sharegroup, void** sharegroup_out) {
+    Display& d = display();
+    if (d.dpy == EGL_NO_DISPLAY) return nullptr;
+    t_thread.used = true;
+    eglBindAPI(EGL_OPENGL_ES_API);   // per thread
+
+    Group* g = static_cast<Group*>(sharegroup);
+    if (g && (g->tag != kGroupTag || g->es2 != es2)) return nullptr;
+    EGLConfig config;
+    const int version = es2 ? 3 : 1;
+    if (!choose_config(d, es2, &config)) {
+        fprintf(stderr, "[gles-egl] no config for OpenGL ES %d\n", version);
+        return nullptr;
+    }
+    const EGLint attribs[] = {EGL_CONTEXT_CLIENT_VERSION, version, EGL_NONE};
+    const bool new_group = !g;
+    if (new_group) {
+        EGLContext root = eglCreateContext(d.dpy, config, EGL_NO_CONTEXT, attribs);
+        if (root == EGL_NO_CONTEXT) {
+            fprintf(stderr, "[gles-egl] no OpenGL ES %d context on this host (0x%x)\n", version, eglGetError());
+            return nullptr;
+        }
+        g = new Group;
+        g->root = root;
+        g->es2 = es2;
+    } else {
+        g->refs++;
+    }
+    Context* c = new Context;
+    c->group = g;
+    c->ctx = eglCreateContext(d.dpy, config, g->root, attribs);
+    if (c->ctx != EGL_NO_CONTEXT && !d.surfaceless) {
+        const EGLint size[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+        c->surface = eglCreatePbufferSurface(d.dpy, config, size);
+    }
+    if (c->ctx == EGL_NO_CONTEXT || (!d.surfaceless && c->surface == EGL_NO_SURFACE)) {
+        fprintf(stderr, "[gles-egl] OpenGL ES %d context failed (0x%x)\n", version, eglGetError());
+        gles_egl_release(c);                  // drops the context's ref on the group
+        if (new_group) group_unref(g);        // and ours
+        return nullptr;
+    }
+    // A new group's first ref (ours) goes to the caller as *sharegroup_out; the context holds its own.
+    if (new_group) g->refs++;
+    if (sharegroup_out) {
+        if (!new_group) g->refs++;
+        *sharegroup_out = g;
+    } else if (new_group) {
+        g->refs--;
+    }
+    return c;
+}
+
+bool gles_egl_set_current(void* ctx) {
+    Context* c = static_cast<Context*>(ctx);
+    if (!c) {
+        if (!t_thread.used) return true;
+        t_thread.current = nullptr;
+        return eglMakeCurrent(display().dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    if (c->lost) return false;
+    t_thread.used = true;
+    if (!eglMakeCurrent(display().dpy, c->surface, c->surface, c->ctx)) {
+        EGLint e = eglGetError();
+        if (e == EGL_CONTEXT_LOST) c->lost = true;
+        static std::atomic<unsigned> said{0};
+        if (said++ < 16)
+            fprintf(stderr, "[gles-egl] eglMakeCurrent failed: 0x%x%s\n", e,
+                    e == EGL_BAD_ACCESS ? " (current on another thread)" : e == EGL_CONTEXT_LOST ? " (context lost)" : "");
+        return false;
+    }
+    t_thread.current = c;
+    if (c->fresh) {
+        c->fresh = false;
+        if (c->surface != EGL_NO_SURFACE) {   // as with no surface, and as EAGL: no drawable, an empty viewport
+            glViewport(0, 0, 0, 0);
+            glScissor(0, 0, 0, 0);
+        }
+    }
+    return true;
+}
+
+void* gles_egl_get_current(void) {
+    return t_thread.used && eglGetCurrentContext() != EGL_NO_CONTEXT ? t_thread.current : nullptr;
+}
+
+void gles_egl_release_thread(void) {
+    if (!t_thread.used) return;
+    eglReleaseThread();
+    t_thread.current = nullptr;
+    t_thread.used = false;
+}
+
+void gles_egl_release(void* obj) {
+    if (!obj) return;
+    uint32_t tag = *static_cast<uint32_t*>(obj);
+    if (tag == kGroupTag) {
+        group_unref(static_cast<Group*>(obj));
+        return;
+    }
+    if (tag != kContextTag) return;
+    Context* c = static_cast<Context*>(obj);
+    Display& d = display();
+    if (t_thread.current == c && eglGetCurrentContext() == c->ctx) gles_egl_set_current(nullptr);
+    // A context another thread still holds current is destroyed when that thread lets go of it.
+    if (c->ctx != EGL_NO_CONTEXT) eglDestroyContext(d.dpy, c->ctx);
+    if (c->surface != EGL_NO_SURFACE) eglDestroySurface(d.dpy, c->surface);
+    group_unref(c->group);
+    c->tag = 0;
+    delete c;
+}
+
+bool gles_egl_keep_current(void) {
+    static const bool keep = env_on("PURPLISH_GL_EGL_KEEP");
+    return keep;
+}
+
+void* gles_egl_proc(const char* name) {
+    if (display().dpy == EGL_NO_DISPLAY) return nullptr;
+    return reinterpret_cast<void*>(eglGetProcAddress(name));
+}
+
+bool gles_egl_surfaces(void) { return false; }
 void* gles_egl_surface_create(uint32_t, uint32_t, size_t*) { return nullptr; }
 bool gles_egl_tex_surface(void*, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
 uint8_t* gles_egl_surface_lock(void*, bool) { return nullptr; }
 void gles_egl_surface_unlock(void*, bool) {}
+
+}  // extern "C"

@@ -2,7 +2,8 @@
  * EGL contexts for the ES-host GL bridge off Apple, as plain C; the EGL twin of eagl_ctx.h.
  * Implemented by T17 (src/egl_ctx.cpp). Handles are opaque; release each +1 with gles_egl_release.
  * A context may be current on ONE thread at a time (unlike EAGL): making it current elsewhere fails
- * until it is released there. Errors: NULL / false, details logged.
+ * until it is released there. So the bridge releases the thread's context whenever it lets go of its
+ * lock (gles_egl_keep_current says not to). Errors: NULL / false, details logged.
  *
  * License: GPL-2.0-or-later (links against qemu-ios's gles-host.c; see vendor/COPYING).
  */
@@ -17,15 +18,27 @@ extern "C" {
 
 /* A new context: ES 3 when es2 (an ES 2.0 guest), else ES 1.1. sharegroup: one returned earlier for a
  * context of the same API, or NULL. On success returns the context and, if sharegroup_out, the
- * retained sharegroup it is in. Initialises EGL on first use. NULL on failure. */
+ * retained sharegroup it is in. Initialises EGL on first use. NULL on failure, which for ES 1.1 includes
+ * a host driver without it (there is no ES1-on-ES2 translation). */
 void *gles_egl_create(bool es2, void *sharegroup, void **sharegroup_out);
-bool gles_egl_set_current(void *ctx);   /* on this thread; NULL releases */
+/* On this thread; NULL releases (which flushes). False: the context is current on another thread, or
+ * lost (every later call on it fails too). */
+bool gles_egl_set_current(void *ctx);
 void *gles_egl_get_current(void);       /* this thread's, not retained */
-void gles_egl_release_thread(void);     /* before a thread that used GL exits (eglReleaseThread) */
-void gles_egl_release(void *obj);
+void gles_egl_release_thread(void);     /* before a thread that used GL exits (eglReleaseThread); also run at thread exit */
+void gles_egl_release(void *obj);       /* a context or a sharegroup */
 
-/* Shareable render-target storage (plug-in point, Android AHardwareBuffer). Linux: create returns NULL
- * and the caller falls back to glReadPixels. */
+/* PURPLISH_GL_EGL_KEEP=1: the bridge leaves a context current between calls. Only for guests whose
+ * contexts never move between host threads; a move then fails. Default 0. */
+bool gles_egl_keep_current(void);
+/* eglGetProcAddress, for extension functions; NULL before the first context if EGL will not start. */
+void *gles_egl_proc(const char *name);
+
+/* Shareable render-target storage (plug-in point: Android AHardwareBuffer, Linux dma-buf). Off: surfaces()
+ * is false, create returns NULL, and the bridge presents with glReadPixels. An implementation keeps the
+ * IOSurface rules: 4 bytes a pixel in B,G,R,A order, first row in memory = GL's row 0, lock returns the
+ * base with the stride create reported. */
+bool gles_egl_surfaces(void);
 void *gles_egl_surface_create(uint32_t width, uint32_t height, size_t *stride);
 bool gles_egl_tex_surface(void *surface, uint32_t target, uint32_t internal, uint32_t width, uint32_t height);
 uint8_t *gles_egl_surface_lock(void *surface, bool readonly);

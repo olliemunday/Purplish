@@ -1062,7 +1062,7 @@ static uint64_t gles_hosterr_n;
 static uint64_t gles_pvrtc_native_bytes, gles_pvrtc_native_n, gles_pvrtc_decoded_bytes, gles_pvrtc_decoded_n;
 
 /* MiB the OS still lets this process allocate (EAGL2: os_proc_available_memory), -1 where unknown. */
-#ifdef GLES_HOST_EAGL2
+#if defined(GLES_HOST_EAGL2) && !defined(GLES_HOST_EGL)
 #include <os/proc.h>
 static int64_t gles_avail_mib(void) { return (int64_t)(os_proc_available_memory() >> 20); }
 #else
@@ -1256,6 +1256,9 @@ static int gles_present_mode_get(void)
     if (gles_present_mode < 0) {
         const char *e = getenv("PURPLISH_GL_PRESENT");
         gles_present_mode = e ? atoi(e) : 1;
+#ifdef GLES_HOST_EGL
+        if (!gles_egl_surfaces()) gles_present_mode = 0;   /* no shareable storage: present by readback */
+#endif
     }
     return gles_present_mode;
 }
@@ -7087,6 +7090,9 @@ static bool gles_wb_ios_copy(GLESSurface *s)
     if (gles_ios_mode < 0) {
         const char *e = getenv("PURPLISH_GL_IOS");
         gles_ios_mode = e ? atoi(e) : 1;   /* on by default: A/B 3+3 on the iPhone, GL host 214 -> 90 ms/s */
+#ifdef GLES_HOST_EGL
+        if (!gles_egl_surfaces()) gles_ios_mode = 0;
+#endif
     }
     /* ES 3 host contexts only: glBlitFramebuffer. glCopyTexSubImage2D, the ES 1 way, costs ~10 ms a
      * 640x960 frame on the A18 (more than the readback). */
@@ -7550,6 +7556,12 @@ int gles_host_writeback_ctx(CPUState *cpu, uint32_t ctx, uint32_t base)
     GLESHost *prev = gh_current;
     gh_current = st;
     gles_platform_make_current();
+#ifdef GLES_HOST_EGL
+    if (!gles_egl_get_current()) {      /* lost, or current elsewhere: no GL to write back with */
+        gh_current = prev;
+        return -1;
+    }
+#endif
     int r = gles_surface_flush(cpu, base);
     gh_current = prev;
     return r ? -1 : 1;
@@ -11844,6 +11856,12 @@ int64_t gles_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx,
     }
 
     gles_platform_make_current();
+#ifdef GLES_HOST_EGL
+    if (!gles_egl_get_current()) {      /* context lost, or current on another thread */
+        gles_refuse("host:no-current-context");
+        return -1;
+    }
+#endif
     if (gles_a6) {
         gles_refresh_drawable_binding();
     }

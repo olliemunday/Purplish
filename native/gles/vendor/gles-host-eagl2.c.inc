@@ -22,13 +22,33 @@
  * - No NV_fence or APPLE_fence on iOS: every fence is complete (as in the browser build): the executor
  *   copies the guest's texels and arrays into the host at each call, so nothing is ever pending.
  * - BGRA texels: APPLE_texture_format_BGRA8888 stores them with internal format GL_RGBA, not GL_BGRA_EXT.
+ *
+ * GLES_HOST_EGL: the same adapter over EGL + OpenGL ES on a host that is not Apple (src/egl_ctx.cpp).
+ * gles_eagl2_* are the gles_egl_* functions there, and the differences are under that name below: a context
+ * is current on one thread at a time, so the thread lets it go when the bridge's lock is released
+ * (gles_host_thread_leave); ES 1.1's OES entry points are loaded; and without APPLE_texture_format_BGRA8888
+ * BGRA texels are turned into RGBA here, so that storage and what may be uploaded to it stay as on Apple.
  */
 #include <OpenGLES/ES1/gl.h>
 #include <OpenGLES/ES1/glext.h>
 #include <OpenGLES/ES3/gl.h>
 #include <OpenGLES/ES3/glext.h>
 #include <OpenGLES/ES2/glext.h>
+#ifdef GLES_HOST_EGL
+#include "egl_ctx.h"
+#define gles_eagl2_create gles_egl_create
+#define gles_eagl2_set_current gles_egl_set_current
+#define gles_eagl2_release gles_egl_release
+#define gles_eagl2_iosurface_create gles_egl_surface_create
+#define gles_eagl2_tex_iosurface gles_egl_tex_surface
+#define gles_eagl2_iosurface_lock gles_egl_surface_lock
+#define gles_eagl2_iosurface_unlock gles_egl_surface_unlock
+#define GLES_OES_DEFINE(type, name) type gles_oes_##name;
+GLES_OES_FUNCTIONS(GLES_OES_DEFINE)
+#undef GLES_OES_DEFINE
+#else
 #include "eagl_ctx.h"
+#endif
 
 #define CGLContextObj GLESAngleContextRef
 #define CGLSetCurrentContext gles_angle_set_current
@@ -85,6 +105,19 @@ static bool gles_angle_create(CGLContextObj share, bool es2, CGLContextObj *out)
         return false;
     }
     if (sg_new) f->sg[es2] = sg_new;
+#ifdef GLES_HOST_EGL
+#define GLES_OES_LOAD(type, name) gles_oes_##name = (type)gles_egl_proc(#name);
+    if (!es2) {
+        GLES_OES_FUNCTIONS(GLES_OES_LOAD)
+        if (!gles_oes_glBindFramebufferOES) {
+            fprintf(stderr, "[gles-egl] ES 1.1 without OES_framebuffer_object: ES1 contexts refused\n");
+            gles_eagl2_release(ctx);
+            gles_eagl_family_unref(f);
+            return false;
+        }
+    }
+#undef GLES_OES_LOAD
+#endif
     if (!f->rect_size[es2]) f->rect_size[es2] = g_hash_table_new(g_direct_hash, g_direct_equal);
     CGLContextObj c = g_new0(struct GLESAngleContext, 1);
     c->eagl = ctx;
@@ -104,11 +137,29 @@ static int CGLSetCurrentContext(CGLContextObj c)
         return 0;
     }
     if (eagl_current_serial) glFlush();     /* the outgoing context: its changes, before another uses them */
-    if (!gles_eagl2_set_current(c ? c->eagl : NULL)) return -1;
+    if (!gles_eagl2_set_current(c ? c->eagl : NULL)) {
+#ifdef GLES_HOST_EGL
+        /* Nothing current rather than the last context: no GL of this call may land in another's. */
+        gles_egl_set_current(NULL);
+        eagl_current_serial = 0;
+        angle_current = NULL;
+#endif
+        return -1;
+    }
     eagl_current_serial = want;
     angle_current = c;
     return 0;
 }
+#ifdef GLES_HOST_EGL
+/* The bridge is letting go of its lock (src/gles_entry.c): the next call may come on another thread. */
+void gles_host_thread_leave(void)
+{
+    if (!eagl_current_serial || gles_egl_keep_current()) return;
+    gles_egl_set_current(NULL);    /* flushes */
+    eagl_current_serial = 0;
+    angle_current = NULL;
+}
+#endif
 static CGLContextObj CGLRetainContext(CGLContextObj c) { c->refs++; return c; }
 static void CGLReleaseContext(CGLContextObj c)
 {
@@ -179,6 +230,52 @@ static const void *gles_angle_unpack(GLsizei w, GLsizei h, GLenum fmt, GLenum ty
     return *tight;
 }
 
+#ifdef GLES_HOST_EGL
+static bool gles_egl_has(const char *name)
+{
+    const char *list = (const char *)glGetString(GL_EXTENSIONS), *p = list;
+    size_t n = strlen(name);
+    for (; p && (p = strstr(p, name)); p += n) {
+        if ((p == list || p[-1] == ' ') && (!p[n] || p[n] == ' ')) return true;
+    }
+    return false;
+}
+/* BGRA texels as RGBA, for a host that will not store BGRA texels in GL_RGBA storage as
+ * APPLE_texture_format_BGRA8888 does (EXT_texture_format_BGRA8888 wants BGRA storage, which then refuses
+ * RGBA sub-images). *FMT becomes GL_RGBA; the texels are copied, in the same unpack layout, into *SWAPPED. */
+static const void *gles_egl_bgra(GLsizei w, GLsizei h, GLenum *fmt, GLenum type, const void *pixels,
+                                 uint8_t **swapped)
+{
+    static int8_t native[2] = { -1, -1 };       /* [ES1, ES3] host context */
+    bool es2 = angle_current && angle_current->es2;
+    *swapped = NULL;
+    if (*fmt != GL_BGRA_EXT || type != GL_UNSIGNED_BYTE) return pixels;
+    if (native[es2] < 0) native[es2] = gles_egl_has("GL_APPLE_texture_format_BGRA8888");
+    if (native[es2]) return pixels;
+    *fmt = GL_RGBA;
+    if (!pixels || w <= 0 || h <= 0) return pixels;
+    GLint rl = 0, align = 4, skip_rows = 0, skip_pixels = 0;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+    if (es2) {
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rl);
+        glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
+        glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
+    }
+    size_t stride = ((size_t)(rl > 0 ? rl : w) * 4 + align - 1) / align * align;
+    size_t first = (size_t)skip_rows * stride + (size_t)skip_pixels * 4;
+    uint8_t *out = g_malloc(first + stride * (h - 1) + (size_t)w * 4);
+    for (GLsizei y = 0; y < h; y++) {
+        const uint8_t *s = (const uint8_t *)pixels + first + (size_t)y * stride;
+        uint8_t *d = out + first + (size_t)y * stride;
+        for (GLsizei x = 0; x < w; x++, s += 4, d += 4) {
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+        }
+    }
+    *swapped = out;
+    return out;
+}
+#endif
+
 static void gles_angle_tex_image_2d(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h,
                                     GLint border, GLenum fmt, GLenum type, const void *pixels)
 {
@@ -187,7 +284,12 @@ static void gles_angle_tex_image_2d(GLenum target, GLint level, GLint ifmt, GLsi
     if (fmt == GL_BGRA_EXT && (ifmt == GL_BGRA_EXT || ifmt == 0x93A1 /* GL_BGRA8_EXT */)) ifmt = GL_RGBA;
     if (ifmt == GL_RGBA && (fmt == GL_RGB || fmt == GL_ALPHA ||
                             fmt == GL_LUMINANCE || fmt == GL_LUMINANCE_ALPHA)) ifmt = fmt;
-    glTexImage2D(target, level, ifmt, w, h, border, fmt, type, gles_angle_unpack(w, h, fmt, type, pixels, &tight));
+    const void *px = gles_angle_unpack(w, h, fmt, type, pixels, &tight);
+#ifdef GLES_HOST_EGL
+    g_autofree uint8_t *swapped = NULL;
+    px = gles_egl_bgra(w, h, &fmt, type, px, &swapped);
+#endif
+    glTexImage2D(target, level, ifmt, w, h, border, fmt, type, px);
 }
 #undef glTexImage2D
 #define glTexImage2D gles_angle_tex_image_2d
@@ -261,6 +363,10 @@ static void gles_angle_get_clip_plane(GLenum plane, double *value)
  * preferred format (IMPLEMENTATION_COLOR_READ_FORMAT, OES_read_format in ES1, core in ES3) says which it is:
  * when it is not BGRA, read RGBA and swap R and B in place.
  */
+#ifdef GLES_HOST_EGL
+static bool gles_angle_es2(void);
+static bool gles_egl_has(const char *name);
+#endif
 static void gles_eagl_swap_rb(uint8_t *p, size_t w, size_t rows, size_t stride)
 {
     for (size_t y = 0; y < rows; y++, p += stride) {
@@ -275,7 +381,18 @@ static void gles_eagl_ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum 
 {
     if (fmt == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE) {
         GLint pref = 0;
+#ifdef GLES_HOST_EGL
+        /* An ES 1.1 driver without OES_read_format has no such query (and would raise an error the guest
+         * would see); and BGRA is only known to be readable as bytes when that is the preferred pair. */
+        if (gles_angle_es2() || gles_egl_has("GL_OES_read_format")) {
+            GLint pref_type = 0;
+            glGetIntegerv(0x8B9B /* GL_IMPLEMENTATION_COLOR_READ_FORMAT */, &pref);
+            glGetIntegerv(0x8B9A /* GL_IMPLEMENTATION_COLOR_READ_TYPE */, &pref_type);
+            if (pref_type != GL_UNSIGNED_BYTE) pref = 0;
+        }
+#else
         glGetIntegerv(0x8B9B /* GL_IMPLEMENTATION_COLOR_READ_FORMAT */, &pref);
+#endif
         if (pref != GL_BGRA_EXT) {
             GLint rl = 0, align = 4;
             glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, dst);
@@ -451,6 +568,10 @@ static void gles_angle_TexSubImage2D(GLenum target, GLint level, GLint x, GLint 
 {
     g_autofree uint8_t *tight = NULL;
     const void *px = gles_angle_unpack(w, h, fmt, type, pixels, &tight);
+#ifdef GLES_HOST_EGL
+    g_autofree uint8_t *swapped = NULL;
+    px = gles_egl_bgra(w, h, &fmt, type, px, &swapped);
+#endif
     GLES_ANGLE_ON_RECT(target, glTexSubImage2D(t_, level, x, y, w, h, fmt, type, px));
 }
 static void gles_angle_CopyTexImage2D(GLenum target, GLint level, GLenum ifmt, GLint x, GLint y,

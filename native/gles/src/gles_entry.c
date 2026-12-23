@@ -20,6 +20,8 @@ int gles_compat_trace;
 /* ---- serialisation: gles-host.c is one global renderer (gh, context tables) ---- */
 #ifdef __EMSCRIPTEN__   /* ios-web: one cooperative thread, the lock is never contended (pthread stubs) */
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#elif !defined(__APPLE__)   /* glibc's and bionic's name for it */
+#define PTHREAD_RECURSIVE_MUTEX_INITIALIZER PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
 #endif
 static pthread_mutex_t gles_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 
@@ -56,9 +58,16 @@ static void gles_mu_lock(void)
     gles_mu_depth++;
 }
 
+#ifdef GLES_HOST_EGL
+void gles_host_thread_leave(void);   /* vendor/gles-host-eagl2.c.inc */
+#endif
+
 static void gles_mu_unlock(void)
 {
     gles_mu_depth--;
+#ifdef GLES_HOST_EGL
+    if (!gles_mu_depth) gles_host_thread_leave();   /* an EGL context is current on one thread at a time */
+#endif
     pthread_mutex_unlock(&gles_mu);
 }
 
@@ -75,6 +84,9 @@ bool gles_mu_drop_for_wait(void)
         const char *e = getenv("PURPLISH_GL_PRESENT_UNLOCK");
         on = !e || atoi(e) != 0;
     }
+#ifdef GLES_HOST_EGL
+    on = 0;   /* the context stays current across the wait, so no other thread may be let at it */
+#endif
     if (!on || gles_mu_depth != 1) return false;
     gles_mu_depth = 0;
     pthread_mutex_unlock(&gles_mu);
