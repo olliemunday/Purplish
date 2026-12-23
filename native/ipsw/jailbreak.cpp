@@ -3,7 +3,7 @@
 // a jailbreak needs. Bootstrap: Legacy-iOS-Kit's freeze.tar.gz (Cydia 1.1.30, apt, dpkg, bash, coreutils...), the
 // one it installs for its iOS 6 jailbreaks. Pinned to a commit and checked by SHA-256.
 #include "ipsw.h"
-#include <CommonCrypto/CommonDigest.h>
+#include "../plat/crypto.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -36,14 +36,13 @@ static std::string hex(const uint8_t* p, size_t n) {
 static bool sha256_file(const std::string& path, std::string* out) {
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
-    CC_SHA256_CTX c;
-    CC_SHA256_Init(&c);
+    plat::crypto::Sha256 c;
     std::vector<uint8_t> buf(1 << 20);
     size_t n;
-    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) CC_SHA256_Update(&c, buf.data(), (CC_LONG)n);
+    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) c.update(buf.data(), n);
     fclose(f);
-    uint8_t md[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(md, &c);
+    uint8_t md[plat::crypto::kSha256Len];
+    c.final(md);
     *out = hex(md, sizeof md);
     return true;
 }
@@ -60,21 +59,20 @@ bool fetch_bootstrap(const Bootstrap& b, const std::string& src, const std::stri
     std::string part = dest + ".part";
     FILE* f = fopen(part.c_str(), "wb");
     if (!f) { *err = "bootstrap: cannot write " + part + ": " + strerror(errno); return false; }
-    CC_SHA256_CTX c;
-    CC_SHA256_Init(&c);
+    plat::crypto::Sha256 c;
     std::vector<uint8_t> buf(1 << 20);
     for (uint64_t off = 0; off < total;) {
         size_t n = (size_t)std::min<uint64_t>(buf.size(), total - off);
         if (!dev->read(off, buf.data(), n)) { fclose(f); unlink(part.c_str()); *err = "bootstrap: download failed"; return false; }
-        CC_SHA256_Update(&c, buf.data(), (CC_LONG)n);
+        c.update(buf.data(), n);
         fwrite(buf.data(), 1, n, f);
         off += n;
         if (progress && !progress(off, total)) { fclose(f); unlink(part.c_str()); *err = "cancelled"; return false; }
     }
     bool wok = fflush(f) == 0;
     fclose(f);
-    uint8_t md[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(md, &c);
+    uint8_t md[plat::crypto::kSha256Len];
+    c.final(md);
     if (!wok) { unlink(part.c_str()); *err = "bootstrap: write failed"; return false; }
     if (hex(md, sizeof md) != b.sha256) { unlink(part.c_str()); *err = "bootstrap: SHA-256 mismatch"; return false; }
     if (rename(part.c_str(), dest.c_str()) != 0) { *err = "bootstrap: " + std::string(strerror(errno)); return false; }
