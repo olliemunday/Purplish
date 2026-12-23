@@ -9,7 +9,7 @@ set(SRC_NET_SERVICES
 set(SRC_DISPLAY host/display_headless.cpp)                                # T16 adds host/display_sdl.cpp
 set(SRC_PERF host/perf_stub.cpp)
 set(SRC_CAMERA_HOST media/camera_host.cpp)                                # T44
-set(SRC_AUDIO_HOST audio/host_out.cpp audio/out_sdl.cpp audio/host_in.cpp)         # T16, T44 (AAC: plat/linux, T15)
+set(SRC_AUDIO_HOST audio/host_out.cpp audio/out_sdl.cpp audio/host_in.cpp audio/in_sdl.cpp)   # T16, T44 (AAC: plat/linux, T15)
 set(SRC_OPTIONAL_GLOBS "kern/bsd_name[s].cpp")   # T05
 
 # The platform library: what plat/*.h declares. Also what plat/tests programs link.
