@@ -343,10 +343,54 @@ static void gles_trace_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t
     if (!--gles_tr_left) { fprintf(gles_tr_f, "==== trace end\n"); fflush(gles_tr_f); }
 }
 
+#ifdef GLES_HOST_EGL
+/* PURPLISH_GL_THREADS=1: how often guests move a context between threads. EAGL lets them; EGL does not while
+ * the context is still current elsewhere, which is why the bridge lets go after each call. Prints a line at a
+ * context's first call, at moves 1, 2, 4, 8... and every 16384 calls. Under gles_mu. */
+static void gles_threads_note(uint32_t ctx)
+{
+    static int on = -1;
+    static struct { uint32_t ctx; pthread_t thread; uint64_t calls, moves; } seen[256];
+    static unsigned contexts, contexts_moved;
+    static uint64_t calls, moves;
+    if (on < 0) {
+        const char *e = getenv("PURPLISH_GL_THREADS");
+        on = e && atoi(e) != 0;
+    }
+    if (!on || !ctx) return;
+    unsigned i = 0;
+    while (i < contexts && seen[i].ctx != ctx) i++;
+    if (i == sizeof seen / sizeof seen[0]) return;
+    pthread_t self = pthread_self();
+    calls++;
+    if (i == contexts) {
+        seen[i].ctx = ctx;
+        seen[i].thread = self;
+        contexts++;
+        fprintf(stderr, "[gles-threads] context %08x first used on thread %lx\n", ctx, (unsigned long)self);
+    }
+    seen[i].calls++;
+    if (!pthread_equal(seen[i].thread, self)) {
+        seen[i].thread = self;
+        if (!seen[i].moves++) contexts_moved++;
+        moves++;
+        if (!(seen[i].moves & (seen[i].moves - 1)))
+            fprintf(stderr, "[gles-threads] context %08x move %" PRIu64 " after %" PRIu64 " calls, now thread %lx\n",
+                    ctx, seen[i].moves, seen[i].calls, (unsigned long)self);
+    }
+    if (!(calls & 16383))
+        fprintf(stderr, "[gles-threads] total: %" PRIu64 " calls, %u contexts, %u of them moved, %" PRIu64 " moves\n",
+                calls, contexts, contexts_moved, moves);
+}
+#endif
+
 static int64_t gles_handle_call(CPUState *cpu, qc_gles_args_t *a)
 {
     gles_trace_poll();
     gles_drop_dead();
+#ifdef GLES_HOST_EGL
+    gles_threads_note(a->ctx);
+#endif
     if (a->slot == GLES_OP_BATCH) return gles_run_batch(cpu, a);
     if (a->slot >= GLES_MAX_SLOTS) {
         gles_bad_slots++;
