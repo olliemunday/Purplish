@@ -438,6 +438,13 @@ bool hand_over(const std::string& overlay, const std::string& path, std::string*
         for (const std::string& n : names_in(d))
             if ((ends_with(n, ".ipa") && n.compare(0, 5, ".try-") != 0) || ends_with(n, ".part"))
                 return fail("another app is installing");
+    // The guest takes an app written in the 2 s before a request for that request's result, so an update that follows
+    // another install at once would be reported done before it happened: let the last one age first.
+    struct stat st;
+    if (fstatat(m.fd, "status", &st, AT_SYMLINK_NOFOLLOW) == 0 && read_small(m.fd, "status").rfind("done", 0) == 0) {
+        const time_t age = time(nullptr) - st.st_mtime;
+        if (age >= 0 && age < 4) std::this_thread::sleep_for(std::chrono::seconds(4 - age));
+    }
     unlinkat(m.fd, "status", 0);
     // A copy: the file given stays where it is. appinstalld ignores the name until the rename.
     if (!put_file(inbox.fd, *name, path.c_str(), "", 0644)) return fail(std::string("cannot copy the IPA (") + strerror(errno) + ")");
