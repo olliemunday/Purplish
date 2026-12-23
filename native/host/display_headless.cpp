@@ -83,6 +83,8 @@ private:
 
 }  // namespace
 
+void start_location() {}   // no host location source (Apple app builds: host/location.mm)
+
 std::unique_ptr<Display> Display::create(int width, int height, const std::string& title, DisplayCallbacks cb, bool headless) {
 #ifdef PURPLISH_SDL
     if (!headless) return create_sdl_display(width, height, title, std::move(cb));
