@@ -59,6 +59,9 @@
 #include "mem/guest_mem.h"
 #include "kern/stats.h"
 #include "host/perf.h"
+#ifdef PURPLISH_SEED_APPS   // T43
+#include "seed_apps.h"
+#endif
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 #ifndef IOSUSER_SOFTMEM
@@ -569,9 +572,15 @@ int main(int argc, char** argv) {
             std::string v = argv[++i];
             reboot_mode = v == "exit" ? RebootMode::Exit : v == "warm" ? RebootMode::Warm : RebootMode::Restart;
         }
+#ifdef PURPLISH_SEED_APPS   // T43 (apprt/shared/seed_apps.h): --install and friends
+        else if (seed_apps::take_option(argc, argv, &i)) {}
+#endif
         else if (a.rfind("--", 0) == 0) usage();
         else break;
     }
+#ifdef PURPLISH_SEED_APPS   // T43: "--overlay <dir> --install x.ipa" alone sends to the running ios-user
+    if (seed_apps::is_client(root, i < argc)) return seed_apps::run_client(overlay);
+#endif
     if (root.empty() || i >= argc) usage();
     if (getenv("IOSUSER_RESTARTED") && !script_path.empty()) {
         fprintf(stderr, "ios-user: restarted boot: --script %s not replayed\n", script_path.c_str());
@@ -605,6 +614,9 @@ int main(int argc, char** argv) {
 
     // Host-written overlay state. Runs again before a warm reboot boots (the host app may have erased the overlay).
     auto seed_overlay_dir = [&] {
+#ifdef PURPLISH_SEED_APPS   // ---- T43: install apps (apprt/shared/seed_apps.h); before every boot ----
+    seed_apps::boot(root, overlay, profile::current().name(), profile::os().version);
+#endif                      // ---- end T43 ----
     kern::g_dyld_versioned_framework_path = nullptr;   // set below for iOS 9 GL only: not the previous boot's
     // GL on/off: dyld loads the overlay's OpenGLES (the qemu-ios gles-public build) instead of the
     // cached one only while this empty switch file exists (gles/README.md).
