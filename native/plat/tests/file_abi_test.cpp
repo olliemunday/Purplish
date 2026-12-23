@@ -192,17 +192,31 @@ static void stats(const char* fsname) {
 
     // A struct made up elsewhere (pty nodes), and device numbers in Darwin's encoding.
     struct stat raw {};
-    raw.st_rdev = makedev(15, 7);
+    raw.st_rdev = fa::make_rdev(15, 7);   // as kern/pty.cpp writes it
     raw.st_ctim = {5, 6};
     const fa::HStat made = fa::from_stat(raw);
-    CHECK(fa::guest_rdev(made) == ((15u << 24) | 7) && fa::btime_of(made).tv_sec == 5 && fa::flags_of(made) == 0);
-    CHECK(fa::xstat("/dev/null", &b) == 0 && fa::guest_rdev(b) == ((1u << 24) | 3));
+    CHECK(made.st_rdev == ((15u << 24) | 7) && fa::btime_of(made).tv_sec == 5 && fa::flags_of(made) == 0);
+    CHECK(fa::xstat("/dev/null", &b) == 0 && b.st_rdev == ((1u << 24) | 3));   // a host node, converted
 
     fa::GStatfs f;
     CHECK(fa::host_statfs(dir.c_str(), &f) == 0);
     CHECK(f.f_bsize >= 512 && f.f_blocks > 0 && f.f_bfree <= f.f_blocks && f.f_iosize == 1 << 20 && f.f_type == 0x11);
     CHECK(f.f_mntonname[0] == 0 && f.f_flags == 0);
     CHECK(fa::host_statfs(P("nothing").c_str(), &f) == -1);
+}
+
+// Darwin's /dev/stderr shares the descriptor: no second file offset, no truncation.
+static void dev_stderr() {
+    const int saved = dup(STDERR_FILENO);
+    int log = open(P("err").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(saved >= 0 && log >= 0 && dup2(log, STDERR_FILENO) == STDERR_FILENO && write(STDERR_FILENO, "one ", 4) == 4);
+    int fd = fa::open_guest("/dev/stderr", g::O_WRONLY_ | g::O_CREAT_ | g::O_TRUNC_ | g::O_CLOEXEC_, 0644);
+    const bool wrote = fd >= 3 && write(fd, "two", 3) == 3 && (fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    dup2(saved, STDERR_FILENO);   // restore before any CHECK can print
+    CHECK(wrote && slurp(P("err")) == "one two");
+    close(fd);
+    close(log);
+    close(saved);
 }
 
 static void listing_and_ids() {
@@ -236,6 +250,7 @@ int main(int argc, char** argv) {
     opens();
     paths_and_append();
     stats(top.c_str());
+    dev_stderr();
     listing_and_ids();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

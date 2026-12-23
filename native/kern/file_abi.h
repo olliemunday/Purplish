@@ -65,7 +65,7 @@ inline const struct timespec& mtime_of(const HStat& s) { return s.st_mtimespec; 
 inline const struct timespec& ctime_of(const HStat& s) { return s.st_ctimespec; }
 inline const struct timespec& btime_of(const HStat& s) { return s.st_birthtimespec; }
 inline uint32_t flags_of(const HStat& s) { return IOS_USER_ST_FLAGS(s); }
-inline dev_t guest_rdev(const HStat& s) { return s.st_rdev; }
+inline dev_t make_rdev(int major, int minor) { return makedev(major, minor); }
 inline int set_times(const char* p, const struct timespec* ts, int at_flags) { return ::utimensat(AT_FDCWD, p, ts, at_flags); }
 inline int set_ftimes(int h, const struct timespec* ts) { return ::futimens(h, ts); }
 
@@ -124,6 +124,9 @@ constexpr unsigned long kTiocgwinsz = TIOCGWINSZ;
 
 // open() as xnu does it (open1, vn_open_auth, vn_authorize_open_existing).
 inline int open_guest(const char* path, int g, mode_t mode) {
+    // Darwin's /dev/stderr hands out the descriptor; Linux would reopen the file at offset 0 (and truncate it), and
+    // cannot reopen a socket at all.
+    if (!strcmp(path, "/dev/stderr")) return ::fcntl(STDERR_FILENO, (g & gabi::O_CLOEXEC_) ? F_DUPFD_CLOEXEC : F_DUPFD, 3);
     if ((g & gabi::O_ACCMODE_) == gabi::O_ACCMODE_ || ((g & gabi::O_CREAT_) && (g & gabi::O_DIRECTORY_))) {
         errno = EINVAL;
         return -1;
@@ -215,7 +218,7 @@ struct HStat : public ::stat {
     struct timespec st_birth {};
     uint32_t st_gflags = 0;   // the guest's chflags bits (UF_NODUMP, UF_HIDDEN)
 };
-// A struct stat made up elsewhere (pty nodes).
+// A struct stat made up elsewhere (pty nodes); its st_rdev is already the guest's.
 inline HStat from_stat(const struct stat& s) {
     HStat h{};
     static_cast<struct stat&>(h) = s;
@@ -248,8 +251,12 @@ inline bool earlier(const struct timespec& a, const struct timespec& b) {
     return a.tv_sec != b.tv_sec ? a.tv_sec < b.tv_sec : a.tv_nsec < b.tv_nsec;
 }
 
+// st_rdev in an HStat is the guest's encoding (Darwin: major << 24 | minor): host nodes are converted as they are read.
+inline dev_t make_rdev(int major, int minor) { return (dev_t)major << 24 | ((dev_t)minor & 0xffffff); }
+
 // Birth time and flags of the object already in `s` (dirfd/path as statx takes them; path "" = the fd).
 inline void stat_extras(HStat& s, int dirfd, const char* path, int at_flags) {
+    s.st_rdev = make_rdev((int)major(s.st_rdev), (int)minor(s.st_rdev));
     // No birth time (old kernel or filesystem): the older of mtime and ctime.
     s.st_birth = earlier(s.st_mtim, s.st_ctim) ? s.st_mtim : s.st_ctim;
 #if !defined(__ANDROID_API__) || __ANDROID_API__ >= 30
@@ -315,8 +322,6 @@ inline const struct timespec& mtime_of(const struct stat& s) { return s.st_mtim;
 inline const struct timespec& ctime_of(const struct stat& s) { return s.st_ctim; }
 inline const struct timespec& btime_of(const HStat& s) { return s.st_birth; }
 inline uint32_t flags_of(const HStat& s) { return s.st_gflags; }
-// st_rdev in the guest's encoding (Darwin: major << 24 | minor). Convert once, when it leaves for the guest.
-inline uint32_t guest_rdev(const struct stat& s) { return ((uint32_t)major(s.st_rdev) << 24) | ((uint32_t)minor(s.st_rdev) & 0xffffff); }
 
 // --- statfs: xnu's struct statfs64 (2168 bytes), the field names of Darwin's struct statfs ---
 struct GStatfs {

@@ -101,7 +101,7 @@ template <typename T>
 void fill_common(T& g, const fa::HStat& s, const GAttr* ga = nullptr) {
     g.dev = (int32_t)s.st_dev; g.mode = s.st_mode; g.nlink = (uint16_t)s.st_nlink;
     // The rootfs is mounted with ownership ignored (files show as the host user): report root.
-    g.uid = s.st_uid == getuid() ? 0 : s.st_uid; g.gid = s.st_uid == getuid() ? 0 : s.st_gid; g.rdev = (int32_t)fa::guest_rdev(s);
+    g.uid = s.st_uid == getuid() ? 0 : s.st_uid; g.gid = s.st_uid == getuid() ? 0 : s.st_gid; g.rdev = (int32_t)s.st_rdev;
     if (ga) { g.uid = ga->uid; g.gid = ga->gid; g.mode = (uint16_t)((s.st_mode & ~07777) | (ga->mode & 07777)); }
     g.at = {(int32_t)fa::atime_of(s).tv_sec, (int32_t)fa::atime_of(s).tv_nsec};
     g.mt = {(int32_t)fa::mtime_of(s).tv_sec, (int32_t)fa::mtime_of(s).tv_nsec};
@@ -127,7 +127,7 @@ static_assert(sizeof(gstat_a64) == 120 && offsetof(gstat_a64, at) == 24);
 template <typename T>
 static void fill_a64(T& g, const fa::HStat& s, const GAttr* ga = nullptr) {
     g.dev = (int32_t)s.st_dev; g.mode = s.st_mode; g.nlink = (uint16_t)s.st_nlink;
-    g.uid = s.st_uid == getuid() ? 0 : s.st_uid; g.gid = s.st_uid == getuid() ? 0 : s.st_gid; g.rdev = (int32_t)fa::guest_rdev(s);
+    g.uid = s.st_uid == getuid() ? 0 : s.st_uid; g.gid = s.st_uid == getuid() ? 0 : s.st_gid; g.rdev = (int32_t)s.st_rdev;
     g.at = {fa::atime_of(s).tv_sec, fa::atime_of(s).tv_nsec};
     g.mt = {fa::mtime_of(s).tv_sec, fa::mtime_of(s).tv_nsec};
     g.ct = {fa::ctime_of(s).tv_sec, fa::ctime_of(s).tv_nsec};
@@ -158,10 +158,23 @@ Ret put_stat(Kernel& k, uint32_t buf, const fa::HStat& s, bool is64, const GAttr
     return Ret::ok(0);
 }
 
+#ifndef __APPLE__
+// A pty end is a socket here. Linux reports ECONNRESET, once, where Darwin's tty reads EOF: the other end closed with
+// data unread.
+static bool pty_fd(Kernel& k, uint32_t fd) {
+    const int e = errno;
+    auto f = k.task().fds.get((int)fd);
+    errno = e;
+    return f && f->pty;
+}
+#endif
 Ret sys_read(Kernel& k, const uint32_t* a) {
     if (!k.mem().is_mapped(a[1]) && a[2]) return Ret::fail(EFAULT);
     mem::GuestSpan buf(k.mem(), a[1], a[2], false, true);
     ssize_t n = hostio::read(k.hfd(a[0]), buf.data(), a[2]);
+#ifndef __APPLE__
+    if (n < 0 && errno == ECONNRESET && pty_fd(k, a[0])) n = 0;
+#endif
     buf.done(n);
     if (stats::on && n > 0) stats::fd_read(k.hfd(a[0]), -1, n);
     return n < 0 ? Ret::fail(errno) : Ret::ok(n);
@@ -239,6 +252,9 @@ Ret sys_readv(Kernel& k, const uint32_t* a) {
         iov[i] = {sp.back().data(), l};
     }
     ssize_t n = hostio::readv(k.hfd(a[0]), iov.data(), (int)a[2]);
+#ifndef __APPLE__
+    if (n < 0 && errno == ECONNRESET && pty_fd(k, a[0])) n = 0;
+#endif
     for (size_t i = 0, left = n > 0 ? (size_t)n : 0; i < sp.size(); i++) { size_t c = std::min(left, iov[i].iov_len); sp[i].done((long)c); left -= c; }
     if (stats::on && n > 0) stats::fd_read(k.hfd(a[0]), -1, n);
     return n < 0 ? Ret::fail(errno) : Ret::ok(n);
@@ -385,9 +401,6 @@ Ret sys_open(Kernel& k, const uint32_t* a) {
     // /dev/console -> host /dev/stderr: reopening it O_RDWR fails when stderr is a write-only file (a log redirect);
     // the guest console is ours to give, so hand out the host stderr itself (iPhone OS 1.0 launchd opens it O_RDWR).
     // In the iOS app sandbox /dev/stderr does not open at all (ENOENT): same fallback, /dev/null as the last resort.
-#ifndef __APPLE__
-    if (fd < 0 && errno == ENXIO && h == "/dev/stderr") errno = ENOENT;   // Linux cannot reopen a socket by path
-#endif
     if (fd < 0 && (errno == EACCES || errno == ENOENT || errno == EPERM) && h == "/dev/stderr") {
         fd = dup(STDERR_FILENO);
         if (fd < 0) fd = open("/dev/null", O_RDWR);
@@ -464,7 +477,7 @@ static void guest_stat(Kernel& k, const std::string& g, struct stat& s) {
     if (g.empty()) return;
     if (int d = Vfs::disk_dev(g)) {
         s.st_mode = ((d & 0x10) ? S_IFCHR : S_IFBLK) | 0640;
-        s.st_rdev = makedev(14, d & 0xf);
+        s.st_rdev = fa::make_rdev(14, d & 0xf);
         s.st_size = 0; s.st_blocks = 0; s.st_nlink = 1;
         s.st_dev = k.vfs.guest_dev("/dev");
         return;
@@ -1413,7 +1426,7 @@ static Ret build_attrs(Kernel& k, const fa::HStat& s, const std::string& gpath, 
         if (file & 0x4) p.u64((uint64_t)s.st_blocks * 512);          // ALLOCSIZE
         if (file & 0x8) p.u32(s.st_blksize);                         // IOBLOCKSIZE
         if (file & 0x10) p.u32(s.st_blksize);                        // CLUMPSIZE
-        if (file & 0x20) p.u32((uint32_t)fa::guest_rdev(s));                 // DEVTYPE
+        if (file & 0x20) p.u32((uint32_t)s.st_rdev);                 // DEVTYPE
         if (file & 0x40) p.u32(0);                                   // FILETYPE
         if (file & 0x80) p.u32(1);                                   // FORKCOUNT
         if (file & 0x100) p.ref("");                                 // FORKLIST
