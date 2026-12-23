@@ -3,6 +3,8 @@
 // A set_*() from the front end wins over what the platform can find out: Android has no
 // /etc/resolv.conf or /etc/localtime, so the app passes them in. Call set_*() before the guest
 // boots; getters are thread safe and return "" / empty / 0 when unknown (never an error).
+// Not offered: vm.max_map_count, which an Android app cannot read. Code that counts mappings
+// treats about 65,000 as the limit when /proc/sys/vm/max_map_count cannot be read.
 #pragma once
 #include <cstdint>
 #include <string>

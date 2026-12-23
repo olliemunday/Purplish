@@ -1,6 +1,8 @@
 // Extended attributes with Darwin semantics. Implemented by T24 (plat/linux/xattr.cpp); inline
-// wrappers on Apple. Names are the guest's: off Apple the implementation stores them as "user.<name>",
-// and keeps those of symlinks, FIFOs and sockets (which cannot hold user.*) in a sidecar index.
+// wrappers on Apple. Names are the guest's: off Apple the implementation stores them as "user.<name>".
+// A sidecar index keeps what the filesystem cannot: attributes of symlinks, FIFOs and sockets (no
+// user.* on them), and values above about 3.9 KB (ENOSPC on Android). Callers keep host files
+// readable and writable by their owner, or their attributes cannot be read or set.
 // Errors: -1 and a host errno; a missing attribute is ENOATTR (never ENODATA), an unusable
 // filesystem EOPNOTSUPP. Thread safe. position is the resource-fork offset, otherwise 0.
 #pragma once

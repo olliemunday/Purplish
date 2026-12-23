@@ -1,5 +1,7 @@
 // Host thread identity. Implemented here (inline); T05 moves call sites. Calling thread only,
 // thread safe, failures are ignored (a name is a debugging aid).
+// On Android pthread_cond_wait may return early after a signal (hostio::interrupt): every wait
+// loops on its condition.
 #pragma once
 #include <cstdint>
 #include <pthread.h>
