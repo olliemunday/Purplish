@@ -51,6 +51,14 @@ long round_long(double v);
 int to_int(double v);
 long long to_ll(double v);
 
+// --- time zones ---
+// Read from the zone files, not through TZ: that is one setting for the whole process. The source is a
+// directory of TZif files (default /usr/share/zoneinfo) or Android's one-file "tzdata" bundle.
+void set_zone_source(const std::string& path);
+struct Zone { long offset = 0; std::string abbr; };   // seconds east of UTC, "EST" or "+09"
+// false for a name that is not a zone (it comes from a server).
+bool zone_at(const std::string& name, time_t t, Zone& out);
+
 // --- text ---
 // Percent-encodes every byte that is not an ASCII letter, digit or one of `keep`.
 std::string percent(const std::string& s, const char* keep = "");

@@ -24,6 +24,7 @@ int main() {
 #include <unistd.h>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -127,6 +128,18 @@ std::string show(const net::stocks::Quote& q) {
     return o.str();
 }
 
+std::string show(const net::knowledge::Answer& a) {
+    std::ostringstream o;
+    o << "ok=" << a.ok << "\nsay=" << a.say << "\nurl=" << a.url;
+    for (auto& p : a.pods) {
+        o << "\n[" << p.title << "]";
+        for (auto& l : p.lines) o << "\n  " << l;
+    }
+    std::string bytes, mime;
+    if (!a.image.empty()) o << "\nimage=" << a.image << " " << (net::knowledge::image(a.image, bytes, mime) ? mime : "missing") << " " << bytes.size();
+    return o.str();
+}
+
 std::string run_case(const std::vector<std::string>& c) {
     const std::string& k = c[0];
     auto arg = [&](size_t i) { return i < c.size() ? c[i] : std::string(); };
@@ -138,6 +151,10 @@ std::string run_case(const std::vector<std::string>& c) {
     // maps: the reply's status, type and body in hex (binary).
     if (k == "maps") return whole(http("GET", arg(1), ""));
     if (k == "arpc") return whole(http("POST", arg(1), from_hex(arg(2))));
+    if (k == "lookup") return show(net::knowledge::lookup(arg(1)));
+    if (k == "convert") return show(net::knowledge::convert(arg(1)));
+    // quick: question, and the user's latitude and longitude when there are any
+    if (k == "quick") return show(net::knowledge::quick(arg(1), atof(arg(2).c_str()), atof(arg(3).c_str()), c.size() > 3));
     fprintf(stderr, "unknown case kind '%s'\n", k.c_str());
     exit(2);
 }
@@ -313,6 +330,25 @@ const char* kPhoton = R"({"features":[
 {"properties":{"name":"London","country":"Canada","type":"city"},"geometry":{"coordinates":[-81.25,42.98]}},
 {"properties":{"name":"nowhere"},"geometry":{"coordinates":[null,null]}}]})";
 
+const char* kWiki = R"({"query":{"pages":[
+{"index":2,"title":"Tokyo Tower","extract":"A tower.","fullurl":"https://en.wikipedia.org/wiki/Tokyo_Tower","pageprops":{"wikibase_item":"Q2"}},
+{"index":1,"title":"Tokyo","extract":"Tokyo (東京) is the capital of Japan. It is large.","fullurl":"https://en.wikipedia.org/wiki/Tokyo",
+"pageprops":{"wikibase_item":"Q1"},"thumbnail":{"source":"https://upload.wikimedia.org/thumb.png"}}]}})";
+// One statement of each value type, whatever the property.
+std::string claims_for(const std::string& url) {
+    const std::string prop = url.substr(url.find("property=") + 9);
+    const bool time = prop == "P569" || prop == "P570" || prop == "P571";
+    if (prop == "P570") return R"({"claims":{}})";
+    const std::string value = time ? R"({"type":"time","value":{"time":"+1990-03-05T00:00:00Z","precision":11}})"
+                            : prop == "P1082" ? R"({"type":"quantity","value":{"amount":"+14047594","unit":"1"}})"
+                            : prop == "P2048" ? R"({"type":"quantity","value":{"amount":"+333","unit":"http://www.wikidata.org/entity/Q11573"}})"
+                            : R"({"type":"wikibase-entityid","value":{"id":"Q17"}})";
+    return "{\"claims\":{\"" + prop + "\":[{\"rank\":\"normal\",\"mainsnak\":{\"datavalue\":" + value + "}}]}}";
+}
+const char* kLabels = R"({"entities":{"Q17":{"labels":{"en":{"value":"Japan"}}}}})";
+const char* kRates = R"({"date":"2026-12-22","rates":{"EUR":0.8612,"GBP":0.7481,"JPY":151.37}})";
+const char* kWords = R"([{"word":"serendipity","phonetic":"/ser/","meanings":[{"partOfSpeech":"noun","definitions":[{"definition":"a happy accident."},{"definition":"luck."}]}]}])";
+
 int g_failures = 0;
 void expect(const std::string& what, const std::string& got, const char* want) {
     if (got.find(want) != std::string::npos) return;
@@ -338,6 +374,12 @@ void use_samples() {
             if (atoi(level.c_str()) > 3) return {404, "", "", ""};
             return {200, from_hex(has("Reference") ? kOverlay : kPng), "image/png", ""};
         }
+        if (has("wikipedia.org/w/api")) return {200, kWiki, "application/json", ""};
+        if (has("wbgetclaims")) return {200, claims_for(url), "application/json", ""};
+        if (has("wbgetentities")) return {200, kLabels, "application/json", ""};
+        if (has("upload.wikimedia.org")) return {200, from_hex(kPng), "image/png", ""};
+        if (has("frankfurter")) return {200, kRates, "application/json", ""};
+        if (has("dictionaryapi")) return {200, kWords, "application/json", ""};
         if (has("photon.komoot.io")) return {200, kPhoton, "application/json", ""};
         const char* body = has("/v1/forecast?") ? kForecast : has("/finance/chart/") ? kChart : has("/finance/search?") ? kSearch
                            : has("/v1/search?") ? kGeo : has("reverse-geocode") ? R"({"city":"","locality":"Shibuya"})" : nullptr;
@@ -374,6 +416,23 @@ std::vector<std::vector<std::string>> sample_cases() {
         {"arpc", "/search.arpc", to_hex(arpc_body("london"))},
         {"arpc", "/auto_complete.arpc", to_hex(arpc_body("lon"))},
         {"arpc", "/geocode.arpc", to_hex(arpc_body("", 51.5, -0.12))},
+        {"lookup", "What's the population of Tokyo?"},                   // 26
+        {"lookup", "how tall is Tokyo"},
+        {"lookup", "when was Tokyo born"},
+        {"lookup", "how old is Tokyo"},
+        {"lookup", "what is the capital of Tokyo"},
+        {"lookup", "who is Tokyo"},
+        {"convert", "convert 5 kilograms to pounds"},                    // 32
+        {"convert", "how many feet in a mile"},
+        {"convert", "100 fahrenheit in celsius"},
+        {"quick", "what time is it in London"},                          // 35
+        {"quick", "what is 1,500 dollars in yen"},
+        {"quick", "define serendipity"},
+        {"quick", "how many days until Christmas"},
+        {"quick", "when is thanksgiving"},
+        {"quick", "how far is Paris from London"},
+        {"quick", "when is sunset"},                                     // 41
+        {"quick", "when is sunset", "51.5", "-0.12"},
     };
 }
 
@@ -426,6 +485,28 @@ void sample_checks() {
     expect("spaces only around one letter", one({"arpc", "/search.arpc", to_hex(arpc_body(" \xe3\x80\x80x "))}), none.c_str());
     expect("length that would wrap", whole(http("POST", "/x.arpc", std::string("\0\1\0\0\0\0\0\0\0\0\0+\0\0\0\x0b\x2a\xff\xff\xff\xff\xff\xff\xff\xff\x01", 27))), "200 OK");
 
+    expect("population", one(cases[26]), "say=The population of Tokyo is 14,047,594.");
+    expect("height with a unit", one(cases[27]), "say=Tokyo is 333 m tall.");
+    expect("date", one(cases[28]), "say=Tokyo was born on March 5, 1990.");
+    expect("age", one(cases[29]), "say=Tokyo is 36 years old.");
+    expect("item label", one(cases[30]), "say=The capital of Tokyo is Japan.");
+    std::string who = one(cases[31]);
+    expect("summary", who, "say=Tokyo is the capital of Japan.");
+    expect("picture", who, "image=1.png image/png 84");
+    expect("markers in a title", show(net::knowledge::lookup("what is the capital of %T %V %T")), "ok=1");
+    expect("weight", one(cases[32]), "say=5 kilograms is 11.02 pounds.");
+    expect("length", one(cases[33]), "say=1 mile is 5,280 feet.");
+    expect("temperature", one(cases[34]), "say=100 degrees Fahrenheit is 37.78 degrees Celsius.");
+    expect("time", one(cases[35]), "GMT+0\n  Wednesday, December 23, 2026");
+    expect("currency", one(cases[36]), "say=1,500 US dollars is about 227,055 Japanese yen.");
+    expect("definition", one(cases[37]), "say=Serendipity, noun: a happy accident.");
+    expect("days", one(cases[38]), "say=There are 2 days until Christmas.");
+    expect("thanksgiving", one(cases[39]), "say=Thanksgiving is on Thursday, November 25, 2027, in 337 days.");
+    expect("distance", one(cases[40]), "say=London is about 0 kilometers");
+    expect("sunset without a place", one(cases[41]), "say=I don't know where you are.");
+    expect("long question", show(net::knowledge::lookup(std::string(1 << 20, 'a'))), "ok=0");
+    expect("long question", show(net::knowledge::quick(std::string(1 << 20, 'a'), 0, 0, false)), "ok=0");
+
     // Failed and empty replies take the fallbacks.
     net::util::set_transport([](const std::string&) -> Got { return {500, "", "", ""}; });
     expect("no forecast", one(cases[2]), "<results><results></results><results></results></results>");
@@ -436,6 +517,7 @@ void sample_checks() {
     expect("no quote", one(cases[15]), "ok=0 ");
     expect("tile error", one(cases[18]), "503 Service Unavailable");
     expect("no places", one(cases[23]), none.c_str());
+    for (int i : {26, 31, 36, 37, 40}) expect("no answer", one(cases[i]), "ok=0");
 
     // A megabyte of request must not exhaust a stack.
     use_samples();
@@ -449,7 +531,53 @@ void sample_checks() {
     expect("server alive", one(cases[6]), "<results/></query>");
 }
 
+// zone_at against the C library's reading of the same files, every zone, 2024 to 2045 (past the files' tables).
+void zone_checks() {
+    std::vector<std::string> names;
+    for (auto& line : split(slurp("/usr/share/zoneinfo/zone1970.tab"), '\n')) {
+        auto f = split(line, '\t');
+        if (f.size() >= 3 && f[0][0] != '#') names.push_back(f[2]);
+    }
+    const char* was = getenv("TZ");
+    const std::string saved = was ? was : "";
+    size_t wrong = 0, checked = 0;
+    for (auto& name : names) {
+        setenv("TZ", (":" + name).c_str(), 1);
+        tzset();
+        for (time_t t = 1704067200; t < 2366841600; t += 86400 * 3 + 3600 * 5) {
+            struct tm tm = {};
+            localtime_r(&t, &tm);
+            net::util::Zone z;
+            checked++;
+            if (!net::util::zone_at(name, t, z) || z.offset != tm.tm_gmtoff || z.abbr != tm.tm_zone)
+                if (wrong++ < 5) printf("zone %s at %ld: %ld %s, libc %ld %s\n", name.c_str(), (long)t, z.offset, z.abbr.c_str(), tm.tm_gmtoff, tm.tm_zone);
+        }
+    }
+    if (was) setenv("TZ", saved.c_str(), 1);
+    else unsetenv("TZ");
+    tzset();
+    printf("zones: %zu names, %zu instants, %zu differ\n", names.size(), checked, wrong);
+    if (wrong || names.empty()) g_failures++;
+
+    net::util::Zone z;
+    for (const char* bad : {"", "/etc/passwd", "../x", "No/Such_Zone", "iso3166.tab", "Asia/Tokyo;"})
+        if (net::util::zone_at(bad, kClock, z)) g_failures++, printf("FAIL zone name accepted: %s\n", bad);
+    // Android keeps all zones in one file.
+    const std::string tokyo = slurp("/usr/share/zoneinfo/Asia/Tokyo"), path = "services_test.tzdata";
+    auto be32 = [](uint32_t v) { return std::string{(char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v}; };
+    std::string name = "Asia/Tokyo";
+    name.resize(40, '\0');
+    std::ofstream(path, std::ios::binary) << std::string("tzdata2026a\0", 12) << be32(24) << be32(24 + 52) << be32(0)
+                                          << name << be32(0) << be32((uint32_t)tokyo.size()) << be32(0) << tokyo;
+    net::util::set_zone_source(path);
+    if (!net::util::zone_at("Asia/Tokyo", kClock, z) || z.offset != 32400 || z.abbr != "JST") g_failures++, puts("FAIL zone bundle");
+    if (net::util::zone_at("Asia/Seoul", kClock, z)) g_failures++, puts("FAIL zone missing from the bundle");
+    net::util::set_zone_source("/usr/share/zoneinfo");
+    unlink(path.c_str());
+}
+
 int self_test() {
+    zone_checks();
     sample_checks();
     printf("samples: %s\n", g_failures ? "FAILED" : "pass");
     add_samples();
@@ -463,6 +591,7 @@ int self_test() {
 int main(int argc, char** argv) {
     unsetenv("PURPLISH_WEATHER_PORT");
     net::util::set_clock(kClock);
+    setenv("TZ", "UTC", 1);   // "today" in the knowledge answers
     setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string mode = argc > 1 ? argv[1] : "";
     if (mode.empty()) return self_test();
