@@ -264,10 +264,15 @@ static void threads(const std::string& dir, int seconds) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { puts("usage: names_test DIR [kill-seconds] [thread-seconds]"); return 2; }
-    const std::string dir = std::string(argv[1]) + "/names";
+    char real[4096];   // as main.cpp does: an app's /data/user/0 is a link, and /proc/self/fd answers with its target
+    const std::string dir = std::string(realpath(argv[1], real) ? real : argv[1]) + "/names";
     mkdir(dir.c_str(), 0755);
     const char* on = getenv("IOSUSER_HARDLINKS");
-    const bool fallback = !(on && *on && *on != '0');
+    bool fallback = !(on && *on && *on != '0');
+    const std::string a = dir + "/linkprobe", b = a + "2";   // Android refuses link(): stand-ins even when asked for real ones
+    close(open(a.c_str(), O_CREAT | O_WRONLY, 0600));
+    if (!fallback && link(a.c_str(), b.c_str()) && (errno == EACCES || errno == EPERM)) fallback = true;
+    unlink(a.c_str()), unlink(b.c_str());
     printf("real links: %s\n", fallback ? "off" : "on");
     basics(dir, fallback);
     unicode(dir);

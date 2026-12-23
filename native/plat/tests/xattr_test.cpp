@@ -54,10 +54,17 @@ static std::string get(const XattrTarget& t, const char* name, std::string* whol
     return std::to_string(n) + ":" + v.substr(0, 8);
 }
 static std::string list(const XattrTarget& t) {
-    ssize_t n = plat::xattr_list(t, nullptr, 0);
-    if (n < 0) return err();
-    std::string v((size_t)n, 0);
-    if (n && plat::xattr_list(t, &v[0], v.size()) != n) return err();
+    ssize_t n, got;
+    std::string v;
+    for (;;) {   // another thread may add or remove a name between the two calls
+        n = plat::xattr_list(t, nullptr, 0);
+        if (n < 0) return err();
+        v.assign((size_t)n, 0);
+        got = n ? plat::xattr_list(t, &v[0], v.size()) : 0;
+        if (got >= 0) break;
+        if (errno != ERANGE) return err();
+    }
+    v.resize((size_t)got);
     std::vector<std::string> names;
     for (size_t i = 0; i < v.size(); i += strlen(&v[i]) + 1)
         if (strncmp(&v[i], "com.apple.", 10)) names.push_back(&v[i]);   // the Mac's own marks
