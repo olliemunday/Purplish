@@ -27,8 +27,9 @@ int usage() {
           "  list                             every device and what is built\n"
           "  status [device]\n"
           "  build <device> [--ipsw FILE|URL] [--keep-download] [--rebuild]\n"
-          "  boot [device] [--ipsw FILE|URL] [--package DIR] [--script FILE] [--png-dir DIR --png-every SEC]\n"
-          "       [-- ios-user arguments]     builds first if needed (downloading the IPSW if there is none)\n"
+          "  boot [device] [--ipsw FILE|URL] [--headless] [--package DIR] [--script FILE] [--png-dir DIR --png-every SEC]\n"
+          "       [-- ios-user arguments]     builds first if needed (downloading the IPSW if there is none);\n"
+          "                                   headless by itself where there is no display\n"
           "  reset <device>                   erase the phone's data, keep the package\n"
           "  erase <device>                   delete the package\n"
           "  jailbreak <device> [--source FILE|URL] [--cancel]\n"
@@ -120,7 +121,7 @@ int main(int argc, char** argv) {
     InstallOptions install_options;
     BootOptions boot_options;
     std::string source;
-    bool cancel = false;
+    bool cancel = false, headless = !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY");
 
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -148,6 +149,7 @@ int main(int argc, char** argv) {
         else if (a == "--png-every") boot_options.png_every = atof(value().c_str());
         else if (a == "--source") source = absolute(value());
         else if (a == "--cancel") cancel = true;
+        else if (a == "--headless") headless = true;
         else if (a == "-h" || a == "--help") return usage();
         else if (a.size() > 1 && a[0] == '-') {
             fprintf(stderr, "purplish: unknown option %s\n", a.c_str());
@@ -234,6 +236,7 @@ int main(int argc, char** argv) {
         if (eq != std::string::npos && (v.rfind("PURPLISH_", 0) == 0 || v.rfind("IOSUSER_", 0) == 0))
             boot_options.env.emplace_back(v.substr(0, eq), v.substr(eq + 1));
     }
+    if (headless) boot_options.extra_args.insert(boot_options.extra_args.begin(), "--headless");
     const BootPlan plan = prepare_boot(h, d, lock, boot_options);
     if (!plan.ok) return die(plan.error);
     for (const EnvVar& e : plan.env)

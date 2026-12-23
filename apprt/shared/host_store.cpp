@@ -232,7 +232,6 @@ Erase erase_user_data(const Host& h, const Device& d, std::string* err) {
     unlink(l.erase_flag.c_str());
     if (h.stop("erase-renamed")) return Erase::Refused;
     if (!remove_tree(gone, err)) return Erase::Refused;
-    if (had) h.say("erased the user data of " + d.id);
     return had ? Erase::Done : Erase::Nothing;
 }
 
@@ -260,7 +259,6 @@ Erase erase_device(const Host& h, const Device& d, std::string* err) {
         if (h.stop("erase-renamed")) return Erase::Refused;
         if (!remove_tree(n.gone, err)) return Erase::Refused;
         unlink(n.work.c_str());
-        h.say("erased " + d.id);
         had = true;
     }
     return had ? Erase::Done : Erase::Nothing;
