@@ -19,6 +19,8 @@ void hmac_sha1(const void* key, size_t klen, const void* data, size_t n, uint8_t
 // AES-CBC without padding: n a multiple of 16; keylen 16/24/32; iv 16 bytes or null (zero);
 // in == out allowed.
 bool aes_cbc(bool encrypt, const void* key, size_t keylen, const void* iv, const void* in, void* out, size_t n);
+// ivlen 0 (iv null) MUST work and match CommonCrypto: kern/seed.cpp passes it for keychain rows, and
+// mbedtls_gcm_* rejects a zero-length IV, so the portable side has to handle that case itself.
 bool aes_gcm_encrypt(const void* key, size_t keylen, const void* iv, size_t ivlen, const void* aad, size_t aadlen,
                      const void* in, void* out, size_t n, uint8_t tag[16]);
 }

@@ -7,17 +7,20 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace plat::plist {
 class Value {
 public:
-    enum class Type { Null, Bool, Integer, Real, Date, String, Data, Array, Dict };
+    // Uid: the reference type of keyed archives (NSKeyedArchiver; present in iOS rootfs plists).
+    // XML has no uid element: CoreFoundation writes <dict><key>CF$UID</key><integer>n</integer></dict>.
+    enum class Type { Null, Bool, Integer, Real, Date, String, Data, Array, Dict, Uid };
     using Array = std::vector<Value>;
     using Dict = std::map<std::string, Value>;   // sorted keys, as CoreFoundation writes XML
     Type type = Type::Null;
     bool b = false;                 // Bool
-    int64_t i = 0;                  // Integer
+    int64_t i = 0;                  // Integer, Uid
     double r = 0;                   // Real; Date as seconds since 2001-01-01 UTC (CFAbsoluteTime)
     std::string s;                  // String (UTF-8) or Data (raw bytes)
     Array a;
@@ -25,13 +28,14 @@ public:
 
     Value() = default;
     Value(bool v) : type(Type::Bool), b(v) {}
-    Value(int v) : type(Type::Integer), i(v) {}
-    Value(int64_t v) : type(Type::Integer), i(v) {}
+    template <class T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<T, bool>, int> = 0>
+    Value(T v) : type(Type::Integer), i((int64_t)v) {}   // any integer type; above INT64_MAX wraps
     Value(double v) : type(Type::Real), r(v) {}
     Value(const char* v) : type(Type::String), s(v) {}
     Value(std::string v) : type(Type::String), s(std::move(v)) {}
     static Value data(const void* p, size_t n) { Value v; v.type = Type::Data; if (n) v.s.assign((const char*)p, n); return v; }
     static Value date(double since2001) { Value v; v.type = Type::Date; v.r = since2001; return v; }
+    static Value uid(uint64_t n) { Value v; v.type = Type::Uid; v.i = (int64_t)n; return v; }
     static Value array() { Value v; v.type = Type::Array; return v; }
     static Value dict() { Value v; v.type = Type::Dict; return v; }
     bool is(Type t) const { return type == t; }
