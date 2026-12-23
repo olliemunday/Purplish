@@ -3,6 +3,7 @@
 //
 //   gles_pvrtc <outdir> [file.pvr ...]   draw each texture 1:1 and at a quarter (its mips) into <outdir>/*.pix,
 //                                        then measure the memory of 32 1024x1024 PVRTC textures
+//   gles_pvrtc --budget                  check the per-app 16-bit budget off Apple (a second or two)
 //   gles_pvrtc --compare <dirA> <dirB>   PSNR and largest channel difference per picture
 //
 // PURPLISH_GL_PVRTC_16BIT is read once, so run it once with 0 and once with 1 and compare. Without files the
@@ -387,6 +388,136 @@ int render(const std::string& dir, const std::vector<Texture>& textures) {
     return g_errors ? 1 : 0;
 }
 
+// --budget: which form textures take under a PURPLISH_GL_PVRTC_BUDGET_MB of 16, told from the picture: a 16-bit
+// RGBA4444 texture samples to multiples of 17 in every channel, a gradient in RGBA8 does not. Two "apps" are two guest
+// memory owners.
+struct App {
+    void* owner;
+    uint32_t group, ctx;
+    Target screen;
+    std::vector<uint32_t> textures;
+};
+
+void use(App& a) {
+    g_gm.opaque = a.owner;
+    g_ctx = a.ctx;
+}
+
+void start(App& a, uint32_t pixels) {
+    g_gm.opaque = a.owner;
+    a.group = (uint32_t)qc(GLES_OP_NEW_SHAREGROUP, 0, {});
+    a.ctx = (uint32_t)qc(GLES_OP_NEW_CONTEXT, 0, {a.group, 2});
+    a.textures.clear();
+    use(a);
+    gl(GLES_ID_glDisable, {DITHER});
+    program();
+    a.screen = target(pixels, 64, 64);
+}
+
+int budget() {
+    setenv("PURPLISH_GL_PVRTC_BUDGET_MB", "16", 1);
+    unsetenv("PURPLISH_GL_PVRTC_16BIT");
+    g_mem.assign(kMemSize, 0);
+    g_call = galloc(gles::kCallSize);
+    g_spill = galloc(64);
+    gles::Host host({});
+    g_host = &host;
+    Texture chain = made("chain", PVRTC_RGBA_4, 1024);
+    uint32_t at = galloc(4u << 20), shown = galloc(64 * 64 * 4, 4096), other = galloc(64 * 64 * 4, 4096);
+    App a{(void*)1, 0, 0, {}, {}}, b{(void*)2, 0, 0, {}, {}};
+    start(a, shown);
+    start(b, other);
+    uint32_t brk = g_brk;
+    int failed = 0;
+
+    auto add = [&](App& app, bool storage) {
+        use(app);
+        g_brk = brk;
+        uint32_t tex;
+        if (!storage) {
+            tex = upload(chain, at);
+        } else {
+            tex = gen(GLES_ID_glGenTextures);
+            gl(GLES_ID_glBindTexture, {TEXTURE_2D, tex});
+            gl(GLES_ID_glTexParameteri, {TEXTURE_2D, TEX_MIN, NEAREST_MIP_NEAREST});
+            gl(GLES_ID_glTexParameteri, {TEXTURE_2D, TEX_MAG, NEAREST});
+            gl(GLES_ID_glTexStorage2DEXT, {TEXTURE_2D, (uint32_t)chain.levels.size(), chain.format, chain.w, chain.h});
+            for (uint32_t l = 0; l < chain.levels.size(); l++) {
+                memcpy(&g_mem[at], chain.levels[l].data(), chain.levels[l].size());
+                gl(GLES_ID_glCompressedTexSubImage2D,
+                   {TEXTURE_2D, l, 0, 0, std::max(chain.w >> l, 1u), std::max(chain.h >> l, 1u), chain.format,
+                    (uint32_t)chain.levels[l].size(), at});
+            }
+            expect_no_error("the storage upload", chain.name);
+        }
+        app.textures.push_back(tex);
+        return tex;
+    };
+    auto expect = [&](const char* when, App& app, uint32_t tex, bool want16) {
+        use(app);
+        draw(app.screen, tex);
+        bool is16 = true, black = true;
+        for (uint32_t i = 0; i < 64 * 64 * 4; i++) {
+            uint8_t v = g_mem[app.screen.va + i];
+            if (v % 17) is16 = false;
+            if ((i & 3) != 3 && v) black = false;
+        }
+        bool ok = !black && is16 == want16;
+        printf("budget: %-58s %s %s\n", when, black ? "black" : is16 ? "16-bit" : "RGBA8 ", ok ? "ok" : "FAIL");
+        if (!ok) failed++;
+    };
+    auto fill = [&](App& app, bool storage) {   // 5.3 MiB each in RGBA8: the fifth is past 16 MiB
+        uint32_t tex = 0;
+        for (int i = 0; i < 6; i++) tex = add(app, storage);
+        return tex;
+    };
+    auto remove_all = [&](App& app) {
+        use(app);
+        for (uint32_t tex : app.textures) {
+            g_brk = brk;
+            uint32_t name = galloc(4);
+            memcpy(&g_mem[name], &tex, 4);
+            gl(GLES_ID_glDeleteTextures, {1, name});
+        }
+        app.textures.clear();
+    };
+
+    for (bool storage : {false, true}) {
+        const char* how = storage ? "glTexStorage2D" : "glCompressedTexImage2D";
+        printf("budget: textures made with %s\n", how);
+        uint32_t last = fill(a, storage);
+        expect("an app's first texture", a, a.textures.front(), false);
+        expect("its texture past the budget", a, last, true);
+        expect("another app's texture meanwhile", b, add(b, storage), false);
+        expect("the first app's next one", a, add(a, storage), true);
+        remove_all(a);
+        expect("after the app deleted its textures", a, add(a, storage), false);
+        remove_all(a);
+
+        fill(a, storage);
+        use(a);
+        g_brk = brk;
+        qc(GLES_OP_DELETE_CONTEXT, a.ctx, {});
+        qc(GLES_OP_DELETE_SHAREGROUP, 0, {a.group});
+        g_brk = brk;
+        start(a, shown);
+        brk = g_brk;
+        expect("after its context and share group went", a, add(a, storage), false);
+        remove_all(a);
+
+        fill(a, storage);
+        host.drop_owner(a.owner);       // the app exited
+        g_brk = brk;
+        start(a, shown);
+        brk = g_brk;
+        expect("after it exited", a, add(a, storage), false);
+        remove_all(a);
+        remove_all(b);
+    }
+    printf("budget: %d wrong, %d errors\n", failed, g_errors);
+    return failed || g_errors ? 1 : 0;
+}
+
 bool read_pix(const std::string& path, uint32_t* w, uint32_t* h, std::vector<uint8_t>* v) {
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
@@ -442,6 +573,14 @@ int compare(const std::string& a, const std::string& b) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--budget")) {
+#ifdef __APPLE__
+        printf("budget: the 16-bit budget is for EGL hosts, not here\n");
+        return 0;
+#else
+        return budget();
+#endif
+    }
     if (argc == 4 && !strcmp(argv[1], "--compare")) return compare(argv[2], argv[3]);
     if (argc < 2 || argv[1][0] == '-') {
         fprintf(stderr, "usage: gles_pvrtc <outdir> [file.pvr ...] | gles_pvrtc --compare <dirA> <dirB>\n");

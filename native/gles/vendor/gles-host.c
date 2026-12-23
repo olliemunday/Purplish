@@ -977,18 +977,28 @@ static GHashTable *gles_charge_table(bool own)
 }
 
 #ifdef GLES_HOST_EGL
-/* A texture entry that holds decoded PVRTC carries this bit, so that redefining or deleting it takes its bytes out of
- * gles_pvrtc_live, the total the 16-bit budget goes by (gles_pvrtc_use_16). */
+/* A texture entry that holds decoded PVRTC carries this bit, so that redefining or deleting it gives its bytes back.
+ *
+ * The 16-bit budget (gles_pvrtc_use_16) goes by the decoded PVRTC each guest task holds, so that one app's textures do
+ * not cost another its quality. It is counted per charge table (a share group's, a context's own), each one task's:
+ * the task whose upload put the first decoded texture there. */
 #define GLES_CHARGE_PVRTC (UINT64_C(1) << 63)
-static uint64_t gles_pvrtc_live;
+typedef struct { void *owner; uint64_t live; bool said; } GLESPVRTCAccount;
+static GHashTable *gles_pvrtc_accounts;     /* charge table -> GLESPVRTCAccount */
+static void *gles_pvrtc_owner;              /* the task of the call being served (CPUState.opaque) */
 
-/* A table entry that is going away: its bytes, taken out of gles_pvrtc_live. */
-static uint64_t gles_charge_drop(uint64_t entry)
+/* `table`'s decoded PVRTC bytes change by `delta`. */
+static void gles_pvrtc_count(GHashTable *table, int64_t delta)
 {
-    uint64_t bytes = entry & ~GLES_CHARGE_PVRTC;
-
-    if (entry & GLES_CHARGE_PVRTC) gles_pvrtc_live -= bytes;
-    return bytes;
+    if (!delta) return;
+    if (!gles_pvrtc_accounts) gles_pvrtc_accounts = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    GLESPVRTCAccount *a = g_hash_table_lookup(gles_pvrtc_accounts, table);
+    if (!a) {
+        a = g_new0(GLESPVRTCAccount, 1);
+        a->owner = gles_pvrtc_owner;
+        g_hash_table_insert(gles_pvrtc_accounts, table, a);
+    }
+    a->live += delta;
 }
 #endif
 
@@ -1017,7 +1027,7 @@ static bool gles_charge(GHashTable *table, gpointer key, uint64_t bytes, uint64_
     }
     gles_held_bytes = gles_held_bytes - held + bytes;
 #ifdef GLES_HOST_EGL
-    gles_pvrtc_live += (pvrtc_is ? bytes : 0) - (pvrtc_was ? held : 0);
+    gles_pvrtc_count(table, (int64_t)(pvrtc_is ? bytes : 0) - (int64_t)(pvrtc_was ? held : 0));
     if (bytes) g_hash_table_insert(table, key, (gpointer)(uintptr_t)(bytes | pvrtc_is));
 #else
     if (bytes) g_hash_table_insert(table, key, (gpointer)(uintptr_t)bytes);
@@ -1040,7 +1050,8 @@ static void gles_charge_free(GHashTable *table)
     if (!table) return;
     g_hash_table_iter_init(&it, table);
 #ifdef GLES_HOST_EGL
-    while (g_hash_table_iter_next(&it, NULL, &value)) gles_held_bytes -= gles_charge_drop((uintptr_t)value);
+    while (g_hash_table_iter_next(&it, NULL, &value)) gles_held_bytes -= (uintptr_t)value & ~GLES_CHARGE_PVRTC;
+    if (gles_pvrtc_accounts) g_hash_table_remove(gles_pvrtc_accounts, table);
 #else
     while (g_hash_table_iter_next(&it, NULL, &value)) gles_held_bytes -= (uintptr_t)value;
 #endif
@@ -1064,7 +1075,9 @@ static void gles_charge_forget_textures(const uint32_t *ids, uint32_t n)
         if ((k >> 8 & 0xff) == GLES_CHARGE_TEXTURE &&
             g_hash_table_contains(names, GUINT_TO_POINTER((uint32_t)(k >> 16)))) {
 #ifdef GLES_HOST_EGL
-            gles_held_bytes -= gles_charge_drop((uintptr_t)value);
+            uint64_t entry = (uintptr_t)value;
+            gles_held_bytes -= entry & ~GLES_CHARGE_PVRTC;
+            if (entry & GLES_CHARGE_PVRTC) gles_pvrtc_count(gh.charged, -(int64_t)(entry & ~GLES_CHARGE_PVRTC));
 #else
             gles_held_bytes -= (uintptr_t)value;
 #endif
@@ -1150,7 +1163,7 @@ static bool gles_charge_texture(uint32_t target, uint32_t level, uint64_t bytes)
 /* The upload gles_charge_texture just charged is decoded PVRTC. */
 static void gles_pvrtc_charged(void)
 {
-    gles_pvrtc_live += gles_tex_charge.bytes;
+    gles_pvrtc_count(gles_tex_charge.table, gles_tex_charge.bytes);
     g_hash_table_insert(gles_tex_charge.table, gles_tex_charge.key,
                         (gpointer)(uintptr_t)(gles_tex_charge.bytes | GLES_CHARGE_PVRTC));
 }
@@ -5297,9 +5310,10 @@ static int64_t gles_generate_mipmap(uint32_t target)
  *   PURPLISH_GL_PVRTC_NATIVE  1 (default) = upload the blocks with glCompressedTexImage2D when the host context
  *                             lists GL_IMG_texture_compression_pvrtc (checked once per API); 0 = always decode.
  *   PURPLISH_GL_PVRTC_16BIT   1 = decode to RGBA4444 / RGB565 instead of RGBA8 where decoding, 0 = never. Unset is 0
- *                             on Apple. On an EGL host, few of which sample PVRTC, unset is a budget: RGBA8 while
- *                             the live decoded PVRTC textures stay within PURPLISH_GL_PVRTC_BUDGET_MB (256), the
- *                             16-bit form for new textures past it. A texture keeps one form for all its levels.
+ *                             on Apple. On an EGL host, few of which sample PVRTC, unset is a budget for each app:
+ *                             RGBA8 while its live decoded PVRTC textures stay within PURPLISH_GL_PVRTC_BUDGET_MB
+ *                             (256), the 16-bit form for new textures past it. A texture keeps one form for all
+ *                             its levels.
  * A host GL_INVALID_ENUM on a texture's first native level turns native off for the rest of the run; another refusal
  * (not OOM) decodes that texture only. A refusal of a later level is reported and fails the call, as a mixed chain
  * would sample black anyway. glGenerateMipmap on a native texture fails on the host as it did on the SGX.
@@ -5314,16 +5328,40 @@ static int8_t gles_pvrtc_ext[2] = { -1, -1 };      /* [ES1 host context, ES3 hos
 static uint64_t gles_pvrtc_budget;
 
 /* Whether a new texture decodes to 16 bits; gles_pvrtc_16_on 2 = by the budget. */
+/* The decoded PVRTC the calling task holds; *said, if given, whether it was told that it is past the budget. */
+static uint64_t gles_pvrtc_live(bool *said)
+{
+    GHashTableIter it;
+    gpointer value;
+    uint64_t n = 0;
+
+    if (!gles_pvrtc_accounts) return 0;
+    g_hash_table_iter_init(&it, gles_pvrtc_accounts);
+    while (g_hash_table_iter_next(&it, NULL, &value)) {
+        GLESPVRTCAccount *a = value;
+        if (a->owner != gles_pvrtc_owner) continue;
+        n += a->live;
+        if (said) *said |= a->said;
+    }
+    return n;
+}
+
 static bool gles_pvrtc_use_16(void)
 {
-    static bool said;
-
     if (gles_pvrtc_16_on != 2) return gles_pvrtc_16_on != 0;
-    if (gles_pvrtc_live <= gles_pvrtc_budget) return false;
+    bool said = false;
+    uint64_t live = gles_pvrtc_live(&said);
+    if (live <= gles_pvrtc_budget) return false;
     if (!said) {
-        said = true;
-        fprintf(stderr, "[gles-pvrtc] decoded textures hold %" PRIu64 " MiB, past the %" PRIu64 " MiB budget: "
-                "new ones decode to 16 bits while they do\n", gles_pvrtc_live >> 20, gles_pvrtc_budget >> 20);
+        GHashTableIter it;
+        gpointer value;
+        g_hash_table_iter_init(&it, gles_pvrtc_accounts);
+        while (g_hash_table_iter_next(&it, NULL, &value)) {
+            GLESPVRTCAccount *a = value;
+            if (a->owner == gles_pvrtc_owner) a->said = true;
+        }
+        fprintf(stderr, "[gles-pvrtc] an app's decoded textures hold %" PRIu64 " MiB, past the %" PRIu64 " MiB budget: "
+                "its new ones decode to 16 bits while they do\n", live >> 20, gles_pvrtc_budget >> 20);
     }
     return true;
 }
@@ -5341,7 +5379,8 @@ static void gles_pvrtc_log(const struct timespec *t0, uint32_t w, uint32_t h, un
     clock_gettime(CLOCK_MONOTONIC, &t);
     fprintf(stderr, "[gles-pvrtc] %ux%u %s %lld us, live %" PRIu64 " MiB\n", w, h,
             mode == GLES_PVRTC_16BIT ? "16" : "8888",
-            (long long)((t.tv_sec - t0->tv_sec) * 1000000 + (t.tv_nsec - t0->tv_nsec) / 1000), gles_pvrtc_live >> 20);
+            (long long)((t.tv_sec - t0->tv_sec) * 1000000 + (t.tv_nsec - t0->tv_nsec) / 1000),
+            gles_pvrtc_live(NULL) >> 20);
 }
 #else
 #define gles_pvrtc_use_16() gles_pvrtc_16_on
@@ -11983,6 +12022,9 @@ int64_t gles_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx,
     int64_t r;
 
     gles_cur_slot = slot;
+#ifdef GLES_HOST_EGL
+    gles_pvrtc_owner = cpu ? cpu->opaque : NULL;
+#endif
     if (!gles_allowed) {
         return -1;
     }
