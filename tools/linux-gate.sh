@@ -28,7 +28,7 @@ KNOWN_KQUEUE='  poll kq drained, before kevent: not readable
 TESTS="alias_test guest_mem_test jit_test jitmem_test meminfo_test file_abi_test events_test kqueue_test seed_test
 plist_file_test plist_test servers_test net_test sock_abi_test xattr_test names_test siri_test apptapp_test pty_test
 thread_test ipsw_test h264_test aac_test services_test crypto_test errno_test hostinfo_test http_test
-gles_regex_test overlay_import"
+gles_regex_test gles_scenes overlay_import"
 
 # --- inside Linux ---------------------------------------------------------------------------------------------
 fail() { echo "FAIL $1" >> "$W/failures"; echo "  FAIL $1"; }
@@ -87,6 +87,7 @@ port_tests() {
     par errno 60 ./errno_test
     par hostinfo 60 ./hostinfo_test
     par gles_regex 60 ./gles_regex_test
+    par gles_scenes 100 "$ROOT/native/plat/tests/gles_scenes.sh" ./gles_scenes "$D" @T@
     par guestfs 120 ./guestfs_test
     wait
 }
