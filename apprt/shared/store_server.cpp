@@ -1870,7 +1870,18 @@ void store_handle(const std::string& method, const std::string& path, const std:
             if (tee->f && off == tee->done) {
                 fwrite(buf, 1, len, tee->f);
                 tee->done += len;
-                if (tee->done == size) { fclose(tee->f); tee->f = nullptr; rename(tee->part.c_str(), tee->file.c_str()); }
+                if (tee->done == size) {
+                    fclose(tee->f);
+                    tee->f = nullptr;
+                    // Kept for later installs only if it opens: a source that states a wrong size would otherwise
+                    // leave a cut-off file that every retry is given. An IPA's directory is at its end.
+                    std::string id;
+                    if (ipa_read_info(tee->part, &id, nullptr, nullptr, nullptr)) rename(tee->part.c_str(), tee->file.c_str());
+                    else {
+                        fprintf(stderr, "[store] %s: not a complete IPA, not kept (wrong size at the source?)\n", tee->file.c_str());
+                        unlink(tee->part.c_str());
+                    }
+                }
             }
             return true;
         };

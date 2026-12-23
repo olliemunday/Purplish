@@ -507,6 +507,17 @@ void store_requests(const std::string& base) {
     d = get("dl-cached", "/s/ipa/" + db2 + ".ipa?row=21");
     CHECK(d.status == 200 && d.body == big, "cached download");
     CHECK(get("dl-none", "/s/ipa/" + db3 + ".ipa").status != 200, "nothing to download");
+    {   // a source that states 100 bytes less than the IPA has: served as it is, but never kept
+        const std::string cut = slurp(g_fix + "/work/" + kBig);
+        put(g_fix + "/work/cut.ipa", cut.substr(0, cut.size() - 100));
+        sqlite3* c = nullptr;
+        if (sqlite3_open((g_fix + "/Store/catalog.db").c_str(), &c) != SQLITE_OK) exit(2);
+        sql(c, "INSERT INTO apps VALUES (22,'com.example.notes','0.1','3.0','1 MB','" + base + "/i/cut.ipa',30000)");
+        sqlite3_close(c);
+        d = get("dl-catalog-cut", "/s/ipa/" + db2 + ".ipa?row=22");
+        CHECK(d.body.size() == cut.size() - 100 && access((g_fix + "/Store/cache/ipa/22.ipa").c_str(), F_OK) != 0,
+              "a cut-off download is not cached");
+    }
 
     auto image = [&](const std::string& label, const std::string& t, int w, int h) {
         Reply i = get(label, t);
