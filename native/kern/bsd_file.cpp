@@ -1134,7 +1134,7 @@ Ret sys_utimes(Kernel& k, const uint32_t* a) {
     struct timespec ts[2];
     if (int e = read_times(k, a[1], ts)) return Ret::fail(e);
     std::string t = attr_target(k, g, h);
-    if (!t.empty()) utimensat(AT_FDCWD, t.c_str(), ts, 0);
+    if (!t.empty()) fa::set_times(t.c_str(), ts, 0);
     return Ret::ok(0);
 }
 Ret sys_futimes(Kernel& k, const uint32_t* a) {
@@ -1143,8 +1143,8 @@ Ret sys_futimes(Kernel& k, const uint32_t* a) {
     struct timespec ts[2];
     if (int e = read_times(k, a[1], ts)) return Ret::fail(e);
     if (f->fd < 0) return Ret::ok(0);
-    if (fd_in_overlay(k, f->fd)) futimens(f->fd, ts);
-    else if (std::string t = fd_attr_path(k, *f); !t.empty()) utimensat(AT_FDCWD, t.c_str(), ts, 0);
+    if (fd_in_overlay(k, f->fd)) fa::set_ftimes(f->fd, ts);
+    else if (std::string t = fd_attr_path(k, *f); !t.empty()) fa::set_times(t.c_str(), ts, 0);
     return Ret::ok(0);
 }
 // chflags / fchflags: only UF_NODUMP and UF_HIDDEN reach the host file (UF_IMMUTABLE, UF_APPEND would
@@ -1530,7 +1530,7 @@ Ret sys_setattrlist(Kernel& k, const uint32_t* a) {
     }
     std::string t = attr_target(k, g, h);
     if (t.empty()) return Ret::ok(0);
-    if (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT) utimensat(AT_FDCWD, t.c_str(), ts, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+    if (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT) fa::set_times(t.c_str(), ts, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
     if (hmode && !nofollow) chmod(t.c_str(), (mode_t)(mode & 07777));
     if (hflags) host_chflags(t, flags, !nofollow);
     return Ret::ok(0);

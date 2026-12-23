@@ -66,6 +66,8 @@ inline const struct timespec& ctime_of(const HStat& s) { return s.st_ctimespec; 
 inline const struct timespec& btime_of(const HStat& s) { return s.st_birthtimespec; }
 inline uint32_t flags_of(const HStat& s) { return IOS_USER_ST_FLAGS(s); }
 inline dev_t guest_rdev(const HStat& s) { return s.st_rdev; }
+inline int set_times(const char* p, const struct timespec* ts, int at_flags) { return ::utimensat(AT_FDCWD, p, ts, at_flags); }
+inline int set_ftimes(int h, const struct timespec* ts) { return ::futimens(h, ts); }
 
 // --- statfs: the host struct is the guest's struct statfs64 ---
 using GStatfs = struct statfs;
@@ -238,27 +240,38 @@ inline void set_flags(const char* path, int fd, bool follow, uint32_t want) {
     }
 }
 
+// A birth time pulled back by set_times. statx's own cannot be changed, and without this it would follow the next
+// mtime forward again (HFS+ and APFS keep the earlier one).
+constexpr const char* kBirthXattr = "user.com.purplish.btime";
+struct StoredTime { int64_t sec, nsec; };
+inline bool earlier(const struct timespec& a, const struct timespec& b) {
+    return a.tv_sec != b.tv_sec ? a.tv_sec < b.tv_sec : a.tv_nsec < b.tv_nsec;
+}
+
 // Birth time and flags of the object already in `s` (dirfd/path as statx takes them; path "" = the fd).
 inline void stat_extras(HStat& s, int dirfd, const char* path, int at_flags) {
-    auto before = [](const struct timespec& a, const struct timespec& b) {
-        return a.tv_sec != b.tv_sec ? a.tv_sec < b.tv_sec : a.tv_nsec < b.tv_nsec;
-    };
     // No birth time (old kernel or filesystem): the older of mtime and ctime.
-    s.st_birth = before(s.st_mtim, s.st_ctim) ? s.st_mtim : s.st_ctim;
+    s.st_birth = earlier(s.st_mtim, s.st_ctim) ? s.st_mtim : s.st_ctim;
 #if !defined(__ANDROID_API__) || __ANDROID_API__ >= 30
     struct statx x;
     if (::statx(dirfd, path, at_flags, STATX_BTIME, &x) == 0 && (x.stx_mask & STATX_BTIME)) {
         const struct timespec b {(time_t)x.stx_btime.tv_sec, (long)x.stx_btime.tv_nsec};
         // HFS+ and APFS pull the birth time back when mtime is set before it (cp -p, unpacking).
-        s.st_birth = before(s.st_mtim, b) ? s.st_mtim : b;
+        s.st_birth = earlier(s.st_mtim, b) ? s.st_mtim : b;
     }
 #endif
     s.st_gflags = 0;
     if (!S_ISREG(s.st_mode) && !S_ISDIR(s.st_mode)) return;
+    auto get = [&](const char* name, void* v, size_t n) {
+        return ((at_flags & AT_EMPTY_PATH) && !*path ? ::fgetxattr(dirfd, name, v, n) : ::getxattr(path, name, v, n)) == (ssize_t)n;
+    };
+    StoredTime t;
+    if (get(kBirthXattr, &t, sizeof t)) {
+        const struct timespec b {(time_t)t.sec, (long)t.nsec};
+        s.st_birth = earlier(s.st_mtim, b) ? s.st_mtim : b;
+    }
     uint32_t v = 0;
-    const ssize_t n = (at_flags & AT_EMPTY_PATH) && !*path ? ::fgetxattr(dirfd, kFlagsXattr, &v, sizeof v)
-                                                          : ::getxattr(path, kFlagsXattr, &v, sizeof v);
-    if (n == (ssize_t)sizeof v) s.st_gflags = v & kStoredFlags;
+    if (get(kFlagsXattr, &v, sizeof v)) s.st_gflags = v & kStoredFlags;
 }
 inline int xstat(const char* p, HStat* s) {
     const int r = ::stat(p, s);
@@ -273,6 +286,28 @@ inline int xlstat(const char* p, HStat* s) {
 inline int xfstat(int h, HStat* s) {
     const int r = hostio::fstat(h, s);
     if (r == 0) stat_extras(*s, h, "", AT_EMPTY_PATH);
+    return r;
+}
+// utimensat / futimens that also remember a birth time the new mtime pulls back.
+inline void keep_birth(const struct timespec& mtime, const HStat& was, const char* path, int fd) {
+    if (mtime.tv_nsec == UTIME_OMIT || mtime.tv_nsec == UTIME_NOW || earlier(was.st_birth, mtime)) return;   // later: nothing moves
+    if (!S_ISREG(was.st_mode) && !S_ISDIR(was.st_mode)) return;
+    const StoredTime t {mtime.tv_sec, mtime.tv_nsec};
+    if (fd >= 0) ::fsetxattr(fd, kBirthXattr, &t, sizeof t, 0);
+    else ::setxattr(path, kBirthXattr, &t, sizeof t, 0);
+}
+inline int set_times(const char* p, const struct timespec* ts, int at_flags) {
+    HStat was;
+    const bool have = ((at_flags & AT_SYMLINK_NOFOLLOW) ? xlstat(p, &was) : xstat(p, &was)) == 0;
+    const int r = ::utimensat(AT_FDCWD, p, ts, at_flags);
+    if (r == 0 && have && ts) keep_birth(ts[1], was, p, -1);
+    return r;
+}
+inline int set_ftimes(int h, const struct timespec* ts) {
+    HStat was;
+    const bool have = xfstat(h, &was) == 0;
+    const int r = ::futimens(h, ts);
+    if (r == 0 && have && ts) keep_birth(ts[1], was, "", h);
     return r;
 }
 inline const struct timespec& atime_of(const struct stat& s) { return s.st_atim; }

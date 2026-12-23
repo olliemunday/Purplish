@@ -178,6 +178,13 @@ static void stats(const char* fsname) {
         fa::set_flags("", fd, true, 0);
         CHECK(fa::xfstat(fd, &b) == 0 && fa::flags_of(b) == 0);
     }
+
+    // A birth time pulled back stays back when mtime moves on again, as HFS+ keeps it.
+    const struct timespec later[2] = {{3000000, 0}, {4000000, 0}};
+    CHECK(fa::set_times(P("s").c_str(), ts, 0) == 0 && fa::set_ftimes(fd, later) == 0);
+    CHECK(fa::xstat(P("s").c_str(), &a) == 0 && fa::mtime_of(a).tv_sec == 4000000);
+    if (fa::btime_of(a).tv_sec != 4000000) CHECK(fa::btime_of(a).tv_sec == 2000000);
+    else printf("note: %s keeps no user.* attributes, so birth follows mtime there\n", fsname);
     close(fd);
     CHECK(symlink("s", P("sl").c_str()) == 0);
     fa::set_flags(P("sl").c_str(), -1, false, g::UF_HIDDEN_);   // a symlink cannot hold it
