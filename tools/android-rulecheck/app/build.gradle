@@ -1,0 +1,28 @@
+// UNBUILT: written without an Android SDK; never run through Gradle. Expect to adjust versions on first build.
+// Needs: Gradle 8.11.1+, JDK 17+, SDK platform 35, NDK r28+ (16 KB page alignment), SDK CMake 3.22.1.
+plugins {
+    id 'com.android.application' version '8.9.2'
+}
+
+android {
+    namespace 'org.purplish.rulecheck'
+    compileSdk 35
+    ndkVersion '28.2.13676358'
+
+    defaultConfig {
+        applicationId 'org.purplish.rulecheck'
+        minSdk 30
+        // A current targetSdk puts the app in the strictest untrusted_app SELinux domain, which is what we test.
+        targetSdk 35
+        versionCode 1
+        versionName '1'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+}
