@@ -120,6 +120,7 @@ constexpr Opt kOpts[] = {
     {IPPROTO_IP_, IP_ADD_MEMBERSHIP_, IPPROTO_IP, IP_ADD_MEMBERSHIP, Kind::Mreq},
     {IPPROTO_IP_, IP_DROP_MEMBERSHIP_, IPPROTO_IP, IP_DROP_MEMBERSHIP, Kind::Mreq},
     {IPPROTO_IP_, IP_PORTRANGE_, 0, 0, Kind::Ignore},
+    {IPPROTO_IP_, IP_BOUND_IF_, 0, 0, Kind::Ignore},   // the caller keeps the guest's interface choice
     // No sockaddr_dl source on Linux. Accepted (mDNSResponder gives up on a socket if it fails).
     {IPPROTO_IP_, IP_RECVIF_, 0, 0, Kind::Ignore},
     {IPPROTO_IP_, IP_RECVTTL_, IPPROTO_IP, IP_RECVTTL, Kind::Int},
@@ -597,7 +598,8 @@ int opt_value_to_guest(int glevel, int gname, const void* hval, socklen_t hlen, 
     case Kind::LingerTicks: case Kind::LingerSec: {
         linger h{};
         if (hlen) memcpy(&h, hval, std::min<size_t>(hlen, sizeof h));
-        linger_ g{h.l_onoff != 0, o->kind == Kind::LingerTicks ? h.l_linger * kLingerHz : h.l_linger};
+        const int64_t t = o->kind == Kind::LingerTicks ? (int64_t)h.l_linger * kLingerHz : h.l_linger;
+        linger_ g{h.l_onoff != 0, (int32_t)std::min<int64_t>(t, INT32_MAX)};
         memcpy(out, &g, n = sizeof g);
         break;
     }

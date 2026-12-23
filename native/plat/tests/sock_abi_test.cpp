@@ -294,7 +294,7 @@ static void test_option_table() {
     struct { int gl, gn; } ignored[] = {{S, SO_DEBUG_}, {S, SO_USELOOPBACK_}, {S, SO_TIMESTAMP_MONOTONIC_}, {S, SO_DONTTRUNC_},
         {S, SO_WANTMORE_}, {S, SO_WANTOOBFLAG_}, {S, SO_SNDLOWAT_}, {S, SO_NOSIGPIPE_}, {S, SO_NOADDRERR_},
         {S, SO_REUSESHAREUID_}, {S, SO_NOTIFYCONFLICT_}, {S, SO_RANDOMPORT_}, {S, SO_NP_EXTENSIONS_}, {S, SO_NET_SERVICE_TYPE_},
-        {IP, IP_PORTRANGE_}, {IP, IP_RECVIF_}, {V6, IPV6_BOUND_IF_}, {T, TCP_NOOPT_}, {T, TCP_CONNECTIONTIMEOUT_}, {T, TCP_FASTOPEN_}};
+        {IP, IP_PORTRANGE_}, {IP, IP_BOUND_IF_}, {IP, IP_RECVIF_}, {V6, IPV6_BOUND_IF_}, {T, TCP_NOOPT_}, {T, TCP_CONNECTIONTIMEOUT_}, {T, TCP_FASTOPEN_}};
     for (auto& o : ignored) {
         int hl, hn, one = 1;
         CHECK(!ps::sockopt_to_host(o.gl, o.gn, &hl, &hn));
@@ -305,7 +305,7 @@ static void test_option_table() {
     }
     // no host equivalent
     struct { int gl, gn; } none[] = {{S, SO_ACCEPTCONN_}, {S, SO_LABEL_}, {S, SO_ISDEFUNCT_}, {S, SO_DELEGATED_}, {S, 0x1086},
-        {S, SO_NECP_ATTRIBUTES_}, {S, SO_NUMRCVPKT_}, {S, SO_NKE_}, {T, TCP_INFO_}, {IP, IP_BOUND_IF_}, {V6, 0x7fff}, {17, 1}, {S, 29}};
+        {S, SO_NECP_ATTRIBUTES_}, {S, SO_NUMRCVPKT_}, {S, SO_NKE_}, {T, TCP_INFO_}, {V6, 0x7fff}, {17, 1}, {S, 29}};
     for (auto& o : none) {
         int hl, hn, one = 1;
         CHECK(!ps::sockopt_to_host(o.gl, o.gn, &hl, &hn));
@@ -383,6 +383,7 @@ static void test_options_live() {
     lg(SO_LINGER_SEC_, 3, 300, 3);
     lg(SO_LINGER_, 300, 300, 3);
     lg(SO_LINGER_, 3, 100, 1);   // rounded up: never a reset. xnu keeps the 3 ticks.
+    lg(SO_LINGER_SEC_, INT32_MAX, INT32_MAX, INT32_MAX);   // ticks clamp, no overflow
 
     // timeouts, both guest sizes
     timeval32_ t32{0, 30000};
@@ -914,7 +915,7 @@ static void fuzz(double seconds) {
             }
             {   // option values
                 const int level = (int)pick({(uint32_t)SOL_SOCKET_, 0, 6, 41});
-                const int name = (int)(rng() % 2 ? rng() % 0x60 : 0x1000 + rng() % 0x30);
+                const int name = (int)(rng() % 2 ? rng() % 0x480 : 0x1000 + rng() % 0x120);
                 const ps::OptCtx ctx{(rng() & 1) != 0, (int)pick({1, 2, 30})};
                 const uint32_t n = rng() % 80;
                 uint8_t* in = new uint8_t[n];
@@ -925,8 +926,6 @@ static void fuzz(double seconds) {
                 const uint32_t cap = rng() % 90;
                 uint8_t* out = new uint8_t[cap];
                 uint32_t got = 0;
-                int err_free[1] = {0};
-                if (n >= 4) memcpy(in, err_free, 4);   // SO_ERROR: the test's darwin_errno knows 0
                 if (!ps::opt_value_to_guest(level, name, in, n, ctx, out, cap, &got)) CHECK(got <= cap);
                 delete[] out;
                 delete[] in;

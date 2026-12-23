@@ -26,10 +26,10 @@ inline uint32_t addr_to_guest(const sockaddr* h, socklen_t hlen, void* g, uint32
     if (g && hlen && cap) memcpy(g, h, hlen < cap ? hlen : cap);
     return hlen;
 }
-// NEVER hand the host kernel an unchecked guest control buffer. xnu accepts an SCM_RIGHTS message whose
-// length is not a multiple of 4 (unp_internalize) and panics when it is received (copyout_control,
-// "cp_size > buflen"; seen on macOS 2026-12-23). Refused here with EINVAL, as are the lengths xnu itself
-// refuses.
+// NEVER hand the host kernel an unchecked guest control buffer. Reading xnu: unp_internalize accepts an
+// SCM_RIGHTS message whose length is not a multiple of 4 (13, 14, 15 ...), and copyout_control then panics
+// on receive ("cp_size > buflen"). A macOS host did panic with that text while such messages were being
+// sent (2026-12-23). Refused here with EINVAL, as are the lengths xnu itself refuses.
 inline int control_to_host(const void* g, size_t glen, std::vector<uint8_t>& out, const FdMap& map) {
     out.clear();
     if (!glen) return 0;
