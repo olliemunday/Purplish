@@ -53,6 +53,7 @@
   poll kq: not readable
   change READ DELETE: -1 ENOENT
   change READ ENABLE: -1 ENOENT
+  ADD|ENABLE|CLEAR: 1 {rd READ ADD|ENABLE|CLEAR ff=0x0 data=1 ud=6}
 == receipts and change errors
   receipts: 2 {rd READ ADD|RECEIPT|ERROR err=0 ud=1} {wr WRITE ADD|RECEIPT|ERROR err=0 ud=2}
   pending after receipts: 2 {rd READ ADD|RECEIPT ff=0x0 data>0 ud=1} {wr WRITE ADD|RECEIPT ff=0x0 data>0 ud=2}

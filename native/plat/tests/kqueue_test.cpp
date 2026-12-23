@@ -28,6 +28,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <ctime>
 #include <map>
 #include <string>
@@ -378,6 +380,8 @@ void test_oneshot_disable() {
     poll_line("poll kq", kq);
     C(kq, p[0], EVFILT_READ, EV_DELETE);
     C(kq, p[0], EVFILT_READ, EV_ENABLE);
+    C(kq, p[0], EVFILT_READ, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, 6);
+    W(kq, "ADD|ENABLE|CLEAR");
     xclose(p[0]);
     xclose(p[1]);
     xclose(kq);

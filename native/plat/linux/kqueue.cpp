@@ -529,7 +529,7 @@ int create(KQ& kq, const Key& key, const struct kevent& c) {
     Knote& kn = *owned;
     kn.key = key;
     kn.serial = g.serial++;
-    kn.flags = (uint16_t)(c.flags & ~(EV_SYSFLAGS | EV_ENABLE));
+    kn.flags = (uint16_t)(c.flags & ~EV_SYSFLAGS);
     kn.sfflags = c.fflags;
     kn.sdata = (int64_t)c.data;
     kn.udata = c.udata;
