@@ -976,6 +976,22 @@ static GHashTable *gles_charge_table(bool own)
     return *table;
 }
 
+#ifdef GLES_HOST_EGL
+/* A texture entry that holds decoded PVRTC carries this bit, so that redefining or deleting it takes its bytes out of
+ * gles_pvrtc_live, the total the 16-bit budget goes by (gles_pvrtc_use_16). */
+#define GLES_CHARGE_PVRTC (UINT64_C(1) << 63)
+static uint64_t gles_pvrtc_live;
+
+/* A table entry that is going away: its bytes, taken out of gles_pvrtc_live. */
+static uint64_t gles_charge_drop(uint64_t entry)
+{
+    uint64_t bytes = entry & ~GLES_CHARGE_PVRTC;
+
+    if (entry & GLES_CHARGE_PVRTC) gles_pvrtc_live -= bytes;
+    return bytes;
+}
+#endif
+
 /* The image at `key` holds `bytes` from now on, in place of what it held (0
  * forgets it); *old, if given, gets what that was. False, with nothing
  * changed, when the total would pass GLES_MAX_GPU_BYTES: the caller fails the
@@ -986,6 +1002,11 @@ static bool gles_charge(GHashTable *table, gpointer key, uint64_t bytes, uint64_
     uint64_t held = (uintptr_t)g_hash_table_lookup(table, key);
 
     if (old) *old = held;
+#ifdef GLES_HOST_EGL
+    uint64_t pvrtc_was = held & GLES_CHARGE_PVRTC, pvrtc_is = bytes & GLES_CHARGE_PVRTC;
+    held &= ~GLES_CHARGE_PVRTC;
+    bytes &= ~GLES_CHARGE_PVRTC;
+#endif
     if (!gles_budget_ok(held, bytes)) {
         if (gles_refuse("cap:gpu-memory")) {
             fprintf(stderr, "[gles] GL objects hold %" PRIu64 " MiB; %" PRIu64 " bytes more would pass the "
@@ -995,7 +1016,12 @@ static bool gles_charge(GHashTable *table, gpointer key, uint64_t bytes, uint64_
         return false;
     }
     gles_held_bytes = gles_held_bytes - held + bytes;
+#ifdef GLES_HOST_EGL
+    gles_pvrtc_live += (pvrtc_is ? bytes : 0) - (pvrtc_was ? held : 0);
+    if (bytes) g_hash_table_insert(table, key, (gpointer)(uintptr_t)(bytes | pvrtc_is));
+#else
     if (bytes) g_hash_table_insert(table, key, (gpointer)(uintptr_t)bytes);
+#endif
     else g_hash_table_remove(table, key);
     if ((gles_held_bytes + gles_buffer_bytes) >> 26 > reported) {
         reported = (gles_held_bytes + gles_buffer_bytes) >> 26;
@@ -1013,7 +1039,11 @@ static void gles_charge_free(GHashTable *table)
 
     if (!table) return;
     g_hash_table_iter_init(&it, table);
+#ifdef GLES_HOST_EGL
+    while (g_hash_table_iter_next(&it, NULL, &value)) gles_held_bytes -= gles_charge_drop((uintptr_t)value);
+#else
     while (g_hash_table_iter_next(&it, NULL, &value)) gles_held_bytes -= (uintptr_t)value;
+#endif
     g_hash_table_destroy(table);
 }
 
@@ -1033,7 +1063,11 @@ static void gles_charge_forget_textures(const uint32_t *ids, uint32_t n)
         uint64_t k = (uintptr_t)key;
         if ((k >> 8 & 0xff) == GLES_CHARGE_TEXTURE &&
             g_hash_table_contains(names, GUINT_TO_POINTER((uint32_t)(k >> 16)))) {
+#ifdef GLES_HOST_EGL
+            gles_held_bytes -= gles_charge_drop((uintptr_t)value);
+#else
             gles_held_bytes -= (uintptr_t)value;
+#endif
             g_hash_table_iter_remove(&it);
         }
     }
@@ -1111,6 +1145,16 @@ static bool gles_charge_texture(uint32_t target, uint32_t level, uint64_t bytes)
     }
     return true;
 }
+
+#ifdef GLES_HOST_EGL
+/* The upload gles_charge_texture just charged is decoded PVRTC. */
+static void gles_pvrtc_charged(void)
+{
+    gles_pvrtc_live += gles_tex_charge.bytes;
+    g_hash_table_insert(gles_tex_charge.table, gles_tex_charge.key,
+                        (gpointer)(uintptr_t)(gles_tex_charge.bytes | GLES_CHARGE_PVRTC));
+}
+#endif
 
 /*
  * Profiling and strictness switches, read once.
@@ -5252,7 +5296,10 @@ static int64_t gles_generate_mipmap(uint32_t target)
  * bytes, and Epic Citadel holds ~1.15 GB of GL objects that way on a phone with ~2.2 GB left to the app.
  *   PURPLISH_GL_PVRTC_NATIVE  1 (default) = upload the blocks with glCompressedTexImage2D when the host context
  *                             lists GL_IMG_texture_compression_pvrtc (checked once per API); 0 = always decode.
- *   PURPLISH_GL_PVRTC_16BIT   1 = decode to RGBA4444 / RGB565 instead of RGBA8 where decoding (default 0).
+ *   PURPLISH_GL_PVRTC_16BIT   1 = decode to RGBA4444 / RGB565 instead of RGBA8 where decoding, 0 = never. Unset is 0
+ *                             on Apple. On an EGL host, few of which sample PVRTC, unset is a budget: RGBA8 while
+ *                             the live decoded PVRTC textures stay within PURPLISH_GL_PVRTC_BUDGET_MB (256), the
+ *                             16-bit form for new textures past it. A texture keeps one form for all its levels.
  * A host GL_INVALID_ENUM on a texture's first native level turns native off for the rest of the run; another refusal
  * (not OOM) decodes that texture only. A refusal of a later level is reported and fails the call, as a mixed chain
  * would sample black anyway. glGenerateMipmap on a native texture fails on the host as it did on the SGX.
@@ -5263,13 +5310,56 @@ static int gles_pvrtc_native_on = -1, gles_pvrtc_16_on = -1;
 static bool gles_pvrtc_native_broken;
 static int8_t gles_pvrtc_ext[2] = { -1, -1 };      /* [ES1 host context, ES3 host context] */
 
+#ifdef GLES_HOST_EGL
+static uint64_t gles_pvrtc_budget;
+
+/* Whether a new texture decodes to 16 bits; gles_pvrtc_16_on 2 = by the budget. */
+static bool gles_pvrtc_use_16(void)
+{
+    static bool said;
+
+    if (gles_pvrtc_16_on != 2) return gles_pvrtc_16_on != 0;
+    if (gles_pvrtc_live <= gles_pvrtc_budget) return false;
+    if (!said) {
+        said = true;
+        fprintf(stderr, "[gles-pvrtc] decoded textures hold %" PRIu64 " MiB, past the %" PRIu64 " MiB budget: "
+                "new ones decode to 16 bits while they do\n", gles_pvrtc_live >> 20, gles_pvrtc_budget >> 20);
+    }
+    return true;
+}
+
+/* PURPLISH_GL_PVRTC_LOG=1: what each decoded level cost. */
+static void gles_pvrtc_log(const struct timespec *t0, uint32_t w, uint32_t h, unsigned mode)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PURPLISH_GL_PVRTC_LOG");
+        on = e && atoi(e) > 0;
+    }
+    if (!on) return;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    fprintf(stderr, "[gles-pvrtc] %ux%u %s %lld us, live %" PRIu64 " MiB\n", w, h,
+            mode == GLES_PVRTC_16BIT ? "16" : "8888",
+            (long long)((t.tv_sec - t0->tv_sec) * 1000000 + (t.tv_nsec - t0->tv_nsec) / 1000), gles_pvrtc_live >> 20);
+}
+#else
+#define gles_pvrtc_use_16() gles_pvrtc_16_on
+#endif
+
 static unsigned gles_pvrtc_default_mode(void)
 {
     if (gles_pvrtc_native_on < 0) {
         const char *e = getenv("PURPLISH_GL_PVRTC_NATIVE");
         gles_pvrtc_native_on = e ? atoi(e) : 1;
         e = getenv("PURPLISH_GL_PVRTC_16BIT");
+#ifdef GLES_HOST_EGL
+        gles_pvrtc_16_on = e ? atoi(e) != 0 : 2;
+        e = getenv("PURPLISH_GL_PVRTC_BUDGET_MB");
+        gles_pvrtc_budget = (uint64_t)(e ? MAX(atoi(e), 0) : 256) << 20;
+#else
         gles_pvrtc_16_on = e ? atoi(e) : 0;
+#endif
     }
     int api = gles_angle_es2() ? 1 : 0;
     if (gles_pvrtc_ext[api] < 0) {
@@ -5278,10 +5368,13 @@ static unsigned gles_pvrtc_default_mode(void)
         fprintf(stderr, "[gles-pvrtc] %s host context %s GL_IMG_texture_compression_pvrtc: PVRTC %s\n",
                 api ? "ES3" : "ES1", gles_pvrtc_ext[api] ? "has" : "lacks",
                 gles_pvrtc_native_on && gles_pvrtc_ext[api] ? "stays compressed" :
+#ifdef GLES_HOST_EGL
+                gles_pvrtc_16_on == 2 ? "decodes to RGBA8, to 16 bits past the budget" :
+#endif
                 gles_pvrtc_16_on ? "decodes to 16 bits" : "decodes to RGBA8");
     }
     if (gles_pvrtc_native_on && gles_pvrtc_ext[api] && !gles_pvrtc_native_broken) return GLES_PVRTC_NATIVE;
-    return gles_pvrtc_16_on ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;
+    return gles_pvrtc_use_16() ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;
 }
 
 /*
@@ -5374,7 +5467,7 @@ static bool gles_pvrtc_storage(uint32_t target, uint32_t levels, uint32_t format
                 w = MAX(w / 2, 1u); h = MAX(h / 2, 1u);
                 continue;
             }
-            mode = gles_pvrtc_16_on ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;
+            mode = gles_pvrtc_use_16() ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;
         }
         if (mode == GLES_PVRTC_RGBA8) return false;     /* only reached at level 0 */
         /* GLES_PVRTC_16BIT: the storage gles_pvrtc_upload's 16-bit replacement writes into. */
@@ -5384,6 +5477,9 @@ static bool gles_pvrtc_storage(uint32_t target, uint32_t levels, uint32_t format
             *r = gles_reject(GL_OUT_OF_MEMORY);
             return true;
         }
+#ifdef GLES_HOST_EGL
+        gles_pvrtc_charged();
+#endif
         gles_texture_begin();
         glTexImage2D(target, level, fmt, w, h, 0, fmt, type, NULL);
         if ((*r = gles_texture_end(target, level, (GLESPVRTCLevel){ w, h, format, GLES_PVRTC_16BIT }))) return true;
@@ -5445,18 +5541,38 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
         /* A 2D level past 0 follows the texture's level 0 (mixed formats sample black); level 0 and cube faces
          * take the default. */
         GLESPVRTC *texture = target == GL_TEXTURE_2D && level ? gles_pvrtc_texture(false) : NULL;
+#ifdef GLES_HOST_EGL
+        /* The budget's answer changes as textures come and go: level 0 arriving after a higher level, or again with
+         * the same size and format, keeps the form the other levels have. */
+        if (target == GL_TEXTURE_2D && !level) {
+            GLESPVRTC *same = gles_pvrtc_texture(false);
+            if (same && same->pvrtc_mode && same->pvrtc_mode != GLES_PVRTC_NATIVE + 1 &&
+                (!same->levels[0].width || (same->levels[0].width == w && same->levels[0].height == h &&
+                                            same->levels[0].format == format))) {
+                texture = same;
+            }
+        }
+#endif
         bool first = !texture || !texture->pvrtc_mode;
         mode = first ? gles_pvrtc_default_mode() : texture->pvrtc_mode - 1;
+#ifdef GLES_HOST_EGL
+        /* A cube's faces must have one form and nothing records theirs: under a budget they stay RGBA8. */
+        if (face && gles_pvrtc_16_on == 2 && mode == GLES_PVRTC_16BIT) mode = GLES_PVRTC_RGBA8;
+#endif
         if (mode == GLES_PVRTC_NATIVE) {
             int64_t r;
             if (gles_pvrtc_native(target, level, format, w, h, src, size, standard, false, first, &r)) return r;
-            mode = gles_pvrtc_16_on ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;   /* refused: this level decodes */
+            mode = gles_pvrtc_use_16() ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;   /* refused: this level decodes */
         }
     } else if (mode == GLES_PVRTC_NATIVE) {
         int64_t r;
         gles_pvrtc_native(target, level, format, w, h, src, size, standard, true, false, &r);
         return r;
     }
+#endif
+#ifdef GLES_HOST_EGL
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
 #endif
     uint8_t *dst = gles_decode_buf((size_t)w * h * 4);
     if (!dst) {
@@ -5504,6 +5620,10 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
         if (!replace && !gles_charge_texture(target, level, (uint64_t)w * h * 2)) {
             return gles_reject(GL_OUT_OF_MEMORY);
         }
+#ifdef GLES_HOST_EGL
+        if (!replace) gles_pvrtc_charged();
+        gles_pvrtc_log(&t0, w, h, GLES_PVRTC_16BIT);
+#endif
         gles_texture_begin();
         gles_unpack_tight();
         if (replace) {
@@ -5519,6 +5639,10 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
     if (!replace && !gles_charge_texture(target, level, (uint64_t)w * h * 4)) {
         return gles_reject(GL_OUT_OF_MEMORY);
     }
+#ifdef GLES_HOST_EGL
+    if (!replace) gles_pvrtc_charged();
+    gles_pvrtc_log(&t0, w, h, GLES_PVRTC_RGBA8);
+#endif
     if (!replace) {
         gles_pvrtc_decoded_bytes += (uint64_t)w * h * 4;
         gles_pvrtc_decoded_n++;
@@ -5613,6 +5737,9 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
         if (!gles_charge_texture(target, level, bytes)) {
             return gles_reject(GL_OUT_OF_MEMORY);
         }
+#ifdef GLES_HOST_EGL
+        if (pvrtc_format) gles_pvrtc_charged();
+#endif
         /* No client data: unpack row-byte settings cannot affect allocation. */
         gles_texture_begin();
         glTexImage2D(target, level, host_internal, w, h, 0, format, type, NULL);

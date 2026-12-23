@@ -348,6 +348,41 @@ int render(const std::string& dir, const std::vector<Texture>& textures) {
                kCount / 2, after - before, (after - before) * 1048576 / (kCount * 1048576.0));
     else
         printf("memory: not measured on this host\n");
+    // The 16-bit budget off Apple: mipmapped textures until well past it, a full replacement of the first (made
+    // under it) and of the last (made past it), then all deleted and one more. Run with PURPLISH_GL_PVRTC_LOG=1 to
+    // see the form each level took. A texture whose levels took two forms would sample black.
+    Texture chain = made("chain", PVRTC_RGBA_4, 1024);
+    std::vector<uint32_t> filled;
+    int black = 0;
+    auto sample = [&](uint32_t tex) {
+        draw(small, tex);
+        const uint8_t* p = &g_mem[small.va + (32 * 64 + 20) * 4];
+        if (!p[0] && !p[1] && !p[2]) black++;
+    };
+    fprintf(stderr, "phase fill\n");
+    for (int i = 0; i < 48; i++) {
+        g_brk = brk + 64 * 64 * 4;
+        filled.push_back(upload(chain, at));
+        sample(filled.back());
+    }
+    fprintf(stderr, "phase replace\n");
+    for (uint32_t tex : {filled.front(), filled.back()}) {
+        gl(GLES_ID_glBindTexture, {TEXTURE_2D, tex});
+        memcpy(&g_mem[at], chain.levels[0].data(), chain.levels[0].size());
+        gl(GLES_ID_glCompressedTexSubImage2D,
+           {TEXTURE_2D, 0, 0, 0, 1024, 1024, chain.format, (uint32_t)chain.levels[0].size(), at});
+        expect_no_error("the replacement", chain.name);
+        sample(tex);
+    }
+    fprintf(stderr, "phase freed\n");
+    for (uint32_t tex : filled) {
+        uint32_t name = galloc(4);
+        memcpy(&g_mem[name], &tex, 4);
+        gl(GLES_ID_glDeleteTextures, {1, name});
+    }
+    sample(upload(chain, at));
+    printf("budget: %d of the sampled textures black\n", black);
+    if (black) g_errors++;
     printf("%d errors\n", g_errors);
     return g_errors ? 1 : 0;
 }
