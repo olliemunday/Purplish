@@ -12,6 +12,9 @@
 #include <TargetConditionals.h>
 #endif
 #include <sys/stat.h>
+#ifndef __APPLE__
+#include <sys/sysmacros.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -505,7 +508,13 @@ int apply_file_actions(Kernel& k, FdTable& fds, const std::string& cwd, uint32_t
 #else
             std::string hp = wr ? open_write_path(k, gp, cwd, oflag) : k.vfs.resolve(gp, cwd);   // copy-up, as open() does
 #endif
+#ifdef __APPLE__
             int hfd = open(hp.c_str(), spawn_open_flags(oflag), (unsigned)(mode & ~umask & 07777));
+#else
+            // Linux would reopen stderr's file at offset 0 (and truncate it): hand out the descriptor, as Darwin does.
+            int hfd = hp == "/dev/stderr" ? dup(STDERR_FILENO)
+                                           : open(hp.c_str(), spawn_open_flags(oflag), (unsigned)(mode & ~umask & 07777));
+#endif
             // /dev/console -> host /dev/stderr, as sys_open: a read open of a write-only log redirect fails, and the
             // guest console is ours to give (iOS 8 launchd spawns its boot tasks with stdin = /dev/console).
             if (hfd < 0 && (errno == EACCES || errno == ENOENT || errno == EPERM) && hp == "/dev/stderr") {
@@ -2110,7 +2119,11 @@ Ret proc_pidfdinfo(Kernel& k, int pid, uint32_t flavor, int fd, uint32_t buf, ui
     v64(56, (uint64_t)ct.tv_sec); v64(64, (uint64_t)ct.tv_nsec);
     v64(88, (uint64_t)st.st_size); v64(96, (uint64_t)st.st_blocks);
     v32(104, (uint32_t)st.st_blksize); v32(112, gen);
+#ifdef __APPLE__
     v32(116, (uint32_t)st.st_rdev);
+#else
+    v32(116, (uint32_t)major(st.st_rdev) << 24 | (minor(st.st_rdev) & 0xffffff));   // Darwin's encoding
+#endif
     v32(136, S_ISDIR(st.st_mode) ? 2u : S_ISREG(st.st_mode) ? 1u : S_ISCHR(st.st_mode) ? 4u : 0u);   // vi_type: VREG 1, VDIR 2, VCHR 4
     if (flavor == 2) memcpy(b.data() + 24 + 152, f->gpath.c_str(), std::min<size_t>(f->gpath.size(), 1023));
     if (!k.mem().write(buf, b.data(), need)) return Ret::fail(EFAULT);
