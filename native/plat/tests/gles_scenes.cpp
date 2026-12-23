@@ -952,6 +952,104 @@ void scene_es1_misc() {
     es1_done("es1_misc", out);
 }
 
+// ES 1.1's answers, not a picture: errors, stack depth, state read back. The Mac's are its desktop GL's, so only the
+// layer's and an ES 1.1 driver's are checked.
+void es1_answers() {
+    auto check = [](const char* what, double got, double want) {
+#ifndef __APPLE__
+        if (std::fabs(got - want) > 0.01) {
+            printf("ES 1.1 state: %s is %g, not %g\n", what, got, want);
+            g_errors++;
+        }
+#else
+        (void)what, (void)got, (void)want;
+#endif
+    };
+    const uint32_t p = galloc(64);
+    auto get_i = [&](uint32_t name) {
+        gl(GLES_ID_glGetIntegerv, {name, p});
+        return (int32_t)rd32(p);
+    };
+    auto get_f = [&](uint32_t name, int i) {
+        gl(GLES_ID_glGetFloatv, {name, p});
+        float f;
+        const uint32_t u = rd32(p + 4 * i);
+        memcpy(&f, &u, 4);
+        return f;
+    };
+    auto error = [] { return (double)gl(GLES_ID_glGetError, {}); };
+    matrix(MODELVIEW);
+    const int depth = get_i(0x0D36 /* MAX_MODELVIEW_STACK_DEPTH */);
+    check("MAX_MODELVIEW_STACK_DEPTH at least 16", depth >= 16, 1);
+    for (int i = 1; i < depth; i++) gl(GLES_ID_glPushMatrix, {});
+    check("error of a full stack", error(), 0);
+    check("MODELVIEW_STACK_DEPTH", get_i(0x0BA3), depth);
+    for (int i = 1; i < depth; i++) gl(GLES_ID_glPopMatrix, {});
+    gl(GLES_ID_glTranslatef, {F(2), F(3), F(4)});
+    check("MODELVIEW_MATRIX[13]", get_f(0x0BA6, 13), 3);
+    gl(GLES_ID_glLoadIdentity, {});
+    gl(GLES_ID_glColor4f, {F(0.25f), F(0.5f), F(0.75f), F(1)});
+    check("CURRENT_COLOR green", get_f(0x0B00, 1), 0.5);
+    gl(GLES_ID_glEnable, {0x1234});
+    check("error of a bad capability", error(), 0x0500 /* INVALID_ENUM */);
+    gl(GLES_ID_glLightf, {LIGHT0, SPOT_CUTOFF, F(100)});
+    check("error of a bad cutoff", error(), 0x0501 /* INVALID_VALUE */);
+    gl(GLES_ID_glMatrixMode, {0x1234});
+    check("error of a bad matrix mode", error(), 0x0500);
+    check("MATRIX_MODE", get_i(0x0BA0), MODELVIEW);
+    check("MAX_LIGHTS", get_i(0x0D31), 8);
+    check("MAX_TEXTURE_UNITS at least 2", get_i(0x84E2) >= 2, 1);
+    check("BLEND_SRC", get_i(0x0BE1), 1);
+    check("error after the queries", error(), 0);
+}
+
+// Textures the fixed function did not upload itself (surfaces, as CoreAnimation and video use them: not a power of
+// two, no mipmaps), a generated mipmap chain, and points that shrink with distance.
+void scene_es1_surface() {
+    Surf out = es1_surface(0.2f, 0.2f, 0.2f);
+    Surf a = surface(24, 20), b = surface(24, 20, GLES_SURFACE_RGB565);
+    const std::vector<uint8_t> px = pattern(24, 20, true);
+    memcpy(&g_mem[a.va], px.data(), px.size());
+    for (uint32_t i = 0; i < 24 * 20; i++) {
+        const uint16_t v = (uint16_t)((i % 24) << 11 | (i / 24 * 3) << 5 | 12);
+        memcpy(&g_mem[b.va + i * 2], &v, 2);
+    }
+    texture(NEAREST);
+    bind_surface(a);
+    gl(GLES_ID_glEnable, {TEXTURE_2D});
+    env_i(TEXTURE_ENV_MODE, REPLACE);
+    es1_square(4, 4, 48, nullptr, true);
+    texture(NEAREST);
+    bind_surface(b);
+    es1_square(68, 4, 48, nullptr, true);
+    // A chain made by GENERATE_MIPMAP, under the default filter that wants one.
+    uint32_t t = gen(GLES_ID_glGenTextures);
+    gl(GLES_ID_glBindTexture, {TEXTURE_2D, t});
+    gl(GLES_ID_glTexParameteri, {TEXTURE_2D, 0x8191 /* GENERATE_MIPMAP */, 1});
+    const std::vector<uint8_t> flat = [] {
+        std::vector<uint8_t> v(16 * 16 * 4, 255);
+        for (size_t i = 0; i < v.size(); i += 4) v[i] = 30, v[i + 1] = 200, v[i + 2] = 90;
+        return v;
+    }();
+    gl(GLES_ID_glTexImage2D, {TEXTURE_2D, 0, RGBA, 16, 16, 0, RGBA, UBYTE, gdata(flat.data(), flat.size())});
+    es1_square(4, 60, 8, nullptr, true);
+    gl(GLES_ID_glDisable, {TEXTURE_2D});
+    // Attenuation: size / sqrt(c d^2), d the distance to the eye.
+    float att[3] = {0, 0, 0.0004f};
+    gl(GLES_ID_glPointParameterfv, {0x8129 /* POINT_DISTANCE_ATTENUATION */, garr(att)});
+    gl(GLES_ID_glPointSize, {F(16)});
+    gl(GLES_ID_glColor4f, {F(1), F(0.8f), F(0.2f), F(1)});
+    for (int i = 0; i < 4; i++) {
+        float pt[3] = {20 + 28.0f * i, 96, -(float)(10 + 5 * i)};
+        gl(GLES_ID_glEnableClientState, {VERTEX_ARRAY});
+        gl(GLES_ID_glDisableClientState, {TEXCOORD_ARRAY});
+        gl(GLES_ID_glVertexPointer, {3, FLOAT, 0, garr(pt)});
+        gl(GLES_ID_glDrawArrays, {POINTS, 0, 1});
+    }
+    es1_done("es1_surface", out);
+    es1_answers();
+}
+
 int render(const char* dir) {
     g_outdir = dir;
     g_mem.assign(kMemSize, 0);
@@ -989,7 +1087,7 @@ int render(const char* dir) {
         gl(GLES_ID_glDisable, {DITHER});
         scenes_es1();
         // Each on a context of its own, so none starts with another's state.
-        for (auto* scene : {scene_es1_env, scene_es1_light, scene_es1_misc}) {
+        for (auto* scene : {scene_es1_env, scene_es1_light, scene_es1_misc, scene_es1_surface}) {
             qc(GLES_OP_DELETE_CONTEXT, g_ctx, {});
             g_ctx = (uint32_t)qc(GLES_OP_NEW_CONTEXT, 0, {g1, 1});
             gl(GLES_ID_glDisable, {DITHER});
@@ -1047,7 +1145,7 @@ const char* const kScenes[] = {
     "clear", "textured_quads", "bgra_upload", "rgb565_target", "rgb565_source", "blend_alpha", "drawable_bgra",
     "drawable_rgb565", "shared_texture", "shared_texture_updated", "context_moved", "pvrtc_rgb4", "pvrtc_rgb4_mip",
     "pvrtc_rgb2", "pvrtc_rgb2_mip", "pvrtc_rgba4", "pvrtc_rgba4_mip", "pvrtc_rgba2", "pvrtc_rgba2_mip",
-    "es1_basic", "es1_fog_light", "es1_env", "es1_light", "es1_misc"};
+    "es1_basic", "es1_fog_light", "es1_env", "es1_light", "es1_misc", "es1_surface"};
 
 int compare(const std::string& da, const std::string& db) {
     printf("%-24s %9s %7s %9s %14s\n", "scene", "size", "maxdiff", "differing", "inside maxdiff");
