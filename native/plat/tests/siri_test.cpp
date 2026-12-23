@@ -40,6 +40,7 @@ int main() {
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <clocale>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -519,7 +520,7 @@ std::string transcript() {
 
     // Math, quick, convert, lookup, unknown
     for (const char* u : {"what is 12 times 7", "5 + 3", "what's twenty five minus five", "square root of 81", "15% of 80",
-                          "10 divided by 4", "2 to the power of 10", "5 divided by 0", "what time is it in Tokyo",
+                          "10 divided by 4", "2.5 times 2", "12.5 percent of 80", "2 to the power of 10", "5 divided by 0", "what time is it in Tokyo",
                           "how many feet in a mile", "how tall is mount everest", "why is the sky like that"})
         c.say(u);
 
@@ -630,6 +631,10 @@ void own_cases() {
     s = bubbles(c.say("take a note that " + longer, [](const Value& x) { return Client::completed(x); }));
     check(has(s, longer) && has(s, "Here's your note:"), "a long note keeps all of it");
     check(has(bubbles(c.say("what is " + longer)), "I'm not sure about that."), "a long question is answered");
+    s = bubbles(c.say("Create a note that the timer " + longer, [](const Value& x) { return Client::completed(x); }));
+    check(has(s, "contents = \"the timer " + longer), "a long note that says timer is still a note");
+    s = bubbles(c.say("set a reminder to " + longer + " tomorrow", [](const Value& x) { return Client::completed(x); }));
+    check(has(s, "subject = \"" + longer + "\"") && has(s, "tomorrow at 9:00 AM."), "a long reminder keeps its time");
     check(has(bubbles(c.say("set an alarm for " + std::string(600, '1'))), "RequestCompleted"), "a long alarm request");
     check(has(bubbles(c.say("set a timer for 99999999999999999999 hours")), "RequestCompleted"), "a huge number");
 
@@ -769,6 +774,10 @@ int main(int argc, char** argv) {
     plat::set_country_code("GB");
     net::util::set_clock(kNow);
     net::siri::set_random([](uint32_t) { return 0u; });
+    // A front end may set the host's locale; the replies must not follow it. This thread (the fake
+    // assistantd, which prints numbers) stays in "C"; the server's threads see the process's locale.
+    if (!setlocale(LC_ALL, "de_DE.UTF-8")) puts("(no de_DE.UTF-8 locale: the host-locale check is skipped)");
+    const net::util::CLocale c_locale;
 #endif
     const char* mode = argc > 1 ? argv[1] : "";
     if (!strcmp(mode, "print")) {

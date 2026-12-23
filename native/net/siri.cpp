@@ -321,7 +321,6 @@ Reply answer(const std::string& heard) {
     time_t now = util::now();
     struct tm lt;
     localtime_r(&now, &lt);
-    util::CLocale c_locale;   // English day and month names whatever the front end set
     if (q.empty()) return {"Sorry, I didn't catch that.", "Sorry, I didn't catch that."};
     while (!q.empty() && strchr(".?! ", q.back())) q.pop_back();
     if (has(q, "what time is it") || has(q, "what's the time") || has(q, "what is the time") || q == "time" ||
@@ -500,18 +499,12 @@ Intent parse_intent(const std::string& heard) {
     const std::string qd = words_to_digits(q);
     std::string rest;
 
-    if (heard.size() > kMaxRegex) {   // a long dictation: a note or a reminder keeps all of it
-        if (after_prefix(orig, q, {"take a note that ", "take a note saying ", "take a note ", "take note ", "make a note that ",
-                                   "make a note saying ", "make a note ", "note that ", "note to self ", "create a note ",
-                                   "write a note ", "write down ", "new note ", "add a note ", "start a note ", "note "}, rest) && !rest.empty())
-            in.text = rest, in.act = Act::Note;
-        else if (after_prefix(orig, q, {"remind me to ", "remind me that ", "remind me about ", "remind me "}, rest) && !rest.empty())
-            in.text = rest, in.act = Act::Reminder;
-        return in;
-    }
+    // A long dictation is matched by its beginnings only: the patterns for timers, alarms, weather and sums
+    // are left out, and a reminder's time is looked for near the end.
+    const bool big = heard.size() > kMaxRegex;
 
     // Timers before the clock answers ("timer" contains "time").
-    if (has(q, "timer")) {
+    if (!big && has(q, "timer")) {
         if (has(q, "cancel") || has(q, "stop") || has(q, "reset") || has(q, "delete") || has(q, "turn off")) in.act = Act::TimerCancel;
         else if (has(q, "pause") || has(q, "hold")) in.act = Act::TimerPause;
         else if (has(q, "resume") || has(q, "continue") || has(q, "restart") || has(q, "unpause")) in.act = Act::TimerResume;
@@ -519,11 +512,11 @@ Intent parse_intent(const std::string& heard) {
         else in.act = Act::TimerGet;
         return in;
     }
-    if (!has(q, "alarm") && (q.rfind("count down", 0) == 0 || q.rfind("countdown", 0) == 0) && (in.seconds = parse_duration(qd)) > 0) {
+    if (!big && !has(q, "alarm") && (q.rfind("count down", 0) == 0 || q.rfind("countdown", 0) == 0) && (in.seconds = parse_duration(qd)) > 0) {
         in.act = Act::TimerSet;
         return in;
     }
-    if (has(q, "alarm") || q.rfind("wake me", 0) == 0) {
+    if (!big && (has(q, "alarm") || q.rfind("wake me", 0) == 0)) {
         if (long d = parse_duration(qd); d > 0 && has(q, " in ")) {
             time_t t = util::now() + d;
             struct tm lt;
@@ -549,16 +542,18 @@ Intent parse_intent(const std::string& heard) {
         // "remind me at 6 pm to feed the cat": move a leading time phrase to the end.
         static const std::regex lead("^((?:tomorrow|tonight|this evening|this afternoon|in \\S+(?: \\S+)? (?:minutes?|hours?|seconds?)|at \\S+(?: (?:a\\.?m\\.?|p\\.?m\\.?|o'?clock))?|at noon|at midnight)(?:\\s+(?:at \\S+(?: (?:a\\.?m\\.?|p\\.?m\\.?))?|tomorrow))*)\\s+(?:to|that|about)\\s+(.+)$");
         std::smatch lm;
-        if (std::regex_match(ls, lm, lead)) {
+        if (!big && std::regex_match(ls, lm, lead)) {
             subj = rest.substr((size_t)lm.position(2)) + " " + lm[1].str();
             ls = lower(subj);
             rest = subj;
         }
         static const std::regex tp("(?:^|\\s)((?:tomorrow|tonight|this evening|this afternoon|in \\S+(?: \\S+)? (?:minutes?|hours?|seconds?)|at \\S+(?: (?:a\\.?m\\.?|p\\.?m\\.?|o'?clock))?|at noon|at midnight)(?:\\s+(?:at \\S+(?: (?:a\\.?m\\.?|p\\.?m\\.?))?|tomorrow|morning|evening|night))*)\\s*$");
         std::smatch mm;
-        if (std::regex_search(ls, mm, tp)) {
+        const size_t from = big ? ls.find(' ', ls.size() > 200 ? ls.size() - 200 : 0) : 0;
+        const std::string tail = from == std::string::npos ? std::string() : ls.substr(from);
+        if (std::regex_search(tail, mm, tp)) {
             std::string ph = words_to_digits(mm[1].str());
-            subj = trim(rest.substr(0, (size_t)mm.position(1)));
+            subj = trim(rest.substr(0, from + (size_t)mm.position(1)));
             const bool tmr = has(ph, "tomorrow");
             int h, m;
             if (long d = parse_duration(ph); d > 0 && ph.rfind("in ", 0) == 0) in.when = util::now() + d;
@@ -583,7 +578,7 @@ Intent parse_intent(const std::string& heard) {
     // Weather (after notes / reminders: "remind me to take an umbrella" is a reminder).
     {
         static const std::regex wx("\\b(weather|temperature|forecast|degrees|rain|raining|rainy|snow|snowing|sunny|umbrella|how (?:hot|cold|warm)|windy|humid|humidity)\\b");
-        if (std::regex_search(q, wx) && !has(q, "remind") && q.rfind("note", 0) != 0) {
+        if (!big && std::regex_search(q, wx) && !has(q, "remind") && q.rfind("note", 0) != 0) {
             in.act = Act::Weather;
             in.rain = has(q, "rain") || has(q, "umbrella") || has(q, "snow");
             in.temp_only = has(q, "temperature") || has(q, "degrees") || has(q, "how hot") || has(q, "how cold") || has(q, "how warm");
@@ -621,7 +616,7 @@ Intent parse_intent(const std::string& heard) {
         return in;
     }
     // Arithmetic: "what is 12 times 7", "5 + 3", "square root of 81".
-    {
+    if (!big) {
         std::string e = qd;
         for (const char* l : {"what is ", "what's ", "whats ", "how much is ", "calculate ", "compute "}) if (e.rfind(l, 0) == 0) e = e.substr(strlen(l));
         static const std::regex sq("^(?:the )?square root of (-?\\d+(?:\\.\\d+)?)$");
@@ -1119,7 +1114,6 @@ struct Conn {
         };
         auto move = [](const net::stocks::Quote& x) {
             char b[32];
-            util::CLocale c_locale;
             snprintf(b, sizeof b, "%.2f%%", fabs(x.pct_v));
             return x.change_v > 0 ? std::string("up ") + b : x.change_v < 0 ? std::string("down ") + b : std::string("unchanged");
         };
@@ -1599,6 +1593,7 @@ uint16_t start() {
                 try {
                     std::thread([c] {
                         plat::set_thread_name("siri conn");
+                        const util::CLocale c_locale;   // numbers, dates and case do not follow the host's locale
                         try { Conn(c).run(); } catch (const std::exception& e) { fprintf(stderr, "[siri] %s\n", e.what()); }
                         g_conns--;
                     }).detach();

@@ -2,6 +2,7 @@
 // the downloads with a fake Internet Archive. No network.
 //   apptapp_test              compare with data/apptapp.expected, then the download cases
 //   apptapp_test print        print the transcript
+//   apptapp_test damaged [rounds]   broken requests, plists and downloads (Linux only, under sanitizers)
 // Recording from the .mm (Mac): put data/apptapp_test_catalog.inc in <tmp>/net/apptapp_catalog.inc, then
 //   clang++ -std=c++20 -fobjc-arc -DAPPTAPP_TEST_REFERENCE -I<tmp> -I. plat/tests/apptapp_test.cpp
 //       net/apptapp.mm -framework Foundation -o ref && ./ref print > plat/tests/data/apptapp.expected
@@ -27,6 +28,7 @@ int main() {
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <random>
 #include <string>
 
 namespace net::apptapp {
@@ -141,6 +143,48 @@ void downloads() {
     check(r.rfind("HTTP/1.0 503 ", 0) == 0 && g_asked.size() == 4, "an unknown hash fetches nothing");
     net::util::set_transport({});
 }
+
+#ifndef __APPLE__
+// Random bytes where the server reads something: the request, a local package's plist, the archive's reply.
+void damaged(int rounds) {
+    static std::mt19937 rng(54321);
+    auto junk = [](size_t n) { std::string s(n, 0); for (char& c : s) c = (char)rng(); return s; };
+    auto send_some = [](const std::string& req) {
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(net::apptapp::port());
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (s < 0 || connect(s, (sockaddr*)&a, sizeof a) != 0) { perror("connect"); exit(1); }
+        send(s, req.data(), req.size(), MSG_NOSIGNAL);
+        shutdown(s, SHUT_WR);
+        char b[4096];
+        while (recv(s, b, sizeof b, 0) > 0) {}
+        close(s);
+    };
+    net::util::set_transport([&](const std::string&) {
+        net::util::Got g;
+        g.status = rng() % 3 ? 200 : 404;
+        g.body = junk(rng() % 64);
+        return g;
+    });
+    const char* const parts[] = {"GET ", "/", "wb/", "zips/", ".zip", "..", " HTTP/1.1", "\r\n\r\n", "http://", "?", "%00",
+                                 "<dict>", "</dict>", "<key>location</key>", "<key>size</key>", "</string>",
+                                 "59e6dfeed45b0607dadc3f4db81063b1037eb26467c8313d3abf891e03e2307c"};
+    for (int round = 0; round < rounds; round++) {
+        std::string text, req = rng() % 4 ? "GET " : "";
+        for (int n = rng() % 12; n; n--) text += rng() % 4 ? std::string(parts[rng() % 17]) : junk(rng() % 20);
+        for (int n = rng() % 8; n; n--) req += rng() % 4 ? std::string(parts[rng() % 17]) : junk(rng() % 20);
+        if (!(rng() % 50)) req += std::string(70000, 'a');
+        put("alpha.plist", text);
+        send_some(req);
+        send_some("GET / HTTP/1.1\r\n\r\n");
+        send_some("GET /wb/59e6dfeed45b0607dadc3f4db81063b1037eb26467c8313d3abf891e03e2307c.zip HTTP/1.1\r\n\r\n");
+    }
+    check(is_200(get("/trusted.plist")), "the server still answers");
+    net::util::set_transport({});
+}
+#endif
 #endif
 
 }  // namespace
@@ -153,7 +197,15 @@ int main(int argc, char** argv) {
     unsetenv("PURPLISH_APPTAPP_PORT");
     unsetenv("PURPLISH_APPTAPP_CATALOG");
     const std::string got = transcript();
-    if (argc > 1 && !strcmp(argv[1], "print")) {
+    if (argc > 1 && !strcmp(argv[1], "damaged")) {
+#if defined(__APPLE__) || defined(APPTAPP_TEST_REFERENCE)
+        puts("apptapp_test: damaged input runs on Linux only");
+        g_fail++;
+#else
+        damaged(argc > 2 ? atoi(argv[2]) : 500);
+        printf(g_fail ? "apptapp_test damaged: %d FAILED\n" : "apptapp_test damaged: survived\n", g_fail);
+#endif
+    } else if (argc > 1 && !strcmp(argv[1], "print")) {
         fwrite(got.data(), 1, got.size(), stdout);
     } else {
         std::string here = __FILE__;

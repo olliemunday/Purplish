@@ -11,7 +11,8 @@ if (NOT APPLE)
                 lsp_tables_nb ltp modes modes_wb nb_celp quant_lsp sb_celp speex speex_callbacks stereo vbr vq window)
             list(APPEND PLAT_TEST_siri_test_SOURCES "${_spxdir}/libspeex/${_f}.c")
         endforeach()
-        set_property(SOURCE "${_native}/net/siri.cpp" "${_native}/plat/tests/siri_test.cpp" APPEND PROPERTY
+        # libspeex's own files need the headers too: ios-user's include folders do not reach this program.
+        set_property(SOURCE ${PLAT_TEST_siri_test_SOURCES} "${_native}/plat/tests/siri_test.cpp" APPEND PROPERTY
             INCLUDE_DIRECTORIES "${_spxdir}/include" "${CMAKE_CURRENT_BINARY_DIR}/speex" "${CMAKE_CURRENT_BINARY_DIR}/speex/speex")
         set_property(SOURCE "${_native}/net/siri.cpp" "${_native}/plat/tests/siri_test.cpp" APPEND PROPERTY
             COMPILE_DEFINITIONS IOS_USER_SPEEX=1)

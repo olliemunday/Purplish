@@ -2807,11 +2807,123 @@ Connection: close
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
-> StartRequest "2 to the power of 10"
+> StartRequest "2.5 times 2"
 < {
     class = "AddViews"
     refId = <id287>
     aceId = <id288>
+    group = "com.apple.ace.assistant"
+    properties = {
+      dialogPhase = "Completion"
+      scrollToTop = false
+      temporary = false
+      views = [
+        {
+          class = "AssistantUtteranceView"
+          group = "com.apple.ace.assistant"
+          properties = {
+            dialogIdentifier = "Misc#answer"
+            listenAfterSpeaking = false
+            speakableText = "It's 5."
+            text = "It's 5."}}
+        {
+          class = "Snippet"
+          group = "com.apple.ace.answer"
+          properties = {
+            answers = [
+              {
+                class = "Object"
+                group = "com.apple.ace.answer"
+                properties = {
+                  lines = [
+                    {
+                      class = "ObjectLine"
+                      group = "com.apple.ace.answer"
+                      properties = {
+                        image = "http://guzzoni.apple.com:4443/img/t8"
+                        text = "2.5 × 2"}}]
+                  title = "Input"}}
+              {
+                class = "Object"
+                group = "com.apple.ace.answer"
+                properties = {
+                  lines = [
+                    {
+                      class = "ObjectLine"
+                      group = "com.apple.ace.answer"
+                      properties = {
+                        image = "http://guzzoni.apple.com:4443/img/t1"
+                        text = "5"}}]
+                  title = "Result"}}]
+            viewId = <id289>}}]}}
+< {
+    class = "RequestCompleted"
+    refId = <id287>
+    aceId = <id290>
+    group = "com.apple.ace.system"
+    properties = {
+      callbacks = []}}
+> StartRequest "12.5 percent of 80"
+< {
+    class = "AddViews"
+    refId = <id291>
+    aceId = <id292>
+    group = "com.apple.ace.assistant"
+    properties = {
+      dialogPhase = "Completion"
+      scrollToTop = false
+      temporary = false
+      views = [
+        {
+          class = "AssistantUtteranceView"
+          group = "com.apple.ace.assistant"
+          properties = {
+            dialogIdentifier = "Misc#answer"
+            listenAfterSpeaking = false
+            speakableText = "It's 10."
+            text = "It's 10."}}
+        {
+          class = "Snippet"
+          group = "com.apple.ace.answer"
+          properties = {
+            answers = [
+              {
+                class = "Object"
+                group = "com.apple.ace.answer"
+                properties = {
+                  lines = [
+                    {
+                      class = "ObjectLine"
+                      group = "com.apple.ace.answer"
+                      properties = {
+                        image = "http://guzzoni.apple.com:4443/img/t11"
+                        text = "12.5% of 80"}}]
+                  title = "Input"}}
+              {
+                class = "Object"
+                group = "com.apple.ace.answer"
+                properties = {
+                  lines = [
+                    {
+                      class = "ObjectLine"
+                      group = "com.apple.ace.answer"
+                      properties = {
+                        image = "http://guzzoni.apple.com:4443/img/t2"
+                        text = "10"}}]
+                  title = "Result"}}]
+            viewId = <id293>}}]}}
+< {
+    class = "RequestCompleted"
+    refId = <id291>
+    aceId = <id294>
+    group = "com.apple.ace.system"
+    properties = {
+      callbacks = []}}
+> StartRequest "2 to the power of 10"
+< {
+    class = "AddViews"
+    refId = <id295>
+    aceId = <id296>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -2855,19 +2967,19 @@ Connection: close
                         image = "http://guzzoni.apple.com:4443/img/t4"
                         text = "1024"}}]
                   title = "Result"}}]
-            viewId = <id289>}}]}}
+            viewId = <id297>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id287>
-    aceId = <id290>
+    refId = <id295>
+    aceId = <id298>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "5 divided by 0"
 < {
     class = "AddViews"
-    refId = <id291>
-    aceId = <id292>
+    refId = <id299>
+    aceId = <id300>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -2884,16 +2996,16 @@ Connection: close
             text = "Dividing by zero doesn't make sense."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id291>
-    aceId = <id293>
+    refId = <id299>
+    aceId = <id301>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "what time is it in Tokyo"
 < {
     class = "AddViews"
-    refId = <id294>
-    aceId = <id295>
+    refId = <id302>
+    aceId = <id303>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -2910,16 +3022,16 @@ Connection: close
             text = "It's 6:46 AM in Tokyo."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id294>
-    aceId = <id296>
+    refId = <id302>
+    aceId = <id304>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "how many feet in a mile"
 < {
     class = "AddViews"
-    refId = <id297>
-    aceId = <id298>
+    refId = <id305>
+    aceId = <id306>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -2963,19 +3075,19 @@ Connection: close
                         image = "http://guzzoni.apple.com:4443/img/t10"
                         text = "5,280 feet"}}]
                   title = "Result"}}]
-            viewId = <id299>}}]}}
+            viewId = <id307>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id297>
-    aceId = <id300>
+    refId = <id305>
+    aceId = <id308>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "how tall is mount everest"
 < {
     class = "AddViews"
-    refId = <id301>
-    aceId = <id302>
+    refId = <id309>
+    aceId = <id310>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3037,19 +3149,19 @@ Connection: close
                         image = "http://guzzoni.apple.com:4443/img/t17"
                         text = "In the Himalayas."}}]
                   title = "About"}}]
-            viewId = <id303>}}]}}
+            viewId = <id311>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id301>
-    aceId = <id304>
+    refId = <id309>
+    aceId = <id312>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "why is the sky like that"
 < {
     class = "AddViews"
-    refId = <id305>
-    aceId = <id306>
+    refId = <id313>
+    aceId = <id314>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3066,16 +3178,16 @@ Connection: close
             text = "I'm not sure about that. You can ask me to search the web for it."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id305>
-    aceId = <id307>
+    refId = <id313>
+    aceId = <id315>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "what's Apple's share price?"
 < {
     class = "AddViews"
-    refId = <id308>
-    aceId = <id309>
+    refId = <id316>
+    aceId = <id317>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3119,19 +3231,19 @@ Connection: close
                   timeStamp = 1798000000
                   volume = real 41000000
                   yearRange = "164.08 - 260.10"}}]
-            viewId = <id310>}}]}}
+            viewId = <id318>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id308>
-    aceId = <id311>
+    refId = <id316>
+    aceId = <id319>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "how is Tesla stock doing"
 < {
     class = "AddViews"
-    refId = <id312>
-    aceId = <id313>
+    refId = <id320>
+    aceId = <id321>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3170,19 +3282,19 @@ Connection: close
                   status = 0
                   symbol = "TSLA"
                   timeStamp = 1798000000}}]
-            viewId = <id314>}}]}}
+            viewId = <id322>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id312>
-    aceId = <id315>
+    refId = <id320>
+    aceId = <id323>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "BP share price"
 < {
     class = "AddViews"
-    refId = <id316>
-    aceId = <id317>
+    refId = <id324>
+    aceId = <id325>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3221,19 +3333,19 @@ Connection: close
                   status = 1
                   symbol = "BP.L"
                   timeStamp = 1798000000}}]
-            viewId = <id318>}}]}}
+            viewId = <id326>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id316>
-    aceId = <id319>
+    refId = <id324>
+    aceId = <id327>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "how's the Dow"
 < {
     class = "AddViews"
-    refId = <id320>
-    aceId = <id321>
+    refId = <id328>
+    aceId = <id329>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3271,19 +3383,19 @@ Connection: close
                   status = 0
                   symbol = "^DJI"
                   timeStamp = 1798000000}}]
-            viewId = <id322>}}]}}
+            viewId = <id330>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id320>
-    aceId = <id323>
+    refId = <id328>
+    aceId = <id331>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "what is the nasdaq at"
 < {
     class = "AddViews"
-    refId = <id324>
-    aceId = <id325>
+    refId = <id332>
+    aceId = <id333>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3321,19 +3433,19 @@ Connection: close
                   status = 0
                   symbol = "^IXIC"
                   timeStamp = 1798000000}}]
-            viewId = <id326>}}]}}
+            viewId = <id334>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id324>
-    aceId = <id327>
+    refId = <id332>
+    aceId = <id335>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "how's the market"
 < {
     class = "AddViews"
-    refId = <id328>
-    aceId = <id329>
+    refId = <id336>
+    aceId = <id337>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3350,16 +3462,16 @@ Connection: close
             text = "I'm not sure about that. You can ask me to search the web for it."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id328>
-    aceId = <id330>
+    refId = <id336>
+    aceId = <id338>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "what's Nothing's stock price"
 < {
     class = "AddViews"
-    refId = <id331>
-    aceId = <id332>
+    refId = <id339>
+    aceId = <id340>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3376,16 +3488,16 @@ Connection: close
             text = "Sorry, I couldn't find a stock for nothing."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id331>
-    aceId = <id333>
+    refId = <id339>
+    aceId = <id341>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "what's the weather"
 < {
     class = "AddViews"
-    refId = <id334>
-    aceId = <id335>
+    refId = <id342>
+    aceId = <id343>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3402,16 +3514,16 @@ Connection: close
             text = "I don't know where you are. Try “What's the weather in London?”"}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id334>
-    aceId = <id336>
+    refId = <id342>
+    aceId = <id344>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "what's the weather"
 < {
     class = "AddViews"
-    refId = <id337>
-    aceId = <id338>
+    refId = <id345>
+    aceId = <id346>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3613,19 +3725,19 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.12
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id339>}}]}}
+            viewId = <id347>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id337>
-    aceId = <id340>
+    refId = <id345>
+    aceId = <id348>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "where am i"
 < {
     class = "AddViews"
-    refId = <id341>
-    aceId = <id342>
+    refId = <id349>
+    aceId = <id350>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3642,8 +3754,8 @@ Connection: close
             text = "at 51.50 -0.12"}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id341>
-    aceId = <id343>
+    refId = <id349>
+    aceId = <id351>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
@@ -3651,8 +3763,8 @@ Connection: close
 > StartRequest "what's the weather"
 < {
     class = "AddViews"
-    refId = <id344>
-    aceId = <id345>
+    refId = <id352>
+    aceId = <id353>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3854,73 +3966,73 @@ Connection: close
                       locationId = "44418"
                       longitude = real -122.03
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id346>}}]}}
+            viewId = <id354>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id344>
-    aceId = <id347>
-    group = "com.apple.ace.system"
-    properties = {
-      callbacks = []}}
-> StartRequest "where am i"
-< {
-    class = "AddViews"
-    refId = <id348>
-    aceId = <id349>
-    group = "com.apple.ace.assistant"
-    properties = {
-      dialogPhase = "Completion"
-      scrollToTop = false
-      temporary = false
-      views = [
-        {
-          class = "AssistantUtteranceView"
-          group = "com.apple.ace.assistant"
-          properties = {
-            dialogIdentifier = "Misc#answer"
-            listenAfterSpeaking = false
-            speakableText = "at 37.33 -122.03"
-            text = "at 37.33 -122.03"}}]}}
-< {
-    class = "RequestCompleted"
-    refId = <id348>
-    aceId = <id350>
-    group = "com.apple.ace.system"
-    properties = {
-      callbacks = []}}
-> SetRequestOrigin
-> StartRequest "where am i"
-< {
-    class = "AddViews"
-    refId = <id351>
-    aceId = <id352>
-    group = "com.apple.ace.assistant"
-    properties = {
-      dialogPhase = "Completion"
-      scrollToTop = false
-      temporary = false
-      views = [
-        {
-          class = "AssistantUtteranceView"
-          group = "com.apple.ace.assistant"
-          properties = {
-            dialogIdentifier = "Misc#answer"
-            listenAfterSpeaking = false
-            speakableText = "at 37.33 -122.03"
-            text = "at 37.33 -122.03"}}]}}
-< {
-    class = "RequestCompleted"
-    refId = <id351>
-    aceId = <id353>
-    group = "com.apple.ace.system"
-    properties = {
-      callbacks = []}}
-> SetRequestOrigin
-> StartRequest "where am i"
-< {
-    class = "AddViews"
-    refId = <id354>
+    refId = <id352>
     aceId = <id355>
+    group = "com.apple.ace.system"
+    properties = {
+      callbacks = []}}
+> StartRequest "where am i"
+< {
+    class = "AddViews"
+    refId = <id356>
+    aceId = <id357>
+    group = "com.apple.ace.assistant"
+    properties = {
+      dialogPhase = "Completion"
+      scrollToTop = false
+      temporary = false
+      views = [
+        {
+          class = "AssistantUtteranceView"
+          group = "com.apple.ace.assistant"
+          properties = {
+            dialogIdentifier = "Misc#answer"
+            listenAfterSpeaking = false
+            speakableText = "at 37.33 -122.03"
+            text = "at 37.33 -122.03"}}]}}
+< {
+    class = "RequestCompleted"
+    refId = <id356>
+    aceId = <id358>
+    group = "com.apple.ace.system"
+    properties = {
+      callbacks = []}}
+> SetRequestOrigin
+> StartRequest "where am i"
+< {
+    class = "AddViews"
+    refId = <id359>
+    aceId = <id360>
+    group = "com.apple.ace.assistant"
+    properties = {
+      dialogPhase = "Completion"
+      scrollToTop = false
+      temporary = false
+      views = [
+        {
+          class = "AssistantUtteranceView"
+          group = "com.apple.ace.assistant"
+          properties = {
+            dialogIdentifier = "Misc#answer"
+            listenAfterSpeaking = false
+            speakableText = "at 37.33 -122.03"
+            text = "at 37.33 -122.03"}}]}}
+< {
+    class = "RequestCompleted"
+    refId = <id359>
+    aceId = <id361>
+    group = "com.apple.ace.system"
+    properties = {
+      callbacks = []}}
+> SetRequestOrigin
+> StartRequest "where am i"
+< {
+    class = "AddViews"
+    refId = <id362>
+    aceId = <id363>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3937,16 +4049,16 @@ Connection: close
             text = "at 51.50 -0.12"}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id354>
-    aceId = <id356>
+    refId = <id362>
+    aceId = <id364>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "where am i"
 < {
     class = "AddViews"
-    refId = <id357>
-    aceId = <id358>
+    refId = <id365>
+    aceId = <id366>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -3963,16 +4075,16 @@ Connection: close
             text = "unknown 0.00 0.00"}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id357>
-    aceId = <id359>
+    refId = <id365>
+    aceId = <id367>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "what's the weather in London?"
 < {
     class = "AddViews"
-    refId = <id360>
-    aceId = <id361>
+    refId = <id368>
+    aceId = <id369>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -4174,19 +4286,19 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id362>}}]}}
+            viewId = <id370>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id360>
-    aceId = <id363>
+    refId = <id368>
+    aceId = <id371>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "what is the weather in boston tomorrow"
 < {
     class = "AddViews"
-    refId = <id364>
-    aceId = <id365>
+    refId = <id372>
+    aceId = <id373>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -4389,19 +4501,19 @@ Connection: close
                       longitude = real -0.1278
                       stateCode = "MA"
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id366>}}]}}
+            viewId = <id374>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id364>
-    aceId = <id367>
+    refId = <id372>
+    aceId = <id375>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "weather in Paris this week"
 < {
     class = "AddViews"
-    refId = <id368>
-    aceId = <id369>
+    refId = <id376>
+    aceId = <id377>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -4603,19 +4715,19 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id370>}}]}}
+            viewId = <id378>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id368>
-    aceId = <id371>
+    refId = <id376>
+    aceId = <id379>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "will it rain in london today"
 < {
     class = "AddViews"
-    refId = <id372>
-    aceId = <id373>
+    refId = <id380>
+    aceId = <id381>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -4817,19 +4929,19 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id374>}}]}}
+            viewId = <id382>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id372>
-    aceId = <id375>
+    refId = <id380>
+    aceId = <id383>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "will it rain tonight in london"
 < {
     class = "AddViews"
-    refId = <id376>
-    aceId = <id377>
+    refId = <id384>
+    aceId = <id385>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -5031,19 +5143,19 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id378>}}]}}
+            viewId = <id386>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id376>
-    aceId = <id379>
+    refId = <id384>
+    aceId = <id387>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "do I need an umbrella in dryville"
 < {
     class = "AddViews"
-    refId = <id380>
-    aceId = <id381>
+    refId = <id388>
+    aceId = <id389>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -5245,19 +5357,19 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id382>}}]}}
+            viewId = <id390>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id380>
-    aceId = <id383>
+    refId = <id388>
+    aceId = <id391>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "what's the temperature in london"
 < {
     class = "AddViews"
-    refId = <id384>
-    aceId = <id385>
+    refId = <id392>
+    aceId = <id393>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -5459,19 +5571,19 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id386>}}]}}
+            viewId = <id394>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id384>
-    aceId = <id387>
+    refId = <id392>
+    aceId = <id395>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "weather in london on Friday"
 < {
     class = "AddViews"
-    refId = <id388>
-    aceId = <id389>
+    refId = <id396>
+    aceId = <id397>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -5673,19 +5785,19 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id390>}}]}}
+            viewId = <id398>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id388>
-    aceId = <id391>
+    refId = <id396>
+    aceId = <id399>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "will it snow in london tomorrow"
 < {
     class = "AddViews"
-    refId = <id392>
-    aceId = <id393>
+    refId = <id400>
+    aceId = <id401>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -5887,19 +5999,19 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id394>}}]}}
+            viewId = <id402>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id392>
-    aceId = <id395>
+    refId = <id400>
+    aceId = <id403>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "what's the forecast for london"
 < {
     class = "AddViews"
-    refId = <id396>
-    aceId = <id397>
+    refId = <id404>
+    aceId = <id405>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -6101,19 +6213,19 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id398>}}]}}
+            viewId = <id406>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id396>
-    aceId = <id399>
+    refId = <id404>
+    aceId = <id407>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "weather in london later"
 < {
     class = "AddViews"
-    refId = <id400>
-    aceId = <id401>
+    refId = <id408>
+    aceId = <id409>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -6315,19 +6427,19 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id402>}}]}}
+            viewId = <id410>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id400>
-    aceId = <id403>
+    refId = <id408>
+    aceId = <id411>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartRequest "how cold is it in nowhere"
 < {
     class = "AddViews"
-    refId = <id404>
-    aceId = <id405>
+    refId = <id412>
+    aceId = <id413>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -6344,442 +6456,12 @@ Connection: close
             text = "I don't know where you are. Try “What's the weather in London?”"}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id404>
-    aceId = <id406>
-    group = "com.apple.ace.system"
-    properties = {
-      callbacks = []}}
-> SetAssistantData "Fahrenheit"
-> StartRequest "what's the temperature in london"
-< {
-    class = "AddViews"
-    refId = <id407>
-    aceId = <id408>
-    group = "com.apple.ace.assistant"
-    properties = {
-      dialogPhase = "Completion"
-      scrollToTop = false
-      temporary = false
-      views = [
-        {
-          class = "AssistantUtteranceView"
-          group = "com.apple.ace.assistant"
-          properties = {
-            dialogIdentifier = "Misc#answer"
-            listenAfterSpeaking = false
-            speakableText = "It's currently 52° in london."
-            text = "It's currently 52° in london."}}
-        {
-          class = "ForecastSnippet"
-          group = "com.apple.ace.weather"
-          properties = {
-            aceWeathers = [
-              {
-                class = "Object"
-                group = "com.apple.ace.weather"
-                properties = {
-                  currentConditions = {
-                    class = "CurrentConditions"
-                    group = "com.apple.ace.weather"
-                    properties = {
-                      condition = {
-                        class = "Condition"
-                        group = "com.apple.ace.weather"
-                        properties = {
-                          conditionCode = "Showers"
-                          conditionCodeIndex = 11}}
-                      dayOfWeek = 3
-                      feelsLike = "8"
-                      heatIndex = "8"
-                      percentHumidity = "81"
-                      sunrise = "08:04"
-                      sunset = "15:54"
-                      temperature = "11"
-                      timeOfObservation = "21:45"
-                      timeZone = "Europe/London"
-                      windChill = "8"
-                      windSpeed = {
-                        class = "WindSpeed"
-                        group = "com.apple.ace.weather"
-                        properties = {
-                          value = "17"
-                          windDirection = "SW"
-                          windDirectionDegree = 230}}}}
-                  dailyForecasts = [
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 80
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Showers2"
-                            conditionCodeIndex = 12}}
-                        highTemperature = 12
-                        isUserRequested = true
-                        lowTemperature = 4
-                        timeIndex = 3}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 68
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Hail"
-                            conditionCodeIndex = 17}}
-                        highTemperature = 11
-                        isUserRequested = false
-                        lowTemperature = 3
-                        timeIndex = 4}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 56
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Smoky"
-                            conditionCodeIndex = 22}}
-                        highTemperature = 10
-                        isUserRequested = false
-                        lowTemperature = 2
-                        timeIndex = 5}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 44
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "MostlyCloudyNight"
-                            conditionCodeIndex = 27}}
-                        highTemperature = 9
-                        isUserRequested = false
-                        lowTemperature = 1
-                        timeIndex = 6}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 32
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Sunny"
-                            conditionCodeIndex = 32}}
-                        highTemperature = 8
-                        isUserRequested = false
-                        lowTemperature = 0
-                        timeIndex = 7}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 20
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "IsolatedThunderstorms"
-                            conditionCodeIndex = 37}}
-                        highTemperature = 7
-                        isUserRequested = false
-                        lowTemperature = -1
-                        timeIndex = 1}}]
-                  extendedForecastUrl = "http://www.weather.com"
-                  hourlyForecasts = [
-                    {
-                      class = "HourlyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 0
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "MostlyCloudyNight"
-                            conditionCodeIndex = 27}}
-                        temperature = 10
-                        timeIndex = 23}}
-                    {
-                      class = "HourlyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 23
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "MostlyCloudyDay"
-                            conditionCodeIndex = 28}}
-                        temperature = 9
-                        timeIndex = 0}}
-                    {
-                      class = "HourlyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 46
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "PartlyCloudyNight"
-                            conditionCodeIndex = 29}}
-                        temperature = 8
-                        timeIndex = 1}}]
-                  units = {
-                    class = "Units"
-                    group = "com.apple.ace.weather"
-                    properties = {
-                      distanceUnits = "Kilometers"
-                      pressureUnits = "MB"
-                      speedUnits = "KPH"
-                      temperatureUnits = "Celsius"}}
-                  view = "DAILY"
-                  weatherLocation = {
-                    class = "Location"
-                    group = "com.apple.ace.weather"
-                    properties = {
-                      city = "london"
-                      countryCode = "GB"
-                      latitude = real 51.5074
-                      locationId = "44418"
-                      longitude = real -0.1278
-                      timezoneId = "Europe/London"}}}}]
-            viewId = <id409>}}]}}
-< {
-    class = "RequestCompleted"
-    refId = <id407>
-    aceId = <id410>
-    group = "com.apple.ace.system"
-    properties = {
-      callbacks = []}}
-> SetAssistantData "Celsius"
-> StartRequest "what's the temperature in london"
-< {
-    class = "AddViews"
-    refId = <id411>
-    aceId = <id412>
-    group = "com.apple.ace.assistant"
-    properties = {
-      dialogPhase = "Completion"
-      scrollToTop = false
-      temporary = false
-      views = [
-        {
-          class = "AssistantUtteranceView"
-          group = "com.apple.ace.assistant"
-          properties = {
-            dialogIdentifier = "Misc#answer"
-            listenAfterSpeaking = false
-            speakableText = "It's currently 11° in london."
-            text = "It's currently 11° in london."}}
-        {
-          class = "ForecastSnippet"
-          group = "com.apple.ace.weather"
-          properties = {
-            aceWeathers = [
-              {
-                class = "Object"
-                group = "com.apple.ace.weather"
-                properties = {
-                  currentConditions = {
-                    class = "CurrentConditions"
-                    group = "com.apple.ace.weather"
-                    properties = {
-                      condition = {
-                        class = "Condition"
-                        group = "com.apple.ace.weather"
-                        properties = {
-                          conditionCode = "Showers"
-                          conditionCodeIndex = 11}}
-                      dayOfWeek = 3
-                      feelsLike = "8"
-                      heatIndex = "8"
-                      percentHumidity = "81"
-                      sunrise = "08:04"
-                      sunset = "15:54"
-                      temperature = "11"
-                      timeOfObservation = "21:45"
-                      timeZone = "Europe/London"
-                      windChill = "8"
-                      windSpeed = {
-                        class = "WindSpeed"
-                        group = "com.apple.ace.weather"
-                        properties = {
-                          value = "17"
-                          windDirection = "SW"
-                          windDirectionDegree = 230}}}}
-                  dailyForecasts = [
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 80
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Showers2"
-                            conditionCodeIndex = 12}}
-                        highTemperature = 12
-                        isUserRequested = true
-                        lowTemperature = 4
-                        timeIndex = 3}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 68
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Hail"
-                            conditionCodeIndex = 17}}
-                        highTemperature = 11
-                        isUserRequested = false
-                        lowTemperature = 3
-                        timeIndex = 4}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 56
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Smoky"
-                            conditionCodeIndex = 22}}
-                        highTemperature = 10
-                        isUserRequested = false
-                        lowTemperature = 2
-                        timeIndex = 5}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 44
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "MostlyCloudyNight"
-                            conditionCodeIndex = 27}}
-                        highTemperature = 9
-                        isUserRequested = false
-                        lowTemperature = 1
-                        timeIndex = 6}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 32
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Sunny"
-                            conditionCodeIndex = 32}}
-                        highTemperature = 8
-                        isUserRequested = false
-                        lowTemperature = 0
-                        timeIndex = 7}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 20
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "IsolatedThunderstorms"
-                            conditionCodeIndex = 37}}
-                        highTemperature = 7
-                        isUserRequested = false
-                        lowTemperature = -1
-                        timeIndex = 1}}]
-                  extendedForecastUrl = "http://www.weather.com"
-                  hourlyForecasts = [
-                    {
-                      class = "HourlyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 0
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "MostlyCloudyNight"
-                            conditionCodeIndex = 27}}
-                        temperature = 10
-                        timeIndex = 23}}
-                    {
-                      class = "HourlyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 23
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "MostlyCloudyDay"
-                            conditionCodeIndex = 28}}
-                        temperature = 9
-                        timeIndex = 0}}
-                    {
-                      class = "HourlyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 46
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "PartlyCloudyNight"
-                            conditionCodeIndex = 29}}
-                        temperature = 8
-                        timeIndex = 1}}]
-                  units = {
-                    class = "Units"
-                    group = "com.apple.ace.weather"
-                    properties = {
-                      distanceUnits = "Kilometers"
-                      pressureUnits = "MB"
-                      speedUnits = "KPH"
-                      temperatureUnits = "Celsius"}}
-                  view = "DAILY"
-                  weatherLocation = {
-                    class = "Location"
-                    group = "com.apple.ace.weather"
-                    properties = {
-                      city = "london"
-                      countryCode = "GB"
-                      latitude = real 51.5074
-                      locationId = "44418"
-                      longitude = real -0.1278
-                      timezoneId = "Europe/London"}}}}]
-            viewId = <id413>}}]}}
-< {
-    class = "RequestCompleted"
-    refId = <id411>
+    refId = <id412>
     aceId = <id414>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
-> SetAssistantData "en_US"
+> SetAssistantData "Fahrenheit"
 > StartRequest "what's the temperature in london"
 < {
     class = "AddViews"
@@ -6994,7 +6676,7 @@ Connection: close
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
-> SetAssistantData "zh_Hans_CN"
+> SetAssistantData "Celsius"
 > StartRequest "what's the temperature in london"
 < {
     class = "AddViews"
@@ -7209,12 +6891,227 @@ Connection: close
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
-> SetAssistantData "US"
+> SetAssistantData "en_US"
 > StartRequest "what's the temperature in london"
 < {
     class = "AddViews"
     refId = <id423>
     aceId = <id424>
+    group = "com.apple.ace.assistant"
+    properties = {
+      dialogPhase = "Completion"
+      scrollToTop = false
+      temporary = false
+      views = [
+        {
+          class = "AssistantUtteranceView"
+          group = "com.apple.ace.assistant"
+          properties = {
+            dialogIdentifier = "Misc#answer"
+            listenAfterSpeaking = false
+            speakableText = "It's currently 52° in london."
+            text = "It's currently 52° in london."}}
+        {
+          class = "ForecastSnippet"
+          group = "com.apple.ace.weather"
+          properties = {
+            aceWeathers = [
+              {
+                class = "Object"
+                group = "com.apple.ace.weather"
+                properties = {
+                  currentConditions = {
+                    class = "CurrentConditions"
+                    group = "com.apple.ace.weather"
+                    properties = {
+                      condition = {
+                        class = "Condition"
+                        group = "com.apple.ace.weather"
+                        properties = {
+                          conditionCode = "Showers"
+                          conditionCodeIndex = 11}}
+                      dayOfWeek = 3
+                      feelsLike = "8"
+                      heatIndex = "8"
+                      percentHumidity = "81"
+                      sunrise = "08:04"
+                      sunset = "15:54"
+                      temperature = "11"
+                      timeOfObservation = "21:45"
+                      timeZone = "Europe/London"
+                      windChill = "8"
+                      windSpeed = {
+                        class = "WindSpeed"
+                        group = "com.apple.ace.weather"
+                        properties = {
+                          value = "17"
+                          windDirection = "SW"
+                          windDirectionDegree = 230}}}}
+                  dailyForecasts = [
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 80
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Showers2"
+                            conditionCodeIndex = 12}}
+                        highTemperature = 12
+                        isUserRequested = true
+                        lowTemperature = 4
+                        timeIndex = 3}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 68
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Hail"
+                            conditionCodeIndex = 17}}
+                        highTemperature = 11
+                        isUserRequested = false
+                        lowTemperature = 3
+                        timeIndex = 4}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 56
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Smoky"
+                            conditionCodeIndex = 22}}
+                        highTemperature = 10
+                        isUserRequested = false
+                        lowTemperature = 2
+                        timeIndex = 5}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 44
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "MostlyCloudyNight"
+                            conditionCodeIndex = 27}}
+                        highTemperature = 9
+                        isUserRequested = false
+                        lowTemperature = 1
+                        timeIndex = 6}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 32
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Sunny"
+                            conditionCodeIndex = 32}}
+                        highTemperature = 8
+                        isUserRequested = false
+                        lowTemperature = 0
+                        timeIndex = 7}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 20
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "IsolatedThunderstorms"
+                            conditionCodeIndex = 37}}
+                        highTemperature = 7
+                        isUserRequested = false
+                        lowTemperature = -1
+                        timeIndex = 1}}]
+                  extendedForecastUrl = "http://www.weather.com"
+                  hourlyForecasts = [
+                    {
+                      class = "HourlyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 0
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "MostlyCloudyNight"
+                            conditionCodeIndex = 27}}
+                        temperature = 10
+                        timeIndex = 23}}
+                    {
+                      class = "HourlyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 23
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "MostlyCloudyDay"
+                            conditionCodeIndex = 28}}
+                        temperature = 9
+                        timeIndex = 0}}
+                    {
+                      class = "HourlyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 46
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "PartlyCloudyNight"
+                            conditionCodeIndex = 29}}
+                        temperature = 8
+                        timeIndex = 1}}]
+                  units = {
+                    class = "Units"
+                    group = "com.apple.ace.weather"
+                    properties = {
+                      distanceUnits = "Kilometers"
+                      pressureUnits = "MB"
+                      speedUnits = "KPH"
+                      temperatureUnits = "Celsius"}}
+                  view = "DAILY"
+                  weatherLocation = {
+                    class = "Location"
+                    group = "com.apple.ace.weather"
+                    properties = {
+                      city = "london"
+                      countryCode = "GB"
+                      latitude = real 51.5074
+                      locationId = "44418"
+                      longitude = real -0.1278
+                      timezoneId = "Europe/London"}}}}]
+            viewId = <id425>}}]}}
+< {
+    class = "RequestCompleted"
+    refId = <id423>
+    aceId = <id426>
+    group = "com.apple.ace.system"
+    properties = {
+      callbacks = []}}
+> SetAssistantData "zh_Hans_CN"
+> StartRequest "what's the temperature in london"
+< {
+    class = "AddViews"
+    refId = <id427>
+    aceId = <id428>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -7416,221 +7313,6 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id425>}}]}}
-< {
-    class = "RequestCompleted"
-    refId = <id423>
-    aceId = <id426>
-    group = "com.apple.ace.system"
-    properties = {
-      callbacks = []}}
-> SetAssistantData "en_LR@calendar=gregorian"
-> StartRequest "what's the temperature in london"
-< {
-    class = "AddViews"
-    refId = <id427>
-    aceId = <id428>
-    group = "com.apple.ace.assistant"
-    properties = {
-      dialogPhase = "Completion"
-      scrollToTop = false
-      temporary = false
-      views = [
-        {
-          class = "AssistantUtteranceView"
-          group = "com.apple.ace.assistant"
-          properties = {
-            dialogIdentifier = "Misc#answer"
-            listenAfterSpeaking = false
-            speakableText = "It's currently 52° in london."
-            text = "It's currently 52° in london."}}
-        {
-          class = "ForecastSnippet"
-          group = "com.apple.ace.weather"
-          properties = {
-            aceWeathers = [
-              {
-                class = "Object"
-                group = "com.apple.ace.weather"
-                properties = {
-                  currentConditions = {
-                    class = "CurrentConditions"
-                    group = "com.apple.ace.weather"
-                    properties = {
-                      condition = {
-                        class = "Condition"
-                        group = "com.apple.ace.weather"
-                        properties = {
-                          conditionCode = "Showers"
-                          conditionCodeIndex = 11}}
-                      dayOfWeek = 3
-                      feelsLike = "8"
-                      heatIndex = "8"
-                      percentHumidity = "81"
-                      sunrise = "08:04"
-                      sunset = "15:54"
-                      temperature = "11"
-                      timeOfObservation = "21:45"
-                      timeZone = "Europe/London"
-                      windChill = "8"
-                      windSpeed = {
-                        class = "WindSpeed"
-                        group = "com.apple.ace.weather"
-                        properties = {
-                          value = "17"
-                          windDirection = "SW"
-                          windDirectionDegree = 230}}}}
-                  dailyForecasts = [
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 80
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Showers2"
-                            conditionCodeIndex = 12}}
-                        highTemperature = 12
-                        isUserRequested = true
-                        lowTemperature = 4
-                        timeIndex = 3}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 68
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Hail"
-                            conditionCodeIndex = 17}}
-                        highTemperature = 11
-                        isUserRequested = false
-                        lowTemperature = 3
-                        timeIndex = 4}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 56
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Smoky"
-                            conditionCodeIndex = 22}}
-                        highTemperature = 10
-                        isUserRequested = false
-                        lowTemperature = 2
-                        timeIndex = 5}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 44
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "MostlyCloudyNight"
-                            conditionCodeIndex = 27}}
-                        highTemperature = 9
-                        isUserRequested = false
-                        lowTemperature = 1
-                        timeIndex = 6}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 32
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "Sunny"
-                            conditionCodeIndex = 32}}
-                        highTemperature = 8
-                        isUserRequested = false
-                        lowTemperature = 0
-                        timeIndex = 7}}
-                    {
-                      class = "DailyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 20
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "IsolatedThunderstorms"
-                            conditionCodeIndex = 37}}
-                        highTemperature = 7
-                        isUserRequested = false
-                        lowTemperature = -1
-                        timeIndex = 1}}]
-                  extendedForecastUrl = "http://www.weather.com"
-                  hourlyForecasts = [
-                    {
-                      class = "HourlyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 0
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "MostlyCloudyNight"
-                            conditionCodeIndex = 27}}
-                        temperature = 10
-                        timeIndex = 23}}
-                    {
-                      class = "HourlyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 23
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "MostlyCloudyDay"
-                            conditionCodeIndex = 28}}
-                        temperature = 9
-                        timeIndex = 0}}
-                    {
-                      class = "HourlyForecast"
-                      group = "com.apple.ace.weather"
-                      properties = {
-                        chanceOfPrecipitation = 46
-                        condition = {
-                          class = "Condition"
-                          group = "com.apple.ace.weather"
-                          properties = {
-                            conditionCode = "PartlyCloudyNight"
-                            conditionCodeIndex = 29}}
-                        temperature = 8
-                        timeIndex = 1}}]
-                  units = {
-                    class = "Units"
-                    group = "com.apple.ace.weather"
-                    properties = {
-                      distanceUnits = "Kilometers"
-                      pressureUnits = "MB"
-                      speedUnits = "KPH"
-                      temperatureUnits = "Celsius"}}
-                  view = "DAILY"
-                  weatherLocation = {
-                    class = "Location"
-                    group = "com.apple.ace.weather"
-                    properties = {
-                      city = "london"
-                      countryCode = "GB"
-                      latitude = real 51.5074
-                      locationId = "44418"
-                      longitude = real -0.1278
-                      timezoneId = "Europe/London"}}}}]
             viewId = <id429>}}]}}
 < {
     class = "RequestCompleted"
@@ -7639,7 +7321,7 @@ Connection: close
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
-> SetAssistantData
+> SetAssistantData "US"
 > StartRequest "what's the temperature in london"
 < {
     class = "AddViews"
@@ -7657,8 +7339,8 @@ Connection: close
           properties = {
             dialogIdentifier = "Misc#answer"
             listenAfterSpeaking = false
-            speakableText = "It's currently 52° in london."
-            text = "It's currently 52° in london."}}
+            speakableText = "It's currently 11° in london."
+            text = "It's currently 11° in london."}}
         {
           class = "ForecastSnippet"
           group = "com.apple.ace.weather"
@@ -7854,12 +7536,442 @@ Connection: close
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
-> SetAssistantData
-> StartRequest "weather in london tomorrow"
+> SetAssistantData "en_LR@calendar=gregorian"
+> StartRequest "what's the temperature in london"
 < {
     class = "AddViews"
     refId = <id435>
     aceId = <id436>
+    group = "com.apple.ace.assistant"
+    properties = {
+      dialogPhase = "Completion"
+      scrollToTop = false
+      temporary = false
+      views = [
+        {
+          class = "AssistantUtteranceView"
+          group = "com.apple.ace.assistant"
+          properties = {
+            dialogIdentifier = "Misc#answer"
+            listenAfterSpeaking = false
+            speakableText = "It's currently 52° in london."
+            text = "It's currently 52° in london."}}
+        {
+          class = "ForecastSnippet"
+          group = "com.apple.ace.weather"
+          properties = {
+            aceWeathers = [
+              {
+                class = "Object"
+                group = "com.apple.ace.weather"
+                properties = {
+                  currentConditions = {
+                    class = "CurrentConditions"
+                    group = "com.apple.ace.weather"
+                    properties = {
+                      condition = {
+                        class = "Condition"
+                        group = "com.apple.ace.weather"
+                        properties = {
+                          conditionCode = "Showers"
+                          conditionCodeIndex = 11}}
+                      dayOfWeek = 3
+                      feelsLike = "8"
+                      heatIndex = "8"
+                      percentHumidity = "81"
+                      sunrise = "08:04"
+                      sunset = "15:54"
+                      temperature = "11"
+                      timeOfObservation = "21:45"
+                      timeZone = "Europe/London"
+                      windChill = "8"
+                      windSpeed = {
+                        class = "WindSpeed"
+                        group = "com.apple.ace.weather"
+                        properties = {
+                          value = "17"
+                          windDirection = "SW"
+                          windDirectionDegree = 230}}}}
+                  dailyForecasts = [
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 80
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Showers2"
+                            conditionCodeIndex = 12}}
+                        highTemperature = 12
+                        isUserRequested = true
+                        lowTemperature = 4
+                        timeIndex = 3}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 68
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Hail"
+                            conditionCodeIndex = 17}}
+                        highTemperature = 11
+                        isUserRequested = false
+                        lowTemperature = 3
+                        timeIndex = 4}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 56
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Smoky"
+                            conditionCodeIndex = 22}}
+                        highTemperature = 10
+                        isUserRequested = false
+                        lowTemperature = 2
+                        timeIndex = 5}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 44
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "MostlyCloudyNight"
+                            conditionCodeIndex = 27}}
+                        highTemperature = 9
+                        isUserRequested = false
+                        lowTemperature = 1
+                        timeIndex = 6}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 32
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Sunny"
+                            conditionCodeIndex = 32}}
+                        highTemperature = 8
+                        isUserRequested = false
+                        lowTemperature = 0
+                        timeIndex = 7}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 20
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "IsolatedThunderstorms"
+                            conditionCodeIndex = 37}}
+                        highTemperature = 7
+                        isUserRequested = false
+                        lowTemperature = -1
+                        timeIndex = 1}}]
+                  extendedForecastUrl = "http://www.weather.com"
+                  hourlyForecasts = [
+                    {
+                      class = "HourlyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 0
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "MostlyCloudyNight"
+                            conditionCodeIndex = 27}}
+                        temperature = 10
+                        timeIndex = 23}}
+                    {
+                      class = "HourlyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 23
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "MostlyCloudyDay"
+                            conditionCodeIndex = 28}}
+                        temperature = 9
+                        timeIndex = 0}}
+                    {
+                      class = "HourlyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 46
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "PartlyCloudyNight"
+                            conditionCodeIndex = 29}}
+                        temperature = 8
+                        timeIndex = 1}}]
+                  units = {
+                    class = "Units"
+                    group = "com.apple.ace.weather"
+                    properties = {
+                      distanceUnits = "Kilometers"
+                      pressureUnits = "MB"
+                      speedUnits = "KPH"
+                      temperatureUnits = "Celsius"}}
+                  view = "DAILY"
+                  weatherLocation = {
+                    class = "Location"
+                    group = "com.apple.ace.weather"
+                    properties = {
+                      city = "london"
+                      countryCode = "GB"
+                      latitude = real 51.5074
+                      locationId = "44418"
+                      longitude = real -0.1278
+                      timezoneId = "Europe/London"}}}}]
+            viewId = <id437>}}]}}
+< {
+    class = "RequestCompleted"
+    refId = <id435>
+    aceId = <id438>
+    group = "com.apple.ace.system"
+    properties = {
+      callbacks = []}}
+> SetAssistantData
+> StartRequest "what's the temperature in london"
+< {
+    class = "AddViews"
+    refId = <id439>
+    aceId = <id440>
+    group = "com.apple.ace.assistant"
+    properties = {
+      dialogPhase = "Completion"
+      scrollToTop = false
+      temporary = false
+      views = [
+        {
+          class = "AssistantUtteranceView"
+          group = "com.apple.ace.assistant"
+          properties = {
+            dialogIdentifier = "Misc#answer"
+            listenAfterSpeaking = false
+            speakableText = "It's currently 52° in london."
+            text = "It's currently 52° in london."}}
+        {
+          class = "ForecastSnippet"
+          group = "com.apple.ace.weather"
+          properties = {
+            aceWeathers = [
+              {
+                class = "Object"
+                group = "com.apple.ace.weather"
+                properties = {
+                  currentConditions = {
+                    class = "CurrentConditions"
+                    group = "com.apple.ace.weather"
+                    properties = {
+                      condition = {
+                        class = "Condition"
+                        group = "com.apple.ace.weather"
+                        properties = {
+                          conditionCode = "Showers"
+                          conditionCodeIndex = 11}}
+                      dayOfWeek = 3
+                      feelsLike = "8"
+                      heatIndex = "8"
+                      percentHumidity = "81"
+                      sunrise = "08:04"
+                      sunset = "15:54"
+                      temperature = "11"
+                      timeOfObservation = "21:45"
+                      timeZone = "Europe/London"
+                      windChill = "8"
+                      windSpeed = {
+                        class = "WindSpeed"
+                        group = "com.apple.ace.weather"
+                        properties = {
+                          value = "17"
+                          windDirection = "SW"
+                          windDirectionDegree = 230}}}}
+                  dailyForecasts = [
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 80
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Showers2"
+                            conditionCodeIndex = 12}}
+                        highTemperature = 12
+                        isUserRequested = true
+                        lowTemperature = 4
+                        timeIndex = 3}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 68
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Hail"
+                            conditionCodeIndex = 17}}
+                        highTemperature = 11
+                        isUserRequested = false
+                        lowTemperature = 3
+                        timeIndex = 4}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 56
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Smoky"
+                            conditionCodeIndex = 22}}
+                        highTemperature = 10
+                        isUserRequested = false
+                        lowTemperature = 2
+                        timeIndex = 5}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 44
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "MostlyCloudyNight"
+                            conditionCodeIndex = 27}}
+                        highTemperature = 9
+                        isUserRequested = false
+                        lowTemperature = 1
+                        timeIndex = 6}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 32
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "Sunny"
+                            conditionCodeIndex = 32}}
+                        highTemperature = 8
+                        isUserRequested = false
+                        lowTemperature = 0
+                        timeIndex = 7}}
+                    {
+                      class = "DailyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 20
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "IsolatedThunderstorms"
+                            conditionCodeIndex = 37}}
+                        highTemperature = 7
+                        isUserRequested = false
+                        lowTemperature = -1
+                        timeIndex = 1}}]
+                  extendedForecastUrl = "http://www.weather.com"
+                  hourlyForecasts = [
+                    {
+                      class = "HourlyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 0
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "MostlyCloudyNight"
+                            conditionCodeIndex = 27}}
+                        temperature = 10
+                        timeIndex = 23}}
+                    {
+                      class = "HourlyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 23
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "MostlyCloudyDay"
+                            conditionCodeIndex = 28}}
+                        temperature = 9
+                        timeIndex = 0}}
+                    {
+                      class = "HourlyForecast"
+                      group = "com.apple.ace.weather"
+                      properties = {
+                        chanceOfPrecipitation = 46
+                        condition = {
+                          class = "Condition"
+                          group = "com.apple.ace.weather"
+                          properties = {
+                            conditionCode = "PartlyCloudyNight"
+                            conditionCodeIndex = 29}}
+                        temperature = 8
+                        timeIndex = 1}}]
+                  units = {
+                    class = "Units"
+                    group = "com.apple.ace.weather"
+                    properties = {
+                      distanceUnits = "Kilometers"
+                      pressureUnits = "MB"
+                      speedUnits = "KPH"
+                      temperatureUnits = "Celsius"}}
+                  view = "DAILY"
+                  weatherLocation = {
+                    class = "Location"
+                    group = "com.apple.ace.weather"
+                    properties = {
+                      city = "london"
+                      countryCode = "GB"
+                      latitude = real 51.5074
+                      locationId = "44418"
+                      longitude = real -0.1278
+                      timezoneId = "Europe/London"}}}}]
+            viewId = <id441>}}]}}
+< {
+    class = "RequestCompleted"
+    refId = <id439>
+    aceId = <id442>
+    group = "com.apple.ace.system"
+    properties = {
+      callbacks = []}}
+> SetAssistantData
+> StartRequest "weather in london tomorrow"
+< {
+    class = "AddViews"
+    refId = <id443>
+    aceId = <id444>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -8061,11 +8173,11 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id437>}}]}}
+            viewId = <id445>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id435>
-    aceId = <id438>
+    refId = <id443>
+    aceId = <id446>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
@@ -8077,8 +8189,8 @@ Connection: close
 > StartRequest "what's the temperature in london"
 < {
     class = "AddViews"
-    refId = <id443>
-    aceId = <id444>
+    refId = <id451>
+    aceId = <id452>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -8280,11 +8392,11 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id445>}}]}}
+            viewId = <id453>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id443>
-    aceId = <id446>
+    refId = <id451>
+    aceId = <id454>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
@@ -8292,7 +8404,7 @@ Connection: close
 < {
     class = "AddViews"
     refId = <id1>
-    aceId = <id439>
+    aceId = <id447>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -8494,11 +8606,11 @@ Connection: close
                       locationId = "44418"
                       longitude = real -0.1278
                       timezoneId = "Europe/London"}}}}]
-            viewId = <id440>}}]}}
+            viewId = <id448>}}]}}
 < {
     class = "RequestCompleted"
     refId = <id1>
-    aceId = <id441>
+    aceId = <id449>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
@@ -8506,7 +8618,7 @@ Connection: close
 < {
     class = "Set"
     refId = <id5>
-    aceId = <id442>
+    aceId = <id450>
     group = "com.apple.ace.timer"
     properties = {
       timer = {
@@ -8521,8 +8633,8 @@ Connection: close
 > FinishSpeech "what is 6 times 7"
 < {
     class = "SpeechRecognized"
-    refId = <id447>
-    aceId = <id448>
+    refId = <id455>
+    aceId = <id456>
     group = "com.apple.ace.speech"
     properties = {
       recognition = {
@@ -8591,11 +8703,11 @@ Connection: close
                             startTime = real 1.2
                             text = "7"}}]}}]
                 lowConfidence = false}}]}}
-      sessionId = <id449>}}
+      sessionId = <id457>}}
 < {
     class = "AddViews"
-    refId = <id447>
-    aceId = <id450>
+    refId = <id455>
+    aceId = <id458>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -8639,11 +8751,11 @@ Connection: close
                         image = "http://guzzoni.apple.com:4443/img/t2"
                         text = "42"}}]
                   title = "Result"}}]
-            viewId = <id451>}}]}}
+            viewId = <id459>}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id447>
-    aceId = <id452>
+    refId = <id455>
+    aceId = <id460>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
@@ -8652,8 +8764,8 @@ Connection: close
 > FinishSpeech "  hello there	friend "
 < {
     class = "SpeechRecognized"
-    refId = <id453>
-    aceId = <id454>
+    refId = <id461>
+    aceId = <id462>
     group = "com.apple.ace.speech"
     properties = {
       recognition = {
@@ -8702,11 +8814,11 @@ Connection: close
                             startTime = real 0.6
                             text = "friend"}}]}}]
                 lowConfidence = false}}]}}
-      sessionId = <id455>}}
+      sessionId = <id463>}}
 < {
     class = "AddViews"
-    refId = <id453>
-    aceId = <id456>
+    refId = <id461>
+    aceId = <id464>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -8723,8 +8835,8 @@ Connection: close
             text = "I'm not sure about that. You can ask me to search the web for it."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id453>
-    aceId = <id457>
+    refId = <id461>
+    aceId = <id465>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
@@ -8733,8 +8845,8 @@ Connection: close
 > FinishSpeech
 < {
     class = "AddViews"
-    refId = <id458>
-    aceId = <id459>
+    refId = <id466>
+    aceId = <id467>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -8751,8 +8863,8 @@ Connection: close
             text = "Sorry, I didn't catch that."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id458>
-    aceId = <id460>
+    refId = <id466>
+    aceId = <id468>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
@@ -8761,8 +8873,8 @@ Connection: close
 > FinishSpeech
 < {
     class = "AddViews"
-    refId = <id461>
-    aceId = <id462>
+    refId = <id469>
+    aceId = <id470>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -8779,16 +8891,16 @@ Connection: close
             text = "Sorry, I didn't catch that."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id461>
-    aceId = <id463>
+    refId = <id469>
+    aceId = <id471>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
 > StartCorrectedSpeechRequest
 < {
     class = "AddViews"
-    refId = <id464>
-    aceId = <id465>
+    refId = <id472>
+    aceId = <id473>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -8805,8 +8917,8 @@ Connection: close
             text = "I'm Siri."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id464>
-    aceId = <id466>
+    refId = <id472>
+    aceId = <id474>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
@@ -8815,8 +8927,8 @@ Connection: close
 > FinishSpeech
 < {
     class = "AddViews"
-    refId = <id467>
-    aceId = <id468>
+    refId = <id475>
+    aceId = <id476>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -8833,8 +8945,8 @@ Connection: close
             text = "Sorry, I didn't catch that."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id467>
-    aceId = <id469>
+    refId = <id475>
+    aceId = <id477>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
@@ -8875,8 +8987,8 @@ Connection: close
 > FinishSpeech
 < {
     class = "AddViews"
-    refId = <id470>
-    aceId = <id471>
+    refId = <id478>
+    aceId = <id479>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -8893,8 +9005,8 @@ Connection: close
             text = "Sorry, I didn't catch that."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id470>
-    aceId = <id472>
+    refId = <id478>
+    aceId = <id480>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
@@ -8904,8 +9016,8 @@ speex wide: 8000 samples
 > FinishSpeech
 < {
     class = "AddViews"
-    refId = <id473>
-    aceId = <id474>
+    refId = <id481>
+    aceId = <id482>
     group = "com.apple.ace.assistant"
     properties = {
       dialogPhase = "Completion"
@@ -8922,8 +9034,8 @@ speex wide: 8000 samples
             text = "Sorry, I didn't catch that."}}]}}
 < {
     class = "RequestCompleted"
-    refId = <id473>
-    aceId = <id475>
+    refId = <id481>
+    aceId = <id483>
     group = "com.apple.ace.system"
     properties = {
       callbacks = []}}
