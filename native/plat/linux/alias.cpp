@@ -184,8 +184,9 @@ struct State {
             return mmap(nullptr, p.len, PROT_READ | (p.obj->writable ? PROT_WRITE : 0), MAP_SHARED, p.obj->fd, (off_t)p.off);
         return mremap((void*)p.addr, 0, p.len, MREMAP_MAYMOVE);   // EINVAL for a private source
     }
-    // Views of every piece, anywhere, then moved to dst.
-    bool place(uintptr_t dst, const std::vector<Piece>& ps) {
+    // Views of every piece, anywhere, then moved to dst. *lost: the failure left dst unmapped, so the
+    // caller must not unmap it again (another thread may have mapped there since).
+    bool place(uintptr_t dst, const std::vector<Piece>& ps, bool* lost) {
         std::vector<void*> tmp;
         for (const Piece& p : ps) {
             void* t = raw_view(p);
@@ -207,6 +208,7 @@ struct State {
                 const int err = errno;
                 for (size_t j = i; j < ps.size(); j++) munmap(tmp[j], ps[j].len);
                 munmap((void*)dst, total);
+                *lost = true;
                 cut(dst, total, gone);
                 release(gone);
                 errno = err;
@@ -268,7 +270,13 @@ void* alias_view(void* src, size_t len) {
     }
     void* r = mmap(nullptr, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (r == MAP_FAILED) return nullptr;
-    if (!s.place((uintptr_t)r, ps)) { const int err = errno; munmap(r, len); errno = err; return nullptr; }
+    bool lost = false;
+    if (!s.place((uintptr_t)r, ps, &lost)) {
+        const int err = errno;
+        if (!lost) munmap(r, len);
+        errno = err;
+        return nullptr;
+    }
     return r;
 }
 
@@ -278,7 +286,8 @@ bool alias_view_at(void* dst, void* src, size_t len) {
     State& s = state();
     std::lock_guard<std::mutex> g(s.mu);
     std::vector<Piece> ps;
-    return s.pieces((uintptr_t)src, len, ps) && s.place((uintptr_t)dst, ps);
+    bool lost = false;
+    return s.pieces((uintptr_t)src, len, ps) && s.place((uintptr_t)dst, ps, &lost);
 }
 
 void* alias_map_file(int fd, int64_t off, size_t len, bool writable) {
