@@ -194,7 +194,7 @@ void use_store() {
         if (it == g_store.replies.end() && g_store.record) {
             sleep(1);   // be gentle with the servers
             net::util::set_transport({});
-            Got live = net::util::get(url, 15, 20);
+            Got live = net::util::get(url, "Mozilla/5.0", 15, 20);
             use_store();
             fprintf(stderr, "fetched %ld %zu bytes %s %s\n", live.status, live.body.size(), url.c_str(), live.error.c_str());
             if (live.status) g_store.add(url, live.status, live.body);

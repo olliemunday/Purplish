@@ -28,10 +28,10 @@ std::vector<std::function<void()>>& resets() {
     return r;
 }
 
-Got fetch_network(const std::string& url, int stall_s, int total_s) {
+Got fetch_network(const std::string& url, const char* agent, int stall_s, int total_s) {
     plat::http::Request rq;
     rq.url = url;
-    rq.headers = {{"User-Agent", kAgent}};
+    rq.headers = {{"User-Agent", agent}};
     rq.timeout_s = stall_s;
     rq.compressed = true;
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(total_s);
@@ -66,13 +66,13 @@ const Json kNull;
 
 }  // namespace
 
-Got get(const std::string& url, int stall_s, int total_s) {
+Got get(const std::string& url, const char* agent, int stall_s, int total_s) {
     Transport t;
     {
         std::lock_guard<std::mutex> l(g_mu);
         t = g_transport;
     }
-    Got g = t ? t(url) : fetch_network(url, stall_s, total_s);
+    Got g = t ? t(url) : fetch_network(url, agent, stall_s, total_s);
     if (g.status == 200) g.error.clear();
     else {
         g.body.clear();

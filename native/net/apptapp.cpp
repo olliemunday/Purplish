@@ -3,8 +3,7 @@
 #include "plat/linux/stub.h"
 
 namespace net::apptapp {
-bool is_host(const std::string&) { return false; }
-bool enabled() { return false; }
+// is_host() and enabled() are in net/net.cpp; port 0 means there is no server.
 uint16_t port() { return 0; }
 void set_dir(const std::string&) {}
 }

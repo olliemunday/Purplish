@@ -32,7 +32,7 @@ bool log_on() {
 }
 
 Json fetch_json(const std::string& url) {
-    util::Got g = util::get(url, 15, 20);
+    util::Got g = util::get(url, "Mozilla/5.0", 15, 20);
     if (g.status != 200) {
         if (log_on()) fprintf(stderr, "[stocks] fetch %s failed: %s\n", url.c_str(), g.error.c_str());
         return {};

@@ -133,7 +133,7 @@ Reply fetch(const std::string& url) {
     Reply r;
     if (g_tiles.get(url, r)) return r;
     for (int attempt = 0;; attempt++) {
-        util::Got g = util::get(url, 15, 20);
+        util::Got g = util::get(url, "Purplish-Maps/1.0", 15, 20);
         if (g.status == 200 && !g.body.empty()) {
             r.status = 200;
             r.type = g.type.empty() ? "image/png" : g.type;

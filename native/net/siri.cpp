@@ -3,7 +3,6 @@
 #include "plat/linux/stub.h"
 
 namespace net::siri {
-bool enabled() { return false; }
-bool is_host(const std::string&) { return false; }
+// is_host() and enabled() are in net/net.cpp; port 0 means there is no server.
 uint16_t port() { return 0; }
 }

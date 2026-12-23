@@ -4,7 +4,7 @@ set(SRC_NET_SERVICES
     net/apptapp.cpp                                                       # T19e
     net/weather.cpp net/stocks.cpp                                        # T19a
     net/maps.cpp net/places.cpp                                           # T19b
-    net/knowledge.cpp                                                     # T19c
+    net/knowledge.cpp net/net_util.cpp                                    # T19c
     net/siri.cpp)                                                         # T19d
 set(SRC_DISPLAY host/display_headless.cpp)                                # T16 adds host/display_sdl.cpp
 set(SRC_PERF host/perf_stub.cpp)

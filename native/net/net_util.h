@@ -14,16 +14,13 @@
 namespace net::util {
 
 // --- fetching ---
-// What the services send: no user, project or contact details.
-inline constexpr const char* kAgent = "Mozilla/5.0";
-
 struct Got {
     long status = 0;   // 0: no reply (transport failure, deadline, too large)
     std::string body, type, error;
 };
 // GET. stall_s: give up without progress; total_s: give up on the whole transfer. type: the media type
-// without parameters. error: empty for a 200.
-Got get(const std::string& url, int stall_s, int total_s);
+// without parameters. error: empty for a 200. agent: the User-Agent, the same per service as in the .mm files.
+Got get(const std::string& url, const char* agent, int stall_s, int total_s);
 
 using Transport = std::function<Got(const std::string& url)>;
 void set_transport(Transport t);   // tests: replaces the network; {} restores it

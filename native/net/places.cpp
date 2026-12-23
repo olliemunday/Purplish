@@ -105,7 +105,7 @@ std::string trimmed_query(const std::string& s, size_t& units) {
 
 // --- Photon ---
 Json get_json(const std::string& url) {
-    util::Got g = util::get(url, 10, 12);
+    util::Got g = util::get(url, "Purplish-Maps/1.0 (iOS 6 Maps stand-in)", 10, 12);
     if (g.status != 200) {
         fprintf(stderr, "[maps] places %s failed: %s\n", url.c_str(), g.error.c_str());
         return {};

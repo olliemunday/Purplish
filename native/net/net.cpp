@@ -1023,12 +1023,6 @@ bool enabled() {
     static const bool on = env_flag("PURPLISH_WEATHER", "IOSUSER_WEATHER", true);
     return on;
 }
-#if !defined(__APPLE__)
-uint16_t port() {   // no in-process server off Apple hosts (weather.mm): only an external one
-    const char* e = getenv("PURPLISH_WEATHER_PORT");
-    return e ? (uint16_t)atoi(e) : 0;
-}
-#endif
 }  // namespace weather
 
 namespace siri {
@@ -1037,9 +1031,6 @@ bool enabled() {
     static const bool on = env_flag("PURPLISH_SIRI", "IOSUSER_SIRI", true);
     return on;
 }
-#if !defined(__APPLE__)
-uint16_t port() { return 0; }   // no in-process server off Apple hosts (siri.mm)
-#endif
 }  // namespace siri
 
 namespace apptapp {

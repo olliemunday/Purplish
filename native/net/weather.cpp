@@ -51,7 +51,7 @@ const struct { const char* woeid; double lat, lon; const char* city; } kYahoo[] 
 };
 
 Json fetch_json(const std::string& url) {
-    util::Got g = util::get(url, 15, 20);
+    util::Got g = util::get(url, "Purplish-Weather/1.0", 15, 20);
     if (g.status != 200) {
         if (log_on()) fprintf(stderr, "[weather] fetch %s failed: %s\n", url.c_str(), g.error.c_str());
         return {};

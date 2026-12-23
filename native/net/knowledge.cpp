@@ -33,7 +33,7 @@ bool log_on() {
 constexpr size_t kMaxQuestion = 512;
 
 std::string fetch(const std::string& url) {
-    util::Got g = util::get(url, 8, 10);
+    util::Got g = util::get(url, "Purplish-Siri/1.0 (iOS emulator; keyless knowledge lookups)", 8, 10);
     if (g.status != 200 && log_on()) fprintf(stderr, "[knowledge] fetch %s failed: %s\n", url.c_str(), g.error.c_str());
     return g.body;
 }
