@@ -585,6 +585,21 @@ void write_msg(Kernel& k, uint32_t at, const GMsg& g) {
     k.mem().write(at + offsetof(GMsg64, flags), &g.flags, 4);
 }
 
+// sendmsg / recvmsg iovec limits, before anything is sized by the guest's count (xnu uipc_syscalls.c:
+// iovlen <= 0 or above UIO_MAXIOV is EMSGSIZE; sosend / recvit: a negative total is EINVAL, which only
+// 64-bit lengths can reach; uio_calculateresid leaves out entries with a null base). 0 or an errno.
+int msg_iov_error(Kernel& k, const GMsg& g) {
+    if (g.iovlen - 1 >= 1024) return EMSGSIZE;   // unsigned: 0 and negative counts too
+    if (!k.mem().is64) return 0;
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < g.iovlen; i++) {
+        uint64_t e[2];   // {base, len}
+        if (!k.mem().read(g.iov + i * 16, e, sizeof e)) return EFAULT;
+        if (e[0]) total += e[1];
+    }
+    return (int64_t)total < 0 ? EINVAL : 0;
+}
+
 // Host iovecs over guest buffers; `sp` keeps the spans alive across the host call (out: the
 // caller hands the received byte count to iovs_done).
 std::vector<iovec> iovs(Kernel& k, uint32_t iov, uint32_t n, std::vector<mem::GuestSpan>& sp, bool out) {
@@ -608,6 +623,7 @@ Ret sys_sendmsg(Kernel& k, const uint32_t* a) {
     if (s < 0) return Ret::fail(EBADF);
     GMsg g;
     if (!read_msg(k, a[1], g)) return Ret::fail(EFAULT);
+    if (int e = msg_iov_error(k, g)) return Ret::fail(e);
     msghdr m{};
     sockaddr_storage sa;
     socklen_t l;
@@ -646,6 +662,7 @@ Ret sys_recvmsg(Kernel& k, const uint32_t* a) {
     if (s < 0) return Ret::fail(EBADF);
     GMsg g;
     if (!read_msg(k, a[1], g)) return Ret::fail(EFAULT);
+    if (int e = msg_iov_error(k, g)) return Ret::fail(e);
     msghdr m{};
     sockaddr_storage sa{};
     m.msg_name = &sa;   // always: dns_reply needs the source (written back only if the guest asked)
@@ -698,6 +715,7 @@ Ret sys_sendmsg(Kernel& k, const uint32_t* a) {
     if (s < 0) return Ret::fail(EBADF);
     GMsg g;
     if (!read_msg(k, a[1], g)) return Ret::fail(EFAULT);
+    if (int e = msg_iov_error(k, g)) return Ret::fail(e);
     msghdr m{};
     sockaddr_storage sa;
     socklen_t l;
@@ -746,6 +764,7 @@ Ret sys_recvmsg(Kernel& k, const uint32_t* a) {
     if (s < 0) return Ret::fail(EBADF);
     GMsg g;
     if (!read_msg(k, a[1], g)) return Ret::fail(EFAULT);
+    if (int e = msg_iov_error(k, g)) return Ret::fail(e);
     msghdr m{};
     sockaddr_storage sa{};
     m.msg_name = &sa;   // always: dns_reply needs the source (written back only if the guest asked)
