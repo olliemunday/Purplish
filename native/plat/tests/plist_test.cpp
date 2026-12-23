@@ -324,25 +324,65 @@ static void binary_reader() {
 static uint64_t g_rng = 0x9e3779b97f4a7c15ull;
 static uint32_t rnd() { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return (uint32_t)(g_rng >> 16); }
 
+// One rnd() per statement: compilers order the operands of an expression differently.
+static uint32_t below(uint32_t n) { return rnd() % n; }
+
 static std::string random_string(size_t max) {
     static const char* alpha[] = {"a", "b", "Z", "0", " ", "&", "<", ">", "\"", "'", "\t", "\n", "\r", "\x01", "\x7f", "$", "_", ".", "\xc2\x85", "\xc3\xa9", "e\xcc\x81",
                                   "\xe2\x82\xac", "\xed\x9f\xbf", "\xee\x80\x80", "\xef\xbc\xa1", "\xef\xbf\xbd", "\xf0\x9f\x98\x80", "\xf4\x8f\xbf\xbd"};
     std::string s;
-    for (size_t i = rnd() % (max + 1); i--;) s += alpha[rnd() % (sizeof alpha / sizeof *alpha)];
+    for (size_t i = below((uint32_t)max + 1); i--;) s += alpha[below(sizeof alpha / sizeof *alpha)];
     return s;
 }
 
+// A small count most of the time, a large one now and then.
+static uint32_t count(uint32_t small, uint32_t large) {
+    const uint32_t limit = below(8) ? small : large;
+    return below(limit);
+}
+
 static Value random_value(int depth) {
-    switch (rnd() % (depth < 4 ? 9 : 7)) {
-    case 0: return Value((bool)(rnd() & 1));
-    case 1: { const uint64_t r = (uint64_t)rnd() << 32 | rnd(); return Value((int64_t)(r >> (rnd() % 64)) * ((rnd() & 1) ? 1 : -1)); }
-    case 2: { double d = ((int32_t)rnd()) / 1024.0 * std::pow(10.0, (int)(rnd() % 40) - 20); return Value(d); }
-    case 3: return Value::date((int32_t)rnd() * (double)(1 + rnd() % 30) + (rnd() % 4) / 4.0);
-    case 4: return Value(random_string(rnd() % 8 ? 12 : 300));
-    case 5: { std::string b(rnd() % (rnd() % 8 ? 40 : 600), '\0'); for (auto& c : b) c = (char)rnd(); return Value::data(b.data(), b.size()); }
-    case 6: return Value::uid(rnd() >> (rnd() % 32));
-    case 7: { Value v = Value::array(); for (size_t i = rnd() % (rnd() % 8 ? 5 : 40); i--;) v.a.push_back(random_value(depth + 1)); return v; }
-    default: { Value v = Value::dict(); for (size_t i = rnd() % (rnd() % 8 ? 6 : 40); i--;) v.set(random_string(5), random_value(depth + 1)); return v; }
+    switch (below(depth < 4 ? 9 : 7)) {
+    case 0: return Value((bool)below(2));
+    case 1: {
+        const uint64_t high = rnd(), low = rnd();
+        const uint32_t shift = below(64), negate = below(2);
+        const uint64_t r = (high << 32 | low) >> shift;
+        return Value((int64_t)(negate ? 0 - r : r));
+    }
+    case 2: {
+        const int32_t m = (int32_t)rnd();
+        const int e = (int)below(40) - 20;
+        return Value(m / 1024.0 * std::pow(10.0, e));
+    }
+    case 3: {
+        const int32_t t = (int32_t)rnd();
+        const uint32_t scale = below(30), quarter = below(4);
+        return Value::date(t * (double)(1 + scale) + quarter / 4.0);
+    }
+    case 4: return Value(random_string(below(8) ? 12 : 300));
+    case 5: {
+        std::string b(count(40, 600), '\0');
+        for (auto& c : b) c = (char)rnd();
+        return Value::data(b.data(), b.size());
+    }
+    case 6: {
+        const uint32_t u = rnd(), shift = below(32);
+        return Value::uid(u >> shift);
+    }
+    case 7: {
+        Value v = Value::array();
+        for (size_t i = count(5, 40); i--;) v.a.push_back(random_value(depth + 1));
+        return v;
+    }
+    default: {
+        Value v = Value::dict();
+        for (size_t i = count(6, 40); i--;) {
+            const std::string key = random_string(5);
+            v.set(key, random_value(depth + 1));
+        }
+        return v;
+    }
     }
 }
 
@@ -362,8 +402,8 @@ static void round_trips() {
     }
     // CoreFoundation's output for the same trees.
     printf("random trees: xml %s content %s\n", sha(xml_all).c_str(), sha(content_all).c_str());
-    check(sha(xml_all) == "f7e53b499cfcfe4913b073ef7e901f29", "random XML bytes");
-    check(sha(content_all) == "4880cee9231c9ab3b6213906499d9b03", "random content");
+    check(sha(xml_all) == "456df1e3941c7b664c3c2847d60af98e", "random XML bytes");
+    check(sha(content_all) == "3f74b26dae29dbcef9882d97bbae8621", "random content");
 }
 
 static void hostile() {
