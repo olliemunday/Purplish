@@ -9,6 +9,8 @@
 #include <sys/types.h>
 #ifdef __APPLE__
 #include <sys/xattr.h>
+#else
+#include "plat/xattr.h"
 #endif
 
 #include <cstdint>
@@ -40,8 +42,29 @@ inline void attr_store(const std::string& h, int fd, const GAttr& a, bool dir, b
     }
 }
 #else
-inline bool attr_read(const std::string&, int, GAttr&) { return false; }
-inline void attr_store(const std::string&, int, const GAttr&, bool, bool) {}
+// The same record through plat/xattr.h: "user.com.purplish.attr", or the sidecar for symlinks and FIFOs.
+inline bool attr_read(const std::string& h, int fd, GAttr& a) {
+    uint32_t v[3];
+    if (plat::xattr_get({h.c_str(), fd, true}, kAttrXattr, v, sizeof v) == (ssize_t)sizeof v) {
+        a.uid = v[0]; a.gid = v[1]; a.mode = v[2];
+        return true;
+    }
+    // A Linux symlink is always 0777; macOS makes them 0755, and the guest sees that.
+    struct stat st;
+    if (fd < 0 && lstat(h.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
+        a = {0, 0, 0755};
+        return true;
+    }
+    return false;
+}
+inline void attr_store(const std::string& h, int fd, const GAttr& a, bool dir, bool had) {
+    if (attr_needed(a, dir)) {
+        uint32_t v[3] = {a.uid, a.gid, a.mode};
+        plat::xattr_set({h.c_str(), fd, true}, kAttrXattr, v, sizeof v);
+    } else if (had) {
+        plat::xattr_remove({h.c_str(), fd, true}, kAttrXattr);
+    }
+}
 #endif
 
 }  // namespace kern
