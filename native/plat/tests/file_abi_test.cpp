@@ -8,6 +8,8 @@ int main() { puts("file_abi: not on Apple (skipped)"); return 0; }
 #else
 #include <cstdlib>
 #include <string>
+#include <sys/mman.h>
+#include <sys/socket.h>
 
 #include "kern/file_abi.h"
 
@@ -55,8 +57,18 @@ static void flags() {
     CHECK(fa::status_fcntl(fd, g::F_GETFL_, 0) == g::O_RDWR_);
     CHECK(fa::status_fcntl(fd, g::F_SETFL_, g::O_APPEND_ | g::O_NONBLOCK_) == 0);
     CHECK(fa::status_fcntl(fd, g::F_GETFL_, 0) == (g::O_RDWR_ | g::O_APPEND_ | g::O_NONBLOCK_));
-    CHECK(fa::status_fcntl(fd, g::F_GETOWN_, 0) == 0);   // guest 5 is F_GETLK on Linux
-    CHECK(fa::status_fcntl(fd, g::F_SETOWN_, getpid()) == 0 && fa::status_fcntl(fd, g::F_GETOWN_, 0) == getpid());
+    // Guest 5 and 6 are F_GETLK / F_SETLK on Linux. The number is a guest pid: kept, never given to the host.
+    CHECK(fa::status_fcntl(fd, g::F_GETOWN_, 0) == -1 && errno == ENOTTY);
+    CHECK(fa::status_fcntl(fd, g::F_SETOWN_, 101) == -1 && errno == ENOTTY);
+    int sp[2], pp[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0 && pipe(pp) == 0);
+    CHECK(fa::status_fcntl(sp[0], g::F_SETOWN_, 101) == 0 && fa::status_fcntl(sp[0], g::F_GETOWN_, 0) == 101);
+    CHECK(fa::status_fcntl(sp[1], g::F_GETOWN_, 0) == 0);
+    CHECK(fa::status_fcntl(pp[0], g::F_SETOWN_, 101) == 0);
+    const int back = fa::status_fcntl(pp[0], g::F_GETOWN_, 0);
+    CHECK(back == -101 && !fa::status_failed(back));
+    CHECK(fcntl(sp[0], F_GETOWN) == 0);   // the host was not told
+    for (int x : {sp[0], sp[1], pp[0], pp[1]}) close(x);
     CHECK(fa::status_fcntl(fd, 99, 0) == -1 && errno == EINVAL);
     close(fd);
 }
@@ -136,6 +148,9 @@ static void paths_and_append() {
     close(pp[0]);
     close(pp[1]);
     CHECK(fa::fd_path(9999, p) == -1 && errno == EBADF);
+    fd = memfd_create("x", 0);
+    CHECK(fd >= 0 && fa::fd_path(fd, p) == -1 && errno == EBADF);
+    close(fd);
 
     make(P("a"), "0123456789");
     fd = fa::open_guest(P("a").c_str(), g::O_WRONLY_ | g::O_APPEND_, 0);
@@ -188,7 +203,7 @@ static void stats(const char* fsname) {
     close(fd);
     CHECK(symlink("s", P("sl").c_str()) == 0);
     fa::set_flags(P("sl").c_str(), -1, false, g::UF_HIDDEN_);   // a symlink cannot hold it
-    CHECK(fa::xlstat(P("sl").c_str(), &b) == 0 && S_ISLNK(b.st_mode) && fa::flags_of(b) == 0);
+    CHECK(fa::xlstat(P("sl").c_str(), &b) == 0 && b.st_mode == (S_IFLNK | 0755) && fa::flags_of(b) == 0);
 
     // A struct made up elsewhere (pty nodes), and device numbers in Darwin's encoding.
     struct stat raw {};
@@ -231,7 +246,9 @@ static void listing_and_ids() {
     CHECK(lstat(P("t/sub/two").c_str(), &st) == 0);
     fa::IdPaths ids;
     std::string out;
+    CHECK(!ids.remembered(P("t"), st.st_ino, out));
     CHECK(ids.find(P("t"), st.st_ino, out) && out == P("t/sub/two"));   // by search
+    CHECK(ids.remembered(P("t"), st.st_ino, out) && out == P("t/sub/two"));
     CHECK(rename(P("t/sub/two").c_str(), P("t/moved").c_str()) == 0);
     CHECK(ids.find(P("t"), st.st_ino, out) && out == P("t/moved"));     // the remembered path is stale
     ids.record(st.st_ino, P("t/moved"));

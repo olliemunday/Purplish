@@ -48,6 +48,7 @@ inline int open_guest(const char* path, int gflags, mode_t mode) { return ::open
 inline int host_status_flags(int gflags) { return gflags; }
 constexpr auto kNonblock = gabi::O_NONBLOCK_;
 inline int status_fcntl(int h, int cmd, int arg) { return hostio::fcntl(h, cmd, arg); }   // F_GETFL/SETFL/GETOWN/SETOWN
+inline bool status_failed(int r) { return r < 0; }
 inline int host_whence(int w) { return w; }
 constexpr auto kFionread = gabi::FIONREAD_;
 constexpr auto kTiocgwinsz = gabi::TIOCGWINSZ_;
@@ -106,13 +107,28 @@ inline int guest_status_flags(int h) {
     else if (h & O_DSYNC) g |= gabi::O_DSYNC_;
     return g;
 }
+// F_GETOWN / F_SETOWN and FIO*OWN. The number is a guest pid: it never goes to the host, which would refuse it or
+// signal an unrelated process. As xnu: sockets and pipes keep it (a pipe reads it back negated), files say ENOTTY.
+inline int owner_of(int h, bool set, int value) {
+    static std::mutex mu;
+    static std::unordered_map<uint64_t, int> owners;   // by inode: Linux never hands a socket's out again soon
+    struct stat st;
+    if (hostio::fstat(h, &st) != 0) return -1;
+    if (!S_ISSOCK(st.st_mode) && !S_ISFIFO(st.st_mode)) { errno = ENOTTY; return -1; }
+    std::lock_guard<std::mutex> g(mu);
+    if (set) { owners[(uint64_t)st.st_ino] = value; return 0; }
+    const auto it = owners.find((uint64_t)st.st_ino);
+    const int v = it == owners.end() ? 0 : it->second;
+    return S_ISFIFO(st.st_mode) ? -v : v;
+}
 // F_GETFL, F_SETFL, F_GETOWN, F_SETOWN by guest command number (guest 5 and 6 are F_GETLK/F_SETLK on Linux).
+inline bool status_failed(int r) { return r == -1; }   // a process group reads back negative
 inline int status_fcntl(int h, int cmd, int arg) {
     switch (cmd) {
     case gabi::F_GETFL_: { int r = hostio::fcntl(h, F_GETFL); return r < 0 ? r : guest_status_flags(r); }
     case gabi::F_SETFL_: return hostio::fcntl(h, F_SETFL, host_status_flags(arg));
-    case gabi::F_GETOWN_: return hostio::fcntl(h, F_GETOWN);
-    case gabi::F_SETOWN_: return hostio::fcntl(h, F_SETOWN, arg);
+    case gabi::F_GETOWN_: return owner_of(h, false, 0);
+    case gabi::F_SETOWN_: return owner_of(h, true, arg);
     }
     errno = EINVAL;
     return -1;
@@ -177,7 +193,7 @@ inline int fd_path(int h, char* out) {
     if (n < 0) { if (errno == ENOENT) errno = EBADF; return -1; }
     if (n >= (ssize_t)sizeof buf) { errno = ENAMETOOLONG; return -1; }
     buf[n] = 0;
-    if (buf[0] != '/') { errno = EBADF; return -1; }
+    if (buf[0] != '/' || !strncmp(buf, "/memfd:", 7)) { errno = EBADF; return -1; }
     static constexpr char kDeleted[] = " (deleted)";
     const ssize_t sfx = sizeof kDeleted - 1;
     if (n > sfx && !strcmp(buf + n - sfx, kDeleted)) {
@@ -257,6 +273,7 @@ inline dev_t make_rdev(int major, int minor) { return (dev_t)major << 24 | ((dev
 // Birth time and flags of the object already in `s` (dirfd/path as statx takes them; path "" = the fd).
 inline void stat_extras(HStat& s, int dirfd, const char* path, int at_flags) {
     s.st_rdev = make_rdev((int)major(s.st_rdev), (int)minor(s.st_rdev));
+    if (S_ISLNK(s.st_mode)) s.st_mode = S_IFLNK | 0755;   // Linux says 0777; the Mac's links are 0755
     // No birth time (old kernel or filesystem): the older of mtime and ctime.
     s.st_birth = earlier(s.st_mtim, s.st_ctim) ? s.st_mtim : s.st_ctim;
 #if !defined(__ANDROID_API__) || __ANDROID_API__ >= 30
@@ -375,29 +392,32 @@ public:
             if (a->second == host_path) return;
         map_.emplace(ino, host_path);
     }
-    // A host path under `dir` that names inode `ino` now.
+    // A remembered host path under `dir` that names inode `ino` now. Ask for every directory before searching one.
+    bool remembered(const std::string& dir, uint64_t ino, std::string& out) {
+        std::lock_guard<std::mutex> g(mu_);
+        auto [a, b] = map_.equal_range(ino);
+        for (; a != b; ++a)
+            if ((a->second == dir || a->second.rfind(dir + "/", 0) == 0) && names(a->second, ino)) { out = a->second; return true; }
+        return false;
+    }
+    // The same, then a search of the whole tree.
     bool find(const std::string& dir, uint64_t ino, std::string& out) {
-        auto names = [&](const std::string& p) {
-            struct stat st;
-            return ::lstat(p.c_str(), &st) == 0 && (uint64_t)st.st_ino == ino;
-        };
-        {
-            std::lock_guard<std::mutex> g(mu_);
-            auto [a, b] = map_.equal_range(ino);
-            for (; a != b; ++a)
-                if ((a->second == dir || a->second.rfind(dir + "/", 0) == 0) && names(a->second)) { out = a->second; return true; }
-        }
-        if (names(dir)) { out = dir; return true; }
+        if (remembered(dir, ino, out)) return true;
+        if (names(dir, ino)) { out = dir; return true; }
         namespace fs = std::filesystem;
         std::error_code ec;
         for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
              !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
             const std::string p = it->path().string();
-            if (names(p)) { record(ino, p); out = p; return true; }
+            if (names(p, ino)) { record(ino, p); out = p; return true; }
         }
         return false;
     }
 private:
+    static bool names(const std::string& p, uint64_t ino) {
+        struct stat st;
+        return ::lstat(p.c_str(), &st) == 0 && (uint64_t)st.st_ino == ino;
+    }
     std::mutex mu_;
     std::unordered_multimap<uint64_t, std::string> map_;
 };

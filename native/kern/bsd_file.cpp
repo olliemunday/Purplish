@@ -628,7 +628,7 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
     }
     case gabi::F_GETFL_: case gabi::F_SETFL_: case gabi::F_GETOWN_: case gabi::F_SETOWN_: {
         int r = fa::status_fcntl(f->fd, cmd, (int)a[2]);
-        return r < 0 ? Ret::fail(errno) : Ret::ok(r);
+        return fa::status_failed(r) ? Ret::fail(errno) : Ret::ok(r);
     }
     case gabi::F_GETLK_: case 66 /* F_GETLKPID (CONFIG_EMBEDDED: same as F_GETLK) */:
         return do_getlk(k, *f, a[2]);
@@ -849,10 +849,18 @@ Ret sys_ioctl(Kernel& k, const uint32_t* a) {
         int v = 0;
         if (a[1] == 0x8004667c) {
             if (!k.mem().read(a[2], &v, 4)) return Ret::fail(EFAULT);
+#ifdef __APPLE__
             if (hostio::ioctl(f->fd, (unsigned long)FIOSETOWN, &v) < 0) return Ret::fail(errno);
+#else
+            fa::owner_of(f->fd, true, v);   // a socket or pipe (checked above): a guest pid, kept here
+#endif
             return Ret::ok(0);
         }
+#ifdef __APPLE__
         if (hostio::ioctl(f->fd, (unsigned long)FIOGETOWN, &v) < 0) return Ret::fail(errno);
+#else
+        v = fa::owner_of(f->fd, false, 0);
+#endif
         return k.mem().write(a[2], &v, 4) ? Ret::ok(0) : Ret::fail(EFAULT);
     }
     case 0x402c7413: {   // TIOCGETA (struct termios is 44 bytes on armv7: 4-byte tcflag_t / speed_t)
@@ -1923,7 +1931,9 @@ Ret sys_fsgetpath(Kernel& k, const uint32_t* a) {
     // No host call by id (open_by_handle_at needs privileges): the ids handed out, then a search (fa::IdPaths).
     std::string h, g;
     for (const std::string& d : {hostdir, k.vfs.overlay, k.vfs.root})
-        if (!d.empty() && fa::id_paths().find(d, objid, h)) break;
+        if (!d.empty() && fa::id_paths().remembered(d, objid, h)) break;
+    for (const std::string& d : {hostdir, k.vfs.overlay, k.vfs.root})
+        if (h.empty() && !d.empty()) fa::id_paths().find(d, objid, h);
     if (h.empty()) return Ret::fail(ENOENT);
     g = k.vfs.to_guest(h);
     if (g.size() + 1 > a[1]) return Ret::fail(ENOSPC);
