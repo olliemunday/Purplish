@@ -1,6 +1,5 @@
 // See ipa_server.h.
 #include "ipa_server.h"
-#include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -26,6 +25,14 @@
 #include "ipsw.h"   // native/ipsw: Zip
 #include "store_server.h"
 #include <dirent.h>
+// Property lists: CoreFoundation on Apple hosts, plat/plist.h elsewhere. PURPLISH_SERVERS_PORTABLE builds the
+// second form on the Mac, to compare the two (native/plat/tests/servers_test.cpp).
+#if defined(__APPLE__) && !defined(PURPLISH_SERVERS_PORTABLE)
+#define SERVERS_CF 1
+#include <CoreFoundation/CoreFoundation.h>
+#else
+#include "plat/plist.h"
+#endif
 
 namespace {
 
@@ -82,10 +89,35 @@ std::string xml_escape(const std::string& s) {
     return o;
 }
 
+// A send to a client that went away must give an error, not SIGPIPE: a socket option on Apple, a send flag elsewhere.
+#ifdef __APPLE__
+const int kSendFlags = 0;
+#else
+const int kSendFlags = MSG_NOSIGNAL;
+#endif
+void no_sigpipe(int fd) {
+#ifdef __APPLE__
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#else
+    (void)fd;
+#endif
+}
+sockaddr_in inet_addr4(uint16_t port) {
+    sockaddr_in a{};
+#ifdef __APPLE__
+    a.sin_len = sizeof a;
+#endif
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    return a;
+}
+
 bool write_all(int fd, const void* p, size_t n) {
     const char* b = (const char*)p;
     while (n) {
-        ssize_t w = send(fd, b, n, 0);
+        ssize_t w = send(fd, b, n, kSendFlags);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return false;
         b += w;
         n -= (size_t)w;
@@ -101,12 +133,42 @@ void reply(int fd, int code, const char* status, const std::string& type, const 
     if (!head && !body.empty()) write_all(fd, body.data(), body.size());
 }
 
+// ---- files ----
+bool read_whole(const std::string& path, std::vector<uint8_t>* b) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t buf[65536];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) b->insert(b->end(), buf, buf + n);
+    fclose(f);
+    return true;
+}
+// Writes path through path.tmp. These folders are guest-writable, so a link planted at the tmp name is removed, not
+// followed (the rename replaces a link at path itself).
+void replace_file(const std::string& path, const void* p, size_t n, mode_t mode) {
+    std::string tmp = path + ".tmp";
+    unlink(tmp.c_str());
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    for (const char* b = (const char*)p; n;) {
+        ssize_t w = write(fd, b, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { close(fd); unlink(tmp.c_str()); return; }
+        b += w;
+        n -= (size_t)w;
+    }
+    fchmod(fd, mode);
+    close(fd);
+    rename(tmp.c_str(), path.c_str());
+}
+
 // ---- IPA metadata ----
 struct IpaInfo {
     std::string bundle_id, version, title, min_os;
     std::vector<uint8_t> icon;
 };
 
+// ---- property lists (two forms of the same five functions) ----
+#ifdef SERVERS_CF
 std::string cfstr(CFTypeRef v) {
     if (!v || CFGetTypeID(v) != CFStringGetTypeID()) return "";
     CFStringRef s = (CFStringRef)v;
@@ -129,31 +191,12 @@ void add_names(CFTypeRef v, std::vector<std::string>& out) {
     if (CFGetTypeID(v) != CFArrayGetTypeID()) return;
     for (CFIndex i = 0; i < CFArrayGetCount((CFArrayRef)v); i++) out.push_back(cfstr(CFArrayGetValueAtIndex((CFArrayRef)v, i)));
 }
-std::string lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
-
-bool read_ipa(const std::string& path, IpaInfo* info, bool want_icon) {
-    ipsw::Zip z;
-    std::string err;
-    if (!z.open(path, &err)) { logf("%s: %s", path.c_str(), err.c_str()); return false; }
-    std::string app;   // "Payload/X.app/"
-    const ipsw::ZipEntry* pl = nullptr;
-    for (auto& e : z.entries()) {
-        const std::string& n = e.name;
-        if (n.rfind("Payload/", 0) != 0) continue;
-        size_t a = n.find(".app/", 8);
-        if (a == std::string::npos || n.compare(a + 5, std::string::npos, "Info.plist") != 0) continue;
-        if (n.find('/', 8) != a + 4) continue;   // Payload/X.app/Info.plist only
-        app = n.substr(0, a + 5);
-        pl = &e;
-        break;
-    }
-    if (!pl) { logf("%s: no Payload/*.app/Info.plist", path.c_str()); return false; }
-    std::vector<uint8_t> data;
-    if (!z.read_all(*pl, &data, &err)) { logf("%s: Info.plist: %s", path.c_str(), err.c_str()); return false; }
+// The Info.plist fields, and the icon names in order of preference. false: it does not parse.
+bool parse_info_plist(const std::vector<uint8_t>& data, IpaInfo* info, std::vector<std::string>* icons) {
     CFDataRef d = CFDataCreate(nullptr, data.data(), (CFIndex)data.size());
     CFPropertyListRef p = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListImmutable, nullptr, nullptr);
     CFRelease(d);
-    if (!p) { logf("%s: Info.plist does not parse", path.c_str()); return false; }
+    if (!p) return false;
     info->bundle_id = cfstr(dget(p, "CFBundleIdentifier"));
     info->version = cfstr(dget(p, "CFBundleVersion"));
     if (info->version.empty()) info->version = cfstr(dget(p, "CFBundleShortVersionString"));
@@ -161,13 +204,208 @@ bool read_ipa(const std::string& path, IpaInfo* info, bool want_icon) {
     info->title = cfstr(dget(p, "CFBundleDisplayName"));
     if (info->title.empty()) info->title = cfstr(dget(p, "CFBundleName"));
     info->min_os = cfstr(dget(p, "MinimumOSVersion"));
-    std::vector<std::string> icons;
-    add_names(dget(dget(dget(p, "CFBundleIcons"), "CFBundlePrimaryIcon"), "CFBundleIconFiles"), icons);
-    add_names(dget(p, "CFBundleIconFiles"), icons);
-    add_names(dget(p, "CFBundleIconFile"), icons);
+    add_names(dget(dget(dget(p, "CFBundleIcons"), "CFBundlePrimaryIcon"), "CFBundleIconFiles"), *icons);
+    add_names(dget(p, "CFBundleIconFiles"), *icons);
+    add_names(dget(p, "CFBundleIconFile"), *icons);
     CFRelease(p);
+    return true;
+}
+
+// {bag: <the bag as data>}, XML.
+std::string wrap_bag(const std::string& inner) {
+    CFDataRef d = CFDataCreate(nullptr, (const UInt8*)inner.data(), (CFIndex)inner.size());
+    CFStringRef k = CFSTR("bag");
+    CFDictionaryRef outer = CFDictionaryCreate(nullptr, (const void**)&k, (const void**)&d, 1,
+                                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDataRef x = CFPropertyListCreateData(nullptr, outer, kCFPropertyListXMLFormat_v1_0, 0, nullptr);
+    std::string out = x ? std::string((const char*)CFDataGetBytePtr(x), (size_t)CFDataGetLength(x)) : "";
+    if (x) CFRelease(x);
+    CFRelease(outer);
+    CFRelease(d);
+    return out;
+}
+
+// Sets keys in a guest preferences plist (binary), keeping the others.
+void set_prefs(const std::string& path, const std::vector<std::pair<const char*, CFTypeRef>>& kv) {
+    CFMutableDictionaryRef m = nullptr;
+    if (std::vector<uint8_t> b; read_whole(path, &b)) {
+        CFDataRef d = CFDataCreate(nullptr, b.data(), (CFIndex)b.size());
+        CFPropertyListRef p = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListMutableContainersAndLeaves, nullptr, nullptr);
+        CFRelease(d);
+        if (p && CFGetTypeID(p) == CFDictionaryGetTypeID()) m = (CFMutableDictionaryRef)p;
+        else if (p) CFRelease(p);
+    }
+    if (!m) m = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    for (auto& [k, v] : kv) {
+        CFStringRef ks = CFStringCreateWithCString(nullptr, k, kCFStringEncodingUTF8);
+        CFDictionarySetValue(m, ks, v);
+        CFRelease(ks);
+    }
+    CFDataRef x = CFPropertyListCreateData(nullptr, m, kCFPropertyListBinaryFormat_v1_0, 0, nullptr);
+    CFRelease(m);
+    if (!x) return;
+    replace_file(path, CFDataGetBytePtr(x), (size_t)CFDataGetLength(x), 0600);
+    CFRelease(x);
+}
+
+// The two keys that point itunesstored at our bag.
+void set_bag_prefs(const std::string& path, const std::string& bag_url) {
+    CFStringRef url = CFStringCreateWithCString(nullptr, bag_url.c_str(), kCFStringEncodingUTF8);
+    set_prefs(path, {{"InitiateSessionURL", url}, {"UnsignedBags", kCFBooleanTrue}});
+    CFRelease(url);
+}
+
+// Removes keys starting with any of `prefixes` from a guest preferences plist (if it exists).
+void drop_prefs(const std::string& path, const std::vector<const char*>& prefixes) {
+    std::vector<uint8_t> b;
+    if (!read_whole(path, &b)) return;
+    CFDataRef d = CFDataCreate(nullptr, b.data(), (CFIndex)b.size());
+    CFPropertyListRef p = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListMutableContainersAndLeaves, nullptr, nullptr);
+    CFRelease(d);
+    if (!p || CFGetTypeID(p) != CFDictionaryGetTypeID()) { if (p) CFRelease(p); return; }
+    CFMutableDictionaryRef m = (CFMutableDictionaryRef)p;
+    CFIndex n = CFDictionaryGetCount(m);
+    std::vector<const void*> keys((size_t)n);
+    CFDictionaryGetKeysAndValues(m, keys.data(), nullptr);
+    bool changed = false;
+    for (const void* k : keys) {
+        std::string ks = cfstr((CFTypeRef)k);
+        for (const char* pre : prefixes)
+            if (ks.rfind(pre, 0) == 0) { CFDictionaryRemoveValue(m, k); changed = true; break; }
+    }
+    if (changed)
+        if (CFDataRef x = CFPropertyListCreateData(nullptr, m, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
+            replace_file(path, CFDataGetBytePtr(x), (size_t)CFDataGetLength(x), 0600);
+            CFRelease(x);
+        }
+    CFRelease(m);
+}
+
+// SystemVersion.plist: ProductVersion ("" if none) and the same list, as XML, with ReleaseType Internal.
+// false: not a dictionary.
+bool system_version(const std::vector<uint8_t>& b, std::string* product_version, std::string* internal_xml) {
+    CFDataRef d = CFDataCreate(nullptr, b.data(), (CFIndex)b.size());
+    CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListMutableContainersAndLeaves, nullptr, nullptr);
+    CFRelease(d);
+    if (!pl || CFGetTypeID(pl) != CFDictionaryGetTypeID()) { if (pl) CFRelease(pl); return false; }
+    CFMutableDictionaryRef m = (CFMutableDictionaryRef)pl;
+    char ver[16] = "";
+    if (CFStringRef v = (CFStringRef)CFDictionaryGetValue(m, CFSTR("ProductVersion")); v && CFGetTypeID(v) == CFStringGetTypeID())
+        CFStringGetCString(v, ver, sizeof ver, kCFStringEncodingUTF8);
+    *product_version = ver;
+    CFDictionarySetValue(m, CFSTR("ReleaseType"), CFSTR("Internal"));
+    if (CFDataRef x = CFPropertyListCreateData(nullptr, m, kCFPropertyListXMLFormat_v1_0, 0, nullptr)) {
+        internal_xml->assign((const char*)CFDataGetBytePtr(x), (size_t)CFDataGetLength(x));
+        CFRelease(x);
+    }
+    CFRelease(m);
+    return true;
+}
+#else
+namespace pl = plat::plist;
+
+// CoreFoundation gives "" for anything but a string, and stops at a NUL.
+std::string plstr(const pl::Value* v) { return v && v->is(pl::Value::Type::String) ? std::string(v->s.c_str()) : std::string(); }
+const pl::Value* dget(const pl::Value* d, const char* k) { return d ? d->get(k) : nullptr; }
+void add_names(const pl::Value* v, std::vector<std::string>& out) {
+    if (!v) return;
+    if (v->is(pl::Value::Type::String)) { out.push_back(plstr(v)); return; }
+    if (v->is(pl::Value::Type::Array)) for (auto& e : v->a) out.push_back(plstr(&e));
+}
+
+bool parse_info_plist(const std::vector<uint8_t>& data, IpaInfo* info, std::vector<std::string>* icons) {
+    pl::Value root;
+    if (!pl::parse(data.data(), data.size(), &root)) return false;
+    const pl::Value* p = &root;
+    info->bundle_id = plstr(dget(p, "CFBundleIdentifier"));
+    info->version = plstr(dget(p, "CFBundleVersion"));
+    if (info->version.empty()) info->version = plstr(dget(p, "CFBundleShortVersionString"));
+    if (info->version.empty()) info->version = "1.0";
+    info->title = plstr(dget(p, "CFBundleDisplayName"));
+    if (info->title.empty()) info->title = plstr(dget(p, "CFBundleName"));
+    info->min_os = plstr(dget(p, "MinimumOSVersion"));
+    add_names(dget(dget(dget(p, "CFBundleIcons"), "CFBundlePrimaryIcon"), "CFBundleIconFiles"), *icons);
+    add_names(dget(p, "CFBundleIconFiles"), *icons);
+    add_names(dget(p, "CFBundleIconFile"), *icons);
+    return true;
+}
+
+std::string wrap_bag(const std::string& inner) {
+    pl::Value outer = pl::Value::dict();
+    outer.set("bag", pl::Value::data(inner.data(), inner.size()));
+    std::string out;
+    return pl::write(outer, pl::Format::Xml, &out) ? out : std::string();
+}
+
+bool load_dict(const std::vector<uint8_t>& b, pl::Value* out) {
+    return pl::parse(b.data(), b.size(), out) && out->is(pl::Value::Type::Dict);
+}
+void write_prefs(const std::string& path, const pl::Value& m) {
+    std::string out;
+    if (pl::write(m, pl::Format::Binary, &out)) replace_file(path, out.data(), out.size(), 0600);
+}
+void set_bag_prefs(const std::string& path, const std::string& bag_url) {
+    pl::Value m;
+    if (std::vector<uint8_t> b; !read_whole(path, &b) || !load_dict(b, &m)) m = pl::Value::dict();
+    m.set("InitiateSessionURL", pl::Value(bag_url));
+    m.set("UnsignedBags", pl::Value(true));
+    write_prefs(path, m);
+}
+void drop_prefs(const std::string& path, const std::vector<const char*>& prefixes) {
+    pl::Value m;
+    if (std::vector<uint8_t> b; !read_whole(path, &b) || !load_dict(b, &m)) return;
+    bool changed = false;
+    for (auto it = m.d.begin(); it != m.d.end();) {
+        bool hit = false;
+        for (const char* pre : prefixes) hit = hit || it->first.rfind(pre, 0) == 0;
+        if (hit) { it = m.d.erase(it); changed = true; }
+        else ++it;
+    }
+    if (changed) write_prefs(path, m);
+}
+
+bool system_version(const std::vector<uint8_t>& b, std::string* product_version, std::string* internal_xml) {
+    pl::Value m;
+    if (!load_dict(b, &m)) return false;
+    std::string v = plstr(m.get("ProductVersion"));
+    *product_version = v.size() < 16 ? v : std::string();
+    m.set("ReleaseType", pl::Value("Internal"));
+    pl::write(m, pl::Format::Xml, internal_xml);
+    return true;
+}
+#endif
+
+std::string lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
+
+// IPAs come from anywhere: nothing bigger than this is read into memory.
+constexpr uint64_t kMaxInfoPlist = 8u << 20, kMaxIcon = 4u << 20;
+constexpr size_t kMaxIconNames = 64;
+
+bool read_ipa_unchecked(const std::string& path, IpaInfo* info, bool want_icon) {
+    ipsw::Zip z;
+    std::string err;
+    if (!z.open(path, &err)) { logf("%s: %s", path.c_str(), err.c_str()); return false; }
+    std::string app;   // "Payload/X.app/"
+    const ipsw::ZipEntry* ent = nullptr;
+    for (auto& e : z.entries()) {
+        const std::string& n = e.name;
+        if (n.rfind("Payload/", 0) != 0) continue;
+        size_t a = n.find(".app/", 8);
+        if (a == std::string::npos || n.compare(a + 5, std::string::npos, "Info.plist") != 0) continue;
+        if (n.find('/', 8) != a + 4) continue;   // Payload/X.app/Info.plist only
+        app = n.substr(0, a + 5);
+        ent = &e;
+        break;
+    }
+    if (!ent) { logf("%s: no Payload/*.app/Info.plist", path.c_str()); return false; }
+    std::vector<uint8_t> data;
+    if (ent->csize > kMaxInfoPlist || ent->usize > kMaxInfoPlist) { logf("%s: Info.plist too large", path.c_str()); return false; }
+    if (!z.read_all(*ent, &data, &err)) { logf("%s: Info.plist: %s", path.c_str(), err.c_str()); return false; }
+    std::vector<std::string> icons;
+    if (!parse_info_plist(data, info, &icons)) { logf("%s: Info.plist does not parse", path.c_str()); return false; }
     if (info->bundle_id.empty()) { logf("%s: no CFBundleIdentifier", path.c_str()); return false; }
     if (!want_icon) return true;
+    if (icons.size() > kMaxIconNames) icons.resize(kMaxIconNames);
     icons.push_back("Icon.png");
     icons.push_back("Icon@2x.png");
     // Every candidate (name, name.png, name@2x.png), case-insensitive; the biggest file wins (sharpest on the
@@ -184,12 +422,21 @@ bool read_ipa(const std::string& path, IpaInfo* info, bool want_icon) {
     }
     const ipsw::ZipEntry* best = nullptr;
     for (auto& e : z.entries()) {
-        if (e.usize == 0 || e.usize > (4u << 20)) continue;
+        if (e.usize == 0 || e.usize > kMaxIcon || e.csize > kMaxIcon + 4096) continue;
         if (std::find(want.begin(), want.end(), lower(e.name)) == want.end()) continue;
         if (!best || e.usize > best->usize) best = &e;
     }
     if (best && !z.read_all(*best, &info->icon, &err)) info->icon.clear();
     return true;
+}
+
+bool read_ipa(const std::string& path, IpaInfo* info, bool want_icon) {
+    try {
+        return read_ipa_unchecked(path, info, want_icon);
+    } catch (const std::exception& e) {   // a damaged zip can ask for more memory than there is
+        logf("%s: %s", path.c_str(), e.what());
+        return false;
+    }
 }
 
 std::string manifest(const std::string& name, const IpaInfo& i, const std::string& base) {
@@ -220,7 +467,8 @@ std::string manifest(const std::string& name, const IpaInfo& i, const std::strin
 std::string url_bag(const std::string& base) {
     time_t now = time(nullptr);
     char ts[32];
-    strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
+    struct tm tm;
+    strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", gmtime_r(&now, &tm));
     std::string inner = std::string(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -245,96 +493,10 @@ std::string url_bag(const std::string& base) {
         // The stock iOS 6 App Store's pages, purchases and downloads (store_server.h).
         store_bag_entries(base) +
         "</dict></plist>\n";
-    CFDataRef d = CFDataCreate(nullptr, (const UInt8*)inner.data(), (CFIndex)inner.size());
-    CFStringRef k = CFSTR("bag");
-    CFDictionaryRef outer = CFDictionaryCreate(nullptr, (const void**)&k, (const void**)&d, 1,
-                                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDataRef x = CFPropertyListCreateData(nullptr, outer, kCFPropertyListXMLFormat_v1_0, 0, nullptr);
-    std::string out = x ? std::string((const char*)CFDataGetBytePtr(x), (size_t)CFDataGetLength(x)) : "";
-    if (x) CFRelease(x);
-    CFRelease(outer);
-    CFRelease(d);
-    return out;
+    return wrap_bag(inner);
 }
 
-// Sets keys in a guest preferences plist (binary), keeping the others.
-void set_prefs(const std::string& path, const std::vector<std::pair<const char*, CFTypeRef>>& kv) {
-    CFMutableDictionaryRef m = nullptr;
-    if (FILE* f = fopen(path.c_str(), "rb")) {
-        std::vector<uint8_t> b;
-        uint8_t buf[65536];
-        for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) b.insert(b.end(), buf, buf + n);
-        fclose(f);
-        CFDataRef d = CFDataCreate(nullptr, b.data(), (CFIndex)b.size());
-        CFPropertyListRef p = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListMutableContainersAndLeaves, nullptr, nullptr);
-        CFRelease(d);
-        if (p && CFGetTypeID(p) == CFDictionaryGetTypeID()) m = (CFMutableDictionaryRef)p;
-        else if (p) CFRelease(p);
-    }
-    if (!m) m = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    for (auto& [k, v] : kv) {
-        CFStringRef ks = CFStringCreateWithCString(nullptr, k, kCFStringEncodingUTF8);
-        CFDictionarySetValue(m, ks, v);
-        CFRelease(ks);
-    }
-    CFDataRef x = CFPropertyListCreateData(nullptr, m, kCFPropertyListBinaryFormat_v1_0, 0, nullptr);
-    CFRelease(m);
-    if (!x) return;
-    std::string tmp = path + ".tmp";
-    if (FILE* f = fopen(tmp.c_str(), "wb")) {
-        fwrite(CFDataGetBytePtr(x), 1, (size_t)CFDataGetLength(x), f);
-        fclose(f);
-        chmod(tmp.c_str(), 0600);
-        rename(tmp.c_str(), path.c_str());
-    }
-    CFRelease(x);
-}
-
-// Removes keys starting with any of `prefixes` from a guest preferences plist (if it exists).
-void drop_prefs(const std::string& path, const std::vector<const char*>& prefixes) {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) return;
-    std::vector<uint8_t> b;
-    uint8_t buf[65536];
-    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) b.insert(b.end(), buf, buf + n);
-    fclose(f);
-    CFDataRef d = CFDataCreate(nullptr, b.data(), (CFIndex)b.size());
-    CFPropertyListRef p = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListMutableContainersAndLeaves, nullptr, nullptr);
-    CFRelease(d);
-    if (!p || CFGetTypeID(p) != CFDictionaryGetTypeID()) { if (p) CFRelease(p); return; }
-    CFMutableDictionaryRef m = (CFMutableDictionaryRef)p;
-    CFIndex n = CFDictionaryGetCount(m);
-    std::vector<const void*> keys((size_t)n);
-    CFDictionaryGetKeysAndValues(m, keys.data(), nullptr);
-    bool changed = false;
-    for (const void* k : keys) {
-        std::string ks = cfstr((CFTypeRef)k);
-        for (const char* pre : prefixes)
-            if (ks.rfind(pre, 0) == 0) { CFDictionaryRemoveValue(m, k); changed = true; break; }
-    }
-    if (changed)
-        if (CFDataRef x = CFPropertyListCreateData(nullptr, m, kCFPropertyListBinaryFormat_v1_0, 0, nullptr)) {
-            std::string tmp = path + ".tmp";
-            if (FILE* o = fopen(tmp.c_str(), "wb")) {
-                fwrite(CFDataGetBytePtr(x), 1, (size_t)CFDataGetLength(x), o);
-                fclose(o);
-                chmod(tmp.c_str(), 0600);
-                rename(tmp.c_str(), path.c_str());
-            }
-            CFRelease(x);
-        }
-    CFRelease(m);
-}
-
-void put_side(const std::string& path, const std::string& body) {
-    std::string tmp = path + ".tmp";
-    if (FILE* f = fopen(tmp.c_str(), "w")) {
-        fwrite(body.data(), 1, body.size(), f);
-        fclose(f);
-        chmod(tmp.c_str(), 0644);
-        rename(tmp.c_str(), path.c_str());
-    }
-}
+void put_side(const std::string& path, const std::string& body) { replace_file(path, body.data(), body.size(), 0644); }
 
 void serve_file(int fd, const std::string& path, const std::string& range, bool head, bool pace = false) {
     int f = open(path.c_str(), O_RDONLY);
@@ -441,14 +603,10 @@ bool store_proxy(int fd, const std::string& method, const std::string& target, c
     if (c == std::string::npos) return false;
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return false;
-    sockaddr_in a{};
-    a.sin_len = sizeof a;
-    a.sin_family = AF_INET;
-    a.sin_port = htons((uint16_t)atoi(hp.c_str() + c + 1));
+    sockaddr_in a = inet_addr4((uint16_t)atoi(hp.c_str() + c + 1));
     inet_pton(AF_INET, hp.substr(0, c).c_str(), &a.sin_addr);
     if (connect(s, (sockaddr*)&a, sizeof a) != 0) { close(s); return false; }
-    int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    no_sigpipe(s);
     std::string rq = method + " " + target + (query.empty() ? "" : "?" + query) + " HTTP/1.1\r\nHost: " + hp +
                      "\r\nX-Store-Base: " + base + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n" +
                      (range.empty() ? "" : "Range: " + range + "\r\n") + "Connection: close\r\n\r\n" + body;
@@ -470,14 +628,14 @@ bool store_proxy(int fd, const std::string& method, const std::string& target, c
 }
 
 void handle(int fd) {
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    no_sigpipe(fd);
     struct timeval tv = {30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     std::string req;
     char buf[2048];
     while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
         ssize_t r = recv(fd, buf, sizeof buf, 0);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) { close(fd); return; }
         req.append(buf, (size_t)r);
     }
@@ -533,13 +691,19 @@ void handle(int fd) {
     std::string work = work_dir();
     logf("%s %s", method.c_str(), target.c_str());
     if ((method != "GET" && !head) || target.size() < 4 || target[0] != '/' || target[2] != '/' || name.empty() ||
-        name.find('/') != std::string::npos || name[0] == '.' || work.empty()) {
+        name.find('/') != std::string::npos || name.find('\0') != std::string::npos || name[0] == '.' || work.empty()) {
         reply(fd, 404, "Not Found", "text/plain", "not found\n", head);
         close(fd);
         return;
     }
     std::string ipa = work + "/" + name;
     char kind = target[1];
+    // The work folder is guest-writable: a link or a pipe there must not send the host elsewhere or hang it.
+    if (struct stat st; lstat(ipa.c_str(), &st) == 0 && !S_ISREG(st.st_mode)) {
+        reply(fd, 404, "Not Found", "text/plain", "not found\n", head);
+        close(fd);
+        return;
+    }
     if (kind == 'i') {
         if (!head) put_side(work + "/." + name + ".fetched", "1\n");
         serve_file(fd, ipa, range, head, /*pace=*/true);
@@ -557,6 +721,16 @@ void handle(int fd) {
     close(fd);
 }
 
+// An exception that leaves a detached thread ends the whole emulator.
+void serve_client(int fd) {
+    try {
+        handle(fd);   // closes fd as its last step
+    } catch (const std::exception& e) {
+        logf("request: %s", e.what());
+        close(fd);
+    }
+}
+
 }  // namespace
 
 static std::atomic<bool> g_reopen{false};
@@ -571,12 +745,9 @@ std::string ipa_server_start(const std::string& work_dir) {
     if (s < 0) { logf("socket: %s", strerror(errno)); return ""; }
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    sockaddr_in a{};
-    a.sin_len = sizeof a;
-    a.sin_family = AF_INET;
+    // 0: any free port, so two app instances never clash.
+    sockaddr_in a = inet_addr4((uint16_t)atoi(getenv("PURPLISH_IPA_PORT") ? getenv("PURPLISH_IPA_PORT") : "0"));
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons((uint16_t)atoi(getenv("PURPLISH_IPA_PORT") ? getenv("PURPLISH_IPA_PORT") : "0"));   // 0: any free port, so two
-                                                                                                         // app instances never clash
     socklen_t al = sizeof a;
     if (bind(s, (sockaddr*)&a, sizeof a) != 0 || listen(s, 16) != 0 || getsockname(s, (sockaddr*)&a, &al) != 0) {
         logf("bind/listen: %s", strerror(errno));
@@ -604,7 +775,8 @@ std::string ipa_server_start(const std::string& work_dir) {
                     if (c >= 0) {
                         fcntl(c, F_SETFL, fcntl(c, F_GETFL) & ~O_NONBLOCK);   // BSD: accepted sockets inherit it
                         fails = 0;
-                        std::thread(handle, c).detach();
+                        try { std::thread(serve_client, c).detach(); }
+                        catch (const std::exception& e) { logf("thread: %s", e.what()); close(c); }
                         continue;
                     }
                     if (errno == EINTR || errno == ECONNABORTED || errno == EWOULDBLOCK) continue;
@@ -616,11 +788,8 @@ std::string ipa_server_start(const std::string& work_dir) {
             int n = socket(AF_INET, SOCK_STREAM, 0);
             int one = 1;
             setsockopt(n, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-            sockaddr_in b{};
-            b.sin_len = sizeof b;
-            b.sin_family = AF_INET;
+            sockaddr_in b = inet_addr4(port);
             b.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            b.sin_port = htons(port);
             if (n >= 0 && bind(n, (sockaddr*)&b, sizeof b) == 0 && listen(n, 16) == 0) {
                 fcntl(n, F_SETFL, fcntl(n, F_GETFL) | O_NONBLOCK);
                 s = n;
@@ -650,17 +819,16 @@ void ipa_server_seed_prefs(const std::string& overlay, const std::string& base) 
     if (base.empty()) return;
     std::string dir = overlay + "/private/var/mobile/Library/Preferences";
     mkdirs(dir);
-    CFStringRef url = CFStringCreateWithCString(nullptr, (base + "/bag.xml").c_str(), kCFStringEncodingUTF8);
     // Both domains: iTunesStore.framework reads the bag URL override from one of them, StoreServices from the other.
     for (const char* dom : {"com.apple.itunesstored", "com.apple.iTunesStore"})
-        set_prefs(dir + "/" + dom + ".plist", {{"InitiateSessionURL", url}, {"UnsignedBags", kCFBooleanTrue}});
-    CFRelease(url);
+        set_bag_prefs(dir + "/" + dom + ".plist", base + "/bag.xml");
     // The server's port changes every launch, and the bag and the App Store's tab list hold absolute URLs: drop what an
     // earlier run cached (bag files + their ISURLBagExpire_* dates, AppStore's sections and navigation state).
     std::string caches = overlay + "/private/var/mobile/Library/Caches";
     for (const char* sub : {"/com.apple.iTunesStore/ISURLBag", "/com.apple.AppStore"}) {
         std::string d = caches + sub;
-        std::vector<std::string> stack{d};
+        std::vector<std::string> stack;
+        if (struct stat st; lstat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) stack.push_back(d);   // not through a link
         while (!stack.empty()) {   // rm -r below d, keeping d
             std::string cur = stack.back();
             stack.pop_back();
@@ -668,7 +836,10 @@ void ipa_server_seed_prefs(const std::string& overlay, const std::string& base) 
                 while (dirent* e = readdir(dp)) {
                     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
                     std::string p = cur + "/" + e->d_name;
-                    if (e->d_type == DT_DIR) stack.push_back(p);
+                    struct stat st;
+                    bool isdir = e->d_type == DT_DIR ||
+                                 (e->d_type == DT_UNKNOWN && lstat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+                    if (isdir) stack.push_back(p);
                     else unlink(p.c_str());
                 }
                 closedir(dp);
@@ -693,32 +864,18 @@ void ipa_server_seed_internal_build(const std::string& overlay, const std::strin
     const std::string rel = "/System/Library/CoreServices/SystemVersion.plist";
     std::string dst = overlay + rel, src = rootfs + rel;
     // Read whichever copy already exists in the overlay, else the rootfs original.
-    CFMutableDictionaryRef m = nullptr;
+    std::string ver, xml;
+    bool found = false;
     for (const std::string& p : {dst, src}) {
-        if (FILE* f = fopen(p.c_str(), "rb")) {
-            std::vector<uint8_t> b; uint8_t buf[65536];
-            for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) b.insert(b.end(), buf, buf + n);
-            fclose(f);
-            CFDataRef d = CFDataCreate(nullptr, b.data(), (CFIndex)b.size());
-            CFPropertyListRef pl = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListMutableContainersAndLeaves, nullptr, nullptr);
-            CFRelease(d);
-            if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) { m = (CFMutableDictionaryRef)pl; break; }
-            else if (pl) CFRelease(pl);
-        }
+        std::vector<uint8_t> b;
+        if (read_whole(p, &b) && (found = system_version(b, &ver, &xml))) break;
     }
-    if (!m) return;   // no SystemVersion to base it on: leave the overlay as is
-    char ver[16] = "";
-    if (CFStringRef v = (CFStringRef)CFDictionaryGetValue(m, CFSTR("ProductVersion")); v && CFGetTypeID(v) == CFStringGetTypeID())
-        CFStringGetCString(v, ver, sizeof ver, kCFStringEncodingUTF8);
-    if (atoi(ver) >= 8) {
-        CFRelease(m);
+    if (!found) return;   // no SystemVersion to base it on: leave the overlay as is
+    if (atoi(ver.c_str()) >= 8) {
         if (access(dst.c_str(), F_OK) == 0) {
             unlink(dst.c_str());   // only this function writes the overlay copy
             const std::string mg = overlay + "/private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist";
-            if (FILE* f = fopen(mg.c_str(), "rb")) {
-                std::vector<uint8_t> b; uint8_t buf[65536];
-                for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) b.insert(b.end(), buf, buf + n);
-                fclose(f);
+            if (std::vector<uint8_t> b; read_whole(mg, &b)) {
                 // base64(MD5("MGCopyAnswerReleaseType"))[:22], the cached ReleaseType answer
                 static const char key[] = "9UCjT7Qfi4xLVvPAKIzTCQ";
                 if (std::search(b.begin(), b.end(), key, key + sizeof key - 1) != b.end()) unlink(mg.c_str());
@@ -726,19 +883,9 @@ void ipa_server_seed_internal_build(const std::string& overlay, const std::strin
         }
         return;
     }
-    CFDictionarySetValue(m, CFSTR("ReleaseType"), CFSTR("Internal"));
-    CFDataRef x = CFPropertyListCreateData(nullptr, m, kCFPropertyListXMLFormat_v1_0, 0, nullptr);
-    CFRelease(m);
-    if (!x) return;
+    if (xml.empty()) return;
     mkdirs(overlay + "/System/Library/CoreServices");
-    std::string tmp = dst + ".tmp";
-    if (FILE* f = fopen(tmp.c_str(), "wb")) {
-        fwrite(CFDataGetBytePtr(x), 1, (size_t)CFDataGetLength(x), f);
-        fclose(f);
-        chmod(tmp.c_str(), 0644);
-        rename(tmp.c_str(), dst.c_str());
-    }
-    CFRelease(x);
+    replace_file(dst, xml.data(), xml.size(), 0644);
 }
 
 // "4.3" vs "4.2.1": compares dotted numbers field by field (missing fields are 0). <0, 0, >0.
