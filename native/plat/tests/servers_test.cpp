@@ -643,6 +643,24 @@ void hostile(const std::string&) {
         ask("hostile-buy", "POST", "/s/buy", "", body);
     CHECK(get("still-up", "/bag.xml").status == 200, "still up");
     remove_tree(w + "dir.ipa");
+
+    // Links the guest plants higher up: in the path of the media folder, and of the preferences.
+    const std::string ov = g_fix + "/linked", out = g_fix + "/outside", media = ov + "/private/var/mobile/Media";
+    remove_tree(ov);
+    remove_tree(out);
+    put(out + "/Purplish/work/game.ipa", good);
+    put(out + "/Caches/com.apple.AppStore/keep", "x");
+    mkdirs(ov + "/private/var/mobile/Library");
+    CHECK(symlink(out.c_str(), media.c_str()) == 0, "media link");
+    CHECK(symlink((out + "/Caches").c_str(), (ov + "/private/var/mobile/Library/Caches").c_str()) == 0, "caches link");
+    const std::string base = ipa_server_start(media + "/Purplish/work");
+    CHECK(raw_request("GET /m/game.ipa HTTP/1.1\r\n\r\n").status == 404, "linked media folder");
+    CHECK(raw_request("GET /i/game.ipa HTTP/1.1\r\n\r\n").status == 404, "linked media folder, download");
+    CHECK(access((out + "/Purplish/work/.game.ipa.info").c_str(), F_OK) != 0 &&
+              access((out + "/Purplish/work/.game.ipa.fetched").c_str(), F_OK) != 0, "nothing written through a link");
+    ipa_server_seed_prefs(ov, base);
+    CHECK(access((out + "/Caches/com.apple.AppStore/keep").c_str(), F_OK) == 0, "nothing removed through a link");
+    ipa_server_start(g_fix + "/work");
 }
 #endif
 

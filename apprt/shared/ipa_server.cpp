@@ -134,6 +134,31 @@ void reply(int fd, int code, const char* status, const std::string& type, const 
 }
 
 // ---- files ----
+// The overlay and its media folder are written by the guest, and a link it plants there would send the host
+// elsewhere. Below `root`, the parts of `rel` ("a/b/c") are used only when none of them is one.
+bool no_links(const std::string& root, const std::string& rel) {
+    for (size_t b = 0; b != std::string::npos;) {
+        b = rel.find('/', b + 1);
+        struct stat st;
+        if (lstat((root + "/" + rel.substr(0, b)).c_str(), &st) != 0) return errno == ENOENT;
+        if (S_ISLNK(st.st_mode)) return false;
+    }
+    return true;
+}
+// The work folder, opened part by part from the overlay down when it is the guest's media folder.
+int open_work(const std::string& work) {
+    static const char kTail[] = "/private/var/mobile/Media/Purplish/work";
+    const size_t n = sizeof kTail - 1;
+    if (work.size() < n || work.compare(work.size() - n, n, kTail) != 0) return open(work.c_str(), O_RDONLY | O_DIRECTORY);
+    int fd = open(work.substr(0, work.size() - n).c_str(), O_RDONLY | O_DIRECTORY);
+    for (const char* part : {"private", "var", "mobile", "Media", "Purplish", "work"}) {
+        if (fd < 0) break;
+        int next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        close(fd);
+        fd = next;
+    }
+    return fd;
+}
 bool read_whole(const std::string& path, std::vector<uint8_t>* b) {
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
@@ -496,10 +521,20 @@ std::string url_bag(const std::string& base) {
     return wrap_bag(inner);
 }
 
-void put_side(const std::string& path, const std::string& body) { replace_file(path, body.data(), body.size(), 0644); }
+// A side file in the work folder, through a temporary name, so a link at either name is replaced, not followed.
+void put_side(int dir, const std::string& name, const std::string& body) {
+    const std::string tmp = name + ".tmp";
+    unlinkat(dir, tmp.c_str(), 0);
+    int fd = openat(dir, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    bool ok = write(fd, body.data(), body.size()) == (ssize_t)body.size();
+    fchmod(fd, 0644);
+    close(fd);
+    if (!ok || renameat(dir, tmp.c_str(), dir, name.c_str()) != 0) unlinkat(dir, tmp.c_str(), 0);
+}
 
-void serve_file(int fd, const std::string& path, const std::string& range, bool head, bool pace = false) {
-    int f = open(path.c_str(), O_RDONLY);
+// f: the open file (closed here), or < 0.
+void serve_fd(int fd, int f, const std::string& range, bool head, bool pace) {
     struct stat st;
     if (f < 0 || fstat(f, &st) != 0) {
         if (f >= 0) close(f);
@@ -556,6 +591,9 @@ void serve_file(int fd, const std::string& path, const std::string& range, bool 
         }
     }
     close(f);
+}
+void serve_file(int fd, const std::string& path, const std::string& range, bool head) {
+    serve_fd(fd, open(path.c_str(), O_RDONLY), range, head, false);
 }
 
 // A body produced while it is sent (store_server: an IPA proxied from the Internet Archive). Range "bytes=a-[b]" honoured.
@@ -699,14 +737,13 @@ void handle(int fd) {
     std::string ipa = work + "/" + name;
     char kind = target[1];
     // The work folder is guest-writable: a link or a pipe there must not send the host elsewhere or hang it.
-    if (struct stat st; lstat(ipa.c_str(), &st) == 0 && !S_ISREG(st.st_mode)) {
+    int dir = open_work(work);
+    struct stat st;
+    if (dir < 0 || (fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(st.st_mode))) {
         reply(fd, 404, "Not Found", "text/plain", "not found\n", head);
-        close(fd);
-        return;
-    }
-    if (kind == 'i') {
-        if (!head) put_side(work + "/." + name + ".fetched", "1\n");
-        serve_file(fd, ipa, range, head, /*pace=*/true);
+    } else if (kind == 'i') {
+        if (!head) put_side(dir, "." + name + ".fetched", "1\n");
+        serve_fd(fd, openat(dir, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK), range, head, /*pace=*/true);
     } else if (kind == 'm' || kind == 'c') {
         IpaInfo info;
         if (!read_ipa(ipa, &info, true)) reply(fd, 404, "Not Found", "text/plain", "no such IPA\n", head);
@@ -714,10 +751,11 @@ void handle(int fd) {
             if (info.icon.empty()) reply(fd, 404, "Not Found", "text/plain", "no icon\n", head);
             else reply(fd, 200, "OK", "image/png", std::string(info.icon.begin(), info.icon.end()), head);
         } else {
-            put_side(work + "/." + name + ".info", info.bundle_id + "\t" + info.version + "\t" + info.title + "\n");
+            put_side(dir, "." + name + ".info", info.bundle_id + "\t" + info.version + "\t" + info.title + "\n");
             reply(fd, 200, "OK", "text/xml", manifest(name, info, base), head);
         }
     } else reply(fd, 404, "Not Found", "text/plain", "not found\n", head);
+    if (dir >= 0) close(dir);
     close(fd);
 }
 
@@ -817,6 +855,12 @@ static void mkdirs(const std::string& path) {   // mkdir -p
 // ipa_server_seed_internal_build). Call before iOS boots (itunesstored reads its preferences at launch).
 void ipa_server_seed_prefs(const std::string& overlay, const std::string& base) {
     if (base.empty()) return;
+    for (const char* sub : {"private/var/mobile/Library/Preferences/com.apple.itunesstored.plist",
+                            "private/var/mobile/Library/Preferences/com.apple.iTunesStore.plist",
+                            "private/var/mobile/Library/Preferences/com.apple.AppStore.plist",
+                            "private/var/mobile/Library/Caches/com.apple.iTunesStore/ISURLBag",
+                            "private/var/mobile/Library/Caches/com.apple.AppStore"})
+        if (!no_links(overlay, sub)) { logf("%s: a link in the path: the overlay's preferences are left alone", sub); return; }
     std::string dir = overlay + "/private/var/mobile/Library/Preferences";
     mkdirs(dir);
     // Both domains: iTunesStore.framework reads the bag URL override from one of them, StoreServices from the other.
@@ -863,6 +907,9 @@ void ipa_server_seed_prefs(const std::string& overlay, const std::string& base) 
 void ipa_server_seed_internal_build(const std::string& overlay, const std::string& rootfs) {
     const std::string rel = "/System/Library/CoreServices/SystemVersion.plist";
     std::string dst = overlay + rel, src = rootfs + rel;
+    for (const char* sub : {"System/Library/CoreServices/SystemVersion.plist",
+                            "private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist"})
+        if (!no_links(overlay, sub)) { logf("%s: a link in the path: left alone", sub); return; }
     // Read whichever copy already exists in the overlay, else the rootfs original.
     std::string ver, xml;
     bool found = false;
