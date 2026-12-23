@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -288,6 +289,23 @@ void watch_for_stop(const std::string& name) {
     g_cut_len = n < (int)sizeof g_cut_line ? n : (int)sizeof g_cut_line - 1;
 }
 
+// Added to a failure when the disk is the likely reason: iOS only says that unpacking or installing failed. At the
+// peak an install holds two copies of the IPA (ours and the App Store download) and the unpacked app.
+std::string space_hint(const std::string& overlay, const std::string& path) {
+    struct stat st;
+    struct statvfs disk;
+    if (stat(path.c_str(), &st) != 0 || statvfs(overlay.c_str(), &disk) != 0) return "";
+    uint64_t need = 2 * (uint64_t)st.st_size;
+    ipsw::Zip zip;
+    std::string error;
+    if (zip.open(path, &error))
+        for (const auto& e : zip.entries()) need += e.usize;
+    const uint64_t left = (uint64_t)disk.f_bavail * disk.f_frsize;
+    if (left >= need) return "";
+    return " (the disk holding the overlay has " + std::to_string(left >> 20) + " MB free, and this install needs about " +
+           std::to_string((need >> 20) + 1) + " MB)";
+}
+
 // Hand over one IPA and follow it, with the fixed DONE / FAILED lines.
 bool install_one(const std::string& overlay, const std::string& path, const std::function<bool()>& stop) {
     const double t0 = now_s();
@@ -302,6 +320,7 @@ bool install_one(const std::string& overlay, const std::string& path, const std:
             logf("DONE %s: installed %s in %.0f s", name.c_str(), bundle.c_str(), now_s() - t0);
             return true;
         }
+        error += space_hint(overlay, path);
     }
     logf("FAILED %s: %s", name.empty() ? base_name(path).c_str() : name.c_str(), error.c_str());
     return false;
