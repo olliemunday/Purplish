@@ -1,0 +1,340 @@
+== pipe read, level
+  empty: 0
+  5 bytes: 1 {rd READ ADD ff=0x0 data=5 ud=1}
+  again: 1 {rd READ ADD ff=0x0 data=5 ud=1}
+  poll kq with data: readable
+  after reading 2: 1 {rd READ ADD ff=0x0 data=3 ud=1}
+  poll kq drained, before kevent: readable
+  drained: 0
+  poll kq drained: not readable
+  writer closed: 1 {rd READ ADD|EOF ff=0x0 data=0 ud=1}
+  writer closed again: 1 {rd READ ADD|EOF ff=0x0 data=0 ud=1}
+  reader closed: 0
+  data then EOF: 1 {rd READ ADD|EOF ff=0x0 data=3 ud=2}
+  EOF only: 1 {rd READ ADD|EOF ff=0x0 data=0 ud=2}
+== pipe write
+  empty pipe: 1 {wr WRITE ADD ff=0x0 data>0 ud=1}
+  full pipe: 0
+  poll kq, full pipe: not readable
+  drained: 1 {wr WRITE ADD ff=0x0 data>0 ud=1}
+  reader closed: 1 {wr WRITE ADD|EOF ff=0x0 ud=1}
+== EV_CLEAR
+  first: 1 {rd READ ADD|CLEAR ff=0x0 data=3 ud=1}
+  no new data: 0
+  poll kq: not readable
+  new data: 1 {rd READ ADD|CLEAR ff=0x0 data=5 ud=1}
+  after partial read: 1 {rd READ ADD|CLEAR ff=0x0 data=4 ud=1}
+  re-ADD with data waiting: 1 {rd READ ADD|CLEAR ff=0x0 data=4 ud=2}
+  then: 0
+  ENABLE with data waiting: 1 {rd READ ADD|CLEAR ff=0x0 data=4 ud=3}
+  writer closed: 1 {rd READ ADD|CLEAR|EOF ff=0x0 data=4 ud=3}
+  writer closed again: 0
+== EV_DISPATCH
+  first: 1 {rd READ ADD|DISPATCH ff=0x0 data=3 ud=1}
+  disabled: 0
+  new data while disabled: 0
+  poll kq while disabled: not readable
+  enabled: 1 {rd READ ADD|DISPATCH ff=0x0 data=4 ud=2}
+  disabled again: 0
+  enabled, no data: 0
+  data after enable: 1 {rd READ ADD|DISPATCH ff=0x0 data=2 ud=3}
+  re-ADD (no ENABLE flag): 0
+== EV_ONESHOT, EV_DISABLE, delete while pending
+  oneshot: 1 {rd READ ADD|ONESHOT ff=0x0 data=1 ud=1}
+  gone: 0
+  change READ DELETE: -1 ENOENT
+  added disabled: 0
+  poll kq: not readable
+  enabled: 1 {rd READ ADD|DISABLE ff=0x0 data=1 ud=3}
+  disabled: 0
+  poll kq: not readable
+  ADD enables: 0
+  deleted while pending: 0
+  poll kq: not readable
+  change READ DELETE: -1 ENOENT
+  change READ ENABLE: -1 ENOENT
+== receipts and change errors
+  receipts: 2 {rd READ ADD|RECEIPT|ERROR err=0 ud=1} {wr WRITE ADD|RECEIPT|ERROR err=0 ud=2}
+  pending after receipts: 2 {rd READ ADD|RECEIPT ff=0x0 data>0 ud=1} {wr WRITE ADD|RECEIPT ff=0x0 data>0 ud=2}
+  bad+good, room: 1 {#7 USER DELETE|ERROR err=ENOENT ud=3}
+  good,bad,good with no room: -1 ENOENT
+  what was applied: 0
+  two bad, room for one: -1 ENOENT
+  no changes, no room: 0
+== unix stream socket
+  idle: 1 {a WRITE ADD ff=0x0 data>0 ud=2}
+  4 bytes: 2 {a READ ADD ff=0x0 data>0 ud=1} {a WRITE ADD ff=0x0 data>0 ud=2}
+  write deleted: 1 {a READ ADD ff=0x0 data=4 ud=1}
+  peer shutdown(WR): 1 {a READ ADD|EOF ff=0x0 data=0 ud=1}
+  both knotes: 2 {a READ ADD|EOF ff=0x0 data=0 ud=1} {a WRITE ADD ff=0x0 data>0 ud=3}
+  peer closed: 2 {a READ ADD|EOF ff=0x0 ud=1} {a WRITE ADD|EOF ff=0x0 ud=3}
+  closed: 0
+  own shutdown(RD): 1 {a READ ADD|EOF ff=0x0 data=0 ud=1}
+== read and write knotes on one fd
+  read, clear: 1 {a READ ADD|CLEAR ff=0x0 data=2 ud=1}
+  write added: 1 {a WRITE ADD|CLEAR ff=0x0 data>0 ud=2}
+  nothing new: 0
+  new data: 1 {a READ ADD|CLEAR ff=0x0 data>0 ud=1}
+  read deleted: 0
+== NOTE_LOWAT
+  4 of 10: 0
+  poll kq: not readable
+  10 of 10: 1 {a READ ADD ff=0x0 data=10 ud=1}
+  again: 1 {a READ ADD ff=0x0 data=10 ud=1}
+  below again: 0
+  10 again: 1 {a READ ADD ff=0x0 data=10 ud=1}
+  EOF below lowat: 1 {a READ ADD|EOF ff=0x0 data=2 ud=1}
+== tcp
+  no connection: 0
+  two waiting: 1 {lsn READ ADD ff=0x0 data=2 ud=1}
+  one waiting: 1 {lsn READ ADD ff=0x0 data=1 ud=1}
+  none waiting: 0
+  connected: 1 {s1 WRITE ADD ff=0x0 data>0 ud=3}
+  2 bytes: 1 {s1 READ ADD ff=0x0 data=2 ud=2}
+  reset by peer: 1 {s1 READ ADD|EOF ff=ECONNRESET data=0 ud=2}
+  reset again: 1 {s1 READ ADD|EOF ff=ECONNRESET data=0 ud=2}
+  SO_ERROR after reset: ECONNRESET
+  peer FIN: 1 {s2 READ ADD|EOF ff=0x0 data=0 ud=4}
+  write after peer FIN: 2 {s2 READ ADD|EOF ff=0x0 data=0 ud=4} {s2 WRITE ADD ff=0x0 data>0 ud=5}
+  connect: EINPROGRESS
+  refused, write: 1 {c3 WRITE ADD|EOF ff=ECONNREFUSED ud=6}
+  SO_ERROR: ECONNREFUSED
+  SO_ERROR again: 0
+  read knote on a socket not yet connected: 0
+  poll kq: not readable
+  connected later, data: 1 {c4 READ ADD ff=0x0 data=2 ud=7}
+  connect completes: 1 {c5 WRITE ADD|ONESHOT ff=0x0 data>0 ud=8}
+  SO_ERROR: 0
+== udp and unix listener
+  udp idle: 0
+  udp 5 bytes: 1 {udp READ ADD ff=0x0 data>=5 ud=1}
+  udp read: 0
+  udp writable: 1 {udp WRITE ADD ff=0x0 data>0 ud=2}
+  unix listener idle: 0
+  one connection: 1 {ulsn READ ADD ff=0x0 data=1 ud=3}
+  accepted: 0
+== EVFILT_SOCK
+  connected: 0
+  data: 0
+  peer shutdown(WR): 1 {s SOCK ADD|CLEAR ff=0x2 ud=1}
+  again: 0
+== regular file
+  10 bytes, offset 0: 1 {f READ ADD ff=0x0 data=10 ud=1}
+  offset 4: 1 {f READ ADD ff=0x0 data=6 ud=1}
+  poll kq: readable
+  at end: 0
+  poll kq: not readable
+  grown by 3: 1 {f READ ADD ff=0x0 data=3 ud=1}
+  at end again: 0
+  after lseek to 0, no file change: 1 {f READ ADD ff=0x0 data=13 ud=1}
+  at end by lseek: 0
+  truncated below offset: 1 {f READ ADD ff=0x0 data=-9 ud=1}
+  clear, 4 bytes: 1 {f READ ADD|CLEAR ff=0x0 data=4 ud=2}
+  clear, again: 0
+  clear, grown: 1 {f READ ADD|CLEAR ff=0x0 data=8 ud=2}
+  write filter: 1 {w WRITE ADD ff=0x0 data=1 ud=3}
+  change READ ADD: -1 EINVAL
+  /dev/zero read: 0
+  change READ DELETE: -1 ENOENT
+  change READ ADD: -1 EINVAL
+  change WRITE ADD: -1 EINVAL
+  /dev/null: 0
+== fifo
+  no writer yet: 0
+  writer open: 0
+  3 bytes: 1 {fr READ ADD ff=0x0 data=3 ud=1}
+  writer closed, data left: 1 {fr READ ADD ff=0x0 data=3 ud=1}
+  writer closed, drained: 0
+  writer back: 0
+  1 byte: 1 {fr READ ADD ff=0x0 data=1 ud=1}
+  write knote: 2 {fr READ ADD ff=0x0 data>0 ud=1} {fw WRITE ADD ff=0x0 data>0 ud=2}
+  reader closed: 1 {fw WRITE ADD ff=0x0 ud=2}
+== tty
+  slave idle: 0
+  2 bytes to slave: 1 {slave READ ADD ff=0x0 data=2 ud=1}
+  slave drained: 0
+  3 bytes to master: 1 {master READ ADD ff=0x0 data=3 ud=2}
+  master writable: 1 {master WRITE ADD ff=0x0 data=0 ud=3}
+  slave closed: 1 {master READ ADD|EOF ff=0x0 ud=2}
+== dup, close, reuse, two kqueues
+  fd and dup: 2 {rd READ ADD ff=0x0 data=1 ud=1} {rddup READ ADD ff=0x0 data=1 ud=2}
+  second kqueue: 1 {rd READ ADD ff=0x0 data=1 ud=3}
+  original closed: 1 {rddup READ ADD ff=0x0 data=1 ud=2}
+  second kqueue after close: 0
+  poll kq2: not readable
+  number reused, only the dup: 1 {rddup READ ADD ff=0x0 data=1 ud=2}
+  number reused: 0
+  new knote on the number: 1 {new READ ADD ff=0x0 data=1 ud=4}
+  dup closed: 0
+  all closed: 0
+== size of the event list
+  room for one, three calls: 1 1 1, 1st/2nd differ yes, 1st/3rd same yes
+  three ready, room for one, nine calls: {#5 USER ADD ff=0x1000000 data=0 ud=3} x3 {p1 READ ADD ff=0x0 data=1 ud=1} x3 {p2 READ ADD ff=0x0 data=1 ud=2} x3
+  room for all: 3 {#5 USER ADD ff=0x1000000 data=0 ud=3} {p1 READ ADD ff=0x0 data=1 ud=1} {p2 READ ADD ff=0x0 data=1 ud=2}
+== EV_UDATA_SPECIFIC and EV_DISPATCH2
+  two knotes by udata: 2 {rd READ ADD|UDS ff=0x0 data=1 ud=1} {rd READ ADD|UDS ff=0x0 data=1 ud=2}
+  first deleted: 1 {rd READ ADD|UDS ff=0x0 data=1 ud=2}
+  both deleted: 0
+  dispatch2: 1 {rd READ ADD|DISPATCH|UDS ff=0x0 data=1 ud=3}
+  change READ DELETE|DISPATCH|UDS: -1 EINPROGRESS
+  deferred delete, still disabled: 0
+  enabled: 1 {rd READ DELETE|ONESHOT|DISPATCH|UDS ff=0x0 data=0 ud=3}
+  after: 0
+  change READ DELETE|UDS: -1 ENOENT
+  delete while enabled: 0
+== vnode, file
+  nothing yet: 0
+  overwrite: 1 {v VNODE ADD|CLEAR ff=WRITE data=0 ud=1}
+  cleared: 0
+  append: 1 {v VNODE ADD|CLEAR ff=WRITE|EXTEND data=0 ud=1}
+  append and overwrite, one call: 1 {v VNODE ADD|CLEAR ff=WRITE|EXTEND data=0 ud=1}
+  truncate shorter: 1 {v VNODE ADD|CLEAR ff=ATTRIB data=0 ud=1}
+  truncate longer: 1 {v VNODE ADD|CLEAR ff=EXTEND|ATTRIB data=0 ud=1}
+  chmod: 1 {v VNODE ADD|CLEAR ff=ATTRIB data=0 ud=1}
+  utimes: 1 {v VNODE ADD|CLEAR ff=ATTRIB data=0 ud=1}
+  hard link added: 1 {v VNODE ADD|CLEAR ff=LINK data=0 ud=1}
+  hard link removed: 1 {v VNODE ADD|CLEAR ff=DELETE|LINK data=0 ud=1}
+  rename: 1 {v VNODE ADD|CLEAR ff=RENAME data=0 ud=1}
+  rename back: 1 {v VNODE ADD|CLEAR ff=RENAME data=0 ud=1}
+  poll kq with a vnode change: readable
+  chmod and rename, one call: 1 {v VNODE ADD|CLEAR ff=ATTRIB|RENAME data=0 ud=1}
+  back: 1 {v VNODE ADD|CLEAR ff=RENAME data=0 ud=1}
+  unlink while open: 1 {v VNODE ADD|CLEAR ff=DELETE|LINK data=0 ud=1}
+  write after unlink: 1 {v VNODE ADD|CLEAR ff=WRITE data=0 ud=1}
+  closed: 0
+== vnode, masks, level, disable, two kqueues
+  change before the knote: 0
+  write, not asked for: 0
+  chmod, asked for: 1 {m VNODE ADD ff=ATTRIB data=0 ud=1}
+  level, again: 1 {m VNODE ADD ff=ATTRIB data=0 ud=1}
+  deleted: 0
+  two knotes, write: 1 {m VNODE ADD|CLEAR ff=WRITE data=0 ud=2}
+  other kqueue, write: 1 {m VNODE ADD|CLEAR ff=WRITE data=0 ud=4}
+  two knotes, chmod: 2 {m VNODE ADD|CLEAR ff=ATTRIB data=0 ud=2} {m2 VNODE ADD|CLEAR ff=ATTRIB data=0 ud=3}
+  other kqueue, chmod: 0
+  disabled: 0
+  enabled: what happened meanwhile: 1 {m VNODE ADD|CLEAR ff=WRITE|ATTRIB data=0 ud=2}
+  watched fd closed: 0
+  watched fd closed, other kqueue: 0
+== vnode, rename over a watched file
+  replaced: 1 {t VNODE ADD|CLEAR ff=DELETE data=0 ud=1}
+== vnode, directory
+  nothing yet: 0
+  file created: 1 {d VNODE ADD|CLEAR ff=WRITE data=0 ud=1}
+  file in it written and chmodded: 0
+  file renamed inside: 1 {d VNODE ADD|CLEAR ff=WRITE data=0 ud=1}
+  file moved out: 1 {d VNODE ADD|CLEAR ff=WRITE data=0 ud=1}
+  file moved in: 1 {d VNODE ADD|CLEAR ff=WRITE data=0 ud=1}
+  file removed: 1 {d VNODE ADD|CLEAR ff=WRITE data=0 ud=1}
+  subdirectory made: 1 {d VNODE ADD|CLEAR ff=WRITE|LINK data=0 ud=1}
+  subdirectory removed: 1 {d VNODE ADD|CLEAR ff=WRITE|LINK data=0 ud=1}
+  directory chmod: 1 {d VNODE ADD|CLEAR ff=ATTRIB data=0 ud=1}
+  directory renamed: 1 {d VNODE ADD|CLEAR ff=RENAME data=0 ud=1}
+  file created after rename: 1 {d VNODE ADD|CLEAR ff=WRITE data=0 ud=1}
+  file removed after rename: 1 {d VNODE ADD|CLEAR ff=WRITE data=0 ud=1}
+  directory removed: 1 {d VNODE ADD|CLEAR ff=DELETE|LINK data=0 ud=1}
+== timers
+  before 30 ms: 0
+  first expiry: 1 {#1 TIMER ADD|CLEAR ff=0x0 data=1 ud=1}
+  after 3 more periods: 1 {#1 TIMER ADD|CLEAR ff=0x0 data>=3 ud=1}
+  poll kq just after: not readable
+  poll kq after a period: readable
+  deleted: 0
+  oneshot: 1 {#2 TIMER ADD|ONESHOT|CLEAR ff=0x0 data=1 ud=2}
+  gone: 0
+  change TIMER DELETE: -1 ENOENT
+  microseconds: 1 {#3 TIMER ADD|ONESHOT|CLEAR ff=0x0 data=1 ud=3}
+  nanoseconds: 1 {#4 TIMER ADD|ONESHOT|CLEAR ff=0x0 data=1 ud=4}
+  seconds: 1 {#5 TIMER ADD|ONESHOT|CLEAR ff=0x0 data=1 ud=5}
+  seconds took about 1 s: yes
+  absolute, early: 0
+  absolute: 1 {#6 TIMER ADD|ONESHOT|CLEAR ff=0x0 ud=6}
+  absolute, once only: 0
+  change TIMER DELETE: -1 ENOENT
+  absolute in the past: 1 {#7 TIMER ADD|ONESHOT|CLEAR ff=0x0 ud=7}
+  absolute in the past, once only: 0
+  change TIMER DELETE: -1 ENOENT
+  absolute seconds, now: 1 {#8 TIMER ADD|ONESHOT|CLEAR ff=0x0 ud=8}
+  disabled: 0
+  poll kq: not readable
+  enabled: 1 {#9 TIMER ADD|CLEAR ff=0x0 data>0 ud=9}
+  period made longer: 0
+  period made shorter: 1 {#9 TIMER ADD|CLEAR ff=0x0 data>0 ud=11}
+  dispatch: 1 {#10 TIMER ADD|CLEAR|DISPATCH ff=0x0 data=1 ud=12}
+  dispatch, disabled: 0
+  dispatch, enabled: 1 {#10 TIMER ADD|CLEAR|DISPATCH ff=0x0 data>0 ud=12}
+  zero timeout oneshot: 1 {#11 TIMER ADD|ONESHOT|CLEAR ff=0x0 ud=13}
+  expired, then deleted: 0
+== EVFILT_USER
+  added: 0
+  triggered: 1 {#1 USER ADD ff=0x0 data=11 ud=2}
+  level, again: 1 {#1 USER ADD ff=0x0 data=11 ud=2}
+  poll kq: readable
+  poll kq: not readable
+  change USER 0: -1 ENOENT
+  FFNOP: 1 {#2 USER ADD|CLEAR ff=0xc0000005 data=7 ud=3}
+  cleared: 0
+  not triggered: 0
+  COPY, OR, AND: 1 {#2 USER ADD|CLEAR ff=0x3 data=0 ud=3}
+  after clear: 1 {#2 USER ADD|CLEAR ff=0x3 data=0 ud=3}
+  triggered while disabled: 0
+  poll kq: not readable
+  enabled: 1 {#2 USER ADD|CLEAR ff=0x9 data=0 ud=3}
+  add with trigger, dispatch: 1 {#3 USER ADD|DISPATCH ff=0x1000000 data=0 ud=4}
+  disabled: 0
+  enabled: 1 {#3 USER ADD|DISPATCH ff=0x1000000 data=0 ud=4}
+  oneshot: 1 {#4 USER ADD|ONESHOT ff=0x0 data=0 ud=5}
+  change USER 0: -1 ENOENT
+  deleted while pending: 0
+== nested and polled kqueues
+  poll inner, idle: not readable
+  idle: 0
+  poll inner, pipe data: readable
+  pipe data: 1 {inner READ ADD ff=0x0 data=1 ud=3}
+  again: 1 {inner READ ADD ff=0x0 data=1 ud=3}
+  plus user: 1 {inner READ ADD ff=0x0 data=2 ud=3}
+  inner: 2 {#1 USER ADD|CLEAR ff=0x0 data=0 ud=0} {rd READ ADD ff=0x0 data=1 ud=1}
+  user taken: 1 {inner READ ADD ff=0x0 data=1 ud=3}
+  pipe drained: 1 {inner READ ADD ff=0x0 data=1 ud=3}
+  inner, nothing: 0
+  poll inner: not readable
+  poll outer: readable
+  poll inner, user triggered: readable
+  poll outer: readable
+  user only: 1 {inner READ ADD ff=0x0 data=1 ud=3}
+  inner: 1 {#1 USER ADD|CLEAR ff=0x0 data=0 ud=0}
+  after: 0
+  outer clear: 1 {inner READ ADD|CLEAR ff=0x0 data=1 ud=4}
+  outer clear, again: 0
+  inner: 1 {#1 USER ADD|CLEAR ff=0x0 data=0 ud=0}
+  outer clear, new pipe data: 1 {inner READ ADD|CLEAR ff=0x0 data=1 ud=4}
+  inner: 0
+  timer in the inner one: 1 {inner READ ADD ff=0x0 data=1 ud=5}
+  inner: 1 {#3 TIMER ADD|ONESHOT|CLEAR ff=0x0 data=1 ud=6}
+  after timer: 0
+  dispatch in the inner one: 1 {inner READ ADD ff=0x0 data=1 ud=5}
+  still there: 1 {inner READ ADD ff=0x0 data=1 ud=5}
+  inner takes it: 1 {rd READ ADD ff=0x0 data=1 ud=7}
+  after: 1 {inner READ ADD ff=0x0 data=1 ud=5}
+  poll inner: readable
+  inner closed: 0
+== timeouts
+  zero: 0
+  zero returned at once: yes
+  60 ms: 0
+  waited about 60 ms: yes
+  0.5 ms: 0
+  huge timeout with data: 1 at once yes
+  no timeout with data: 1
+== changes from another thread while one waits
+  trigger: 1 {#1 USER ADD|CLEAR ff=0x0 data=0 ud=2} woke after the change yes
+  data arrives: 1 {rd READ ADD ff=0x0 data=1 ud=1} woke after the change yes
+  enable a ready knote: 1 {rd READ ADD ff=0x0 data=1 ud=3} woke after the change yes
+  add a ready knote: 1 {rd READ ADD ff=0x0 data=1 ud=4} woke after the change yes
+  add a timer: 1 {#9 TIMER ADD|ONESHOT|CLEAR ff=0x0 data=1 ud=5} woke after the change yes
+  file changes: 1 {th VNODE ADD|CLEAR ff=ATTRIB data=0 ud=6} woke after the change yes
+== signal while waiting
+  SA_RESTART 0: -1 EINTR
+  SA_RESTART 1: -1 EINTR
+  change and wait, interrupted: -1 EINTR
+  the change was applied: 1 {#2 USER ADD ff=0x0 data=0 ud=7}
