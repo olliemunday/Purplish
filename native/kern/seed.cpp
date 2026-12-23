@@ -32,7 +32,7 @@ namespace plist = plat::plist;
 using plist::Format;
 using plist::Value;
 using Type = Value::Type;
-constexpr double kEpoch2001 = 978307200;   // 2001-01-01, where plist dates start, in Unix time
+[[maybe_unused]] constexpr double kEpoch2001 = 978307200;   // 2001-01-01, where plist dates start, in Unix time (keychain rows)
 
 static bool is_true(const Value* v) { return v && v->type == Type::Bool && v->b; }
 static bool is_false(const Value* v) { return v && v->type == Type::Bool && !v->b; }
