@@ -12,6 +12,7 @@
 // opening files and directory listing (kern/vfs.cpp, getdirentries in kern/bsd_file.cpp),
 // path-based calls (stat, mkdir, rename, xattrs ...), loader/macho.cpp and the exec magic check.
 #pragma once
+#include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <fcntl.h>
@@ -46,6 +47,8 @@ HOSTIO_FN ssize_t readv(int h, const iovec* v, int n);
 HOSTIO_FN ssize_t writev(int h, const iovec* v, int n);
 // --- file state ---
 HOSTIO_FN int close(int h);
+// dup2 over a number in use closes it: as close(), its knotes go first.
+HOSTIO_FN int dup2(int from, int h);
 HOSTIO_FN int fstat(int h, struct stat* st);
 HOSTIO_FN off_t lseek(int h, off_t off, int whence);
 HOSTIO_FN int ftruncate(int h, off_t len);
@@ -81,6 +84,9 @@ HOSTIO_FN int poll(pollfd* p, nfds_t n, int timeout_ms);
 #ifndef IOS_USER_HOSTIO_NO_KEVENT
 HOSTIO_FN int kqueue();
 HOSTIO_FN int kevent(int kq, const struct kevent* ch, int nch, struct kevent* ev, int nev, const timespec* to);
+// A wait for events (no changes) that interrupt() cannot slip past: `kicked` is what the kicker sets before it calls
+// interrupt(), and true means do not wait.
+template <class Kicked> inline int kevent_wait(int kq, struct kevent* ev, int nev, const timespec* to, Kicked kicked);
 #endif
 // --- kick ---
 // Make a guest thread that may be blocked inside one of the calls above return EINTR
@@ -88,18 +94,40 @@ HOSTIO_FN int kevent(int kq, const struct kevent* ch, int nch, struct kevent* ev
 HOSTIO_FN void interrupt(pthread_t th);
 
 #ifndef IOS_USER_HOSTIO_EXTERN
+// Linux reading SO_ERROR clears it, so the error plat/linux/kqueue.cpp took from a socket to fill an event is handed
+// back here, where Darwin (whose filters leave it) would report it: to a receive that found nothing and to EPIPE.
+#ifdef __APPLE__
+inline ssize_t so_rx(int, size_t, ssize_t r) { return r; }
+inline ssize_t so_tx(int, ssize_t r) { return r; }
+#else
+inline ssize_t so_rx(int h, size_t want, ssize_t r) {
+    if (r > 0 || (r < 0 && errno != EAGAIN) || (!r && !want)) return r;
+    if (const int e = ::plat_kqueue_so_error(h)) { errno = e; return -1; }
+    return r;
+}
+inline ssize_t so_tx(int h, ssize_t r) {
+    if (r < 0 && errno == EPIPE)
+        if (const int e = ::plat_kqueue_so_error(h)) errno = e;
+    return r;
+}
+#endif
 // perf (host/perf.h io_begin / io_end): a read / recv / accept / connect that took over 1 ms on a
 // non-regular file (socket, pipe, tty) counts as blocked, not as host-handler time.
-inline ssize_t read(int h, void* b, size_t n) { uint64_t t = perf::io_begin(); ssize_t r = ::read(h, b, n); perf::io_end(h, t); return r; }
-inline ssize_t write(int h, const void* b, size_t n) { return ::write(h, b, n); }
+inline ssize_t read(int h, void* b, size_t n) { uint64_t t = perf::io_begin(); ssize_t r = ::read(h, b, n); perf::io_end(h, t); return so_rx(h, n, r); }
+inline ssize_t write(int h, const void* b, size_t n) { return so_tx(h, ::write(h, b, n)); }
 inline ssize_t pread(int h, void* b, size_t n, off_t off) { return ::pread(h, b, n, off); }
 inline ssize_t pwrite(int h, const void* b, size_t n, off_t off) { return ::pwrite(h, b, n, off); }
-inline ssize_t readv(int h, const iovec* v, int n) { uint64_t t = perf::io_begin(); ssize_t r = ::readv(h, v, n); perf::io_end(h, t); return r; }
-inline ssize_t writev(int h, const iovec* v, int n) { return ::writev(h, v, n); }
+inline ssize_t readv(int h, const iovec* v, int n) { uint64_t t = perf::io_begin(); ssize_t r = ::readv(h, v, n); perf::io_end(h, t); return so_rx(h, 1, r); }
+inline ssize_t writev(int h, const iovec* v, int n) { return so_tx(h, ::writev(h, v, n)); }
 #ifdef __APPLE__
 inline int close(int h) { return ::close(h); }
+inline int dup2(int from, int h) { return ::dup2(from, h); }
 #else
 inline int close(int h) { ::plat_kqueue_fd_closed(h); return ::close(h); }   // drop knotes first (plat/linux/kqueue.cpp)
+inline int dup2(int from, int h) {
+    if (from != h && ::fcntl(from, F_GETFD) >= 0) ::plat_kqueue_fd_closed(h);   // a dup2 that fails closes nothing
+    return ::dup2(from, h);
+}
 #endif
 inline int fstat(int h, struct stat* st) { return ::fstat(h, st); }
 inline off_t lseek(int h, off_t off, int whence) { return ::lseek(h, off, whence); }
@@ -116,13 +144,23 @@ inline int listen(int h, int backlog) { return ::listen(h, backlog); }
 inline int accept(int h, sockaddr* a, socklen_t* l) { uint64_t t = perf::io_begin(); int r = ::accept(h, a, l); perf::io_end(h, t); return r; }
 inline int shutdown(int h, int how) { return ::shutdown(h, how); }
 inline int setsockopt(int h, int lvl, int name, const void* v, socklen_t l) { return ::setsockopt(h, lvl, name, v, l); }
-inline int getsockopt(int h, int lvl, int name, void* v, socklen_t* l) { return ::getsockopt(h, lvl, name, v, l); }
+inline int getsockopt(int h, int lvl, int name, void* v, socklen_t* l) {
+#ifndef __APPLE__
+    if (lvl == SOL_SOCKET && name == SO_ERROR && v && l && *l >= sizeof(int))   // the value stays a host errno
+        if (const int e = ::plat_kqueue_so_error(h)) {
+            __builtin_memcpy(v, &e, sizeof e);
+            *l = sizeof e;
+            return 0;
+        }
+#endif
+    return ::getsockopt(h, lvl, name, v, l);
+}
 inline int getpeername(int h, sockaddr* a, socklen_t* l) { return ::getpeername(h, a, l); }
 inline int getsockname(int h, sockaddr* a, socklen_t* l) { return ::getsockname(h, a, l); }
-inline ssize_t sendto(int h, const void* b, size_t n, int fl, const sockaddr* a, socklen_t l) { return ::sendto(h, b, n, fl, a, l); }
-inline ssize_t recvfrom(int h, void* b, size_t n, int fl, sockaddr* a, socklen_t* l) { uint64_t t = perf::io_begin(); ssize_t r = ::recvfrom(h, b, n, fl, a, l); perf::io_end(h, t); return r; }
-inline ssize_t sendmsg(int h, const msghdr* m, int fl) { return ::sendmsg(h, m, fl); }
-inline ssize_t recvmsg(int h, msghdr* m, int fl) { uint64_t t = perf::io_begin(); ssize_t r = ::recvmsg(h, m, fl); perf::io_end(h, t); return r; }
+inline ssize_t sendto(int h, const void* b, size_t n, int fl, const sockaddr* a, socklen_t l) { return so_tx(h, ::sendto(h, b, n, fl, a, l)); }
+inline ssize_t recvfrom(int h, void* b, size_t n, int fl, sockaddr* a, socklen_t* l) { uint64_t t = perf::io_begin(); ssize_t r = ::recvfrom(h, b, n, fl, a, l); perf::io_end(h, t); return so_rx(h, n, r); }
+inline ssize_t sendmsg(int h, const msghdr* m, int fl) { return so_tx(h, ::sendmsg(h, m, fl)); }
+inline ssize_t recvmsg(int h, msghdr* m, int fl) { uint64_t t = perf::io_begin(); ssize_t r = ::recvmsg(h, m, fl); perf::io_end(h, t); return so_rx(h, 1, r); }
 // perf: a poll / kevent that can sleep is a wait (charged to the guest's select / poll / kevent call).
 inline int poll(pollfd* p, nfds_t n, int timeout_ms) {
     uint64_t t = timeout_ms ? perf::wait_begin(perf::kKeyLabel | perf::kLabelHostPoll) : 0;
@@ -142,6 +180,26 @@ inline int kevent(int kq, const struct kevent* ch, int nch, struct kevent* ev, i
     perf::wait_end(t);
     return r;
 }
+#ifndef IOS_USER_HOSTIO_NO_KEVENT
+template <class Kicked> inline int kevent_wait(int kq, struct kevent* ev, int nev, const timespec* to, Kicked kicked) {
+#ifdef __APPLE__
+    (void)kicked;
+    return hostio::kevent(kq, nullptr, 0, ev, nev, to);
+#else
+    // A kick between the look and the wait would be lost: hold SIGUSR2 across both. plat/linux/kqueue.cpp opens it
+    // again atomically while it is blocked (epoll_pwait), so a signal sent in between ends the wait at once.
+    sigset_t usr2, old;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &usr2, &old);
+    const int r = kicked() ? 0 : hostio::kevent(kq, nullptr, 0, ev, nev, to);
+    const int err = errno;
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);   // a kick still pending runs its (empty) handler here
+    errno = err;
+    return r;
+#endif
+}
+#endif
 inline void interrupt(pthread_t th) { pthread_kill(th, SIGUSR2); }
 #endif
 

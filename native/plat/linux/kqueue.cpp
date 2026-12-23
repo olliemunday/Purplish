@@ -1130,13 +1130,22 @@ extern "C" int kevent(int fd, const struct kevent* changes, int nchanges, struct
         wait_ns = sec * 1000000000ull + (uint64_t)timeout->tv_nsec;
         if (wait_ns) deadline = plat::clock_ns(CLOCK_MONOTONIC) + wait_ns;
     }
+    // A caller that holds SIGUSR2 (kern::hostio::kevent_wait, the guest thread kick) gets it open exactly while
+    // blocked, so a kick sent before the wait ends it at once instead of being lost.
+    sigset_t mask;
+    const sigset_t* wait_mask = nullptr;
+    if (!timeout || wait_ns) {
+        pthread_sigmask(SIG_BLOCK, nullptr, &mask);
+        sigdelset(&mask, SIGUSR2);
+        wait_mask = &mask;
+    }
     for (;;) {
         int ms = -1;
         if (timeout) ms = (int)std::min<uint64_t>((wait_ns + 999999) / 1000000, INT_MAX);
         epoll_event evs[64];
         const int ep = kq->ep;
         lk.unlock();
-        const int r = epoll_wait(ep, evs, 64, ms);
+        const int r = epoll_pwait(ep, evs, 64, ms, wait_mask);
         const int err = errno;
         lk.lock();
         if (kq->dead) {   // closed under us: xnu wakes the waiter as if interrupted

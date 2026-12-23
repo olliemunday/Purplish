@@ -18,9 +18,12 @@
 #include <vector>
 
 #include "kern/abi64.h"
+#include "kern/guest_abi.h"
 #include "kern/kernel.h"
 #include "kern/hostio.h"
 #include "kern/timerq.h"
+#include "plat/clock.h"
+#include "plat/errno_map.h"
 
 namespace kern {
 namespace {
@@ -451,7 +454,8 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
     // an error ends the call and is returned as the errno (nevents == 0: the first error).
     int32_t fatal = 0;
     // The error/receipt event for change c (see kDispatch2).
-    auto errev = [&](const GKevent& c, int32_t err) {
+    auto errev = [&](const GKevent& c, int32_t host_err) {
+        const int32_t err = plat::darwin_errno(host_err);   // the guest reads `data`; `fatal` stays a host errno
         if (!xnu3789()) return GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, err, c.udata};
         GKevent e = c; e.flags = (uint16_t)((c.flags & ~EV_SYSFLAGS) | EV_ERROR); e.data = err; return e;
     };
@@ -598,8 +602,12 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
     const bool wq_timeout = lay == kLayQos && !immediate && t_wq_timeout_ns >= 0;
     bool has_timeout = tsaddr != 0 || immediate || wq_timeout;
     struct timespec deadline_ts{};
+#ifdef __APPLE__
     struct timeval start;
     gettimeofday(&start, nullptr);
+#else
+    const uint64_t start = plat::clock_ns(CLOCK_MONOTONIC);   // a timeout must not follow the wall clock being set
+#endif
     int64_t limit_ns = 0;
     if (wq_timeout) limit_ns = t_wq_timeout_ns;
     else if (has_timeout) {
@@ -639,6 +647,11 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
         bool internal = false;
         for (int i = 0; i < n; i++) {
             if (hev[i].filter == EVFILT_USER && (hev[i].ident == kWakeIdent || hev[i].ident == kReadyIdent)) { internal = ate_ready = true; continue; }
+#ifndef __APPLE__
+            // Our kqueue reports host errnos: a socket's error in fflags with EV_EOF, and EV_ERROR data.
+            if ((hev[i].filter == EVFILT_READ || hev[i].filter == EVFILT_WRITE) && (hev[i].flags & EV_EOF)) hev[i].fflags = (uint32_t)plat::darwin_errno((int)hev[i].fflags);
+            if (hev[i].flags & EV_ERROR) hev[i].data = plat::darwin_errno((int)hev[i].data);
+#endif
             if (pass > 0) {
                 auto sit = std::find_if(seen.begin(), seen.end(), [&](const Seen& s) { return s.ident == hev[i].ident && s.filter == hev[i].filter; });
                 if (sit != seen.end()) {
@@ -692,9 +705,13 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
         struct timespec* tp = &zero;
         if (out.empty() && !t.exiting && !k.thread().kicked) {
             if (has_timeout) {
+#ifdef __APPLE__
                 struct timeval now;
                 gettimeofday(&now, nullptr);
                 int64_t el = ((int64_t)now.tv_sec - start.tv_sec) * 1000000000 + ((int64_t)now.tv_usec - start.tv_usec) * 1000;
+#else
+                const int64_t el = (int64_t)(plat::clock_ns(CLOCK_MONOTONIC) - start);
+#endif
                 int64_t left = limit_ns - el;
                 if (left < 0) left = 0;
                 deadline_ts = {(time_t)(left / 1000000000), (long)(left % 1000000000)};
@@ -708,7 +725,7 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
                 w = g_kqs[kqfd].w;
             }
             struct kevent wev[4];
-            hostio::kevent(w, nullptr, 0, wev, 4, tp);
+            hostio::kevent_wait(w, wev, 4, tp, [&] { return t.exiting || k.thread().kicked; });   // kicks set these first
         }
         if (!out.empty() || t.exiting) break;
         if (k.thread().kicked) return Ret::fail(EINTR);
@@ -829,7 +846,7 @@ int64_t kq_workq_changes(Kernel& k, uint32_t changes, uint32_t nchanges, uint32_
             if (r.val == 1 && !(cflags & EV_ADD) && !attempt) {
                 int64_t data = 0;
                 k.mem().read(events + nout * 72 + 32, &data, 8);
-                if ((int32_t)data == ENOENT) continue;
+                if ((int32_t)data == gabi::ENOENT_) continue;
             }
             nout += (int)r.val;
             if (touched) *touched |= 1u << which;
