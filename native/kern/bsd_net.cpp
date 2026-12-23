@@ -81,6 +81,15 @@ void to_guest(sockaddr_storage& s, socklen_t& l) {
     memset(&s, 0, sizeof s);
     l = plat::sock::addr_to_guest((const sockaddr*)&h, hl, &s, sizeof s);
 }
+// An AF_UNIX datagram to a full receiver: XNU answers ENOBUFS at once (uipc_send, sbappendaddr),
+// Linux sleeps (a logger would hang on a syslog socket nobody reads yet). Such sends do not wait.
+bool unix_dgram(int s) {
+    int v = 0;
+    socklen_t l = sizeof v;
+    if (hostio::getsockopt(s, SOL_SOCKET, SO_TYPE, &v, &l) || v != SOCK_DGRAM) return false;
+    l = sizeof v;
+    return !hostio::getsockopt(s, SOL_SOCKET, SO_DOMAIN, &v, &l) && v == AF_UNIX;
+}
 // Linux refuses ports below 1024 to an unprivileged process (EACCES).
 inline bool port_refused(int e) { return e == EADDRINUSE || e == EACCES; }
 #endif
@@ -539,9 +548,20 @@ Ret sys_sendto(Kernel& k, const uint32_t* a) {
     static const bool logEcho = getenv("IOSUSER_ECHO_ASL") != nullptr;   // syslog datagrams (iPhone OS 2 syslog()); README debug aids
     if (logEcho && a[2] > 3 && ((const char*)buf.data())[0] == '<')
         fprintf(stderr, "[syslog %d] %.*s\n", k.task().pid, (int)std::min<uint32_t>(a[2], 1024), (const char*)buf.data());
-    const int fl = plat::sock::msg_flags_to_host((int)a[3], nullptr) | kSendFlags;
+    int fl = plat::sock::msg_flags_to_host((int)a[3], nullptr) | kSendFlags;
+#ifndef __APPLE__
+    const bool nowait = unix_dgram(s);
+    if (nowait) fl |= MSG_DONTWAIT;
+#endif
     ssize_t n = hostio::sendto(s, buf.data(), a[2], fl, has ? (sockaddr*)&sa : nullptr, has ? l : 0);
-    if (n < 0) { int e = errno; sigpipe_on_epipe(k, s, e); return Ret::fail(e); }
+    if (n < 0) {
+        int e = errno;
+#ifndef __APPLE__
+        if (nowait && e == EAGAIN) e = ENOBUFS;
+#endif
+        sigpipe_on_epipe(k, s, e);
+        return Ret::fail(e);
+    }
     return Ret::ok(n);
 }
 
@@ -754,8 +774,13 @@ Ret sys_sendmsg(Kernel& k, const uint32_t* a) {
     });
     if (rc) return Ret::fail(rc);
     if (!hctl.empty()) { m.msg_control = hctl.data(); m.msg_controllen = hctl.size(); }
-    ssize_t n = hostio::sendmsg(s, &m, plat::sock::msg_flags_to_host((int)a[2], nullptr) | kSendFlags);
-    if (n < 0) { int e = errno; sigpipe_on_epipe(k, s, e); return Ret::fail(e); }
+    const bool nowait = unix_dgram(s);
+    ssize_t n = hostio::sendmsg(s, &m, plat::sock::msg_flags_to_host((int)a[2], nullptr) | kSendFlags | (nowait ? MSG_DONTWAIT : 0));
+    if (n < 0) {
+        const int e = nowait && errno == EAGAIN ? ENOBUFS : errno;
+        sigpipe_on_epipe(k, s, e);
+        return Ret::fail(e);
+    }
     return Ret::ok(n);
 }
 
@@ -912,10 +937,12 @@ Ret sys_poll(Kernel& k, const uint32_t* a) {
     }
 #ifndef __APPLE__
     // Guest poll bits to host ones. A peer's half close is POLLHUP on XNU (EV_EOF), POLLRDHUP on Linux.
+    // These are the bits for which XNU's poll watches the read side.
+    constexpr short kReadBits = POLLIN | POLLRDNORM | POLLPRI | POLLRDBAND;
     std::vector<short> want(a[1]);
     for (uint32_t i = 0; i < a[1]; i++) {
         want[i] = p[i].events;
-        p[i].events = (short)(plat::sock::poll_to_host(want[i]) | (want[i] & (POLLIN | POLLRDNORM) ? POLLRDHUP : 0));
+        p[i].events = (short)(plat::sock::poll_to_host(want[i]) | (want[i] & (kReadBits | POLLHUP) ? POLLRDHUP : 0));
     }
 #endif
     int r = poll_guest(k, p, (int)a[2]);
@@ -925,7 +952,10 @@ Ret sys_poll(Kernel& k, const uint32_t* a) {
         const bool half = p[i].revents & POLLRDHUP;
         p[i].revents = plat::sock::poll_to_guest((short)(p[i].revents & ~POLLRDHUP));
         if (half) p[i].revents |= POLLHUP;
-        if (p[i].revents & POLLHUP) p[i].revents &= ~(POLLOUT | 0x100);   // xnu poll_callback: no POLLOUT/WRBAND with HUP
+        if (p[i].revents & POLLHUP) {   // xnu poll_callback: EOF is readable, and no POLLOUT / WRBAND with it
+            p[i].revents &= ~(POLLOUT | 0x100);
+            p[i].revents |= want[i] & (POLLIN | POLLRDNORM | POLLPRI | POLLRDBAND);
+        }
         p[i].events = want[i];
 #endif
         if (g[i] >= 0 && p[i].fd < 0) p[i].revents = POLLNVAL;
