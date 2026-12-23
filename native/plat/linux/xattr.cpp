@@ -318,7 +318,9 @@ int read_all(Sidecar& s, const File& f, const std::string& key, const char* name
         if (n >= 0) { out.resize((size_t)n); return 0; }
         if (errno != ERANGE) break;
     }
-    if (errno == ENODATA) errno = kNoAttr;
+    // EOPNOTSUPP: a file system without user.* (tmpfs before 6.6, FAT, Android's shared storage). The host
+    // has no attribute there, and xattr_set puts new ones in the sidecar.
+    if (errno == ENODATA || errno == EOPNOTSUPP) errno = kNoAttr;
     return -1;
 }
 
@@ -355,7 +357,7 @@ ssize_t xattr_get(const XattrTarget& t, const char* name, void* value, size_t si
             if (value && !size && n) { errno = ERANGE; return -1; }   // a zero size asked the host for the length
             return n;
         }
-        if (errno != ENODATA && errno != EPERM) return -1;
+        if (errno != ENODATA && errno != EPERM && errno != EOPNOTSUPP) return -1;
         // Still nothing there: an entry is in the table before its host value goes, so this miss is final.
         if (s.count.load(std::memory_order_acquire) == 0) { errno = kNoAttr; return -1; }
     }
@@ -399,7 +401,7 @@ int xattr_set(const XattrTarget& t, const char* name, const void* value, size_t 
             if (in_side && !commit(s, 'R', f.st.st_mode & S_IFMT, key, name, "")) return -1;
             return 0;
         }
-        if (errno != ENOSPC && errno != E2BIG && errno != ERANGE) return -1;
+        if (errno != ENOSPC && errno != E2BIG && errno != ERANGE && errno != EOPNOTSUPP) return -1;
     }
     const std::string k = key.empty() ? f.key(s) : key;
     if (k.empty()) { errno = EOPNOTSUPP; return -1; }   // an unlinked file: nothing to key the value on
@@ -418,7 +420,7 @@ int xattr_remove(const XattrTarget& t, const char* name) {
     bool found = false;
     if (f.hostable()) {   // host first: a kill in between must not bring an older value back
         if (f.host_remove(host_name(name)) == 0) found = true;
-        else if (errno != ENODATA) return -1;
+        else if (errno != ENODATA && errno != EOPNOTSUPP) return -1;
     }
     if (side_value(s, f, key, name)) {
         if (!commit(s, 'R', f.st.st_mode & S_IFMT, key, name, "")) return -1;
@@ -449,7 +451,7 @@ ssize_t xattr_list(const XattrTarget& t, char* names, size_t size) {
             n = f.host_list(all.data(), all.size());
             if (n >= 0 || errno != ERANGE) break;
         }
-        if (n < 0) return -1;
+        if (n < 0 && errno != EOPNOTSUPP) return -1;
         for (ssize_t i = 0; i < n;) {
             const std::string nm(all.data() + i);
             i += (ssize_t)nm.size() + 1;
