@@ -289,7 +289,7 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         bool up = pathOf(f->second.parent, &pp);
         --depth;
         if (!up || pp.size() > 4096) return false;
-        if (!plain_name(f->second.name) && f->second.name.compare(0, 4, ".HFS") != 0) return false;
+        if (!plain_name(f->second.name)) return false;
         std::string me = join(pp, f->second.name);
         paths[id] = me; *out = me;
         return true;
@@ -334,24 +334,29 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
     // Each name once per folder: a second record could be written through the first (a link).
     std::set<std::pair<uint32_t, std::string_view>> used;
 
+    // A record whose path cannot be made (no parent, a cycle, a bad name) means a damaged image: count it, do not drop it.
+    auto lost = [&](const std::string& name) { st->errors++; setErr(err, "unusable entry in the image: " + name); };
+    std::set<uint32_t> made{2};   // folder ids that exist on disk: nothing is written below any other
+
     // dirs (parents first: sort by path length is enough since a parent path is a prefix)
     std::vector<std::pair<std::string, const Rec*>> dl;
     for (auto& kv : folders) {
         if (kv.first == 2 || kv.first == privId) continue;
         if (kv.second.parent == 2 && kv.second.name.compare(0, 4, ".HFS") == 0) continue;
         std::string p;
-        if (!pathOf(kv.first, &p) || p.empty()) continue;
-        // skip anything under the private dir
+        if (!pathOf(kv.first, &p) || p.empty()) { lost(kv.second.name); continue; }
         dl.push_back({p, &kv.second});
     }
     std::sort(dl.begin(), dl.end(), [](auto& a, auto& b) { return a.first.size() != b.first.size() ? a.first.size() < b.first.size() : a.first < b.first; });
     for (auto& d : dl) {
         std::string full = outdir + "/" + d.first;
         struct stat have;
+        if (!made.count(d.second->parent)) { lost(d.first); continue; }
         if (!used.insert({d.second->parent, d.second->name}).second) { st->errors++; setErr(err, "duplicate path " + d.first); continue; }
         if (::mkdir(full.c_str(), 0755) != 0 && (errno != EEXIST || ::lstat(full.c_str(), &have) != 0 || !S_ISDIR(have.st_mode))) {
             st->errors++; setErr(err, "cannot create folder " + full); continue;
         }
+        made.insert(d.second->id);
         dirfix.push_back({full, (mode_t)(d.second->mode & 07777)});
         manifest(d.first, *d.second);
         st->dirs++;
@@ -366,7 +371,7 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         if (f.parent == privId) continue;
         if (f.parent == 2 && (f.name.compare(0, 8, ".journal") == 0 || f.name.compare(0, 4, ".HFS") == 0)) continue;
         std::string pp;
-        if (!pathOf(f.parent, &pp)) continue;
+        if (!pathOf(f.parent, &pp) || !made.count(f.parent)) { lost(f.name); continue; }
         const Rec* src = &f;
         if (f.hlnk) {
             auto it = inodes.find(f.special);

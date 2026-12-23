@@ -1,8 +1,10 @@
 // native/ipsw with hand-made containers: an HFS+ volume, a UDIF around it, an IPSW around that. `ipsw_test <empty dir>`.
 // Off Apple it also feeds damaged ones (cut off, wrong sizes, ../ names, links leaving the tree) and checks that nothing
 // is written outside the output folder. Run the damaged ones in the Linux machine only, with sanitizers:
-//   g++ -std=c++20 -g -fsanitize=address,undefined -I native -I native/ipsw native/plat/tests/ipsw_test.cpp \
-//       native/ipsw/{zip,crypt,udif,hfsplus,build,package}.cpp native/plat/{crypto,plist}.cpp ... -lz -lbz2 -lmbedcrypto
+// after `tools/linux-core.sh -n t18 ipsw2root`, from native/ (not yet run):
+//   g++ -std=c++20 -g -fsanitize=address,undefined -I. -Iipsw \
+//       plat/tests/ipsw_test.cpp ipsw/{zip,crypt,udif,hfsplus,build,package,http_dev}.cpp \
+//       <build>/libpurplish_plat.a <build>/libpurplish_mbedtls.a $(pkg-config --libs libcurl) -lz -lbz2 -o /tmp/ipsw_test
 #include "ipsw/ipsw.h"
 #include <algorithm>
 #include <cerrno>
@@ -292,6 +294,29 @@ static std::string slurp(const std::string& p) {
     }
     return s;
 }
+// iOS 7.0 only: wirelessproxd is disabled in the overlay's launchd overrides; other entries stay.
+static void overrides() {
+    std::string root = g_dir + "/sv", ov = g_dir + "/ov", err;
+    std::string f = ov + "/private/var/db/launchd.db/com.apple.launchd/overrides.plist";
+    fs::create_directories(root + "/System/Library/CoreServices");
+    auto version = [&](const char* build) {
+        save(root + "/System/Library/CoreServices/SystemVersion.plist",
+             bytes("<plist version=\"1.0\"><dict><key>ProductBuildVersion</key><string>" + std::string(build) + "</string></dict></plist>"));
+    };
+    version("11D257");
+    CHECK(ipsw::launchd_overrides(root, ov, &err) && !fs::exists(f));
+    version("11A465");
+    CHECK(ipsw::launchd_overrides(root, ov, &err));
+    CHECK(slurp(f).find("com.apple.wirelessproxd") != std::string::npos && slurp(f).find("Disabled") != std::string::npos);
+    save(f, bytes("<plist version=\"1.0\"><dict><key>other.job</key><dict><key>Disabled</key><false/></dict></dict></plist>"));
+    CHECK(ipsw::launchd_overrides(root, ov, &err));
+    std::string both = slurp(f);
+    CHECK(both.find("other.job") != std::string::npos && both.find("com.apple.wirelessproxd") != std::string::npos);
+    CHECK(ipsw::launchd_overrides(root, ov, &err) && slurp(f) == both);   // already there: not rewritten
+    wipe(root);
+    wipe(ov);
+}
+
 static ipsw::PackageResult package(const Bytes& archive, const std::string& out, const std::function<bool(const char*, uint64_t, uint64_t)>& cb = {}) {
     save(g_dir + "/in.ipsw", archive);
     ipsw::PackageOptions o;
@@ -376,7 +401,7 @@ static void sentinel() {   // the folder next to the outputs must stay as it was
     CHECK(n == 4);
     for (auto& e : fs::directory_iterator(g_dir)) {
         std::string f = e.path().filename().string();
-        CHECK(f == "in.ipsw" || f == "outside" || f == "pkg" || f == "pkg2" || f == "plain" || f == "bad" || f == "bad.building" || f == "d" || f == "d.dmg");
+        CHECK(f == "in.ipsw" || f == "outside" || f == "pkg" || f == "pkg2" || f == "plain" || f == "bad" || f == "bad.building" || f == "d" || f == "d.dmg" || f == "sv" || f == "ov");
     }
 }
 
@@ -403,6 +428,17 @@ static void damaged() {
     refuse("file named :..:outside:new", with([&](auto& v) { v.push_back(file(u":..:outside:new", 0100644, "x")); }));
     refuse("folder named ..", with([&](auto& v) {
         v.push_back(file(u"..", 0040755, "")); v.push_back(file(u"new", 0100644, "x", v.back().id)); }));
+    uint32_t usr = 0;
+    for (auto& o : good()) if (o.name == u"usr") usr = o.id;
+    refuse("folder named .HFS:..:..", with([&](auto& v) {
+        v.push_back(file(u".HFS", 0040755, "", usr));
+        v.push_back(file(u".HFS:..:..:..:..:outside", 0040755, "", usr)); v.push_back(file(u"new", 0100644, "x", v.back().id)); }));
+    refuse("link for the private folder", with([&](auto& v) {
+        uint32_t priv = 0;
+        for (auto& o : v) if (o.name.find(u"HFS+ Private Data") != std::u16string::npos) priv = o.id;
+        v.push_back(file(std::u16string(u"\0\0\0\0HFS+ Private Data", 21), 0120755, "../../outside"));
+        v.push_back(file(u"sub", 0040755, "", priv)); v.push_back(file(u"new", 0100644, "x", v.back().id)); }));
+    refuse("file without a folder", with([&](auto& v) { v.push_back(file(u"orphan", 0100644, "x", 999999)); }));
     refuse("link, then file over it", with([&](auto& v) {
         v.push_back(file(u"esc", 0120755, "../../outside/keep")); v.push_back(file(u"esc", 0100644, "overwritten")); }));
     refuse("link, then folder over it", with([&](auto& v) {
@@ -423,12 +459,9 @@ static void damaged() {
         sentinel();
         wipe(bad);
     }
-    // folder cycle: the entries are unreachable and are left out
-    auto r = package(ipsw_of(udif(hfs(with([&](auto& v) {
+    refuse("folders in a cycle", with([&](auto& v) {
         Obj a = file(u"a", 0040755, ""), b = file(u"b", 0040755, "", a.id);
-        a.parent = b.id; v.push_back(a); v.push_back(b); })))), bad);
-    CHECK(r.ok);
-    wipe(bad);
+        a.parent = b.id; v.push_back(a); v.push_back(b); }));
 
     Bytes img = hfs(good()), dmg = udif(img), ipsw = ipsw_of(dmg);
     auto any = [&](const Bytes& archive) { package(archive, bad); wipe(bad); wipe(bad + ".building"); sentinel(); };
@@ -475,6 +508,7 @@ int main(int argc, char** argv) {
     if (argc != 2) { fprintf(stderr, "usage: ipsw_test <new dir>\n"); return 2; }
     g_dir = argv[1];
     if (::mkdir(g_dir.c_str(), 0755) != 0) { perror(argv[1]); return 2; }
+    overrides();
     valid();
 #ifndef __APPLE__
     damaged();
