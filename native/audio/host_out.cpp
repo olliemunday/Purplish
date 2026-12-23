@@ -1,9 +1,7 @@
-// Host playback (see host_out.h): one default-output AudioUnit whose render callback pulls frames
-// from the guest's ring by host time, so the guest clock (audio.cpp) and the host stay in step.
-#include <TargetConditionals.h>
+// Host playback (see host_out.h): the guest ring's side of it. The output device (audio/out_device.h: AudioUnit
+// on Apple, SDL3 elsewhere) pulls frames from the guest's ring by host time, so the guest clock (audio.cpp) and
+// the host stay in step.
 #include "audio/host_out.h"
-
-#include <AudioToolbox/AudioToolbox.h>
 
 #include <atomic>
 #include <chrono>
@@ -12,7 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
-#include <pthread.h>
+
+#include "audio/out_device.h"
+#include "plat/thread.h"
 
 namespace audio::host {
 namespace {
@@ -26,7 +26,7 @@ struct State {
 };
 
 std::mutex g_mu;                 // start/stop
-AudioComponentInstance g_unit = nullptr;
+out::Device* g_dev = nullptr;    // opened once and never freed, as a codec is never taken out
 State g_state;                   // read by the render callback while g_active
 std::atomic<bool> g_active{false};
 std::atomic<float> g_gain{1.0f};
@@ -38,16 +38,15 @@ FILE* g_dump = nullptr;
 // IOSUSER_AUDIO_TRACE: render counters, printed at stop.
 std::atomic<uint64_t> g_calls{0}, g_frames{0}, g_loud{0};
 
-OSStatus render(void*, AudioUnitRenderActionFlags*, const AudioTimeStamp* ts, UInt32, UInt32 frames, AudioBufferList* io) {
-    int16_t* out = (int16_t*)io->mBuffers[0].mData;
+void render(void*, int16_t* out, uint32_t frames, const out::Timing& t) {
     const State& s = g_state;
     float gain = g_gain.load(std::memory_order_relaxed);
-    bool live = g_active.load(std::memory_order_acquire) && s.ring && s.ring_frames && (ts->mFlags & kAudioTimeStampHostTimeValid) &&
-                ts->mHostTime > s.t0;
-    int64_t pos = live ? (int64_t)((double)(ts->mHostTime - s.t0) / s.ticks_per_frame) - s.delay : 0;
+    // t.time is 0 when the device gave no time for this buffer.
+    bool live = g_active.load(std::memory_order_acquire) && s.ring && s.ring_frames && t.time > s.t0;
+    int64_t pos = live ? (int64_t)((double)(t.time - s.t0) / s.ticks_per_frame) - s.delay : 0;
     g_calls++;
     g_frames += frames;
-    for (UInt32 i = 0; i < frames; i++, pos++) {
+    for (uint32_t i = 0; i < frames; i++, pos++) {
         int16_t l = 0, r = 0;
         if (live && pos >= 0) {
             int16_t* f = s.ring + 2 * (pos % s.ring_frames);
@@ -63,7 +62,6 @@ OSStatus render(void*, AudioUnitRenderActionFlags*, const AudioTimeStamp* ts, UI
         out[2 * i] = (int16_t)std::lrintf(l * gain);
         out[2 * i + 1] = (int16_t)std::lrintf(r * gain);
     }
-    return noErr;
 }
 
 void report() {
@@ -73,23 +71,23 @@ void report() {
     g_calls = g_frames = g_loud = 0;
 }
 
-// The output unit is opened on the first start and then left running (silent while no guest I/O
+// The output device is opened on the first start and then left running (silent while no guest I/O
 // runs): opening one per sound lost short sounds (the lock click) while the device woke up,
-// especially on Bluetooth outputs. After kIdlePause with no guest I/O it is paused (AudioOutputUnitStop: the
+// especially on Bluetooth outputs. After kIdlePause with no guest I/O it is paused (Device::stop: the
 // render callback and the host's audio I/O thread stop, as an idle iPhone's audio hardware does) and started
 // again by the next start(); it stays initialized, so a restart is quick. IOSUSER_AUDIO_IDLE_PAUSE_S=0 = never.
-bool g_running = false;                          // (g_mu) AudioOutputUnitStart done, not paused
+bool g_running = false;                          // (g_mu) Device::start done, not paused
 std::chrono::steady_clock::time_point g_quiet{};  // (g_mu) when guest I/O last stopped
 void idle_watch() {
     static const int secs = [] { const char* e = getenv("IOSUSER_AUDIO_IDLE_PAUSE_S"); return e ? atoi(e) : 30; }();
     if (secs <= 0) return;
     std::thread([] {
-        pthread_setname_np("audio idle");
+        plat::set_thread_name("audio idle");
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(5));
             std::lock_guard<std::mutex> g(g_mu);
-            if (g_unit && g_running && !g_active.load() && std::chrono::steady_clock::now() - g_quiet >= std::chrono::seconds(secs)) {
-                if (AudioOutputUnitStop(g_unit) == noErr) {
+            if (g_dev && g_running && !g_active.load() && std::chrono::steady_clock::now() - g_quiet >= std::chrono::seconds(secs)) {
+                if (g_dev->stop()) {
                     g_running = false;
                     if (getenv("IOSUSER_AUDIO_TRACE")) fprintf(stderr, "[audio] host: output paused (no guest audio for %d s)\n", secs);
                 }
@@ -97,46 +95,22 @@ void idle_watch() {
         }
     }).detach();
 }
-bool open_unit_locked(uint32_t rate) {
-    if (g_unit) return true;
+bool open_device_locked(uint32_t rate) {
+    if (g_dev) return true;
     prepare_session();
-    #if TARGET_OS_IPHONE
-    const OSType kOutSub = kAudioUnitSubType_RemoteIO;
-#else
-    const OSType kOutSub = kAudioUnitSubType_DefaultOutput;
-#endif
-    AudioComponentDescription d{kAudioUnitType_Output, kOutSub, kAudioUnitManufacturer_Apple, 0, 0};
-    AudioComponent c = AudioComponentFindNext(nullptr, &d);
-    if (!c || AudioComponentInstanceNew(c, &g_unit) != noErr) { fprintf(stderr, "[audio] host: no default output unit\n"); g_unit = nullptr; return false; }
-    AudioStreamBasicDescription f{};
-    f.mSampleRate = rate;
-    f.mFormatID = kAudioFormatLinearPCM;
-    f.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-    f.mBytesPerPacket = f.mBytesPerFrame = 4;
-    f.mFramesPerPacket = 1;
-    f.mChannelsPerFrame = 2;
-    f.mBitsPerChannel = 16;
-    AURenderCallbackStruct cb{render, nullptr};
-    OSStatus e = AudioUnitSetProperty(g_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &f, sizeof f);
-    if (!e) e = AudioUnitSetProperty(g_unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
-    if (!e) e = AudioUnitInitialize(g_unit);
-    if (!e) e = AudioOutputUnitStart(g_unit);
-    if (e) {
-        fprintf(stderr, "[audio] host: output unit setup failed (%d)\n", (int)e);
-        AudioComponentInstanceDispose(g_unit);
-        g_unit = nullptr;
-        return false;
-    }
+    std::unique_ptr<out::Device> d = out::open(rate, render, nullptr);
+    if (!d || !d->start()) return false;   // the back end says why
+    g_dev = d.release();
     g_running = true;
     g_quiet = std::chrono::steady_clock::now();
     idle_watch();
     return true;
 }
 
-// A paused unit (idle_watch) back on for guest I/O.
+// A paused device (idle_watch) back on for guest I/O.
 bool resume_locked() {
     if (g_running) return true;
-    if (AudioOutputUnitStart(g_unit) != noErr) return false;
+    if (!g_dev->start()) return false;
     g_running = true;
     if (getenv("IOSUSER_AUDIO_TRACE")) fprintf(stderr, "[audio] host: output resumed\n");
     return true;
@@ -154,12 +128,12 @@ void start(int16_t* ring, uint32_t ring_frames, uint32_t rate, uint64_t t0, doub
     }
     g_active.store(false, std::memory_order_release);
     g_state = State{ring, ring_frames, t0, ticks_per_frame, delay_frames};
-    if (open_unit_locked(rate) && resume_locked()) g_active.store(true, std::memory_order_release);
+    if (open_device_locked(rate) && resume_locked()) g_active.store(true, std::memory_order_release);
 }
 
 void open(uint32_t rate) {
     std::lock_guard<std::mutex> g(g_mu);
-    open_unit_locked(rate);
+    open_device_locked(rate);
 }
 
 void stop() {

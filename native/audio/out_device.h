@@ -1,9 +1,11 @@
-// A host sound output device, the thin half of audio/host_out: SDL3 (out_sdl.cpp) here, AAudio on Android.
-// Interleaved 16-bit stereo. One back end is linked in and defines open().
+// A host sound output device, the thin half of audio/host_out: AudioUnit (out_coreaudio.cpp) on Apple, SDL3
+// (out_sdl.cpp) on Linux, AAudio on Android. Interleaved 16-bit stereo. One back end is linked in and defines
+// open().
 //
-// The guest's ring is read by time, so every buffer comes with the host time it is due at. That time is
-// smoothed (Clock below): the next buffer's time is this one's plus frames/rate, give or take a slow
-// correction, so a reader placing frames by time neither skips nor repeats them.
+// The guest's ring is read by time, so every buffer comes with the host time it is due at. That time has to
+// run smoothly: the next buffer's time is this one's plus frames/rate, give or take a slow correction, so a
+// reader placing frames by time neither skips nor repeats them. A device with timestamps passes them on; one
+// without runs them through Clock below.
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -13,15 +15,16 @@
 
 namespace audio::out {
 
-// Most frames one render call asks for, and the most a buffer's due time may lie ahead of the call that asks
-// for it. Both matter to a reader of a ring that is written only a little ahead of the clock: host_out reads
-// 2048 frames behind, so lead + frames pulled at once must stay well under that.
+// For back ends that make up their own times (Clock): the most frames one render call asks for, and the most
+// a buffer's due time may lie ahead of the call that asks for it. Both matter to a reader of a ring that is
+// written only a little ahead of the clock: host_out reads 2048 frames behind, so lead + frames pulled at once
+// must stay well under that.
 constexpr uint32_t kChunkFrames = 512;
 constexpr uint32_t kMaxLeadFrames = 512;
 
 struct Timing {
     uint64_t frame;   // stream position of out[0]: frames asked for since open(); no gaps, never back
-    uint64_t time;    // plat::ticks() (mach_absolute_time units) when out[0] is due; never goes back
+    uint64_t time;    // plat::ticks() (mach_absolute_time units) when out[0] is due; 0 = the device gave none
     bool resync;      // `time` does not follow on: first buffer, first after start(), or after a stall
 };
 
@@ -30,9 +33,10 @@ using Render = void (*)(void* ctx, int16_t* out, uint32_t frames, const Timing& 
 
 class Device {
 public:
-    virtual ~Device() = default;   // no render call runs after it returns
-    virtual bool start() = 0;      // any thread
-    virtual void stop() = 0;       // pause; no render call runs after it returns. Any thread.
+    virtual ~Device() = default;   // closes; no render call runs after it returns
+    // Both from any thread, one at a time.
+    virtual bool start() = 0;      // false (with a message the first time): not playing
+    virtual bool stop() = 0;       // pause; no render call runs after it returns. False: still playing.
 };
 
 // Opened paused. nullptr (with a message) when there is no output. A back end keeps itself playing across

@@ -1,13 +1,15 @@
 // audio/out_device.h on SDL3. SDL has no device timestamps, so the due time of a buffer is when SDL asked for
-// it plus one device buffer, smoothed by out::Clock.
+// it plus one device buffer, smoothed by out::Clock. Built without PURPLISH_SDL there is no output (silent).
+#include <cstdio>
+
+#include "audio/out_device.h"
+
+#ifdef PURPLISH_SDL
 #define SDL_MAIN_HANDLED   // the program keeps its own main(); we only need SDL_SetMainReady()
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
-#include <cstdio>
 #include <mutex>
-
-#include "audio/out_device.h"
 
 namespace audio::out {
 namespace {
@@ -54,10 +56,11 @@ public:
         running_ = SDL_ResumeAudioStreamDevice(stream_);
         return running_ || complain();
     }
-    void stop() override {
-        SDL_PauseAudioStreamDevice(stream_);   // takes the device lock: no pull is running once it returns
-        SDL_ClearAudioStream(stream_);         // nothing stale at the next start
+    bool stop() override {
+        if (!SDL_PauseAudioStreamDevice(stream_)) return false;   // takes the device lock: no pull runs after it
+        SDL_ClearAudioStream(stream_);                           // nothing stale at the next start
         running_ = false;
+        return true;
     }
 
 private:
@@ -99,3 +102,12 @@ std::unique_ptr<Device> open(uint32_t rate, Render render, void* ctx) {
 }
 
 }  // namespace audio::out
+#else
+namespace audio::out {
+std::unique_ptr<Device> open(uint32_t, Render, void*) {
+    static const bool said = fprintf(stderr, "[audio] host: built without sound (PURPLISH_SDL=OFF)\n") > 0;
+    (void)said;
+    return nullptr;
+}
+}  // namespace audio::out
+#endif
