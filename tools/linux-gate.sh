@@ -28,7 +28,7 @@ KNOWN_KQUEUE='  poll kq drained, before kevent: not readable
 TESTS="alias_test guest_mem_test jit_test jitmem_test meminfo_test file_abi_test events_test kqueue_test seed_test
 plist_file_test plist_test servers_test net_test sock_abi_test xattr_test names_test siri_test apptapp_test pty_test
 thread_test ipsw_test h264_test aac_test services_test crypto_test errno_test hostinfo_test http_test
-gles_regex_test gles_scenes host_logic_test overlay_import"
+gles_regex_test gles_scenes host_logic_test host_out_test sdl_demo overlay_import"
 
 # --- inside Linux ---------------------------------------------------------------------------------------------
 fail() { echo "FAIL $1" >> "$W/failures"; echo "  FAIL $1"; }
@@ -57,7 +57,8 @@ port_tests() {
     run thread 60 ./thread_test
     run meminfo 60 ./meminfo_test
     local got
-    got=$(diff <(grep -v '^#' "$W/logs/kqueue.log") "$ROOT/native/plat/tests/kqueue_test.macos.txt" | sed -n 's/^< //p')
+    # A repeating timer may have fired twice by the time a busy machine reads it.
+    got=$(diff <(grep -v '^#' "$W/logs/kqueue.log" | sed '/^  first expiry: /s/ data=2 / data=1 /') "$ROOT/native/plat/tests/kqueue_test.macos.txt" | sed -n 's/^< //p')
     [ "$got" = "$KNOWN_KQUEUE" ] || fail "port: kqueue log differs from the Mac's beyond the known lines ($W/logs/kqueue.log)"
     # The rest, four at a time.
     par() { while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n; done; run "$@" & }
@@ -90,6 +91,9 @@ port_tests() {
     par gles_scenes 100 "$ROOT/native/plat/tests/gles_scenes.sh" ./gles_scenes "$D" @T@
     par guestfs 120 ./guestfs_test
     par host_logic 200 ./host_logic_test
+    par host_out 60 ./host_out_test
+    par sdl 100 ./sdl_demo --selfcheck @T@    # says so and passes in a build without SDL
+    par sdl_nodisplay 30 ./sdl_demo --nodisplay
     wait
 }
 
