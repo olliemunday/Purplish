@@ -63,7 +63,8 @@ int main(int argc, char** argv) {
     {   // host/memstat.cpp
         long va = 0, ram = 0;
         ios_user_host_headroom(&va, &ram);
-        CHECK(va == -1 && ram > 0, "headroom: va %ld ram %ld", va, ram);   // 48-bit VA: not a real limit
+        // Free address space is a real limit with a 39-bit space (Android), not with 48 bits (a Linux desktop).
+        CHECK((b.va_free < (int64_t)(1ull << 42) ? va > 0 : va == -1) && ram > 0, "headroom: va %ld ram %ld", va, ram);
         char line[512];
         ios_user_mem_line(line, sizeof line);
         printf("%s\n", line);

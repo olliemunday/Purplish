@@ -467,7 +467,13 @@ void parent_watch() {
         if (!emu) emulator(other, up[1]);
         check(next(up[0], 10000) == 's' && next(up[0], 600) == 0, "another process alive: no quit");
         kill(other, SIGKILL);
+#ifdef __ANDROID__
+        // No pidfd there (host/api.cpp): kill(pid, 0) succeeds on a zombie, so it counts once it has been reaped.
+        waitpid(other, nullptr, 0);
+        check(next(up[0], 3000) == 'q', "it dies: quit");
+#else
         check(next(up[0], 3000) == 'q', "it dies (a zombie): quit");
+#endif
         waitpid(other, nullptr, 0);
         kill(emu, SIGKILL);
         waitpid(emu, nullptr, 0);
