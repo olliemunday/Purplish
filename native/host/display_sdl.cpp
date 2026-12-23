@@ -110,11 +110,12 @@ public:
     bool pump(int wait_ms) {
         if (quit_) return false;
         SDL_Event e;
-        if (SDL_WaitEventTimeout(&e, redraw_ ? 0 : wait_ms)) {
+        const bool due = redraw_ && !background_ && SDL_GetTicks() >= retry_at_;   // else waiting is no loss
+        if (SDL_WaitEventTimeout(&e, due ? 0 : wait_ms)) {
             // Bounded, so a flood of input cannot hold back drawing.
-            for (int n = 0; n < 256; n++) {
+            for (int n = 0;; n++) {
                 handle(e);
-                if (!SDL_PollEvent(&e)) break;
+                if (n == 255 || !SDL_PollEvent(&e)) break;   // never take an event we will not handle
             }
         }
         flush_touches();
@@ -224,7 +225,7 @@ private:
         if (!complained_) fprintf(stderr, "[display] %s lost: %s (retrying)\n", what, SDL_GetError());
         complained_ = true;
         retry_at_ = SDL_GetTicks() + kRetryMs;
-        redraw_ = false;
+        redraw_ = true;   // also when no new frame will come
     }
 
     // Draw the latest frame letterboxed; `show` presents it (waits for vsync). No lock is held across that.

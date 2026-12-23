@@ -257,6 +257,27 @@ void check_window(const char* dir) {
     CHECK(log.touches.size() == 3 && log.touches[2].size() == 2 && log.touches[2][1].phase == TouchPhase::Ended,
           "held touches: %zu calls", log.touches.size());
 
+    // More events at once than one turn of the loop takes: none may be lost.
+    log.clear();
+    mouse(140, 100, 1);
+    for (int i = 0; i < 300; i++) mouse(140 + i % 7, 100, -1);
+    mouse(150, 110, 0);
+    pump(*d);
+    CHECK(log.touches.size() == 302 && log.touches.back().at(0).phase == TouchPhase::Ended, "flood: %zu of 302 calls",
+          log.touches.size());
+
+    // A renderer that cannot be made again at once: retried with no new frame, without spinning.
+    SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER, "no such driver", SDL_HINT_OVERRIDE);
+    event(SDL_EVENT_RENDER_DEVICE_LOST);
+    pump(*d);
+    CHECK(!SDL_GetRenderer(host::sdl_window(*d)), "a renderer from a driver that does not exist");
+    SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER, "software", SDL_HINT_OVERRIDE);
+    int turns = 0;
+    for (const uint64_t until = SDL_GetTicks() + 1200; SDL_GetTicks() < until; turns++) host::sdl_pump(*d, 50);
+    CHECK(SDL_GetRenderer(host::sdl_window(*d)) != nullptr, "not retried");
+    CHECK(turns < 100, "%d turns in 1.2 s", turns);
+    compare(*d, 320, 480, 5, "after a failed redraw");
+
     // Loss: the renderer, then the whole window behind the display's back.
     event(SDL_EVENT_RENDER_DEVICE_LOST);
     pump(*d);
