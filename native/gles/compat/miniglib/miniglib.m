@@ -1,9 +1,12 @@
 /*
  * mini-glib implementation (see glib.h beside it). Objective-C only for GRegex (NSRegularExpression).
+ * Off Apple miniglib_portable.c compiles the rest of this file as C, and miniglib_regex.cpp is GRegex.
  *
  * License: GPL-2.0-or-later, as the rest of gles/ (vendor/COPYING).
  */
+#ifdef __OBJC__
 #import <Foundation/Foundation.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -654,6 +657,7 @@ void g_printerr(const gchar *fmt, ...)
 
 /* ---------------------------------------------------------------- GRegex */
 
+#ifdef __OBJC__
 struct GRegex {
     void *re;   /* retained NSRegularExpression */
 };
@@ -722,3 +726,4 @@ gboolean g_regex_match_simple(const gchar *pattern, const gchar *string, gint co
     g_regex_unref(r);
     return hit;
 }
+#endif /* __OBJC__ */

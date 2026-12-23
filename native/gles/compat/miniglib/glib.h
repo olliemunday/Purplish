@@ -3,7 +3,7 @@
  * Selected by the CMake option IOS_USER_GLES_MINIGLIB, which puts this directory first on the include
  * path and builds miniglib.m instead of linking glib. Semantics follow glib's for every call provided;
  * anything else is a compile error, on purpose. GRegex is NSRegularExpression (ICU syntax, which covers
- * the PCRE subset gles-host.c uses).
+ * the PCRE subset gles-host.c uses); off Apple it is miniglib_regex.cpp, a matcher for that subset only.
  *
  * License: GPL-2.0-or-later, as the rest of gles/ (vendor/COPYING).
  */
@@ -15,7 +15,11 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef __APPLE__
 #include <os/lock.h>
+#else
+#include <pthread.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -221,6 +225,7 @@ void g_hash_table_iter_steal(GHashTableIter *it);
 static inline void g_autoptr_cleanup_GHashTable(GHashTable **p) { if (*p) g_hash_table_unref(*p); }
 
 /* ---- GMutex (zero-initialised is unlocked, as in glib) ---- */
+#ifdef __APPLE__
 typedef struct GMutex {
     os_unfair_lock lock;
 } GMutex;
@@ -229,6 +234,16 @@ static inline void g_mutex_clear(GMutex *m) { (void)m; }
 static inline void g_mutex_lock(GMutex *m) { os_unfair_lock_lock(&m->lock); }
 static inline void g_mutex_unlock(GMutex *m) { os_unfair_lock_unlock(&m->lock); }
 static inline gboolean g_mutex_trylock(GMutex *m) { return os_unfair_lock_trylock(&m->lock); }
+#else /* a zero-filled pthread mutex is an unlocked one, in glibc and bionic */
+typedef struct GMutex {
+    pthread_mutex_t lock;
+} GMutex;
+static inline void g_mutex_init(GMutex *m) { pthread_mutex_init(&m->lock, NULL); }
+static inline void g_mutex_clear(GMutex *m) { (void)m; }
+static inline void g_mutex_lock(GMutex *m) { pthread_mutex_lock(&m->lock); }
+static inline void g_mutex_unlock(GMutex *m) { pthread_mutex_unlock(&m->lock); }
+static inline gboolean g_mutex_trylock(GMutex *m) { return pthread_mutex_trylock(&m->lock) == 0; }
+#endif
 
 /* ---- time ---- */
 gint64 g_get_monotonic_time(void);
