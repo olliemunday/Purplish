@@ -5479,11 +5479,26 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
          * 2-byte texel lands at or before the 4 it came from), half the bytes of RGBA8. */
         bool alpha = format == PVRTC_RGBA_2BPP || format == PVRTC_RGBA_4BPP;
         uint16_t *d16 = (uint16_t *)dst;
+#ifdef GLES_HOST_EGL
+        /* Rounded with a 4x4 ordered dither: cutting the low bits banded dark gradients and darkened them. One
+         * threshold for all four channels, so premultiplied colour stays no greater than its alpha; 0 and 255
+         * stay exact. */
+        static const uint8_t bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+        for (size_t i = 0, n = (size_t)w * h; i < n; i++) {
+            const uint8_t *p = dst + i * 4;
+            unsigned t = bayer[(i / w & 3) * 4 + (i % w & 3)] * 16 + 8;
+            d16[i] = alpha ? (uint16_t)((p[0] * 15 + t) / 255 << 12 | (p[1] * 15 + t) / 255 << 8 |
+                                        (p[2] * 15 + t) / 255 << 4 | (p[3] * 15 + t) / 255)
+                           : (uint16_t)((p[0] * 31 + t) / 255 << 11 | (p[1] * 63 + t) / 255 << 5 |
+                                        (p[2] * 31 + t) / 255);
+        }
+#else
         for (size_t i = 0, n = (size_t)w * h; i < n; i++) {
             const uint8_t *p = dst + i * 4;
             d16[i] = alpha ? (uint16_t)((p[0] >> 4) << 12 | (p[1] >> 4) << 8 | (p[2] >> 4) << 4 | p[3] >> 4)
                            : (uint16_t)((p[0] >> 3) << 11 | (p[1] >> 2) << 5 | p[2] >> 3);
         }
+#endif
         GLenum fmt = alpha ? GL_RGBA : GL_RGB;
         GLenum type = alpha ? GL_UNSIGNED_SHORT_4_4_4_4 : GL_UNSIGNED_SHORT_5_6_5;
         if (!replace && !gles_charge_texture(target, level, (uint64_t)w * h * 2)) {
