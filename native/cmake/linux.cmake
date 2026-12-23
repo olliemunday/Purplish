@@ -23,10 +23,15 @@ target_compile_options(purplish_mbedtls PRIVATE -w)
 target_compile_definitions(purplish_mbedtls PRIVATE MBEDTLS_SHA256_USE_ARMV8_A_CRYPTO_IF_PRESENT)
 
 # SDL3 (not in Ubuntu 24.04): external-sources/SDL, fetched only on request
-# (git submodule update --init --checkout external-sources/SDL).
-option(PURPLISH_SDL "SDL3 window and sound (builds external-sources/SDL)" OFF)
+# (git submodule update --init --checkout external-sources/SDL). On when it is there; not for Android yet,
+# whose SDL build needs its Java side.
+set(_sdl "${CMAKE_CURRENT_LIST_DIR}/../../external-sources/SDL")
+set(_sdl_default OFF)
+if (NOT ANDROID AND EXISTS "${_sdl}/CMakeLists.txt")
+    set(_sdl_default ON)
+endif()
+option(PURPLISH_SDL "SDL3 window and sound (builds external-sources/SDL)" ${_sdl_default})
 if (PURPLISH_SDL)
-    set(_sdl "${CMAKE_CURRENT_LIST_DIR}/../../external-sources/SDL")
     if (NOT EXISTS "${_sdl}/CMakeLists.txt")
         message(FATAL_ERROR "PURPLISH_SDL: run git submodule update --init --checkout external-sources/SDL")
     endif()
