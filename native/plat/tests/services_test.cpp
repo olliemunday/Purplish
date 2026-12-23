@@ -95,6 +95,15 @@ std::string body_of(const std::string& reply) {
     return h == std::string::npos ? "" : reply.substr(h + 4);
 }
 
+std::string whole(const std::string& reply) {
+    size_t t = reply.find("Content-Type: ");
+    std::string type = t == std::string::npos ? "" : reply.substr(t + 14, reply.find("\r\n", t) - t - 14);
+    return reply.substr(0, reply.find("\r\n")) + " " + type + "\n" + to_hex(body_of(reply));
+}
+std::string sniff(const std::string& body) {
+    return body.compare(0, 4, "\x89PNG") == 0 ? "image/png" : body.compare(0, 2, "\xff\xd8") == 0 ? "image/jpeg" : "application/json";
+}
+
 std::string show(const net::weather::Report& r) {
     std::ostringstream o;
     char ll[64];
@@ -126,6 +135,9 @@ std::string run_case(const std::vector<std::string>& c) {
     if (k == "stocks") return net::stocks::answer(arg(1));
     if (k == "dgw") return body_of(http("POST", "/dgw?imei=0&apptype=finance", arg(1)));
     if (k == "quote") return show(net::stocks::lookup(arg(1)));
+    // maps: the reply's status, type and body in hex (binary).
+    if (k == "maps") return whole(http("GET", arg(1), ""));
+    if (k == "arpc") return whole(http("POST", arg(1), from_hex(arg(2))));
     fprintf(stderr, "unknown case kind '%s'\n", k.c_str());
     exit(2);
 }
@@ -175,8 +187,24 @@ void use_store() {
             g_store.missing.push_back(url);
             return {404, "", "", ""};
         }
-        return {it->second.first, it->second.second, "", ""};
+        return {it->second.first, it->second.second, sniff(it->second.second), ""};
     });
+}
+
+// One PBRequester body holding one GEOPlaceSearchRequest.
+std::string arpc_body(const std::string& query, double lat = 1000, double lng = 1000) {
+    std::string pb, b("\0\1", 2);
+    if (!query.empty()) net::util::pb_bytes(pb, 5, query);
+    if (lat < 999) {
+        std::string ll, loc;
+        net::util::pb_double(ll, 1, lat), net::util::pb_double(ll, 2, lng);
+        net::util::pb_bytes(loc, 1, ll);
+        net::util::pb_bytes(pb, 4, loc);
+    }
+    for (const char* s : {"en_US", "com.apple.Maps", "10B329"}) b += '\0', b += (char)strlen(s), b += s;
+    for (uint32_t v : {43u, (uint32_t)pb.size()})
+        for (int k = 24; k >= 0; k -= 8) b += (char)(v >> k);
+    return b + pb;
 }
 
 // --- damage ---
@@ -216,7 +244,7 @@ struct Mutator {
     std::string operator()(const std::string& body) {
         damaged++;
         Json j = net::util::parse(body);
-        unsigned how = pick(10);
+        unsigned how = body.compare(0, 1, "\x89") == 0 || body.compare(0, 1, "\xff") == 0 ? 6 + pick(3) : pick(10);
         if (how < 6 && !j.is_null()) {
             walk(j, how < 3 ? 40 : how < 5 ? 12 : 4);
             return j.dump(-1, ' ', false, Json::error_handler_t::replace);
@@ -244,13 +272,20 @@ size_t damaged_runs(const std::vector<std::vector<std::string>>& cases, int roun
         else   // a URL made from a damaged reply: answer with another reply of the same host
             for (auto& r : g_store.replies)
                 if (r.first.compare(0, 24, url, 0, 24) == 0) { body = r.second.second; if (m.pick(3) == 0) break; }
-        return {200, m(body), "image/png", ""};
+        std::string out = m(body);
+        return {200, out, sniff(out), ""};
     });
     for (int r = 0; r < rounds; r++)
         for (auto& c : cases) {
             net::util::reset_caches();   // else the damaged replies are never read
             run_case(c);
         }
+    for (int r = 0; r < rounds * 4; r++) {   // damaged requests
+        std::string body = arpc_body(r % 2 ? "london" : "", 1.5, 2.5);
+        for (int i = m.pick(6); i >= 0; i--) body[m.pick((unsigned)body.size())] = (char)m.rng();
+        if (r % 3 == 0) body.resize(m.pick((unsigned)body.size()));
+        net::maps::arpc("/search.arpc", body);
+    }
     return m.damaged;
 }
 
@@ -268,6 +303,15 @@ const char* kChart = R"({"chart":{"result":[{"meta":{"currency":"USD","symbol":"
 "timestamp":[1797000000,1797000300,1797000600],"indicators":{"quote":[{"open":[null,248.5,249.0],"close":[248.25,null,250.5],"volume":[1000,null,3000]}]}}]}})";
 const char* kSearch = R"({"quotes":[{"symbol":"AAPL","longname":"Apple Inc.","shortname":"Apple","exchDisp":"NASDAQ","exchange":"NMS","quoteType":"EQUITY"}],
 "news":[{"uuid":"abc","title":"Apple & <friends>","publisher":"Wire","link":"https://example.com/a?b=1&c=2","providerPublishTime":1797000000}]})";
+
+// 8x8 tiles: RGB, and a palette with transparency as the overlay layers have.
+const char* kPng = "89504e470d0a1a0a0000000d49484452000000080000000808020000004b6d29dc0000001b4944415478da6338a1a1014748cc130c5494d040964142549400005a5d4601acc9c1c00000000049454e44ae426082";
+const char* kOverlay = "89504e470d0a1a0a0000000d4948445200000008000000080803000000f3d14eb900000006504c5445000000ffffffa5d99fdd0000000274524e5300809b2b4e18000000114944415478da63600002462060a08c0100048800218febd6e80000000049454e44ae426082";
+const char* kPhoton = R"({"features":[
+{"properties":{"name":"London","type":"city","country":"United Kingdom","countrycode":"gb","state":"England","osm_type":"R","osm_id":65606,"extent":[-0.51,51.69,0.33,51.28]},"geometry":{"coordinates":[-0.1277,51.5073]}},
+{"properties":{"street":"Baker Street","housenumber":"221B","city":"London","district":"Marylebone","postcode":"NW1","country":"United Kingdom","type":"house"},"geometry":{"coordinates":[-0.1586,51.5238]}},
+{"properties":{"name":"London","country":"Canada","type":"city"},"geometry":{"coordinates":[-81.25,42.98]}},
+{"properties":{"name":"nowhere"},"geometry":{"coordinates":[null,null]}}]})";
 
 int g_failures = 0;
 void expect(const std::string& what, const std::string& got, const char* want) {
@@ -288,6 +332,13 @@ void add_samples() {
 void use_samples() {
     net::util::set_transport([](const std::string& url) -> Got {
         auto has = [&](const char* s) { return url.find(s) != std::string::npos; };
+        if (has("/MapServer/tile/")) {
+            // No tile deeper than level 3, except where an overlay has none at all.
+            const std::string level = url.substr(url.find("/tile/") + 6);
+            if (atoi(level.c_str()) > 3) return {404, "", "", ""};
+            return {200, from_hex(has("Reference") ? kOverlay : kPng), "image/png", ""};
+        }
+        if (has("photon.komoot.io")) return {200, kPhoton, "application/json", ""};
         const char* body = has("/v1/forecast?") ? kForecast : has("/finance/chart/") ? kChart : has("/finance/search?") ? kSearch
                            : has("/v1/search?") ? kGeo : has("reverse-geocode") ? R"({"city":"","locality":"Shibuya"})" : nullptr;
         if (!body) return {404, "", "", ""};
@@ -314,6 +365,15 @@ std::vector<std::vector<std::string>> sample_cases() {
         {"dgw", "<request><query type=\"getquotes\"><list><symbol>AAPL</symbol></list></query></request>"},
         {"quote", "apple"},
         {"quote", "The Dow"},
+        {"maps", "/config/prod-resources-2-20"},
+        {"maps", "/tile?style=0&size=1&scale=1&v=101&z=3&x=4&y=2"},
+        {"maps", "/tile?style=7&size=1&scale=1&v=119&z=9&x=300&y=200"},
+        {"maps", "/tile?style=6&size=1&scale=1&v=110&z=3&x=4&y=2"},
+        {"maps", "/tile?style=6&size=1&scale=1&v=110&z=10&x=511&y=340"},
+        {"maps", "/tile?style=0&z=23&x=0&y=0"},
+        {"arpc", "/search.arpc", to_hex(arpc_body("london"))},
+        {"arpc", "/auto_complete.arpc", to_hex(arpc_body("lon"))},
+        {"arpc", "/geocode.arpc", to_hex(arpc_body("", 51.5, -0.12))},
     };
 }
 
@@ -347,6 +407,25 @@ void sample_checks() {
     expect("quote", one(cases[15]), "ok=1 index=0 open_now=1 AAPL|Apple Inc.|NasdaqGS|USD|250.50|+2.50|+1.01%");
     expect("index quote", one(cases[16]), "ok=1 index=1 open_now=1 ^DJI|");
 
+    expect("manifest", one(cases[17]), "200 OK application/octet-stream\n0a");
+    expect("tile as served", one(cases[18]), ("200 OK image/png\n" + std::string(kPng)).c_str());
+    expect("overzoomed tile", one(cases[19]), "200 OK image/jpeg\nffd8");
+    expect("hybrid tile", one(cases[20]), "200 OK image/jpeg\nffd8");
+    expect("overzoomed hybrid tile", one(cases[21]), "200 OK image/jpeg\nffd8");
+    expect("bad tile", one(cases[22]), "404 Not Found");
+    const std::string london = to_hex("London"), canada = to_hex("Canada");
+    std::string s = one(cases[23]), c = one(cases[24]);
+    expect("search", s, london.c_str());
+    expect("search address", s, to_hex("221B Baker Street").c_str());
+    if (s.find(canada) != std::string::npos) { g_failures++; puts("FAIL search keeps a far match"); }
+    expect("completions", c, canada.c_str());
+    expect("reverse", one(cases[25]), london.c_str());
+    expect("kanji pair", one({"arpc", "/search.arpc", to_hex(arpc_body("\xe6\x9d\xb1\xe4\xba\xac"))}), london.c_str());
+    const std::string none = "200 OK application/x-protobuf\n00010000002b000000020800";
+    expect("one kanji", one({"arpc", "/search.arpc", to_hex(arpc_body("\xe6\x9d\xb1"))}), none.c_str());
+    expect("spaces only around one letter", one({"arpc", "/search.arpc", to_hex(arpc_body(" \xe3\x80\x80x "))}), none.c_str());
+    expect("length that would wrap", whole(http("POST", "/x.arpc", std::string("\0\1\0\0\0\0\0\0\0\0\0+\0\0\0\x0b\x2a\xff\xff\xff\xff\xff\xff\xff\xff\x01", 27))), "200 OK");
+
     // Failed and empty replies take the fallbacks.
     net::util::set_transport([](const std::string&) -> Got { return {500, "", "", ""}; });
     expect("no forecast", one(cases[2]), "<results><results></results><results></results></results>");
@@ -355,6 +434,8 @@ void sample_checks() {
     expect("no quotes", one(cases[9]), "<list></list>");
     expect("no chart", one(cases[11]), "<list count=\"0\"></list>");
     expect("no quote", one(cases[15]), "ok=0 ");
+    expect("tile error", one(cases[18]), "503 Service Unavailable");
+    expect("no places", one(cases[23]), none.c_str());
 
     // A megabyte of request must not exhaust a stack.
     use_samples();
