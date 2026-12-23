@@ -8,6 +8,11 @@
 
 typedef int kern_return_t;
 typedef int integer_t;
+typedef int boolean_t;
+#ifndef TRUE
+#define TRUE 1
+#define FALSE 0
+#endif
 typedef unsigned int natural_t;
 typedef natural_t mach_port_t;
 typedef natural_t mach_msg_type_number_t;
