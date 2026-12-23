@@ -2,7 +2,9 @@
 // Does in code what ~/Developer/ios-device-rootfs/tools/mkpackage.sh + native/tools/mkoverlay.sh do with
 // ditto/plutil/python, minus the priming boot and the prune (see README "Package").
 #include "ipsw.h"
+#ifdef __APPLE__   // off Apple package.cpp includes this file and replaces the Foundation parts
 #import <Foundation/Foundation.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <strings.h>
@@ -435,6 +437,10 @@ static uint64_t prune_rootfs(const std::string& T) {
     auto rm = [&](const std::string& rel) {
         fs::path p = fs::path(T) / rel;
         if (!fs::exists(fs::symlink_status(p, ec))) return;
+        fs::path d = T;   // never prune through a link from the image: it may lead out of the tree
+        fs::path up = fs::path(rel).parent_path();
+        for (const auto& c : up) if (fs::is_symlink(fs::symlink_status(d /= c, ec))) return;
+        if (fs::is_symlink(fs::symlink_status(p, ec))) { fs::remove(p, ec); return; }
         for (auto it = fs::recursive_directory_iterator(p, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
             if (it->is_symlink(ec)) continue;
             if (it->is_regular_file(ec)) removed += it->file_size(ec);
@@ -467,6 +473,7 @@ static uint64_t prune_rootfs(const std::string& T) {
 // then sends on its never-made XPC connection (sig 11, relaunched each time). Disabled through launchd's own
 // overrides database, as "launchctl unload -w" does; other entries are kept. 7.1's CoreBluetooth checks first, so
 // only 7.0.x. Run at package build and on every boot (overlays made before this existed).
+#ifdef __APPLE__
 bool launchd_overrides(const std::string& rootfs, const std::string& ov, std::string* err) {
     @autoreleasepool {
         NSString* sv = [NSString stringWithFormat:@"%s/System/Library/CoreServices/SystemVersion.plist", rootfs.c_str()];
@@ -482,6 +489,7 @@ bool launchd_overrides(const std::string& rootfs, const std::string& ov, std::st
         return true;
     }
 }
+#endif
 static bool make_overlay(const PackageOptions& o, const std::string& ov, const std::string& rootfs, std::string* err) {
     if (!mkdirs(ov + "/private/etc", err)) return false;
     if (!o.gles_override.empty()) {
@@ -497,6 +505,7 @@ static bool make_overlay(const PackageOptions& o, const std::string& ov, const s
     }
     if (!o.gscap_plist.empty()) {
         // GraphicsServices shm file: u32 LE length + binary plist (nothing creates it under ios-user).
+#ifdef __APPLE__
         @autoreleasepool {
             NSData* x = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:o.gscap_plist.c_str()]];
             id pl = x ? [NSPropertyListSerialization propertyListWithData:x options:0 format:nil error:nil] : nil;
@@ -508,6 +517,9 @@ static bool make_overlay(const PackageOptions& o, const std::string& ov, const s
             memcpy(buf.data() + 4, b.bytes, b.length);
             if (!mkdirs(ov + "/private/var/shm", err) || !write_file(ov + "/private/var/shm/GSCapabilities", buf.data(), buf.size(), err)) return false;
         }
+#else
+        if (!gscap_file(o.gscap_plist, ov, err)) return false;
+#endif
     }
     if (!mkdirs(ov + "/private/var/mobile/Library/Caches/Snapshots", err)) return false;
     if (!launchd_overrides(rootfs, ov, err)) return false;
