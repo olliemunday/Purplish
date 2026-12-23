@@ -99,6 +99,8 @@ struct Knote {
     off_t size = 0;
     nlink_t nlink = 0;
     int wd = -1, parent_wd = -1;
+    // EV_CLEAR read knote on a pipe: what was left at the last look
+    int left = 0;
     // EVFILT_TIMER
     int tfd = -1;
     uint64_t expired = 0;
@@ -123,6 +125,7 @@ struct KQ {
     std::unordered_map<uint64_t, Knote*> by_serial;
     std::deque<uint64_t> active;
     std::vector<uint64_t> files;   // level regular-file knotes: looked at on every scan
+    std::vector<uint64_t> pipes;   // EV_CLEAR read knotes on pipes: Darwin also fires them on a partial read
     ~KQ() {
         for (int s : subs) ::close(s);
         if (evfd >= 0) ::close(evfd);
@@ -160,6 +163,9 @@ void flag(int fd, uint8_t v) {
 bool flagged(int fd) { return fd >= 0 && (fd >= kFlagged || g_flag[fd].load(std::memory_order_acquire)); }
 
 int64_t count_pending(KQ& kq);
+bool pipe_clear_read(const Knote& kn) {
+    return kn.kind == Kind::Fd && kn.fdtype == Fd::Pipe && kn.key.filter == EVFILT_READ && kn.clear();
+}
 
 // --- eventfd and active list ----------------------------------------------------------------------
 
@@ -407,6 +413,7 @@ void delete_knote(KQ& kq, Knote& kn) {
     watch_drop(kq, kn, kn.wd);
     watch_drop(kq, kn, kn.parent_wd);
     if (kn.kind == Kind::File) kq.files.erase(std::remove(kq.files.begin(), kq.files.end(), kn.serial), kq.files.end());
+    if (pipe_clear_read(kn)) kq.pipes.erase(std::remove(kq.pipes.begin(), kq.pipes.end(), kn.serial), kq.pipes.end());
     kq.by_serial.erase(kn.serial);
     const Key key = kn.key;
     kq.notes.erase(key);
@@ -555,6 +562,7 @@ int create(KQ& kq, const Key& key, const struct kevent& c) {
         else if (err) return err == ELOOP ? EINVAL : err;
         else {
             put();
+            if (pipe_clear_read(kn)) kq.pipes.push_back(kn.serial);
             return 0;
         }
     }
@@ -889,6 +897,18 @@ void harvest(KQ& kq, const epoll_event* evs, int n) {
     }
 }
 
+void activate_read_pipes(KQ& kq) {
+    for (uint64_t s : kq.pipes) {
+        auto it = kq.by_serial.find(s);
+        if (it == kq.by_serial.end()) continue;
+        Knote& kn = *it->second;
+        int n = 0;
+        if (!kn.enabled || !kn.left || ioctl((int)kn.key.ident, FIONREAD, &n)) continue;
+        if (n > 0 && n < kn.left) activate(kq, kn);
+        kn.left = n;
+    }
+}
+
 void activate_files(KQ& kq) {
     for (uint64_t s : kq.files) {
         auto it = kq.by_serial.find(s);
@@ -900,6 +920,7 @@ void activate_files(KQ& kq) {
 // EV_DISPATCH and EV_ONESHOT; without, only count what a kevent() would get.
 int scan(KQ& kq, struct kevent* out, int max) {
     activate_files(kq);
+    activate_read_pipes(kq);
     int n = 0;
     for (size_t left = kq.active.size(); left && !kq.active.empty() && (!out || n < max); left--) {
         const uint64_t serial = kq.active.front();
@@ -920,6 +941,7 @@ int scan(KQ& kq, struct kevent* out, int max) {
             continue;
         }
         out[n++] = ev;
+        if (pipe_clear_read(kn)) kn.left = (int)ev.data;
         if (kn.deferdel) {
             delete_knote(kq, kn);
             continue;
