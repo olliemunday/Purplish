@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+#include "hid/gps.h"
 #include "plat/crypto.h"
 
 namespace host::api {
@@ -146,10 +148,12 @@ struct Parser {
         else if (lit("false")) { v.t = J::Bool; }
         else if (lit("null")) {}
         else {
+            // strtod also reads "nan", "inf" and overflows to infinity: JSON has no such numbers.
+            if (*p != '-' && !(*p >= '0' && *p <= '9')) { ok = false; return v; }
             char* end = nullptr;
             std::string tmp(p, std::min<size_t>(e - p, 64));
             v.n = strtod(tmp.c_str(), &end);
-            if (end == tmp.c_str()) { ok = false; return v; }
+            if (end == tmp.c_str() || !std::isfinite(v.n)) { ok = false; return v; }
             v.t = J::Num;
             p += end - tmp.c_str();
         }
@@ -412,12 +416,21 @@ bool button_of(const std::string& s, host::Button& b) {
     return true;
 }
 
-bool vec3(const J& o, const char* k, float& x, float& y, float& z) {
+// One sensor: three numbers, each kept within `limit` (a finite double can be past a float, or past the HID
+// report's 16.16). Anything else, such as the null a JS client sends for NaN, leaves the sensor out.
+bool vec3(const J& o, const char* k, double limit, float& x, float& y, float& z) {
     const J* v = o.get(k);
     if (!v || v->t != J::Arr || v->a.size() < 3) return false;
-    x = (float)v->a[0].n, y = (float)v->a[1].n, z = (float)v->a[2].n;
+    for (int i = 0; i < 3; i++)
+        if (v->a[i].t != J::Num) return false;
+    x = (float)std::clamp(v->a[0].n, -limit, limit);
+    y = (float)std::clamp(v->a[1].n, -limit, limit);
+    z = (float)std::clamp(v->a[2].n, -limit, limit);
     return true;
 }
+
+// Whole numbers from the client (frame and touch ids): a double outside the integer's range cannot be converted.
+uint64_t whole(double v) { return (uint64_t)std::clamp(v, 0.0, 9007199254740992.0); }
 
 void reply(Client& c, const std::string& json) {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -436,7 +449,7 @@ void handle(Client& c, const std::string& text) {
     }
     if (op == "frame") {
         std::lock_guard<std::mutex> lk(g_mu);
-        c.after = (uint64_t)m.num("after", 0);
+        c.after = whole(m.num("after", 0));
         c.wantFrame = true;
         c.checkedSeq = ~0ull;   // look at the current frame at least once
         g_cv.notify_all();
@@ -445,9 +458,9 @@ void handle(Client& c, const std::string& text) {
         auto clampx = [](double v, int n) { return (int)std::clamp(v, 0.0, (double)n - 1); };
         if (const J* arr = m.get("touches"); arr && arr->t == J::Arr) {
             for (auto& t : arr->a)
-                pts.push_back({(uint64_t)t.num("id", 0), phase_of(t.str("phase")), clampx(t.num("x", 0), g_w), clampx(t.num("y", 0), g_h)});
+                pts.push_back({whole(t.num("id", 0)), phase_of(t.str("phase")), clampx(t.num("x", 0), g_w), clampx(t.num("y", 0), g_h)});
         } else {
-            pts.push_back({(uint64_t)m.num("id", 0), phase_of(m.str("phase")), clampx(m.num("x", 0), g_w), clampx(m.num("y", 0), g_h)});
+            pts.push_back({whole(m.num("id", 0)), phase_of(m.str("phase")), clampx(m.num("x", 0), g_w), clampx(m.num("y", 0), g_h)});
         }
         if (pts.empty()) return;
         if (g_hooks.input.touches) g_hooks.input.touches(pts);
@@ -458,13 +471,30 @@ void handle(Client& c, const std::string& text) {
         if (g_hooks.input.button) g_hooks.input.button(b, m.boolean("down", true));
     } else if (op == "motion") {
         host::MotionSample s;
-        s.hasAccel = vec3(m, "accel", s.ax, s.ay, s.az);
-        s.hasGyro = vec3(m, "gyro", s.gx, s.gy, s.gz);
-        s.hasMag = vec3(m, "mag", s.mx, s.my, s.mz);
+        s.hasAccel = vec3(m, "accel", 16, s.ax, s.ay, s.az);     // g
+        s.hasGyro = vec3(m, "gyro", 35, s.gx, s.gy, s.gz);       // rad/s (2000 degrees/s)
+        s.hasMag = vec3(m, "mag", 5000, s.mx, s.my, s.mz);       // microtesla
         if (g_hooks.input.motion) g_hooks.input.motion(s);
     } else if (op == "battery") {
         if (g_hooks.input.battery)
-            g_hooks.input.battery((int)m.num("percent", 100), m.boolean("charging", false), m.boolean("external", false));
+            g_hooks.input.battery((int)std::clamp(m.num("percent", 100), 0.0, 100.0), m.boolean("charging", false),
+                                  m.boolean("external", false));
+    } else if (op == "location") {
+        // {"lat":..,"lon":..[,"accuracy","alt","speed","course"]} sets the GPS fix, {"clear":true} takes it away.
+        gps::Fix f;
+        const bool clear = m.boolean("clear", false);
+        const J* lat = m.get("lat");
+        const J* lon = m.get("lon");
+        const bool placed = lat && lat->t == J::Num && lon && lon->t == J::Num;
+        if (placed) f.lat = lat->n, f.lon = lon->n;
+        f.accuracy = m.num("accuracy", f.accuracy);
+        f.alt = m.num("alt", f.alt);
+        f.speed = m.num("speed", f.speed);
+        f.course = m.num("course", f.course);
+        if (!gps::api_fix) reply(c, "{\"type\":\"error\",\"error\":\"no location here\"" + idf + "}");
+        else if (clear) gps::api_fix(nullptr);
+        else if (placed && gps::valid(f)) gps::api_fix(&f);
+        else reply(c, "{\"type\":\"error\",\"error\":\"bad location\"" + idf + "}");
     } else if (op == "png") {
         std::string path = m.str("path");
         bool ok = !path.empty() && path[0] == '/' && g_hooks.savePNG && g_hooks.savePNG(path);
