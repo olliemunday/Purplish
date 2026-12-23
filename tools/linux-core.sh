@@ -70,14 +70,12 @@ ndk_check() {   # compile only: no link, no packages (Android has none of the di
         out=$(mktemp -d)
         # The core's sources as CMakeLists.txt names them (minus the platform variables).
         for f in $( { sed -n '/^ios_user_target(ios-user/,/^)/p' "$N/CMakeLists.txt" | sed 's/#.*//' |
-                        grep -oE '(^|[ :>])[A-Za-z0-9_/]+\.cpp' | tr -d ' :>'; ls "$N"/ipsw/*.cpp "$ROOT"/apprt/shared/*.cpp |
-                        sed "s|^$N/||"; } | sort -u); do
-            local p=$N/$f; [ -f "$p" ] || p=$f
+                        grep -oE '(^|[ :>])[A-Za-z0-9_/]+\.cpp' | tr -d ' :>'; ls ipsw/*.cpp ../apprt/shared/*.cpp; } | sort -u); do
             case $f in mem/guest_mem.cpp) continue ;; esac   # SOFTMEM=ON uses guest_mem_soft.cpp
             if "$NDK_CXX" -std=c++20 -fsigned-char -fsyntax-only -ferror-limit=0 -w -DIOSUSER_SOFTMEM=1 -DOAKNUT_DUAL_MAP \
-                -DPURPLISH_APT7_INC='"/dev/null"' $compat -I"$N" -I"$N/ipsw" -I"$ROOT/apprt/shared" \
-                -I"$ROOT/external-sources/dynarmic/src" -I"$ROOT/external-sources/dynarmic/externals/oaknut/include" \
-                -isystem "$boost" "$p" 2>"$out/err"; then ok=$((ok + 1)); else
+                -DPURPLISH_APT7_INC='"/dev/null"' $compat -I. -Iipsw -I../apprt/shared \
+                -I../external-sources/dynarmic/src -I../external-sources/dynarmic/externals/oaknut/include \
+                -isystem "$boost" "$f" 2>"$out/err"; then ok=$((ok + 1)); else
                 ko=$((ko + 1)); echo "  core $f: $(grep -m1 -E 'error:' "$out/err" | sed 's/.*error: //')"; fi
         done
         rm -rf "$out"
