@@ -12,6 +12,13 @@
 //
 // Built by the main build (gles_scenes.cmake), or by hand against libios_user_gles.a with
 // -Inative/gles -Inative/gles/vendor.
+#include <cstdio>
+#ifdef PURPLISH_NO_GLES
+int main() {
+    puts("gles_scenes: built without the GL host (IOS_USER_GLES=OFF); nothing to draw");
+    return 0;
+}
+#else
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -746,3 +753,4 @@ int main(int argc, char** argv) {
     }
     return render(argv[1]);
 }
+#endif  // PURPLISH_NO_GLES

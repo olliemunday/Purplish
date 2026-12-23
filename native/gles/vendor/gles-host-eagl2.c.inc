@@ -100,6 +100,12 @@ static bool gles_angle_create(CGLContextObj share, bool es2, CGLContextObj *out)
         fprintf(stderr, "[gles-eagl] an ES1 and an ES2 context in one guest sharegroup: EAGL cannot share "
                 "between APIs, so their objects stay apart on the host\n");
     }
+#ifdef GLES_HOST_EGL
+    if (!es2 && !gles_egl_es1()) {      /* every way to an ES1 context: the host's cannot be used */
+        gles_eagl_family_unref(f);
+        return false;
+    }
+#endif
     void *ctx = gles_eagl2_create(es2, f->sg[es2], f->sg[es2] ? NULL : &sg_new);
     if (!ctx) {
         gles_eagl_family_unref(f);
