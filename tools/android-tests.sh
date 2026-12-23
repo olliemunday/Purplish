@@ -8,6 +8,8 @@
 #                     image any ASan program dies of SIGILL when it starts a thread (NDK r29)
 #     --src DIR       build the tests of another checkout (which is only read)
 #     --work DIR      shell mode: folder on the device that holds the tests' files (default /data/local/tmp/pt)
+#     --su            shell mode as 'su 2000': a normal uid in the permissive su domain, to tell what SELinux refuses
+#     --tmpfs         as --su, with the tests' files on a tmpfs mounted for the run
 #     --keep          leave the emulator running (the next call needs REUSE=1)
 #     --build-only    no emulator
 #     --list          print the tests
@@ -57,7 +59,7 @@ names|300||names_test @T@ 30 30
 names:hardlinks|300|IOSUSER_HARDLINKS=1|names_test @T@ 30 30
 guestfs|120||guestfs_test @T@'
 
-apis="30 36" app=0 asan=0 src=$repo work=/data/local/tmp/pt keep=0 buildonly=0 pick=()
+apis="30 36" app=0 asan=0 src=$repo work=/data/local/tmp/pt keep=0 buildonly=0 pick=() su=0 tmpfs=0
 while [ $# -gt 0 ]; do
     case $1 in
     --api) apis=${2:?}; shift ;;
@@ -66,9 +68,11 @@ while [ $# -gt 0 ]; do
     --src) src=$(cd "${2:?}" && pwd) || exit 2; shift ;;
     --work) work=${2:?}; shift ;;
     --keep) keep=1 ;;
+    --su) su=1 ;;
+    --tmpfs) su=1 tmpfs=1 work=/data/local/tmp/pt/tmpfs ;;
     --build-only) buildonly=1 ;;
     --list) echo "$TESTS"; exit 0 ;;
-    -*) sed -n '2,19p' "$0" >&2; exit 2 ;;
+    -*) sed -n '2,21p' "$0" >&2; exit 2 ;;
     *) pick+=("$1") ;;
     esac
     shift
@@ -167,6 +171,12 @@ fi
 
 # ---- emulator (only the one this script started is ever stopped)
 S="emulator-$PORT" EMU=
+# One run per port: two would share the files on the device.
+lock="${TMPDIR:-/tmp}/purplish-android-tests-$PORT.lock"
+if ! mkdir "$lock" 2>/dev/null; then
+    kill -0 "$(cat "$lock/pid" 2>/dev/null)" 2>/dev/null && { echo "another run uses port $PORT (pid $(cat "$lock/pid"))" >&2; exit 2; }
+fi
+echo $$ >"$lock/pid"
 adbs() { "$ADB" -s "$S" "$@"; }
 stop_emulator() {
     [ -n "$EMU" ] || return 0
@@ -174,9 +184,11 @@ stop_emulator() {
     local n=0
     while kill -0 "$EMU" 2>/dev/null && [ $n -lt 60 ]; do sleep 1; n=$((n + 1)); done
     kill "$EMU" 2>/dev/null
+    n=0   # adb lists it as offline for a while, and the next image starts on the same port
+    while "$ADB" devices | grep -q "^$S" && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
     EMU=
 }
-trap stop_emulator EXIT
+trap 'stop_emulator; rm -f "${lock:?}/pid"; rmdir "${lock:?}"' EXIT
 trap 'exit 1' INT TERM HUP
 start_emulator() {   # start_emulator <api>
     if "$ADB" devices | grep -q "^$S"; then
@@ -200,10 +212,13 @@ start_emulator() {   # start_emulator <api>
 
 # ---- run
 run_shell() {   # run_shell: $limit $env $cmd $work -> $log, $res
-    local T="$work/t" D=/data/local/tmp/pt
-    adbs logcat -c </dev/null 2>/dev/null
-    adbs shell "[ -d '${T:?}' ] && chmod -R u+rwx '${T:?}' 2>/dev/null; rm -rf '${T:?}' $D/res; mkdir -p '$T' && cd '$T' &&
-        TMPDIR='$T' LD_LIBRARY_PATH=$D/bin $env $D/bin/runner $limit $D/res $D/bin/${cmd//@T@/$T} >$D/log 2>&1" </dev/null
+    local T="$work/t" D=/data/local/tmp/pt as=
+    [ $su = 1 ] && as='su 2000'
+    adbs logcat -b all -c </dev/null 2>/dev/null
+    echo "[ -d '${T:?}' ] && chmod -R u+rwx '${T:?}' 2>/dev/null; rm -rf '${T:?}' $D/res; mkdir -p '$T' && cd '$T' &&
+        TMPDIR='$T' LD_LIBRARY_PATH=$D/bin $env $D/bin/runner $limit $D/res $D/bin/${cmd//@T@/$T} >$D/log 2>&1" |
+        adbs shell "cat >$D/job.sh"
+    adbs shell $as sh $D/job.sh </dev/null
     adbs shell cat $D/log </dev/null | tr -d '\r' >"$log"
     res=$(adbs shell cat $D/res </dev/null 2>/dev/null | tr -d '\r')
     [ -n "$res" ] || res="NO-RESULT 0 0"
@@ -211,7 +226,7 @@ run_shell() {   # run_shell: $limit $env $cmd $work -> $log, $res
 run_app() {   # run_app: $id $limit $env $cmd -> $log, $res
     local PKG=org.purplish.tests F=/data/data/org.purplish.tests/files n=0 keepflag=
     [ "${KEEPMASK:-}" = 1 ] && keepflag='--ez keepmask true'
-    adbs logcat -c </dev/null 2>/dev/null
+    adbs logcat -b all -c </dev/null 2>/dev/null
     adbs shell su 0 rm -f "$F/out/$id.res" "$F/out/$id.log" </dev/null
     adbs shell "am start -S -n $PKG/.MainActivity --es id $id --es args '$cmd' --ei limit $limit" \
         "${env:+--es env '$env'}" "$keepflag" >/dev/null </dev/null
@@ -235,6 +250,7 @@ for api in $apis; do
     [ $asan = 1 ] && R="$R-asan"
     [ "$src" = "$repo" ] || R="$R-$(basename "$src")"
     [ "$work" = /data/local/tmp/pt ] || R="$R-$(basename "$work")"
+    [ $su = 1 ] && R="$R-su"
     mkdir -p "$R"
     {
         echo "# API $api, $mode, $variant, source $src"
@@ -256,7 +272,13 @@ for api in $apis; do
         done
         [ $asan = 1 ] && adbs push "$asanlib" /data/local/tmp/pt/bin/ >/dev/null 2>&1 </dev/null
         adbs shell "chmod 755 /data/local/tmp/pt/bin/*" </dev/null
-        echo "# files in $work: $(adbs shell "stat -f -c %T '$work'" </dev/null | tr -d '\r')" | tee -a "$R/env.txt"
+        if [ $tmpfs = 1 ]; then
+            adbs shell "mkdir -p $work; su 0 mount -t tmpfs -o mode=0777,uid=2000,gid=2000 tmpfs $work" </dev/null
+        fi
+        # the type of the file system that holds $work: the longest mount point above it
+        echo "# files in $work: $(adbs shell cat /proc/mounts </dev/null | awk -v d="$work/" \
+            '{m = $2; sub("/$", "", m); if (index(d, m "/") == 1 && length(m) >= n) {n = length(m); t = $3}} END {print t}')" |
+            tee -a "$R/env.txt"
     fi
     : >"$R/summary.txt"
     for t in "${sel[@]}"; do
@@ -285,6 +307,7 @@ for api in $apis; do
         printf '%-16s api%s %-5s code=%-9s %6ss %5sMB  %s\n' "$label" "$api" "$mode" "$code" "$secs" "$rss" "$last" |
             tee -a "$R/summary.txt"
     done
+    [ $tmpfs = 1 ] && adbs shell su 0 umount $work </dev/null
     echo "logs: $R"
     [ $keep = 1 ] && EMU=
     stop_emulator
