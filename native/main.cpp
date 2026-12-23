@@ -41,6 +41,9 @@
 #include "bio/mesa.h"
 #include "hid/hid.h"
 #include "host/display.h"
+#ifdef PURPLISH_SDL
+#include "host/display_sdl.h"
+#endif
 #include "host/api.h"
 #include "host/spinner.h"
 #include "audio/audio.h"
@@ -737,6 +740,14 @@ int main(int argc, char** argv) {
         g_gles->set_framebuffer_fetch(atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_FETCH") ?: "1", "0") != 0);
     }
 #endif
+#ifndef __APPLE__
+    // Off Apple an embedding app draws the frames itself: --api opens no window unless it asks for one
+    // (apprt/electron's `window: true`).
+    if (!api_spec.empty() && !getenv("PURPLISH_API_WINDOW")) headless = true;
+#ifndef PURPLISH_SDL
+    if (!headless) fprintf(stderr, "ios-user: built without a window (PURPLISH_SDL=OFF): running headless\n"), headless = true;
+#endif
+#endif
     fprintf(stderr, "ios-user: display %s, GL %s\n", headless ? "headless" : "window", gl ? "on (gles host)" : "off (software CA)");
 
     // Display, input and the IOKit user clients behind them. A host app that switches devices calls this main again
@@ -823,7 +834,19 @@ int main(int argc, char** argv) {
     }
     dcb.vsyncHz = vsync_hz;
     std::unique_ptr<host::Display> display = host::Display::create((int)pdev.screen_w, (int)pdev.screen_h, "ios-user: " + exe, dcb, headless);
+#ifdef __APPLE__
     if (!display) { fprintf(stderr, "ios-user: cannot create the display window\n"); return 1; }
+#else
+    if (!display) {   // nothing of the guest runs yet: leave without destructors
+        fprintf(stderr, "ios-user: cannot create the display window; --headless boots without one\n");
+        fflush(nullptr);
+        _exit(1);
+    }
+#endif
+#ifdef PURPLISH_SDL
+    // Closing the window shuts iOS down as the app's Shut Down does; reboot() then ends the run.
+    if (!headless) host::sdl_set_close_request(*display, [] { return ios_user_request_shutdown(); });
+#endif
     // --api: frames and input for an embedding app (Electron / three.js, apprt/electron). Hooks set below once
     // finish() exists; the server starts there.
     if (!api_spec.empty()) display = host::api::wrap(std::move(display), (int)pdev.screen_w, (int)pdev.screen_h);

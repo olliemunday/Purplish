@@ -54,7 +54,8 @@ export async function launchPurplish(o = {}) {
     '--net', o.net === false ? 'off' : 'on',
     ...(o.args ?? []),
   ];
-  const env = { ...process.env, ...o.env, PURPLISH_API_TOKEN: token };
+  // Off Apple, --api opens no window unless this is set.
+  const env = { ...process.env, ...o.env, PURPLISH_API_TOKEN: token, ...(o.window ? { PURPLISH_API_WINDOW: '1' } : {}) };
   const bin = o.bin ?? path.join(os.homedir(), 'Developer/ios-user-build/ios-user');
   let child;
   if (o.root) {
