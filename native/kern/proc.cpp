@@ -5,6 +5,7 @@
 // copy-on-write (one mach_vm_remap of the 4 GB reservation; MAP_SHARED regions stay shared),
 // shares the open file descriptions, and carries only the special ports over (XNU rules).
 #include <fcntl.h>
+#include "plat/platform.h"
 #if defined(__APPLE__) && !defined(IOS_USER_COOPERATIVE)
 #include <pthread.h>
 #include <TargetConditionals.h>
@@ -2481,9 +2482,9 @@ void Kernel::memstatus_start() {
     // the iPhone app's first iOS 10 boot (2026-12-20: frame pool mmap ENOMEM at 144 tasks, 987 host threads).
     // Opt-in: IOSUSER_JETSAM_IDLE=1 (iOS 10). Lines: IOSUSER_JETSAM_VA_MB (free host VA,
     // default 768), IOSUSER_JETSAM_THREADS (host threads held 2 s, default 900), IOSUSER_JETSAM_RAM_MB (available, 450).
-    // Host threads only count where the host caps them (iOS: pthread_create EAGAIN near 1024 per process); macOS
+    // Host threads only count on a phone-like host (iOS: pthread_create EAGAIN near 1024 per process); macOS
     // allows thousands, and its first boot holds 1000-1200 without the phone's workqueue policy.
-#if TARGET_OS_IPHONE
+#if PURPLISH_PHONE_HOST
     constexpr bool kHostThreadCap = true;
 #else
     constexpr bool kHostThreadCap = false;

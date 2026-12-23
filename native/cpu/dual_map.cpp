@@ -22,6 +22,7 @@
 #include <os/proc.h>
 #include <sys/mman.h>
 #include <TargetConditionals.h>
+#include "plat/platform.h"
 void pcprof_start();
 #include <atomic>
 // iOS 26+ (TXM/SPTM) RW-alias drop gate: the launch probe's alias-drop step (purplish_jit_pool_probe) sets 1 when the
@@ -391,7 +392,7 @@ int pick_mode() {
     const uint64_t vrw = *reinterpret_cast<volatile uint64_t*>(kCommJitRW), vrx = *reinterpret_cast<volatile uint64_t*>(kCommJitRX);
     switch_ok = g_jit_kind >= 1 && g_jit_kind <= 3 && vrw && vrx && vrw != vrx;
 #else
-    switch_ok = !TARGET_OS_IPHONE;   // macOS: pthread_jit_write_protect_np
+    switch_ok = !PURPLISH_PHONE_HOST;   // macOS: pthread_jit_write_protect_np
 #endif
     if (e && !strcmp(e, "mapjit"))
         return switch_ok ? why(kWxMapJit, "PURPLISH_JIT_MODE=mapjit (iOS %s, cpufamily %#x)", v, fam)
@@ -480,7 +481,7 @@ struct Pool {
     void setup() {
         if (init) return;
         init = true;
-#if TARGET_OS_IPHONE
+#if PURPLISH_PHONE_HOST
         size_t mb = 192;
 #else
         size_t mb = 0;
