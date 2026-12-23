@@ -48,6 +48,10 @@
 
 namespace kern {
 namespace fa = fileabi;
+#ifndef __APPLE__
+bool unix_dgram(int s);          // kern/bsd_net.cpp
+bool unix_reset_is_eof(int s);
+#endif
 bool conninfo_ioctl(Kernel& k, int hfd, uint32_t req, uint32_t arg, Ret& r);   // kern/bsd_net.cpp
 std::string open_write_path(Kernel& k, const std::string& g, const std::string& cwd, int flags);
 namespace {
@@ -167,8 +171,6 @@ static bool pty_fd(Kernel& k, uint32_t fd) {
     errno = e;
     return f && f->pty;
 }
-bool unix_dgram(int s);          // kern/bsd_net.cpp
-bool unix_reset_is_eof(int s);
 // write and writev to an AF_UNIX datagram socket, as send does (bsd_net.cpp): XNU answers ENOBUFS at once
 // for a full receiver, Linux sleeps. One datagram for all of iov. False: not such a socket.
 static bool dgram_write(Kernel& k, uint32_t fd, const iovec* iov, int count, ssize_t& n) {
