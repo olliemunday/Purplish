@@ -6,12 +6,13 @@
 // Where it differs from CoreFoundation:
 // - Text must be UTF-8, UTF-16 with a BOM or XML declared as ISO-8859-1; old-style text refuses octal escapes
 //   above 127 (CoreFoundation reads them as NeXTSTEP characters).
-// - Integers are int64: values above INT64_MAX wrap (CoreFoundation keeps them when passing them through).
+// - Integers are int64; one above INT64_MAX (16 bytes in bplist00) is marked Value::big.
 // - A lone UTF-16 surrogate in a binary string becomes U+FFFD.
 // - Dates with a month above 13 are refused.
 // - Input is limited to kMaxDepth nesting and, for binary files that share objects, kMaxNodes (or four per
 //   input byte) / kMaxBytes.
 #include "plat/plist.h"
+#include "plat/plist_file.h"
 
 #include <cerrno>
 #include <clocale>
@@ -288,6 +289,7 @@ struct Xml {
             u = u * base + d;
         }
         v = Value((int64_t)(neg ? 0 - u : u));
+        v.big = !neg && u > (uint64_t)INT64_MAX;
         return true;
     }
 
@@ -630,6 +632,7 @@ struct Bin {
             if (low > 4 || (1u << low) > room) return bad("bad integer");
             const unsigned n = 1u << low;
             v = Value((int64_t)(n == 16 ? be(d + p + 8, 8) : be(d + p, n)));
+            v.big = n == 16 && v.i < 0 && !be(d + p, 8);
             return true;
         }
         if (kind == 2 || kind == 3) {
@@ -639,6 +642,7 @@ struct Bin {
             if (n == 4) { const uint32_t u = (uint32_t)be(d + p, 4); float f; memcpy(&f, &u, 4); r = f; }
             else { const uint64_t u = be(d + p, 8); memcpy(&r, &u, 8); }
             v = kind == 2 ? Value(r) : Value::date(r);
+            v.f32 = kind == 2 && n == 4;
             return true;
         }
         if (kind == 8) {
@@ -772,7 +776,7 @@ struct XmlOut {
         switch (v.type) {
         case Value::Type::Null: return bad("a null value cannot be written");
         case Value::Type::Bool: o += v.b ? "<true/>\n" : "<false/>\n"; return true;
-        case Value::Type::Integer: o += "<integer>" + std::to_string(v.i) + "</integer>\n"; return true;
+        case Value::Type::Integer: o += "<integer>" + (v.big ? std::to_string((uint64_t)v.i) : std::to_string(v.i)) + "</integer>\n"; return true;
         case Value::Type::Real: {
             char b[40];
             if (std::isnan(v.r)) snprintf(b, sizeof b, "nan");
@@ -890,11 +894,20 @@ struct BinOut {
         case Value::Type::Null: return bad("a null value cannot be written");
         case Value::Type::Bool: h += (char)(v.b ? 0x09 : 0x08); break;
         case Value::Type::Integer:
-            if (v.i < 0) { h += (char)0x13; put_be(h, (uint64_t)v.i, 8); }
+            if (v.big) { h += (char)0x14; put_be(h, 0, 8); put_be(h, (uint64_t)v.i, 8); }
+            else if (v.i < 0) { h += (char)0x13; put_be(h, (uint64_t)v.i, 8); }
             else put_int(h, (uint64_t)v.i);
             break;
         case Value::Type::Real:
         case Value::Type::Date: {
+            if (v.type == Value::Type::Real && v.f32) {
+                const float f = (float)v.r;
+                uint32_t u32;
+                memcpy(&u32, &f, 4);
+                h += (char)0x22;
+                put_be(h, u32, 4);
+                break;
+            }
             uint64_t u;
             memcpy(&u, &v.r, 8);
             h += (char)(v.type == Value::Type::Real ? 0x23 : 0x33);
@@ -997,24 +1010,7 @@ bool read_file(const std::string& path, Value* out, std::string* err) {
 
 bool write_file(const std::string& path, const Value& v, Format f, std::string* err) {
     std::string bytes;
-    if (!write(v, f, &bytes, err)) return false;
-    static std::atomic<unsigned> serial;
-    const std::string tmp = path + ".tmp" + std::to_string(getpid()) + "." + std::to_string(serial++);
-    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-    if (fd < 0) return fail(err, strerror(errno));
-    struct stat st;
-    if (!stat(path.c_str(), &st)) fchmod(fd, st.st_mode & 07777);   // a replaced file keeps its mode
-    bool ok = true;
-    for (size_t at = 0; ok && at < bytes.size();) {
-        const ssize_t w = ::write(fd, bytes.data() + at, bytes.size() - at);
-        if (w > 0) at += (size_t)w;
-        else ok = w < 0 && errno == EINTR;
-    }
-    ok = !close(fd) && ok;
-    if (ok && !rename(tmp.c_str(), path.c_str())) return true;
-    const int e = errno;
-    unlink(tmp.c_str());
-    return fail(err, strerror(e));
+    return write(v, f, &bytes, err) && plat::replace_file(path, bytes.data(), bytes.size(), -1, err);
 }
 
 } // namespace plat::plist

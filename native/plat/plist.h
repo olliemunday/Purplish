@@ -24,6 +24,8 @@ public:
     int64_t i = 0;                  // Integer, Uid
     double r = 0;                   // Real; Date as seconds since 2001-01-01 UTC (CFAbsoluteTime)
     std::string s;                  // String (UTF-8) or Data (raw bytes)
+    bool big = false;               // Integer above INT64_MAX: the value is (uint64_t)i
+    bool f32 = false;               // Real kept in 4 bytes (binary plists), written back so
     Array a;
     Dict d;
 
@@ -45,7 +47,7 @@ public:
     Value* get(const std::string& k) { auto it = d.find(k); return type == Type::Dict && it != d.end() ? &it->second : nullptr; }
     Value& set(const std::string& k, Value v) { if (type == Type::Null) type = Type::Dict; return d[k] = std::move(v); }
     bool erase(const std::string& k) { return type == Type::Dict && d.erase(k) > 0; }
-    bool operator==(const Value& o) const { return type == o.type && b == o.b && i == o.i && r == o.r && s == o.s && a == o.a && d == o.d; }
+    bool operator==(const Value& o) const { return type == o.type && b == o.b && i == o.i && big == o.big && r == o.r && s == o.s && a == o.a && d == o.d; }
 };
 enum class Format { Xml, Binary };
 bool parse(const void* data, size_t n, Value* out, std::string* err = nullptr);   // XML, binary or old-style text, detected

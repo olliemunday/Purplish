@@ -1,15 +1,12 @@
 // plat/plist.h over CoreFoundation. Owner: T11. The reference for plat/linux/plist.cpp.
 // Very deeply nested input can overflow the stack inside CoreFoundation itself.
 #include "plat/plist.h"
+#include "plat/plist_file.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <atomic>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 // Keyed-archive references: exported by CoreFoundation, not in the public headers.
 extern "C" {
@@ -21,6 +18,10 @@ CFKeyedArchiverUIDRef _CFKeyedArchiverUIDCreate(CFAllocatorRef allocator, uint32
 
 namespace plat::plist {
 namespace {
+
+// Integers above INT64_MAX: CoreFoundation's 128-bit number type, not in the public headers.
+struct Int128 { int64_t high; uint64_t low; };
+constexpr CFNumberType kInt128 = (CFNumberType)17;   // kCFNumberSInt128Type
 
 constexpr int kMaxDepth = 512;
 constexpr size_t kMaxNodes = 2'000'000, kMaxBytes = 256u << 20, kMaxFile = 256u << 20;
@@ -55,10 +56,12 @@ struct From {   // CF -> Value
                 double r = 0;
                 CFNumberGetValue(n, kCFNumberDoubleType, &r);
                 v = Value(r);
+                v.f32 = CFNumberGetByteSize(n) == 4;
             } else {
-                int64_t i = 0;
-                CFNumberGetValue(n, kCFNumberSInt64Type, &i);
-                v = Value(i);
+                Int128 w = {};   // CoreFoundation calls a number above INT64_MAX SInt64, and hands it out whole only this way
+                CFNumberGetValue(n, kInt128, &w);
+                v = Value(w.low);
+                v.big = !w.high && v.i < 0;
             }
         } else if (t == CFDateGetTypeID()) v = Value::date(CFDateGetAbsoluteTime((CFDateRef)p));
         else if (t == CFStringGetTypeID()) {
@@ -106,8 +109,18 @@ CFTypeRef to_cf(const Value& v, int depth, const char** why) {
     switch (v.type) {
     case Value::Type::Null: *why = "a null value cannot be written"; return nullptr;
     case Value::Type::Bool: r = CFRetain(v.b ? kCFBooleanTrue : kCFBooleanFalse); break;
-    case Value::Type::Integer: r = CFNumberCreate(nullptr, kCFNumberSInt64Type, &v.i); break;
-    case Value::Type::Real: r = CFNumberCreate(nullptr, kCFNumberDoubleType, &v.r); break;
+    case Value::Type::Integer:
+        if (v.big) {
+            const Int128 w = {0, (uint64_t)v.i};
+            r = CFNumberCreate(nullptr, kInt128, &w);
+        } else r = CFNumberCreate(nullptr, kCFNumberSInt64Type, &v.i);
+        break;
+    case Value::Type::Real:
+        if (v.f32) {
+            const float f = (float)v.r;
+            r = CFNumberCreate(nullptr, kCFNumberFloat32Type, &f);
+        } else r = CFNumberCreate(nullptr, kCFNumberDoubleType, &v.r);
+        break;
     case Value::Type::Date: r = CFDateCreate(nullptr, v.r); break;
     case Value::Type::String: r = make_string(v.s); if (!r) *why = "string is not valid UTF-8"; return r;
     case Value::Type::Data: r = CFDataCreate(nullptr, (const UInt8*)v.s.data(), v.s.size()); break;
@@ -190,24 +203,7 @@ bool read_file(const std::string& path, Value* out, std::string* err) {
 
 bool write_file(const std::string& path, const Value& v, Format f, std::string* err) {
     std::string bytes;
-    if (!write(v, f, &bytes, err)) return false;
-    static std::atomic<unsigned> serial;
-    const std::string tmp = path + ".tmp" + std::to_string(getpid()) + "." + std::to_string(serial++);
-    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-    if (fd < 0) return fail(err, strerror(errno));
-    struct stat st;
-    if (!stat(path.c_str(), &st)) fchmod(fd, st.st_mode & 07777);   // a replaced file keeps its mode
-    bool ok = true;
-    for (size_t at = 0; ok && at < bytes.size();) {
-        const ssize_t w = ::write(fd, bytes.data() + at, bytes.size() - at);
-        if (w > 0) at += (size_t)w;
-        else ok = w < 0 && errno == EINTR;
-    }
-    ok = !close(fd) && ok;
-    if (ok && !rename(tmp.c_str(), path.c_str())) return true;
-    const int e = errno;
-    unlink(tmp.c_str());
-    return fail(err, strerror(e));
+    return write(v, f, &bytes, err) && plat::replace_file(path, bytes.data(), bytes.size(), -1, err);
 }
 
 } // namespace plat::plist
