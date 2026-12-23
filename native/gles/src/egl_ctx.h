@@ -28,6 +28,9 @@ void *gles_egl_get_current(void);       /* this thread's, not retained */
 void gles_egl_release_thread(void);     /* before a thread that used GL exits (eglReleaseThread); also run at thread exit */
 void gles_egl_release(void *obj);       /* a context or a sharegroup */
 
+/* Whether the host has OpenGL ES 1.1 (tried once). When not, ES1 guest contexts are refused when the guest
+ * makes them, as an unsupported API. PURPLISH_GL_ES1=0 says no. */
+bool gles_egl_es1(void);
 /* PURPLISH_GL_EGL_KEEP=1: the bridge leaves a context current between calls. Only for guests whose
  * contexts never move between host threads; a move then fails. Default 0. */
 bool gles_egl_keep_current(void);

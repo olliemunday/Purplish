@@ -11512,6 +11512,9 @@ static int64_t gles_context_operation(unsigned slot, unsigned ctx, unsigned argc
         if (argc == 2 && args[1] != 1 && args[1] != 2) return -1;
         GLESGroup *group = g_hash_table_lookup(gles_groups, GUINT_TO_POINTER(args[0]));
         if (!group) return -1;
+#ifdef GLES_HOST_EGL
+        if (argc == 2 && args[1] == 1 && !gles_egl_es1()) return -2;   /* explicitly unsupported API (gles.h) */
+#endif
         if (!gles_begin_context()) return -1;
         GLESHost *state = g_new0(GLESHost, 1);
         state->api_version = argc == 2 ? args[1] : 0;

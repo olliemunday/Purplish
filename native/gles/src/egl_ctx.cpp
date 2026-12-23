@@ -243,6 +243,19 @@ void gles_egl_release(void* obj) {
     delete c;
 }
 
+bool gles_egl_es1(void) {
+    static const bool have = [] {
+        const char* e = getenv("PURPLISH_GL_ES1");
+        if (e && !atoi(e)) return false;
+        void* group = nullptr;
+        void* c = gles_egl_create(false, nullptr, &group);
+        gles_egl_release(c);
+        gles_egl_release(group);
+        return c != nullptr;
+    }();
+    return have;
+}
+
 bool gles_egl_keep_current(void) {
     static const bool keep = env_on("PURPLISH_GL_EGL_KEEP");
     return keep;

@@ -377,8 +377,47 @@ static void gles_eagl_swap_rb(uint8_t *p, size_t w, size_t rows, size_t stride)
         }
     }
 }
+#ifdef GLES_HOST_EGL
+/* 565 out of a framebuffer that is not 565 (an RGB565 drawable's storage is RGB8 here): Apple and desktop GL
+ * pack it, ES hosts refuse the format pair, so read RGBA and pack, rounding as GL converts. */
+static void gles_egl_read_565(GLint x, GLint y, GLsizei w, GLsizei h, void *dst)
+{
+    GLint rl = 0, align = 4;
+    if (!dst || w <= 0 || h <= 0) return;
+    if (gles_angle_es2()) glGetIntegerv(GL_PACK_ROW_LENGTH, &rl);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+    size_t stride = ((size_t)(rl > 0 ? rl : w) * 2 + align - 1) / align * align;
+    g_autofree uint8_t *rgba = g_try_malloc((size_t)w * h * 4);
+    if (!rgba) return;
+    if (gles_angle_es2()) glPixelStorei(GL_PACK_ROW_LENGTH, 0);  /* tight rows of RGBA */
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glPixelStorei(GL_PACK_ALIGNMENT, align);
+    if (gles_angle_es2()) glPixelStorei(GL_PACK_ROW_LENGTH, rl);
+    for (GLsizei r = 0; r < h; r++) {
+        const uint8_t *p = rgba + (size_t)r * w * 4;
+        uint16_t *d = (uint16_t *)((uint8_t *)dst + (size_t)r * stride);
+        for (GLsizei c = 0; c < w; c++, p += 4) {
+            d[c] = (uint16_t)((p[0] * 31 + 127) / 255 << 11 | (p[1] * 63 + 127) / 255 << 5 | (p[2] * 31 + 127) / 255);
+        }
+    }
+}
+#endif
 static void gles_eagl_ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum type, void *dst)
 {
+#ifdef GLES_HOST_EGL
+    if (fmt == GL_RGB && type == GL_UNSIGNED_SHORT_5_6_5) {
+        GLint pref = 0, pref_type = 0;
+        if (gles_angle_es2() || gles_egl_has("GL_OES_read_format")) {
+            glGetIntegerv(0x8B9B /* GL_IMPLEMENTATION_COLOR_READ_FORMAT */, &pref);
+            glGetIntegerv(0x8B9A /* GL_IMPLEMENTATION_COLOR_READ_TYPE */, &pref_type);
+        }
+        if (pref != GL_RGB || pref_type != GL_UNSIGNED_SHORT_5_6_5) {
+            gles_egl_read_565(x, y, w, h, dst);
+            return;
+        }
+    }
+#endif
     if (fmt == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE) {
         GLint pref = 0;
 #ifdef GLES_HOST_EGL
