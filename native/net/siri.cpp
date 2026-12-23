@@ -589,7 +589,7 @@ Intent parse_intent(const std::string& heard) {
             in.temp_only = has(q, "temperature") || has(q, "degrees") || has(q, "how hot") || has(q, "how cold") || has(q, "how warm");
             static const char* wd[] = {"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"};
             if (has(q, "tomorrow")) in.day = 1;
-            else if (has(q, "week") || has(q, "next few days") || has(q, "forecast") && !has(q, "today")) in.day = -1;
+            else if (has(q, "week") || has(q, "next few days") || (has(q, "forecast") && !has(q, "today"))) in.day = -1;
             else if (has(q, "tonight") || has(q, "later") || has(q, "this afternoon") || has(q, "this evening") || has(q, "hourly") || has(q, "next few hours")) in.hourly = true;
             else
                 for (int i = 0; i < 7; i++)
