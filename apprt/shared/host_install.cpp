@@ -205,14 +205,10 @@ bool download(const std::string& url, const std::string& dest, uint64_t expected
             *err = part + ": " + strerror(errno ? errno : ENOSPC);
             return false;
         }
-        // A reply that failed the range checks, or one of another file (another tag than the probe's): what it
-        // added is thrown away.
+        // Another file than the one probed (another tag): what the reply added is thrown away. An HTTP error's body
+        // never reaches the file, and a reply cut short leaves correct bytes to carry on from.
         const bool changed = ranges && !g.headers.empty() && (g.status == 0 || g.status == 200 || g.status == 206) &&
                              g.header("etag") + "|" + g.header("last-modified") != tag;
-        if (g.error.rfind("range:", 0) == 0 && have > before) {
-            if (truncate(part.c_str(), (off_t)before) != 0) unlink(part.c_str());
-            have = file_size(part);
-        }
         if (changed) {
             *err = "the file on the server changed during the download";
             unlink(part.c_str());
@@ -353,6 +349,8 @@ InstallResult install(const Host& h, const Device& d, const InstallOptions& o) {
         share = 0.25;
     }
 
+    // Downloaded here, now or by a run that was killed before it had built: not a file the caller named.
+    const bool our_download = ipsw_path == cached && (remote || o.source.empty());
     if (!write_file(work, "build\n", &err)) return done(InstallResult::Failed, err);
     if (h.stop("marked")) return done(InstallResult::Failed, "stopped");
     h.say("building " + d.id + " from " + ipsw_path);
@@ -375,15 +373,14 @@ InstallResult install(const Host& h, const Device& d, const InstallOptions& o) {
         if (!remove_tree(fresh, &e2) || !remove_tree(building, &e2)) h.say(e2);
         else unlink(work.c_str());
         if (cancelled) return done(InstallResult::Cancelled, "cancelled");
-        // A download that cannot be built from is likely damaged: the next run fetches it again. Never a file the
-        // caller keeps, and not for a full disk.
-        if (ipsw_path == cached && err.find("No space left") == std::string::npos) unlink(cached.c_str());
+        // A download that cannot be built from is likely damaged: the next run fetches it again. Not for a full disk.
+        if (our_download && err.find("No space left") == std::string::npos) unlink(cached.c_str());
         return done(InstallResult::Failed, err.empty() ? "the build failed" : err);
     }
     if (h.stop("stamped")) return done(InstallResult::Failed, "stopped");
     if (!swap_in_new(h, d, lock, &err)) return done(InstallResult::Failed, err);
     unlink(work.c_str());
-    if (remote && !o.keep_download) unlink(cached.c_str());
+    if (our_download && !o.keep_download) unlink(cached.c_str());
     return done(InstallResult::Ok, "");
 }
 

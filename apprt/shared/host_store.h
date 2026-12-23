@@ -53,7 +53,7 @@ Layout layout(const Host& h, const Device& d, const std::string& external = "");
 // One holder per device, across processes. Hold it while iOS runs.
 class DeviceLock {
 public:
-    DeviceLock(const Host& h, const Device& d);   // tries once; held() says whether it got it
+    DeviceLock(const Host& h, const Device& d);   // waits a fifth of a second at most; held() says whether it got it
     ~DeviceLock();
     DeviceLock(const DeviceLock&) = delete;
     DeviceLock& operator=(const DeviceLock&) = delete;
@@ -106,7 +106,8 @@ enum class Erase {
 };
 // Erase iPhone / Reset: the phone's overlay goes, the next start is a fresh install.
 Erase erase_user_data(const Host& h, const Device& d, std::string* err);
-// Erase Device: the whole package and an unfinished download. Settings stay. Refused while it is in use.
+// Erase Device: the whole package and an unfinished download (a complete IPSW kept on purpose stays). Settings stay.
+// Refused while it is in use.
 Erase erase_device(const Host& h, const Device& d, std::string* err);
 
 // Settings for every device, then the device's own on top. d may be null (the global ones alone).

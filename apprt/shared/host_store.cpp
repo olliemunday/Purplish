@@ -72,7 +72,13 @@ DeviceLock::DeviceLock(const Host& h, const Device& d) {
         error_ = path + ": " + strerror(errno);
         return;
     }
-    if (flock(fd_, LOCK_EX | LOCK_NB) == 0) held_ = true;
+    // status() takes the lock for an instant to see whether it is free: try for a moment before giving up.
+    int rc = flock(fd_, LOCK_EX | LOCK_NB);
+    for (int i = 0; rc != 0 && errno == EWOULDBLOCK && i < 10; i++) {
+        usleep(20000);
+        rc = flock(fd_, LOCK_EX | LOCK_NB);
+    }
+    if (rc == 0) held_ = true;
     else if (errno == EWOULDBLOCK) error_ = d.id + " is in use (running, building or being erased)";
     else if (errno == ENOSYS || errno == ENOTSUP || errno == ENOLCK) {
         h.say("no file locks here: run one Purplish at a time");

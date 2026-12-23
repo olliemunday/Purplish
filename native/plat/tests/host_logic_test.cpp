@@ -498,6 +498,7 @@ struct Server {
     std::string body, etag = "\"1\"";
     std::atomic<long> cut_after{-1};   // close after this many bytes of the body, once
     std::atomic<bool> ranges{true};
+    std::atomic<bool> busy_once{false};   // answer one request past the start with 503
     std::atomic<long> resumed_from{-1};   // the first byte of the last request that did not start at 0
     int fd = -1, port = 0;
     std::thread thread;
@@ -549,6 +550,11 @@ struct Server {
             from = strtoll(rq.c_str() + r + 13, &end, 10);
             if (*end == '-' && end[1] >= '0' && end[1] <= '9') to = strtoll(end + 1, nullptr, 10);
             if (from > 0 && resumed_from < 0) resumed_from = (long)from;
+        }
+        if (from > 0 && busy_once.exchange(false)) {
+            const std::string no = "HTTP/1.1 503 Busy\r\nContent-Length: 9\r\nConnection: close\r\n\r\ntry later";
+            send_all(c, no.data(), no.size());
+            return;
         }
         if (to >= (long long)body.size()) to = (long long)body.size() - 1;
         const long long len = to - from + 1;
@@ -607,6 +613,18 @@ static void test_download() {
     CHECK(s.resumed_from > 0 && fs::read_file(dest, &got, 8 << 20) && got == s.body);
     unlink(dest.c_str());
 
+    // An HTTP error while carrying on: its body must not end up in the file. Then a ranged reply is cut too.
+    CHECK(!download(s.url("file.ipsw"), dest, 0, half, &err));
+    s.busy_once = true;
+    CHECK(download(s.url("file.ipsw"), dest, 0, {}, &err));
+    CHECK(fs::read_file(dest, &got, 8 << 20) && got == s.body);
+    unlink(dest.c_str());
+    CHECK(!download(s.url("file.ipsw"), dest, 0, half, &err));
+    s.cut_after = 300000;
+    CHECK(download(s.url("file.ipsw"), dest, 0, {}, &err));
+    CHECK(fs::read_file(dest, &got, 8 << 20) && got == s.body);
+    unlink(dest.c_str());
+
     // The file on the server changed between two runs: start again, no mixture.
     CHECK(!download(s.url("file.ipsw"), dest, 0, half, &err) && fs::file_size(part) > 0);
     s.etag = "\"2\"";
@@ -650,6 +668,22 @@ static void test_download() {
     o.keep_download = true;
     o.progress = {};
     CHECK(install(h, d, o).ok() && fs::file_size(h.state_dir + "/downloads/" + d.filename) == s.body.size());
+    // Killed after the download, before the build: the next run finds the file, builds and drops it.
+    {
+        Host k = host("download-killed");
+        InstallOptions w;
+        w.source = s.url(d.filename);
+        w.build = fake("web");
+        stop_at(k, "marked");
+        CHECK(!install(k, d, w).ok());
+        k.stop_at = {};
+        const std::string cached = k.state_dir + "/downloads/" + d.filename;
+        CHECK(find_ipsw(k, d) == cached);
+        if (find_ipsw(k, d) == cached) {   // never without it: install() would go to the device's URL
+            w.source.clear();
+            CHECK(install(k, d, w).ok() && !fs::exists(cached) && nothing_left(k, d));
+        }
+    }
     s.stop();
     // Nobody there any more: an error, and the package still stands.
     o.source = s.url("gone");
