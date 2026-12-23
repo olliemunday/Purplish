@@ -47,6 +47,7 @@ int main(int argc, char **argv) {
             sigemptyset(&none);
             sigprocmask(SIG_SETMASK, &none, NULL);
             for (int s = 1; s < 32; s++) signal(s, SIG_DFL);
+            for (int fd = 3; fd < 1024; fd++) close(fd);   // adb shell's own: the tests count what is open
         }
         static const char *const keys[] = {"SigBlk", "SigIgn", "Seccomp:", NULL};
         show("/proc/self/attr/current", NULL);

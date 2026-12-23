@@ -55,6 +55,27 @@ endif()
 
 include("${N}/cmake/plat.cmake")
 
+# jit_fastmem_test needs the fork's Linux signal change, which the pinned submodule does not have: build the handler
+# from a patched copy. The tree itself is left alone.
+set(_handler "${DYNARMIC_SRC}/src/dynarmic/backend/exception_handler_posix.cpp")
+set(_patch "${N}/cpu/dynarmic-linux-signals.patch")
+if (TARGET jit_fastmem_test AND EXISTS "${_patch}")
+    file(STRINGS "${_handler}" _patched REGEX "sa_bus")
+    set(_copy "${CMAKE_BINARY_DIR}/exception_handler_posix.cpp")
+    execute_process(COMMAND patch -s -f -o "${_copy}" "${_handler}" INPUT_FILE "${_patch}" RESULT_VARIABLE _rc)
+    if (_rc EQUAL 0)
+        get_target_property(_src jit_fastmem_test SOURCES)
+        list(REMOVE_ITEM _src "${_handler}")
+        set_property(TARGET jit_fastmem_test PROPERTY SOURCES ${_src} "${_copy}")
+        target_include_directories(jit_fastmem_test PRIVATE "${DYNARMIC_SRC}/src"
+            $<TARGET_PROPERTY:merry::mcl,INTERFACE_INCLUDE_DIRECTORIES>
+            $<TARGET_PROPERTY:merry::oaknut,INTERFACE_INCLUDE_DIRECTORIES>
+            $<TARGET_PROPERTY:fmt::fmt,INTERFACE_INCLUDE_DIRECTORIES>)
+    else()
+        message(WARNING "${_patch} does not apply to ${_handler}")
+    endif()
+endif()
+
 if (EXISTS "${N}/tools/guestfs/guestfs_test.cpp" AND EXISTS "${N}/plat/tests/names_test.cpp")
     add_executable(guestfs_test EXCLUDE_FROM_ALL "${N}/tools/guestfs/guestfs_test.cpp" "${N}/kern/guestfs.cpp"
         "${N}/kern/vfs.cpp")

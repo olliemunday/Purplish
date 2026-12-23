@@ -3,6 +3,8 @@
      extractNativeLibs: the tests are packaged as lib*.so so that the app may exec them. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.purplish.tests">
+    <!-- Even a loopback socket needs it: without it socket(AF_INET) fails with EACCES. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <application android:label="ptests" android:allowBackup="false" android:extractNativeLibs="true">
         <activity
             android:name=".MainActivity"
