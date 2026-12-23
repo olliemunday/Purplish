@@ -154,13 +154,19 @@ if (NOT APPLE)
         target_link_libraries(ios-user PRIVATE SDL3::SDL3-static)
     endif()
     add_subdirectory(ipsw)   # purplish_ipsw + ipsw2root
-    # apprt/shared: the IPA and store servers (T28) and the shared host logic (T42). Not linked into
-    # ios-user yet (T41, T43); `ninja purplish_shared` builds them.
+    # apprt/shared: the IPA and store servers (T28), installing apps (T43) and the shared host logic (T42).
     file(GLOB _shared CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../apprt/shared/*.cpp)
     add_library(purplish_shared STATIC EXCLUDE_FROM_ALL ${_shared})
     target_include_directories(purplish_shared BEFORE PUBLIC ${PURPLISH_COMPAT_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/../apprt/shared ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(purplish_shared PUBLIC purplish_plat purplish_ipsw)
+    # T43: "ios-user --install <file.ipa>" (main.cpp, apprt/shared/seed_apps.h). The guest helpers it puts into the
+    # overlay are prebuilt on a Mac (tools/prebuild-guest.sh); PURPLISH_GUEST_DIR or --guest-dir override.
+    target_link_libraries(ios-user PRIVATE purplish_shared)
+    target_compile_definitions(ios-user PRIVATE PURPLISH_SEED_APPS=1)
+    if (IOS_USER_GUEST_PREBUILT)
+        target_compile_definitions(purplish_shared PRIVATE PURPLISH_GUEST_DIR_DEFAULT="${IOS_USER_GUEST_PREBUILT}/guest")
+    endif()
 endif()
 
 # Guest video decoder plugin for iPhone OS 1.x-3.x (media/guest), embedded in the binary; kern/seed.cpp writes it to
