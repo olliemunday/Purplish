@@ -596,7 +596,8 @@ std::string short_zone(const std::string& zone, const util::Zone& now, bool save
     static const std::map<std::string, int> us = {{"EST", -5}, {"EDT", -4}, {"CST", -6}, {"CDT", -5}, {"MST", -7}, {"MDT", -6},
         {"PST", -8}, {"PDT", -7}, {"AKST", -9}, {"AKDT", -8}, {"HST", -10}, {"HDT", -9}, {"AST", -4}, {"ADT", -3}};
     auto it = us.find(now.abbr);
-    if (it != us.end() && now.offset == it->second * 3600 &&
+    const bool unnamed = zone == "America/Dawson" || zone == "America/Whitehorse" || zone == "America/Hermosillo" || zone == "America/Mazatlan";
+    if (it != us.end() && !unnamed && now.offset == it->second * 3600 &&
         (zone.compare(0, 8, "America/") == 0 || zone == "Pacific/Honolulu" || zone == "Pacific/Johnston" || zone == "Atlantic/Bermuda"))
         return zone == "America/Adak" ? (now.abbr == "HDT" ? "HADT" : "HAST") : now.abbr;
     if (!now.offset) return saves_daylight ? "GMT+0" : "GMT";
