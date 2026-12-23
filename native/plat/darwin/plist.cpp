@@ -151,15 +151,12 @@ bool parse(const void* data, size_t n, Value* out, std::string* err) {
     if (!data || !n) return fail(err, "empty input");
     if (n > kMaxFile) return fail(err, "plist too large");
     CFDataRef d = CFDataCreateWithBytesNoCopy(nullptr, (const UInt8*)data, n, kCFAllocatorNull);
-    CFPropertyListFormat format = (CFPropertyListFormat)0;
-    CFPropertyListRef p = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListImmutable, &format, nullptr);
+    CFPropertyListRef p = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListImmutable, nullptr, nullptr);
     CFRelease(d);
     if (!p) return fail(err, "not a property list");
-    bool ok = false;
     From from;
     Value v;
-    if (format != kCFPropertyListXMLFormat_v1_0 && format != kCFPropertyListBinaryFormat_v1_0) from.why = "not an XML or binary property list";
-    else ok = from.value(p, v, 0);
+    const bool ok = from.value(p, v, 0);
     CFRelease(p);
     if (!ok) return fail(err, from.why);
     *out = std::move(v);

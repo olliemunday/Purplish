@@ -1,7 +1,7 @@
 // plat/plist.h. On the Mac this builds twice (plist_test.cmake): plist_test over CoreFoundation and
 // plist_test_portable over plat/linux/plist.cpp; Linux has the portable one. Both must pass.
 //   plist_test                      built-in cases
-//   plist_test tree DIR LIST        every XML/binary plist under DIR: round trips; one line of hashes per file in LIST
+//   plist_test tree DIR LIST        every plist under DIR: round trips; one line of hashes per file in LIST
 //   plist_test emit DIR OUT         writes each file's binary form to OUT/<hash of path>
 //   plist_test check DIR OUT        reads what another build emitted and compares it with its own parse of DIR
 //   plist_test fuzz DIR ROUNDS      damaged copies of the plists under DIR (run this on Linux, under ASan)
@@ -229,12 +229,35 @@ static void xml_reader() {
     parses("<!DOCTYPE plist [<!ENTITY x \"y\">]><plist><string>a</string></plist>", "ERR");
     parses("<plist></plist>", "ERR");
     parses("<plist/>", "ERR");
-    parses("   ", "ERR");
-    parses("{a = 1;}", "ERR");
-    parses("\"k\" = \"v\";", "ERR");
-    parses("hello", "ERR");
     parses("{\"a\":1}", "ERR");
     parses("<", "ERR");
+
+    // Old-style text, as CoreFoundation reads it.
+    const struct { const char *in, *want; } old[] = {
+        {"{a = 1;}", "{a='1',}"}, {"\"k\" = \"v\";", "{k='v',}"}, {"k = v;", "{k='v',}"}, {"hello", "'hello'"}, {"\"hello\"", "'hello'"},
+        {"   ", "{}"}, {"/* c */", "{}"}, {"// c\n", "{}"}, {"/* abc", "{}"}, {"{}", "{}"}, {"()", "[]"}, {"(a, b)", "['a','b',]"},
+        {"(a, b,)", "['a','b',]"}, {"(,a)", "ERR"}, {"(a b)", "ERR"}, {"{\"k\";}", "{k='k',}"}, {"\"k\";", "{k='k',}"}, {"{a = 1; a = 2;}", "{a='2',}"},
+        {"{a = 1}", "ERR"}, {"a = 1", "ERR"}, {"\"a\" = \"1\"; \"b\" = \"2\"", "ERR"}, {"{'a' = 'b c';}", "{a='b c',}"},
+        {"a_$+-/:.B9 = x;", "ERR"}, {"a_$-/:.B9 = x;", "{a_$-/:.B9='x',}"}, {"a@b = x;", "ERR"}, {"a,b = x;", "ERR"}, {"a\\b = x;", "ERR"},
+        {"-1.5", "'-1.5'"}, {"\"\\n\\t\\r\\\"\\\\\\a\\b\\f\\v\"", "'\n\t\r\"\\\a\b\f\v'"}, {"\"\\q\\'\\/\"", "'q'/'"},
+        {"\"\\U00e9\\u0041\"", "'\xc3\xa9u0041'"}, {"\"\\U00e\"", "'\x0e'"}, {"\"\\Ud83d\\Ude00\"", "'\xf0\x9f\x98\x80'"},
+        {"\"\\101\\7\"", "'A\x07'"}, {"\"a\\\nb\"", "'a\nb'"}, {"\"a\nb\"", "'a\nb'"}, {"\"abc", "ERR"}, {"{a = 1;", "ERR"}, {"(a", "ERR"},
+        {"<0a0b>", "X0a0b"}, {"<0A 0b>", "X0a0b"}, {"<0a0>", "ERR"}, {"<zz>", "ERR"}, {"<>", "X"}, {"{a=b;} x", "ERR"}, {"(a) (b)", "ERR"},
+        {"a = b; }", "{a='b',}"}, {"{a=b;};", "ERR"}, {"= x;", "ERR"}, {"\"\" = \"\";", "{='',}"}, {"{(a) = 1;}", "ERR"},
+        {"{a = {b = (c, <00>);};}", "{a={b=['c',X00,],},}"}, {"\xc3\xa9 = x;", "ERR"}, {"\"\xc3\xa9\" = \xc3\xa9;", "ERR"}, {"a = ;", "ERR"},
+        {"; ", "ERR"}, {"a;b;", "{a='a',b='b',}"}, {"a = b c;", "ERR"}, {"\"a\" \"b\";", "ERR"}, {"\xef\xbb\xbf" "a = b;", "{a='b',}"},
+        {"a/b = c//d;", "{a/b='c//d',}"}, {"a = b/*c*/;", "ERR"}, {"<*I5>", "ERR"}, {"<*BY>", "ERR"}, {"{a = <*R1.5>;}", "ERR"},
+    };
+    for (auto& c : old) parses(c.in, c.want);
+    {
+        std::string u = "\xff\xfe";
+        for (char c : std::string("/* x */\n\"NO_SERVICE\" = \"No Service\";\n")) { u += c; u += '\0'; }
+        parses(u, "{NO_SERVICE='No Service',}", "UTF-16 strings file");
+    }
+    if (!kCF) {
+        parses("\"\\200\"", "ERR", "high octal");
+        parses(std::string(100000, '(') + std::string(100000, ')'), "ERR", "deep old-style");
+    }
     Value v;
     check(!pl::parse(nullptr, 0, &v) && !pl::parse("", 0, &v), "empty input");
 }
@@ -287,7 +310,7 @@ static void binary_reader() {
         {"huge count", {B({0xaf, 0x13, 255, 255, 255, 255, 255, 255, 255, 255})}, "ERR"},
     };
     for (auto& c : cases) parses(bplist(c.objs), c.want, c.name);
-    parses("bplist00", "ERR");
+    parses("bplist00", kCF ? "'bplist00'" : "ERR");   // CoreFoundation takes the lone header for old-style text
     parses("bplist00" + std::string(40, '\0'), "ERR", "zero trailer");
 
     // Dates keep their exact double, including out of 32-bit range and between -1 and 0.
@@ -427,7 +450,7 @@ static bool looks_like_plist(const std::string& s) {
     return head.find("<plist") != std::string::npos || head.find("<!DOCTYPE plist") != std::string::npos;
 }
 
-// Plist files under root, sorted by path. named = *.plist / *.strings files that are neither XML nor binary.
+// Plist files under root (by content, or any non-empty *.plist / *.strings), sorted. named counts the old-style ones.
 static std::vector<std::string> plists(const std::string& root, size_t* named) {
     std::vector<std::string> r;
     std::error_code ec;
@@ -438,8 +461,9 @@ static std::vector<std::string> plists(const std::string& root, size_t* named) {
         std::string bytes;
         if (!slurp(it->path().string(), bytes)) continue;
         const std::string rel = it->path().string().substr(root.size() + 1);
+        const bool name = it->path().extension() == ".plist" || it->path().extension() == ".strings";
         if (looks_like_plist(bytes)) r.push_back(rel);
-        else if (named && (it->path().extension() == ".plist" || it->path().extension() == ".strings")) ++*named;
+        else if (name && !bytes.empty()) { r.push_back(rel); if (named) ++*named; }   // old-style text
     }
     std::sort(r.begin(), r.end());
     return r;
@@ -475,8 +499,8 @@ static int tree(const std::string& root, const char* list) {
     }
     fclose(f);
     printf("%zu plists (%zu xml, %zu binary); parse errors %zu; round-trip failures %zu; not writable as XML %zu; "
-           "XML drops date fractions in %zu; other *.plist/*.strings (old style text) %zu\n",
-           files.size(), xml, bin, bad, rt_bad, xml_unwritable, nodates, other);
+           "XML drops date fractions in %zu; old-style text %zu\n",
+           files.size(), xml - other, bin, bad, rt_bad, xml_unwritable, nodates, other);
     return bad || rt_bad;
 }
 

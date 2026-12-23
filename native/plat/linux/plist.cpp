@@ -1,11 +1,11 @@
-// plat/plist.h without any library: XML and bplist00, read and written here. Owner: T11.
+// plat/plist.h without any library: XML and bplist00, read and written here, and old-style text read. Owner: T11.
 // Behaviour follows CoreFoundation as measured on macOS (plat/darwin/plist.cpp is the reference), so that XML
 // written here has CoreFoundation's bytes. Not libplist: 2.3.0 crashes on deeply nested binary input, clamps
 // dates to 32-bit seconds and accepts junk in XML numbers and dates.
 //
 // Where it differs from CoreFoundation:
-// - OpenStep ("old style") text is refused, as are XML encodings other than UTF-8, UTF-16 with a BOM and
-//   ISO-8859-1.
+// - Text must be UTF-8, UTF-16 with a BOM or XML declared as ISO-8859-1; old-style text refuses octal escapes
+//   above 127 (CoreFoundation reads them as NeXTSTEP characters).
 // - Integers are int64: values above INT64_MAX wrap (CoreFoundation keeps them when passing them through).
 // - A lone UTF-16 surrogate in a binary string becomes U+FFFD.
 // - Dates with a month above 13 are refused.
@@ -412,9 +412,146 @@ struct Xml {
     }
 };
 
-bool parse_xml(const uint8_t* p, size_t n, Value& v, std::string* err) {
-    std::string conv;
-    std::string_view s((const char*)p, n);
+// ---- old-style (OpenStep) text: `{ k = v; }`, `(a, b)`, `<hex>`, strings, and .strings files without braces ----
+
+struct Old {
+    std::string_view s;
+    size_t i = 0;
+    const char* why = nullptr;
+
+    bool bad(const char* w) { if (!why) why = w; return false; }
+    bool end() const { return i >= s.size(); }
+    bool is(char c) const { return !end() && s[i] == c; }
+    void skip() {   // white space and comments; an unterminated /* runs to the end
+        for (;;) {
+            if (!end() && is_space(s[i])) i++;
+            else if (s.compare(i, 3, "\xe2\x80\xa8") == 0 || s.compare(i, 3, "\xe2\x80\xa9") == 0) i += 3;
+            else if (s.compare(i, 2, "//") == 0) while (!end() && s[i] != '\n' && s[i] != '\r') i++;
+            else if (s.compare(i, 2, "/*") == 0) { const size_t p = s.find("*/", i + 2); i = p == std::string_view::npos ? s.size() : p + 2; }
+            else return;
+        }
+    }
+    static bool bare(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c && strchr("_$/:.-", c)); }
+    static int hex(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+    bool starts_string() const { return !end() && (s[i] == '"' || s[i] == '\'' || bare(s[i])); }
+
+    bool quoted(std::string& o) {
+        const char q = s[i++];
+        uint32_t high = 0;   // a \U high surrogate waiting for its other half
+        auto flush = [&] { if (high) put_utf8(o, 0xFFFD); high = 0; };
+        while (!end()) {
+            char c = s[i++];
+            if (c == q) { flush(); return true; }
+            if (c != '\\') { flush(); o += c; continue; }
+            if (end()) break;
+            c = s[i++];
+            uint32_t u = 0;
+            if (c == 'U') {
+                for (int k = 0; k < 4 && !end() && hex(s[i]) >= 0; k++) u = u * 16 + hex(s[i++]);
+            } else if (c >= '0' && c <= '7') {
+                u = c - '0';
+                for (int k = 0; k < 2 && !end() && s[i] >= '0' && s[i] <= '7'; k++) u = u * 8 + (s[i++] - '0');
+                if (u >= 128) return bad("octal escape above 127 is not supported");
+            } else {
+                const char* names = "abfnrtv";
+                const char* at = c ? strchr(names, c) : nullptr;
+                flush();
+                o += at ? "\a\b\f\n\r\t\v"[at - names] : c;
+                continue;
+            }
+            if (u >= 0xDC00 && u < 0xE000 && high) { put_utf8(o, 0x10000 + ((high - 0xD800) << 10) + (u - 0xDC00)); high = 0; continue; }
+            flush();
+            if (u >= 0xD800 && u < 0xDC00) high = u;
+            else put_utf8(o, u >= 0xDC00 && u < 0xE000 ? 0xFFFD : u);
+        }
+        return bad("unterminated string");
+    }
+    bool string(std::string& o) {
+        if (!starts_string()) return bad("expected a string");
+        if (s[i] == '"' || s[i] == '\'') return quoted(o);
+        const size_t a = i;
+        while (!end() && bare(s[i])) i++;
+        o.assign(s.substr(a, i - a));
+        return true;
+    }
+    // `key = value;` or `key;` (the value is the key) while a key follows. The last of two equal keys wins.
+    bool pairs(Value& v, int depth) {
+        v = Value::dict();
+        for (;;) {
+            skip();
+            if (!starts_string()) return true;
+            std::string key;
+            Value item;
+            if (!string(key)) return false;
+            skip();
+            if (is(';')) item = Value(key);
+            else if (is('=')) { i++; if (!value(item, depth + 1)) return false; skip(); }
+            else return bad("expected = or ;");
+            if (!is(';')) return bad("expected ;");
+            i++;
+            v.d[std::move(key)] = std::move(item);
+        }
+    }
+    bool value(Value& v, int depth) {
+        skip();
+        if (is('{')) {
+            if (depth >= kMaxDepth) return bad("nested too deeply");
+            i++;
+            if (!pairs(v, depth)) return false;
+            if (!is('}')) return bad("expected }");
+            i++;
+            return true;
+        }
+        if (is('(')) {
+            if (depth >= kMaxDepth) return bad("nested too deeply");
+            i++;
+            v = Value::array();
+            for (;;) {
+                skip();
+                if (is(')')) break;
+                Value item;
+                if (!value(item, depth + 1)) return false;
+                v.a.push_back(std::move(item));
+                skip();
+                if (is(',')) i++;
+                else if (!is(')')) return bad("expected , or )");
+            }
+            i++;
+            return true;
+        }
+        if (is('<')) {
+            i++;
+            v = Value::data(nullptr, 0);
+            for (;;) {
+                while (!end() && is_space(s[i])) i++;
+                if (is('>')) break;
+                if (s.size() - i < 2 || hex(s[i]) < 0 || hex(s[i + 1]) < 0) return bad("bad data");
+                v.s += (char)(hex(s[i]) << 4 | hex(s[i + 1]));
+                i += 2;
+            }
+            i++;
+            return true;
+        }
+        v = Value("");
+        return string(v.s);
+    }
+    bool document(Value& v) {
+        skip();
+        if (end()) { v = Value::dict(); return true; }
+        const size_t start = i;
+        const bool scalar = starts_string();
+        if (!value(v, 0)) return false;
+        skip();
+        if (end()) return true;
+        if (!scalar || (s[i] != '=' && s[i] != ';')) return bad("text after the property list");
+        i = start;
+        return pairs(v, 0);   // a .strings file; what follows the last pair is ignored, as in CoreFoundation
+    }
+};
+
+// UTF-8, or UTF-16 with a byte order mark, or a declared ISO-8859-1 XML file, to UTF-8 text.
+bool decode(const uint8_t* p, size_t n, std::string& conv, std::string_view& s, std::string* err) {
+    s = std::string_view((const char*)p, n);
     if (n >= 2 && ((p[0] == 0xFF && p[1] == 0xFE) || (p[0] == 0xFE && p[1] == 0xFF))) {
         if (n & 1) return fail(err, "odd-length UTF-16");
         conv = utf16_to_utf8(p + 2, (n - 2) / 2, p[0] == 0xFE);
@@ -435,13 +572,23 @@ bool parse_xml(const uint8_t* p, size_t n, Value& v, std::string* err) {
             }
         }
     }
-    if (!valid_utf8(s)) return fail(err, "XML is not valid UTF-8");
-    Xml x{s};
+    if (!valid_utf8(s)) return fail(err, "text is not valid UTF-8");
+    return true;
+}
+
+bool parse_text(const uint8_t* p, size_t n, Value& v, std::string* err) {
+    std::string conv;
+    std::string_view s;
+    if (!decode(p, n, conv, s, err)) return false;
     size_t a = 0;
     while (a < s.size() && is_space(s[a])) a++;
-    if (a == s.size() || s[a] != '<') return fail(err, "not a property list");
+    const bool angled = a < s.size() && s[a] == '<';   // XML, or old-style data
     Value out;
-    if (!x.document(out)) return fail(err, x.why ? x.why : "bad XML");
+    Xml x{s};
+    if (angled && x.document(out)) { v = std::move(out); return true; }
+    Old o{s};
+    out = Value();
+    if (!o.document(out)) return fail(err, angled ? (x.why ? x.why : "bad XML") : o.why ? o.why : "not a property list");
     v = std::move(out);
     return true;
 }
@@ -806,7 +953,7 @@ bool parse(const void* data, size_t n, Value* out, std::string* err) {
     if (n > kMaxFile) return fail(err, "plist too large");
     const uint8_t* p = (const uint8_t*)data;
     if (n >= 8 && !memcmp(p, "bplist0", 7)) return parse_binary(p, n, *out, err);
-    return parse_xml(p, n, *out, err);
+    return parse_text(p, n, *out, err);
 }
 
 bool write(const Value& v, Format f, std::string* out, std::string* err) {
