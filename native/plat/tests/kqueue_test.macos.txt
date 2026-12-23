@@ -95,6 +95,10 @@
   reset by peer: 1 {s1 READ ADD|EOF ff=ECONNRESET data=0 ud=2}
   reset again: 1 {s1 READ ADD|EOF ff=ECONNRESET data=0 ud=2}
   SO_ERROR after reset: ECONNRESET
+  reset by peer, then read: 1 {sr READ ADD|EOF ff=ECONNRESET data=0 ud=12}
+  read after reset: -1 ECONNRESET
+  read again: 0 
+  knote after the read: 1 {sr READ ADD|EOF ff=0x0 data=0 ud=12}
   peer FIN: 1 {s2 READ ADD|EOF ff=0x0 data=0 ud=4}
   write after peer FIN: 2 {s2 READ ADD|EOF ff=0x0 data=0 ud=4} {s2 WRITE ADD ff=0x0 data>0 ud=5}
   connect: EINPROGRESS
@@ -219,6 +223,19 @@
   watched fd closed, other kqueue: 0
 == vnode, rename over a watched file
   replaced: 1 {t VNODE ADD|CLEAR ff=DELETE data=0 ud=1}
+== vnode, a kqueue polls readable only for what it asked for
+  poll kq, another kqueue's file changed: not readable
+  poll kq2: readable
+  kq2 takes it: 1 {m2 VNODE ADD|CLEAR ff=WRITE data=0 ud=2}
+  poll kq, a change it did not ask for: not readable
+  kq: 0
+  poll kq, a change it asked for: readable
+  nested: 1 {kq READ ADD ff=0x0 data=1 ud=3}
+  kq takes it: 1 {m1 VNODE ADD|CLEAR ff=ATTRIB data=0 ud=1}
+  nested, after: 0
+== poll right after adding a knote that has nothing to say
+  poll kq, socket never connected: not readable
+  poll kq, below NOTE_LOWAT: not readable
 == vnode, directory
   nothing yet: 0
   file created: 1 {d VNODE ADD|CLEAR ff=WRITE data=0 ud=1}

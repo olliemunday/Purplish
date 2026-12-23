@@ -246,6 +246,19 @@ void drain(int fd) {   // fd nonblocking
     while (read(fd, b, sizeof b) > 0) {}
 }
 
+// read(), as kern::hostio::read has to do it off Apple (T26): the error kevent() took comes back first.
+void read_line(const char* label, int fd) {
+    char b[64];
+    ssize_t n = read(fd, b, sizeof b);
+    int e = errno;
+#ifndef __APPLE__
+    if (n == 0) {
+        if (int taken = plat_kqueue_so_error(fd)) n = -1, e = taken;
+    }
+#endif
+    printf("  %s: %zd %s\n", label, n, n < 0 ? err_name(e) : "");
+}
+
 int so_error(int fd) {
 #ifndef __APPLE__
     int stashed = plat_kqueue_so_error(fd);   // what hostio::getsockopt(SO_ERROR) has to do (T26)
@@ -564,6 +577,22 @@ void test_tcp() {
     W(kq, "reset again");
     printf("  SO_ERROR after reset: %s\n", err_name(so_error(s1)));
     xclose(s1);
+    {
+        int l2 = tcp_listener(&a);
+        int cr = tcp_connect(a, "cr");
+        int sr = name(accept(l2, nullptr, nullptr), "sr");
+        C(kq, sr, EVFILT_READ, EV_ADD, 0, 0, 12);
+        struct linger on{1, 0};
+        setsockopt(cr, SOL_SOCKET, SO_LINGER, &on, sizeof on);
+        xclose(cr);
+        msleep(30);
+        W(kq, "reset by peer, then read");
+        read_line("read after reset", sr);
+        read_line("read again", sr);
+        W(kq, "knote after the read");
+        xclose(sr);
+        xclose(l2);
+    }
 
     C(kq, s2, EVFILT_READ, EV_ADD, 0, 0, 4);
     xclose(c2);
@@ -963,6 +992,7 @@ void test_vnode_file() {
     fchmod(w, 0644);
     fchmod(w, 0600);
     rename("v", "v3");
+    msleep(20);   // ours becomes readable from a thread that drains inotify, not inside rename()
     poll_line("poll kq with a vnode change", kq);
     V(kq, "chmod and rename, one call");
     rename("v3", "v");
@@ -1031,6 +1061,60 @@ void test_vnode_flags() {
     xclose(fd);
     unlink("t");
     unlink("m");
+    xclose(kq);
+}
+
+void test_vnode_poll() {
+    section("vnode, a kqueue polls readable only for what it asked for");
+    int kq = new_kq(), kq2 = new_kq("kq2");
+    make_file("m1", "1");
+    make_file("m2", "1");
+    int a = open_evt("m1", "m1"), b = open_evt("m2", "m2");
+    C(kq, a, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_ATTRIB, 0, 1);
+    C(kq2, b, EVFILT_VNODE, EV_ADD | EV_CLEAR, kAllNotes, 0, 2);
+    int w = open("m2", O_WRONLY);
+    pwrite(w, "x", 1, 0);
+    close(w);
+    msleep(20);
+    poll_line("poll kq, another kqueue's file changed", kq);
+    poll_line("poll kq2", kq2);
+    V(kq2, "kq2 takes it");
+    w = open("m1", O_WRONLY);
+    pwrite(w, "x", 1, 0);
+    close(w);
+    msleep(20);
+    poll_line("poll kq, a change it did not ask for", kq);
+    V(kq, "kq");
+    chmod("m1", 0600);
+    msleep(20);
+    poll_line("poll kq, a change it asked for", kq);
+    int outer = new_kq("outer");
+    C(outer, kq, EVFILT_READ, EV_ADD, 0, 0, 3);
+    W(outer, "nested");
+    V(kq, "kq takes it");
+    W(outer, "nested, after");
+    xclose(a);
+    xclose(b);
+    unlink("m1");
+    unlink("m2");
+    xclose(outer);
+    xclose(kq);
+    xclose(kq2);
+
+    section("poll right after adding a knote that has nothing to say");
+    kq = new_kq();
+    int c = name(socket(AF_INET, SOCK_STREAM, 0), "new");
+    C(kq, c, EVFILT_READ, EV_ADD, 0, 0, 1);
+    C(kq, c, EVFILT_WRITE, EV_ADD, 0, 0, 2);
+    poll_line("poll kq, socket never connected", kq);
+    xclose(c);
+    int s[2];
+    mksock(s);
+    put(s[1], "12");
+    C(kq, s[0], EVFILT_READ, EV_ADD, NOTE_LOWAT, 10, 3);
+    poll_line("poll kq, below NOTE_LOWAT", kq);
+    xclose(s[0]);
+    xclose(s[1]);
     xclose(kq);
 }
 
@@ -1386,6 +1470,7 @@ void common_log() {
     test_udata_specific();
     test_vnode_file();
     test_vnode_flags();
+    test_vnode_poll();
     test_vnode_dir();
     test_timers();
     test_user();

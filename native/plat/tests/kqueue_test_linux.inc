@@ -183,6 +183,72 @@ void linux_skipped_hook() {
     xclose(kq);
 }
 
+// dup2 closes the old file without the hook. A later change on the number has to meet the new file.
+void linux_dup2_over_file() {
+    section("dup2 over a watched file (kq_host_fd_replaced)");
+    int kq = kqueue(), p[2];
+    make_file("r1", "12345");
+    make_file("r2", "1");
+    int fd = open("r1", O_RDONLY);
+    change1(kq, fd, EVFILT_READ, EV_ADD, 0, 0, 1);
+    mkpipe(p);
+    dup2(p[0], fd);
+    check(change1(kq, fd, EVFILT_READ, EV_ADD, 0, 0, 2) == 0, "file replaced by a pipe: ADD");
+    struct kevent e;
+    check(get1(kq, e, 30) == 0, "the empty pipe says nothing");
+    put(p[1], "xy");
+    check(get1(kq, e, 500) == 1 && e.data == 2 && (uintptr_t)e.udata == 2, "data on the pipe arrives");
+    change1(kq, fd, EVFILT_READ, EV_DELETE);
+    xclose(fd);
+    fd = open("r1", O_RDONLY);
+    change1(kq, fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_ATTRIB, 0, 3);
+    int other = open("r2", O_RDONLY);
+    dup2(other, fd);
+    check(change1(kq, fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_ATTRIB, 0, 4) == 0, "vnode replaced: ADD");
+    chmod("r1", 0600);
+    check(get1(kq, e, 30) == 0, "the old file says nothing");
+    chmod("r2", 0600);
+    check(get1(kq, e, 500) == 1 && (uintptr_t)e.udata == 4, "the new file does");
+    xclose(fd);
+    xclose(other);
+    xclose(p[0]);
+    xclose(p[1]);
+    unlink("r1");
+    unlink("r2");
+    xclose(kq);
+}
+
+void linux_unix_backlog() {
+    section("unix listener, EV_CLEAR, two waiting (Linux cannot count them)");
+    int kq = kqueue();
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof su);
+    su.sun_family = AF_UNIX;
+    strcpy(su.sun_path, "bsock");
+    int l = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (bind(l, (struct sockaddr*)&su, sizeof su) || listen(l, 4)) perror("unix listen");
+    change1(kq, l, EVFILT_READ, EV_ADD | EV_CLEAR);
+    int c[2];
+    for (int& fd : c) {
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (connect(fd, (struct sockaddr*)&su, sizeof su)) perror("unix connect");
+    }
+    struct kevent e;
+    int accepted = 0;
+    while (accepted < 3 && get1(kq, e, 50) == 1) {   // one accept per event
+        int s = accept(l, nullptr, nullptr);
+        if (s < 0) break;
+        close(s);
+        accepted++;
+    }
+    check(accepted == 2, "one accept per event still gets both");
+    xclose(c[0]);
+    xclose(c[1]);
+    xclose(l);
+    unlink("bsock");
+    xclose(kq);
+}
+
 void linux_vnode_limits() {
     section("inotify queue overflow and watch limit");
     int kq = kqueue();
@@ -200,8 +266,8 @@ void linux_vnode_limits() {
     struct kevent ev[4];
     struct timespec zero{0, 0};
     int n = kevent(kq, nullptr, 0, ev, 4, &zero);
-    check(n == 2 && (ev[0].fflags & NOTE_WRITE) && (ev[1].fflags & NOTE_WRITE),
-          "more unread changes than the queue holds: every watcher is told WRITE|ATTRIB");
+    check(n == 2 && (ev[0].fflags & NOTE_ATTRIB) && (ev[1].fflags & NOTE_ATTRIB),
+          "a flood of changes: both watchers hear (the drain thread normally keeps the queue from overflowing)");
     xclose(a);
     xclose(b);
     unlink("o1");
@@ -234,6 +300,8 @@ int linux_only() {
     linux_close_races();
     linux_many_waiters();
     linux_skipped_hook();
+    linux_dup2_over_file();
+    linux_unix_backlog();
     linux_vnode_limits();
     printf("linux-only checks failed: %d\n", g_failed);
     return g_failed ? 1 : 0;
@@ -254,6 +322,8 @@ std::atomic<int> queues[kQueues];
 std::atomic<uint64_t> epoch{1}, next_gen{1}, closed_at[kGens];
 std::atomic<long> events{0}, violations{0}, changes{0}, closes{0}, kqcloses{0}, waits{0}, errors{0};
 std::atomic<bool> stop{false};
+// A kqueue used as an ident against its close: the stress run's own race, not one under test.
+std::mutex nest_mu;
 
 void open_slot(Slot& s) {
     int p[2];
@@ -288,6 +358,7 @@ void adder(unsigned seed) {
         } else if (what == 7) {
             err = change1(q, rand_r(&seed) % 4, EVFILT_TIMER, (rand_r(&seed) % 3) ? EV_ADD | mode : EV_DELETE, 0, rand_r(&seed) % 5);
         } else if (what == 8) {
+            std::lock_guard<std::mutex> g(nest_mu);
             err = change1(q, queues[rand_r(&seed) % kQueues], EVFILT_READ, (rand_r(&seed) % 3) ? EV_ADD | mode : EV_DELETE);
         } else {
             std::string f = "s" + std::to_string(rand_r(&seed) % 4);
@@ -341,6 +412,7 @@ void closer(unsigned seed) {
             closed_at[s.gen % kGens] = 0;
         } else {
             std::atomic<int>& q = queues[rand_r(&seed) % kQueues];
+            std::lock_guard<std::mutex> g(nest_mu);
             xclose(q.load());
             q = kqueue();
             kqcloses++;
@@ -463,5 +535,28 @@ int bench() {
     xclose(kq);
     xclose(s[0]);
     xclose(s[1]);
+    for (int threads : {1, 8}) {
+        if (!on("threads")) break;
+        std::vector<std::thread> v;
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        for (int t = 0; t < threads; t++)
+            v.emplace_back([N] {
+                int q = kqueue(), sp[2];
+                if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) || write(sp[1], "x", 1) != 1) abort();
+                change1(q, sp[0], EVFILT_READ, EV_ADD);
+                struct timespec z{0, 0};
+                struct kevent ev;
+                for (int i = 0; i < N; i++) kevent(q, nullptr, 0, &ev, 1, &z);
+                xclose(q);
+                xclose(sp[0]);
+                xclose(sp[1]);
+            });
+        for (auto& t : v) t.join();
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        const double ns = (double)(b.tv_sec - a.tv_sec) * 1e9 + (double)(b.tv_nsec - a.tv_nsec);
+        printf("  level read event, %d thread(s), own kqueue each: %.0f ns per call, %.1f M calls/s in all\n",
+               threads, ns / N, threads * (double)N / ns * 1000);
+    }
     return 0;
 }

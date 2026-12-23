@@ -11,7 +11,10 @@
 //    child epoll: in one shared registration a write wakeup also reports "readable" and would fire an
 //    EV_CLEAR read knote again, which Darwin does not do;
 //  - what has no epoll readiness (EVFILT_USER, vnode, regular files, what did not fit in the event
-//    list) sits in `active`, and an eventfd in the epoll is readable exactly while `active` is not empty.
+//    list) sits in `active`, and an eventfd in the epoll is readable exactly while `active` is not empty;
+//  - one inotify instance serves all vnode knotes. It is not in any epoll (every kqueue would poll
+//    readable for every watched file): a thread of ours drains it and activates the knotes that asked,
+//    and a scan of a kqueue with watches drains it first, so a change is seen as soon as it is made.
 //
 // Locking: one mutex for everything, held for changes and for collecting events, never while blocked.
 #include <sys/event.h>
@@ -28,6 +31,8 @@
 #include <fcntl.h>
 #include <linux/sockios.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -41,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -49,8 +55,8 @@
 
 namespace {
 
-// epoll data.u64: these, then child epolls, then knote serials.
-constexpr uint64_t kTagEvent = 0, kTagInotify = 1, kTagSub = 2, kFirstSerial = 16;
+// epoll data.u64: the eventfd, then child epolls, then knote serials.
+constexpr uint64_t kTagEvent = 0, kTagSub = 1, kFirstSerial = 16;
 constexpr size_t kMaxSubs = 8;
 constexpr uint16_t kDispatch2 = EV_DISPATCH | EV_UDATA_SPECIFIC;
 constexpr uint32_t kVnodeSelf = IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF | IN_CREATE | IN_DELETE |
@@ -99,8 +105,12 @@ struct Knote {
     off_t size = 0;
     nlink_t nlink = 0;
     int wd = -1, parent_wd = -1;
+    // the file under a regular-file or vnode knote, to notice a dup2 over its number
+    dev_t dev = 0;
+    ino_t ino = 0;
     // EV_CLEAR read knote on a pipe: what was left at the last look
     int left = 0;
+    bool uncounted = false;   // a unix listener
     // EVFILT_TIMER
     int tfd = -1;
     uint64_t expired = 0;
@@ -118,7 +128,8 @@ struct KQ {
     int pub = -1;    // the fd kqueue() returned
     int ep = -1;     // our dup of it
     int evfd = -1;
-    bool evset = false, dead = false, inotify = false;
+    bool evset = false, dead = false;
+    int watches = 0;   // inotify watches its knotes use
     bool orphans = false;   // the last harvest met a registration no knote owns
     uint64_t epoch = 1;
     std::vector<int> subs;
@@ -164,6 +175,7 @@ void flag(int fd, uint8_t v) {
 bool flagged(int fd) { return fd >= 0 && (fd >= kFlagged || g_flag[fd].load(std::memory_order_acquire)); }
 
 int64_t count_pending(KQ& kq);
+bool fd_ready(Knote& kn, uint32_t re, struct kevent& ev);
 bool pipe_clear_read(const Knote& kn) {
     return kn.kind == Kind::Fd && kn.fdtype == Fd::Pipe && kn.key.filter == EVFILT_READ && kn.clear();
 }
@@ -284,6 +296,7 @@ void watch_drop(KQ& kq, Knote& kn, int& wd) {
         for (size_t i = 0; i < v.size(); i++)
             if (v[i].kq == &kq && v[i].serial == kn.serial && v[i].parent == parent) {
                 v.erase(v.begin() + i);
+                kq.watches--;
                 break;
             }
         if (v.empty()) {
@@ -294,20 +307,43 @@ void watch_drop(KQ& kq, Knote& kn, int& wd) {
     wd = -1;
 }
 
+void drain_inotify();
+
+// Wakes waiters and makes kqueues readable when a watched file changes while nobody is scanning.
+void inotify_thread(int fd) {
+    for (;;) {
+        pollfd p{fd, POLLIN, 0};
+        if (poll(&p, 1, -1) <= 0) continue;
+        std::lock_guard<std::mutex> lk(G().mu);
+        drain_inotify();
+    }
+}
+
+bool start_inotify() {
+    Globals& g = G();
+    if (g.inotify >= 0) return true;
+    const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return false;
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &old);   // the new thread takes none of the process's signals
+    bool started = true;
+    try { std::thread(inotify_thread, fd).detach(); }
+    catch (const std::exception&) { started = false; }
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    if (!started) { ::close(fd); return false; }
+    g.inotify = fd;
+    return true;
+}
+
 // Watch `path` for a knote; the wd, or -errno (ENOMEM for the per-user inotify limits).
 int watch_add(KQ& kq, Knote& kn, const char* path, bool parent) {
     Globals& g = G();
-    if (g.inotify < 0) {
-        g.inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-        if (g.inotify < 0) return -ENOMEM;
-    }
-    if (!kq.inotify) {
-        if (ctl(kq.ep, EPOLL_CTL_ADD, g.inotify, EPOLLIN, kTagInotify)) return -ENOMEM;
-        kq.inotify = true;
-    }
+    if (!start_inotify()) return -ENOMEM;
     int wd = inotify_add_watch(g.inotify, path, kVnodeSelf);
     if (wd < 0) return errno == ENOSPC || errno == ENOMEM ? -ENOMEM : -errno;
     g.watches[wd].push_back(Sub{&kq, kn.serial, parent});
+    kq.watches++;
     return wd;
 }
 
@@ -342,6 +378,7 @@ void vnode_event(const inotify_event& ev) {
         for (const Sub& s : subs) {
             auto k = s.kq->by_serial.find(s.serial);
             if (k != s.kq->by_serial.end()) (s.parent ? k->second->parent_wd : k->second->wd) = -1;
+            s.kq->watches--;
         }
         g.watches.erase(wd);
         return;
@@ -564,9 +601,21 @@ int create(KQ& kq, const Key& key, const struct kevent& c) {
         else {
             put();
             if (pipe_clear_read(kn)) kq.pipes.push_back(kn.serial);
+            // A socket that epoll calls ready and we do not (never connected, below NOTE_LOWAT) would
+            // leave the kqueue readable until the next kevent(): look once now.
+            if (kn.enabled && kn.fdtype == Fd::Socket) {
+                pollfd p{(int)kn.key.ident, (short)(kn.key.filter == EVFILT_WRITE ? POLLOUT | POLLRDHUP : POLLIN | POLLRDHUP), 0};
+                struct kevent ev{};
+                if (poll(&p, 1, 0) == 1 && !fd_ready(kn, (uint16_t)p.revents, ev)) {
+                    count_pending(kq);
+                    count_pending(kq);   // turning it into an edge registration reported it once more
+                }
+            }
             return 0;
         }
     }
+    kn.dev = st.st_dev;
+    kn.ino = st.st_ino;
     switch (kn.kind) {
     case Kind::File:
         put();
@@ -627,6 +676,15 @@ int apply(KQ& kq, const struct kevent& c) {
         return on_fd && (c.ident > INT_MAX || fcntl((int)c.ident, F_GETFD) < 0) ? EBADF : ENOENT;
     }
     Knote& kn = *it->second;
+    // dup2 closes the old file without the hook (kq_host_fd_replaced then adds the knote again). epoll
+    // notices by itself (ENOENT below); these two kinds have to look.
+    if (!(c.flags & EV_DELETE) && (kn.kind == Kind::File || kn.kind == Kind::Vnode)) {
+        struct stat st;
+        if (!fstat((int)kn.key.ident, &st) && (st.st_dev != kn.dev || st.st_ino != kn.ino)) {
+            delete_knote(kq, kn);
+            return (c.flags & EV_ADD) ? create(kq, key, c) : ENOENT;
+        }
+    }
     if (c.flags & EV_DELETE) {
         // xnu-3789: a disabled dispatch knote is deleted later, when it is enabled again
         if ((kn.flags & kDispatch2) == kDispatch2 && !kn.enabled && !(c.flags & EV_ENABLE)) {
@@ -719,7 +777,7 @@ int sock_opt(int fd, int name) {
 }
 
 // Readiness of a READ / WRITE / SOCK knote on an fd. Fills fflags, data and EV_EOF.
-bool fd_ready(const Knote& kn, uint32_t re, struct kevent& ev) {
+bool fd_ready(Knote& kn, uint32_t re, struct kevent& ev) {
     const int fd = (int)kn.key.ident;
     const bool sock = kn.fdtype == Fd::Socket;
     const bool hup = re & EPOLLHUP, rdhup = re & EPOLLRDHUP, error = re & EPOLLERR;
@@ -746,7 +804,9 @@ bool fd_ready(const Knote& kn, uint32_t re, struct kevent& ev) {
                 if (!(re & EPOLLIN)) return false;
                 tcp_info ti{};
                 socklen_t l = sizeof ti;
-                ev.data = !getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &l) && ti.tcpi_unacked ? ti.tcpi_unacked : 1;
+                const bool tcp = !getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &l);
+                ev.data = tcp && ti.tcpi_unacked ? ti.tcpi_unacked : 1;
+                kn.uncounted = !tcp;
                 return true;
             }
             if (rdhup) {
@@ -880,9 +940,7 @@ void harvest(KQ& kq, const epoll_event* evs, int n) {
     for (int i = 0; i < n; i++) {
         const uint64_t tag = evs[i].data.u64;
         if (tag == kTagEvent) continue;
-        if (tag == kTagInotify) {
-            drain_inotify();
-        } else if (tag < kFirstSerial) {
+        if (tag < kFirstSerial) {
             if (tag - kTagSub >= kq.subs.size()) continue;
             epoll_event sub[32];
             const int m = epoll_wait(kq.subs[tag - kTagSub], sub, 32, 0);
@@ -921,6 +979,7 @@ void activate_files(KQ& kq) {
 // Go through the active list once. With `out`, hand out up to `max` events and apply EV_CLEAR,
 // EV_DISPATCH and EV_ONESHOT; without, only count what a kevent() would get.
 int scan(KQ& kq, struct kevent* out, int max) {
+    if (kq.watches) drain_inotify();
     activate_files(kq);
     activate_read_pipes(kq);
     int n = 0;
@@ -944,6 +1003,12 @@ int scan(KQ& kq, struct kevent* out, int max) {
         }
         out[n++] = ev;
         if (pipe_clear_read(kn)) kn.left = (int)ev.data;
+        // Linux does not say how many connections wait on a unix listener, so `data` is 1 there. A
+        // caller that accepts `data` times must be told again while more wait: level from now on.
+        if (kn.uncounted && kn.clear() && (kn.events & EPOLLET)) {
+            const uint32_t events = kn.events & ~(uint32_t)EPOLLET;
+            if (!ctl(kn.ep, EPOLL_CTL_MOD, (int)kn.key.ident, events, kn.serial)) kn.events = events;
+        }
         if (kn.deferdel) {
             delete_knote(kq, kn);
             continue;
@@ -961,6 +1026,7 @@ int scan(KQ& kq, struct kevent* out, int max) {
                 delete_knote(kq, kn);
         } else if (kn.flags & EV_DISPATCH) {
             kn.enabled = false;
+            if (!(kn.events & EPOLLONESHOT)) disarm(kn);   // nothing may make the kqueue readable now
         } else if (!kn.clear() && !kn.level_registered()) {
             activate(kq, kn);   // level, and epoll will not report it again
         }
