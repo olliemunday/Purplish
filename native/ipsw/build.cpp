@@ -78,6 +78,9 @@ bool extract_dmg(const std::string& dmg, const Keys& keys, const std::string& ou
 }
 
 BuildResult build_root(const BuildOptions& o) {
+#ifndef __APPLE__
+    FixedUmask mask;
+#endif
     BuildResult R;
     auto fail = [&](const std::string& m) { R.ok = false; R.error = m; return R; };
     auto prog = [&](const char* s, uint64_t d, uint64_t t) { return !o.progress || o.progress(s, d, t); };

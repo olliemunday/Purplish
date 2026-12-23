@@ -287,6 +287,9 @@ void install_toolchain_links(const std::string& overlay) {
 }
 
 JailbreakResult install_installer(const std::string& zip, const std::string& overlay) {
+#ifndef __APPLE__
+    FixedUmask mask;
+#endif
     JailbreakResult r;
     struct stat st;
     if (stat(overlay.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) { r.error = "no overlay at " + overlay; return r; }
@@ -463,6 +466,9 @@ static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, 
 }
 
 JailbreakResult install_bootstrap(const JailbreakOptions& o) {
+#ifndef __APPLE__
+    FixedUmask mask;
+#endif
     JailbreakResult R;
     auto fail = [&](const std::string& e) { R.error = e; return R; };
     Layers L{o.rootfs, o.overlay};

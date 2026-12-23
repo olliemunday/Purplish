@@ -527,6 +527,9 @@ static bool make_overlay(const PackageOptions& o, const std::string& ov, const s
 }
 
 PackageResult build_package(const PackageOptions& o) {
+#ifndef __APPLE__
+    FixedUmask mask;
+#endif
     PackageResult R;
     auto fail = [&](const std::string& m) { R.ok = false; R.error = m; return R; };
     if (o.pkgdir.empty()) return fail("no package dir");

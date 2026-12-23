@@ -422,6 +422,20 @@ static void valid() {
         check_tree(out + "/rootfs", linkable);
     }
 
+#ifndef __APPLE__
+    for (mode_t um : {(mode_t)0, (mode_t)077}) {   // the caller's umask does not reach the package, and is kept
+        mode_t before = ::umask(um);
+        auto u = package(archive, out);
+        CHECK(u.ok && ::umask(before) == um);
+        struct stat s;
+        for (const char* d : {"/rootfs", "/overlay-base", "/overlay-base/private"})
+            CHECK(::stat((out + d).c_str(), &s) == 0 && (s.st_mode & 07777) == 0755);
+        for (const char* f : {"/DeviceTree.bin", "/rootfs.manifest.tsv", "/.purplish-package"})
+            CHECK(::stat((out + f).c_str(), &s) == 0 && (s.st_mode & 07777) == 0644);
+        check_tree(out + "/rootfs", linkable);
+    }
+#endif
+
     // a stop in the middle: nothing is left behind in package mode, and the next run succeeds
     int calls = 0;
     auto r = package(archive, g_dir + "/pkg2", [&](const char* stage, uint64_t, uint64_t) { return strcmp(stage, "decrypt+extract") || ++calls < 3; });

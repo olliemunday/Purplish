@@ -7,8 +7,20 @@
 #include <memory>
 #include <string>
 #include <vector>
+#ifndef __APPLE__
+#include <sys/stat.h>
+#endif
 
 namespace ipsw {
+
+#ifndef __APPLE__
+// Off Apple, held by each step that writes a tree: the same modes whatever the caller's umask (adb shell has 0, an
+// app 077). The umask is the process's, so other threads see it too while a step runs.
+struct FixedUmask {
+    mode_t old = ::umask(022);
+    ~FixedUmask() { ::umask(old); }
+};
+#endif
 
 // Random-access byte source. read() returns false on short read or error.
 struct BlockDev {
