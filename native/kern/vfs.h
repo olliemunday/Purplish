@@ -6,11 +6,13 @@
 #include <sys/stat.h>
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace kern {
 
@@ -85,6 +87,21 @@ public:
     void note_mode(const std::string& h, int fd, uint32_t mode) const;
     bool is_setuid(const std::string& h) const;   // host S_ISUID, or recorded above
 
+#ifndef __APPLE__
+    // Hard links where the host refuses link() (Android), or with IOSUSER_NO_HARDLINKS=1. The file stays
+    // under one name; the other names are marked empty files that resolve() and resolve_write() follow, so
+    // both names reach one file. The names of each such file are listed in <overlay>/.ios-user-links.
+    // Arguments are canonical guest paths in the overlay.
+    int make_link(const std::string& from, const std::string& to) const;   // 0 or a host errno
+    // unlink() and rename() of a file or symlink in the overlay, with the other names of a linked file and
+    // the attribute sidecar kept right. `*_host` is what resolve() / resolve_write() gave; 0 or a host errno.
+    int unlink_file(const std::string& canon, const std::string& host) const;
+    int rename_file(const std::string& from, const std::string& to, std::string from_host, std::string to_host) const;
+    // Names of the file at host path h: what st_nlink must say. 0 when the host already says it.
+    unsigned link_count(const std::string& h) const;
+    std::string link_target(const std::string& h) const;   // where the content of host path h is (h if not a link)
+#endif
+
 private:
     void wh_ensure() const { if (!wh_loaded.load(std::memory_order_acquire)) wh_load(); }
     void wh_load() const;
@@ -101,6 +118,22 @@ private:
     mutable bool suid_loaded = false;
     mutable int64_t suid_mtime = 0;
     mutable std::unordered_set<uint64_t> suid;
+#ifndef __APPLE__
+    using LinkGroup = std::shared_ptr<std::vector<std::string>>;   // the names of one file
+    mutable std::mutex ln_mu;
+    mutable std::atomic<bool> ln_any{false};
+    mutable std::unordered_map<std::string, LinkGroup> ln;
+    void ln_load() const;
+    void ln_save() const;
+    void ln_add(const LinkGroup& g, const std::string& name) const;
+    void ln_drop(const std::string& name) const;
+    std::string ln_content(const std::vector<std::string>& g) const;
+    bool ln_member(const std::string& canon) const;
+    void ln_moving(const std::string& from, const std::string& to) const;   // before a host rename
+    void ln_moved(const std::string& from, const std::string& to) const;    // after it succeeded
+    void forget_suid(const std::string& h) const;
+    void ln_release_locked(const std::string& canon) const;
+#endif
 };
 
 }  // namespace kern

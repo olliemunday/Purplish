@@ -1,11 +1,18 @@
 #include "profile/profile.h"
 #include "kern/vfs.h"
+#ifndef __APPLE__
+#include "plat/xattr.h"
+#endif
 
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 #include <util.h>
+#ifndef __APPLE__
+#include <fcntl.h>
+#include <sys/syscall.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -375,7 +382,11 @@ unsigned Vfs::guest_dev(const std::string& n) const {
     // iPhone OS 1.x libc getfsent builds the root fstab entry with devname(stat("/").st_dev, S_IFBLK), so it needs
     // that match (else fs_spec is NULL: fsck -p and mount -a fail and launchd drops to single user). Only for iOS 1
     // for now; the other profiles keep the host st_dev until they are A/B-checked with it.
+#ifdef __APPLE__
     if (profile::os().version[0] == '1' && profile::os().version[1] == '.') return makedev(14, data ? 2 : 1);
+#else   // the guest reads Darwin's encoding, major << 24 | minor, not this host's makedev
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') return 14u << 24 | (data ? 2u : 1u);
+#endif
     struct stat st;
     if (data) {
         if (!data_dev) data_dev = stat(overlay.empty() ? "/" : overlay.c_str(), &st) == 0 ? (unsigned)st.st_dev : 2;
@@ -414,7 +425,11 @@ bool Vfs::is_setuid(const std::string& h) const {
     std::lock_guard<std::mutex> g(suid_mu);
     // The host may add marks while iOS runs (JailbreakMe's live bootstrap install): read the index again when it changed.
     struct stat ix;
+#ifdef __APPLE__
     int64_t m = stat((overlay + kSuidIndex).c_str(), &ix) == 0 ? (int64_t)ix.st_mtimespec.tv_sec * 1000000000 + ix.st_mtimespec.tv_nsec + ix.st_size : 0;
+#else
+    int64_t m = stat((overlay + kSuidIndex).c_str(), &ix) == 0 ? (int64_t)ix.st_mtim.tv_sec * 1000000000 + ix.st_mtim.tv_nsec + ix.st_size : 0;
+#endif
     if (!suid_loaded || m != suid_mtime) {
         suid.clear();
         std::ifstream f(overlay + kSuidIndex);
@@ -443,6 +458,12 @@ void Vfs::wh_load() const {
         }
     }
     wh_any = !wh.empty() || !opq.empty();
+#ifndef __APPLE__
+    if (!overlay.empty()) {   // the overlay's other indexes are read when it is first used, too
+        plat::xattr_sidecar_open((overlay + "/.ios-user-xattr").c_str());
+        ln_load();
+    }
+#endif
     wh_loaded.store(true, std::memory_order_release);
 }
 
@@ -534,7 +555,11 @@ std::string Vfs::resolve(const std::string& g, const std::string& cwd, bool foll
         if (any && (n == kWhIndex || is_whiteout(n))) return overlay + kVoid + n;
         std::string o = overlay + n;
         struct stat st;
+#ifdef __APPLE__
         if (lstat(o.c_str(), &st) == 0) return o;
+#else
+        if (lstat(o.c_str(), &st) == 0) return link_target(o);
+#endif
         if (any && !lower_visible(n)) return overlay + kVoid + n;
     }
     return root + n;
@@ -587,7 +612,11 @@ std::string Vfs::resolve_write(const std::string& g, const std::string& cwd, boo
             remove_whiteout(n);
         }
     }
+#ifdef __APPLE__
     return o;
+#else
+    return link_target(o);
+#endif
 }
 
 std::string Vfs::to_guest(const std::string& h) const {
@@ -596,5 +625,258 @@ std::string Vfs::to_guest(const std::string& h) const {
     if (s.rfind(root, 0) == 0) return s.size() == root.size() ? "/" : s.substr(root.size());
     return s;
 }
+
+#ifndef __APPLE__
+// --- hard links where the host has none --------------------------------------------------------------
+// A group is the names of one file. Which name holds the file is read off the disk, not the index: the
+// other names are empty files carrying kLinkMark. So a kill between a host rename and the index write
+// leaves the file reachable, and names that no longer exist mean nothing.
+static const char* kLinkIndex = "/.ios-user-links";
+static const char* kLinkMark = "purplish.alias";
+static const char* kLinkNew = "/.ios-user-links.new";   // a stand-in being made: it appears complete or not at all
+// renameat2 flags, without the libc wrapper (bionic has it from API 30 only)
+static int host_rename2(const std::string& a, const std::string& b, unsigned flags) {
+    return (int)syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), flags);
+}
+
+static bool is_alias(const std::string& h) {
+    struct stat st;
+    char c;
+    return lstat(h.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0 &&
+           plat::xattr_get({h.c_str(), -1, true}, kLinkMark, &c, 1) == 1;
+}
+static bool real_links() {
+    static const bool off = [] { const char* e = getenv("IOSUSER_NO_HARDLINKS"); return e && *e && *e != '0'; }();
+    return !off;
+}
+
+// The name in the group that holds the file ("" if none is left).
+std::string Vfs::ln_content(const std::vector<std::string>& g) const {
+    struct stat st;
+    for (auto& n : g)
+        if (lstat((overlay + n).c_str(), &st) == 0 && !S_ISDIR(st.st_mode) && !is_alias(overlay + n)) return n;
+    return "";
+}
+
+// The index: each name NUL-terminated, an empty name ends a group. Replaced by rename.
+void Vfs::ln_load() const {
+    std::lock_guard<std::mutex> lk(ln_mu);
+    ln.clear();
+    std::ifstream f(overlay + kLinkIndex, std::ios::binary);
+    std::string name;
+    LinkGroup g = std::make_shared<std::vector<std::string>>();
+    while (std::getline(f, name, '\0')) {
+        if (!name.empty()) { g->push_back(name); ln[name] = g; }
+        else g = std::make_shared<std::vector<std::string>>();
+    }
+    ln_any.store(!ln.empty(), std::memory_order_release);
+}
+
+void Vfs::ln_save() const {
+    ln_any.store(!ln.empty(), std::memory_order_release);
+    const std::string path = overlay + kLinkIndex, tmp = path + ".tmp";
+    std::string out;
+    std::unordered_set<const std::vector<std::string>*> done;
+    for (auto& [name, g] : ln) {
+        if (!done.insert(g.get()).second) continue;
+        for (auto& n : *g) out += n + '\0';
+        out += '\0';
+    }
+    bool ok;
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f << out;
+        f.close();
+        ok = !f.fail();
+    }
+    if (ok) rename(tmp.c_str(), path.c_str()); else unlink(tmp.c_str());
+}
+
+void Vfs::ln_add(const LinkGroup& g, const std::string& name) const {
+    auto it = ln.find(name);
+    if (it != ln.end()) {
+        if (it->second == g) return;
+        ln_drop(name);
+    }
+    g->push_back(name);
+    ln[name] = g;
+}
+
+void Vfs::ln_drop(const std::string& name) const {
+    auto it = ln.find(name);
+    if (it == ln.end()) return;
+    LinkGroup g = it->second;
+    ln.erase(it);
+    g->erase(std::remove(g->begin(), g->end(), name), g->end());
+    if (g->size() < 2) {   // one name left: an ordinary file again
+        for (auto& n : *g) ln.erase(n);
+        g->clear();
+    }
+}
+
+std::string Vfs::link_target(const std::string& h) const {
+    if (!ln_any.load(std::memory_order_acquire) || h.compare(0, overlay.size(), overlay) != 0) return h;
+    std::lock_guard<std::mutex> lk(ln_mu);
+    auto it = ln.find(h.substr(overlay.size()));
+    if (it == ln.end() || !is_alias(h)) return h;
+    const std::string c = ln_content(*it->second);
+    return c.empty() ? h : overlay + c;
+}
+
+unsigned Vfs::link_count(const std::string& h) const {
+    if (!ln_any.load(std::memory_order_acquire) || h.compare(0, overlay.size(), overlay) != 0) return 0;
+    std::lock_guard<std::mutex> lk(ln_mu);
+    const std::string canon = h.substr(overlay.size());
+    auto it = ln.find(canon);
+    if (it == ln.end()) return 0;
+    const std::string c = ln_content(*it->second);
+    if (c.empty() || (c != canon && !is_alias(h))) return 0;   // a new file under an old name
+    unsigned n = 0;
+    for (auto& m : *it->second) n += m == c || is_alias(overlay + m);
+    return n;
+}
+
+int Vfs::make_link(const std::string& from, const std::string& to) const {
+    wh_ensure();
+    std::lock_guard<std::mutex> lk(ln_mu);
+    auto it = ln.find(from);
+    std::string content = from;
+    if (it != ln.end() && is_alias(overlay + from)) content = ln_content(*it->second);
+    if (content.empty()) return ENOENT;
+    const std::string src = overlay + content, dst = overlay + to;
+    struct stat st;
+    if (lstat(src.c_str(), &st) != 0) return errno;
+    if (S_ISDIR(st.st_mode)) return EPERM;
+    if (lstat(dst.c_str(), &st) == 0) return EEXIST;
+    if (it == ln.end() && real_links()) {   // a file already aliased stays aliased: one count for all names
+        if (link(src.c_str(), dst.c_str()) == 0) return 0;
+        if (errno != EACCES && errno != EPERM && errno != EOPNOTSUPP && errno != ENOSYS) return errno;
+    }
+    LinkGroup g;
+    if (it != ln.end()) g = it->second;
+    else {
+        g = std::make_shared<std::vector<std::string>>();
+        ln_add(g, content);
+    }
+    ln_add(g, to);
+    ln_save();   // first: a stand-in nobody lists would be an empty file for good
+    const std::string tmp = overlay + kLinkNew;
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int e = fd < 0 ? errno : 0;
+    if (fd >= 0) {
+        if (plat::xattr_set({nullptr, fd, false}, kLinkMark, "1", 1) != 0) e = errno;
+        close(fd);
+        if (!e && host_rename2(tmp, dst, 1 /* RENAME_NOREPLACE */) != 0 && (errno == EEXIST || rename(tmp.c_str(), dst.c_str()) != 0))
+            e = errno;
+        if (e) unlink(tmp.c_str());
+    }
+    if (e) { ln_drop(to); ln_save(); }
+    return e;
+}
+
+// canon is about to lose the file: if it holds the content, move that to another of its names.
+void Vfs::ln_release_locked(const std::string& canon) const {
+    auto it = ln.find(canon);
+    if (it == ln.end() || ln_content(*it->second) != canon) return;
+    std::vector<std::string>& g = *it->second;
+    for (auto& a : g) {
+        if (a == canon || !is_alias(overlay + a)) continue;
+        const std::string from = overlay + canon, to = overlay + a, heir = a;
+        // Swapping keeps something under `canon` for a rename onto it to replace; else it just moves.
+        const bool swapped = host_rename2(from, to, 2 /* RENAME_EXCHANGE */) == 0;
+        if (!swapped && rename(from.c_str(), to.c_str()) != 0) return;
+        plat::xattr_sidecar_renamed(from.c_str(), to.c_str());
+        g.erase(std::find(g.begin(), g.end(), heir));
+        g.insert(g.begin(), heir);
+        return;
+    }
+}
+
+bool Vfs::ln_member(const std::string& canon) const {
+    if (!ln_any.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(ln_mu);
+    return ln.count(canon) != 0;
+}
+
+// The last name of a file goes: a later file that gets its inode must not count as set-user-ID.
+void Vfs::forget_suid(const std::string& h) const {
+    struct stat st;
+    if (lstat(h.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1) note_mode(h, -1, 0);
+}
+
+int Vfs::unlink_file(const std::string& canon, const std::string& host) const {
+    if (ln_member(canon)) {
+        std::lock_guard<std::mutex> lk(ln_mu);
+        if (ln.count(canon)) {   // one name of several: the file stays under another
+            ln_release_locked(canon);
+            const std::string name = overlay + canon;
+            if (unlink(name.c_str()) != 0 && errno != ENOENT) return errno;
+            plat::xattr_sidecar_removed(name.c_str());
+            ln_drop(canon);
+            ln_save();
+            return 0;
+        }
+    }
+    forget_suid(host);
+    if (unlink(host.c_str()) != 0) return errno;
+    plat::xattr_sidecar_removed(host.c_str());
+    return 0;
+}
+
+// The names at or under `from` (a renamed directory takes its names with it).
+static std::vector<std::pair<std::string, std::string>> moves(
+    const std::unordered_map<std::string, std::shared_ptr<std::vector<std::string>>>& ln, const std::string& from, const std::string& to) {
+    std::vector<std::pair<std::string, std::string>> out;
+    for (auto& [name, g] : ln)
+        if (name == from || (name.size() > from.size() && name[from.size()] == '/' && name.compare(0, from.size(), from) == 0))
+            out.emplace_back(name, to + name.substr(from.size()));
+    return out;
+}
+
+void Vfs::ln_moving(const std::string& from, const std::string& to) const {
+    if (!ln_any.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(ln_mu);
+    bool changed = false;
+    for (auto& [a, b] : moves(ln, from, to))
+        if (!ln.count(b)) { ln_add(ln[a], b); changed = true; }   // both listed: whichever exists counts
+    if (changed) ln_save();
+}
+
+void Vfs::ln_moved(const std::string& from, const std::string& to) const {
+    if (!ln_any.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(ln_mu);
+    const auto list = moves(ln, from, to);
+    bool changed = !list.empty();
+    auto t = ln.find(to);   // the replaced name leaves the file it named
+    auto f = ln.find(from);
+    if (t != ln.end() && (f == ln.end() || f->second != t->second)) { ln_drop(to); changed = true; }
+    for (auto& [a, b] : list) {
+        auto it = ln.find(a);
+        if (it == ln.end()) continue;
+        LinkGroup g = it->second;
+        ln_add(g, b);
+        ln_drop(a);
+    }
+    if (changed) ln_save();
+}
+
+int Vfs::rename_file(const std::string& from, const std::string& to, std::string from_host, std::string to_host) const {
+    // resolve() gave the file for a stand-in; it is the name that moves, or is replaced.
+    if (ln_member(from)) from_host = overlay + from;
+    if (ln_member(to)) {
+        to_host = overlay + to;
+        std::lock_guard<std::mutex> lk(ln_mu);
+        ln_release_locked(to);
+        ln_save();
+    } else {
+        forget_suid(to_host);
+    }
+    ln_moving(from, to);
+    if (rename(from_host.c_str(), to_host.c_str()) != 0) return errno == EEXIST ? ENOTEMPTY : errno;
+    ln_moved(from, to);
+    plat::xattr_sidecar_renamed(from_host.c_str(), to_host.c_str());
+    return 0;
+}
+#endif
 
 }  // namespace kern

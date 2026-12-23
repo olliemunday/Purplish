@@ -13,6 +13,7 @@
 #include "kern/bsd_names.h"
 #include "kern/gattr.h"
 #include "kern/pty.h"
+#include "plat/xattr.h"
 
 namespace kern {
 // --- path operations on the overlay ---
@@ -57,10 +58,33 @@ static bool lower_all_whited(Kernel& k, const std::string& dir) {
 // /private/var/run/.scratch; deleting those rootfs entries is accepted without a whiteout (no-op).
 static bool var_run_path(const std::string& canon) { return canon.rfind("/private/var/run/", 0) == 0; }
 
+#ifndef __APPLE__
+// The paths the guest passed reach the host without their trailing slash and "." (vfs.canonical), so
+// what xnu's namei says about them is checked here. A trailing slash wants a directory (ENOTDIR); on a
+// missing name it is ENOENT unless a directory is being created or renamed there.
+static int slash_error(Kernel& k, uint32_t path, bool makes_dir) {
+    const std::string p = k.str(path);
+    if (p.size() < 2 || p.back() != '/') return 0;
+    struct stat st;
+    if (lstat(k.vfs.resolve(p, k.cwd(), true).c_str(), &st) == 0) return S_ISDIR(st.st_mode) ? 0 : ENOTDIR;
+    return errno == ENOENT && makes_dir ? 0 : errno;
+}
+static std::string last_component(std::string p) {
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    return p.substr(p.rfind('/') + 1);
+}
+#endif
+
 Ret sys_mkdir(Kernel& k, const uint32_t* a) {
     struct stat st;
     if (lstat(k.hpath(a[0], false).c_str(), &st) == 0) return Ret::fail(EEXIST);
+#ifndef __APPLE__
+    if (int e = slash_error(k, a[0], true)) return Ret::fail(e);
+#endif
     std::string h = k.hpath_w(a[0], false);
+#ifndef __APPLE__
+    plat::xattr_sidecar_removed(h.c_str());
+#endif
     // Guest root ignores permission bits, the host user does not: dpkg mkdir()s with mode 0 and fills the dir before chmod.
     int r = mkdir(h.c_str(), (mode_t)((a[1] & ~k.task().umask & 07777) | 0700));
     int e = errno;
@@ -69,10 +93,16 @@ Ret sys_mkdir(Kernel& k, const uint32_t* a) {
     return r < 0 ? Ret::fail(e) : Ret::ok(0);
 }
 Ret sys_rmdir(Kernel& k, const uint32_t* a) {
+#ifndef __APPLE__
+    if (last_component(k.str(a[0])) == ".") return Ret::fail(EINVAL);
+#endif
     std::string g, h = k.vfs.resolve(k.str(a[0]), k.cwd(), false, &g);
     struct stat st;
     if (lstat(h.c_str(), &st) < 0) return Ret::fail(errno);
     if (!S_ISDIR(st.st_mode)) return Ret::fail(ENOTDIR);
+#ifndef __APPLE__
+    if (g == "/") return Ret::fail(EBUSY);
+#endif
     bool ov = in_overlay(k, h);
     if (!ov && !in_root(k, h)) return Ret::fail(EROFS);
     if (k.vfs.overlay.empty()) return Ret::fail(EROFS);
@@ -81,12 +111,20 @@ Ret sys_rmdir(Kernel& k, const uint32_t* a) {
     struct stat ls;
     bool lower = k.vfs.lower_exists(g, &ls) && S_ISDIR(ls.st_mode);
     if (lower && !k.vfs.is_opaque(g) && !lower_all_whited(k, g)) return Ret::fail(ENOTEMPTY);
+#ifdef __APPLE__
     if (ov && rmdir(h.c_str()) < 0) return Ret::fail(errno);
+#else
+    if (ov && rmdir(h.c_str()) < 0) return Ret::fail(errno == EEXIST ? ENOTEMPTY : errno);
+    if (ov) plat::xattr_sidecar_removed(h.c_str());
+#endif
     if (lower) k.vfs.add_whiteout(g);
     k.vfs.remove_opaque(g);
     return Ret::ok(0);
 }
 Ret sys_unlink(Kernel& k, const uint32_t* a) {
+#ifndef __APPLE__
+    if (int e = slash_error(k, a[0], false)) return Ret::fail(e);
+#endif
     std::string g, h = k.vfs.resolve(k.str(a[0]), k.cwd(), false, &g);
     struct stat st;
     if (lstat(h.c_str(), &st) < 0) return Ret::fail(errno);
@@ -99,7 +137,12 @@ Ret sys_unlink(Kernel& k, const uint32_t* a) {
         if (k.trace) fprintf(stderr, "[vfs] %d unlink %s -> whiteout\n", k.task().pid, g.c_str());
         return Ret::ok(0);
     }
+#ifdef __APPLE__
     int r = unlink(h.c_str());
+#else
+    int r = 0;
+    if (int e = k.vfs.unlink_file(g, h)) { errno = e; r = -1; }
+#endif
     if (k.trace) fprintf(stderr, "[vfs] %d unlink %s -> %d\n", k.task().pid, h.c_str(), r);
     if (r < 0) return Ret::fail(errno);
     // The overlay file may have shadowed a rootfs one: keep that from coming back.
@@ -108,6 +151,18 @@ Ret sys_unlink(Kernel& k, const uint32_t* a) {
 }
 Ret sys_rename(Kernel& k, const uint32_t* a) {
     if (k.str(a[0]).empty() || k.str(a[1]).empty()) return Ret::fail(ENOENT);   // xnu namei: empty path
+#ifndef __APPLE__
+    for (int i = 0; i < 2; i++) {
+        const std::string c = last_component(k.str(a[i]));
+        if (c == "." || c == "..") return Ret::fail(EINVAL);
+    }
+    {
+        struct stat st;
+        const bool dir = lstat(k.hpath(a[0], false).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+        if (int e = slash_error(k, a[0], false)) return Ret::fail(e);
+        if (int e = slash_error(k, a[1], dir)) return Ret::fail(e);
+    }
+#endif
     std::string gf, hf = k.vfs.resolve(k.str(a[0]), k.cwd(), false, &gf);
     std::string gt, ht0 = k.vfs.resolve(k.str(a[1]), k.cwd(), false, &gt);
     struct stat sf, tst;
@@ -119,6 +174,10 @@ Ret sys_rename(Kernel& k, const uint32_t* a) {
     bool tex = lstat(ht0.c_str(), &tst) == 0;
     if (tex) {
         bool fd_ = S_ISDIR(sf.st_mode), td = S_ISDIR(tst.st_mode);
+#ifndef __APPLE__
+        // Two names of one file: nothing happens (hfs_vnop_rename), and no whiteout for the old name.
+        if (sf.st_dev == tst.st_dev && sf.st_ino == tst.st_ino) return Ret::ok(0);
+#endif
         if (fd_ && !td) return Ret::fail(ENOTDIR);
         if (!fd_ && td) return Ret::fail(EISDIR);
         struct stat lt;
@@ -143,8 +202,12 @@ Ret sys_rename(Kernel& k, const uint32_t* a) {
         } else return Ret::fail(EXDEV);
     }
     std::string ht = k.vfs.resolve_write(k.str(a[1]), k.cwd(), false);
+#ifdef __APPLE__
     if (rename(hf.c_str(), ht.c_str()) < 0) {
         int e = errno;
+#else
+    if (int e = k.vfs.rename_file(gf, gt, hf, ht)) {
+#endif
         if (!from_ov) unlink(hf.c_str());   // undo the copy-up
         return Ret::fail(e);
     }
@@ -160,16 +223,29 @@ Ret sys_symlink(Kernel& k, const uint32_t* a) {
     std::string target = k.str(a[0]);
     struct stat st;
     if (lstat(k.hpath(a[1], false).c_str(), &st) == 0) return Ret::fail(EEXIST);
+#ifndef __APPLE__
+    if (int e = slash_error(k, a[1], false)) return Ret::fail(e);
+#endif
     std::string h = k.hpath_w(a[1], false);
+#ifndef __APPLE__
+    plat::xattr_sidecar_removed(h.c_str());
+#endif
     if (symlink(target.c_str(), h.c_str()) < 0) return Ret::fail(errno);
     attr_created(k, h, -1, 0755, false);
     return Ret::ok(0);
 }
 Ret sys_link(Kernel& k, const uint32_t* a) {
+#ifndef __APPLE__
+    if (int e = slash_error(k, a[0], false)) return Ret::fail(e);
+    if (int e = slash_error(k, a[1], false)) return Ret::fail(e);
+#endif
     std::string gf, from = k.vfs.resolve(k.str(a[0]), k.cwd(), true, &gf);
     struct stat st;
     if (stat(from.c_str(), &st) < 0) return Ret::fail(errno);
     if (lstat(k.hpath(a[1], false).c_str(), &st) == 0) return Ret::fail(EEXIST);
+#ifndef __APPLE__
+    if (stat(from.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return Ret::fail(EPERM);
+#endif
     if (!in_overlay(k, from) && in_root(k, from) && !k.vfs.overlay.empty()) {   // rootfs-only source: link the copy
         stat(from.c_str(), &st);
         if (!S_ISREG(st.st_mode)) return Ret::fail(EPERM);
@@ -177,12 +253,26 @@ Ret sys_link(Kernel& k, const uint32_t* a) {
         if (from.empty()) return Ret::fail(EIO);
     }
     std::string to = k.hpath_w(a[1], false);
+#ifdef __APPLE__
     return link(from.c_str(), to.c_str()) < 0 ? Ret::fail(errno) : Ret::ok(0);
+#else
+    if (!in_overlay(k, from) || !in_overlay(k, to))   // no writable layer: the host says what is wrong
+        return link(from.c_str(), to.c_str()) < 0 ? Ret::fail(errno) : Ret::ok(0);
+    plat::xattr_sidecar_removed(to.c_str());
+    int e = k.vfs.make_link(gf, k.vfs.canonical(k.str(a[1]), k.cwd(), false));
+    return e ? Ret::fail(e) : Ret::ok(0);
+#endif
 }
 static Ret do_mkfifo(Kernel& k, uint32_t path, uint32_t mode) {
     struct stat st;
     if (lstat(k.hpath(path, false).c_str(), &st) == 0) return Ret::fail(EEXIST);
+#ifndef __APPLE__
+    if (int e = slash_error(k, path, false)) return Ret::fail(e);
+#endif
     std::string h = k.hpath_w(path, false);
+#ifndef __APPLE__
+    plat::xattr_sidecar_removed(h.c_str());
+#endif
     uint32_t m = mode & 07777 & ~k.task().umask;
     if (mkfifo(h.c_str(), host_mode(m, false)) < 0) return Ret::fail(errno);
     attr_created(k, h, -1, m, false);
@@ -205,6 +295,9 @@ Ret sys_mkfifo(Kernel& k, const uint32_t* a) { return do_mkfifo(k, a[0], a[1]); 
 // (chown copies small regular files up, as utimes does).
 Ret sys_chmod(Kernel& k, const uint32_t* a) {
     if (pty::set_attr_hook(k, k.str(a[0]), (int)(a[1] & 07777), 0xffffffffu, 0xffffffffu)) return Ret::ok(0);
+#ifndef __APPLE__
+    if (int e = slash_error(k, a[0], false)) return Ret::fail(e);
+#endif
     std::string h = k.hpath(a[0]);
     if (access(h.c_str(), F_OK) < 0) return Ret::fail(ENOENT);
     if (in_overlay(k, h)) { attr_change(h, -1, a[1] & 07777, -1, -1); k.vfs.note_mode(h, -1, a[1]); }
@@ -225,6 +318,9 @@ Ret sys_fchmod(Kernel& k, const uint32_t* a) {
 // rootfs file is copied up first. uid/gid of -1 keep the value.
 static Ret chown_path(Kernel& k, uint32_t path, bool follow, uint32_t uid, uint32_t gid) {
     if (pty::set_attr_hook(k, k.str(path), -1, uid, gid)) return Ret::ok(0);
+#ifndef __APPLE__
+    if (int e = slash_error(k, path, false)) return Ret::fail(e);
+#endif
     std::string g, h = k.vfs.resolve(k.str(path), k.cwd(), follow, &g);
     struct stat st;
     if (lstat(h.c_str(), &st) < 0) return Ret::fail(errno);
