@@ -37,6 +37,7 @@ guest_mem|120||guest_mem_test @T@
 guest_mem:memfd|120|PURPLISH_ALIAS=memfd|guest_mem_test @T@
 host_out|60||host_out_test
 hostinfo|60||hostinfo_test
+ipsw|900||ipsw_test @T@/d
 jit|120||jit_test
 jit:speed|120||jit_test speed
 jit:stress|300||jit_test stress

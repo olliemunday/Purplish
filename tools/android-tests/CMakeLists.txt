@@ -56,6 +56,21 @@ endif()
 
 include("${N}/cmake/plat.cmake")
 
+# native/ipsw: ipsw_test, and ipsw2root for a whole firmware. The latter is a manual step (no firmware is in git):
+#   tools/android-tests.sh --keep ipsw                                 # builds, runs the test, leaves the emulator up
+#   ninja -C $OUT/build/<checkout>-plain ipsw2root
+#   adb -s emulator-$PORT push <build>/ipsw/ipsw2root <ipsw> /data/local/tmp/
+#   adb -s emulator-$PORT shell 'cd /data/local/tmp && ./ipsw2root <ipsw> --package pkg --profile ios6.1.6:n81ap'
+# then compare pkg with a Mac's package of the same IPSW (rootfs.manifest.tsv has the guest's owners and modes).
+if (EXISTS "${N}/plat/tests/ipsw_test.cpp")
+    add_library(bz2 INTERFACE)
+    target_include_directories(bz2 INTERFACE "${CMAKE_CURRENT_LIST_DIR}/compat")
+    add_subdirectory("${N}/ipsw" ipsw EXCLUDE_FROM_ALL)
+    get_target_property(_ipsw_src purplish_ipsw SOURCES)
+    list(REMOVE_ITEM _ipsw_src http_dev.cpp)
+    set_property(TARGET purplish_ipsw PROPERTY SOURCES ${_ipsw_src} "${CMAKE_CURRENT_LIST_DIR}/no_http.cpp")
+endif()
+
 # jit_fastmem_test needs the fork's Linux signal change, which the pinned submodule does not have: build the handler
 # from a patched copy. The tree itself is left alone.
 set(_handler "${DYNARMIC_SRC}/src/dynarmic/backend/exception_handler_posix.cpp")
