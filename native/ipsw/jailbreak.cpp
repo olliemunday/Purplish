@@ -4,6 +4,9 @@
 // one it installs for its iOS 6 jailbreaks. Pinned to a commit and checked by SHA-256.
 #include "ipsw.h"
 #include "../plat/crypto.h"
+#ifndef __APPLE__
+#include "../kern/vfs_nfd.h"
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -294,7 +297,11 @@ JailbreakResult install_installer(const std::string& zip, const std::string& ove
     for (const auto& e : z.entries()) {
         const std::string& n = e.name;
         if (n.compare(0, 14, "Installer.app/") != 0 || n.find("..") != std::string::npos) { r.skipped++; continue; }
+#ifdef __APPLE__
         std::string dest = apps + "/" + n;
+#else
+        std::string dest = apps + "/" + kern::hfs_name(n);   // names are stored decomposed, as the guest's (kern/vfs.cpp)
+#endif
         if (n.back() == '/') {
             if (mkdir(dest.c_str(), 0755) != 0 && errno != EEXIST) r.errors++;
             else r.dirs++;
@@ -387,6 +394,9 @@ static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, 
         std::string rel;
         if (!clean_name(name, &rel)) { R.skipped++; continue; }
         if (rel.empty()) continue;
+#ifndef __APPLE__
+        rel = kern::hfs_name(rel);   // names are stored decomposed, as the guest's (kern/vfs.cpp)
+#endif
         if (rel == "/dev" || rel.rfind("/dev/", 0) == 0) { R.skipped++; continue; }   // devfs is the emulator's
         // Patcyh needs firmware >= 8.3: on iOS 6 Cydia's first run asks to remove it. Legacy-iOS-Kit drops it below
         // 8.3 too (its files, its dpkg/info, its status entry: below). From 8.3 uikittools depends on it.
@@ -415,6 +425,9 @@ static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, 
             case '1': {   // hard link: a copy of the earlier member
                 std::string lrel, lpar;
                 if (!clean_name(link, &lrel) || lrel.empty()) { R.errors++; break; }
+#ifndef __APPLE__
+                lrel = kern::hfs_name(lrel);
+#endif
                 size_t ls = lrel.rfind('/');
                 if (have == S_IFDIR || have == S_IFLNK || !resolve_dir(L, lrel.substr(0, ls), &lpar)) { R.skipped++; break; }
                 std::string src;

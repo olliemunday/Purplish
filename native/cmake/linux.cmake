@@ -19,6 +19,8 @@ endif()
 add_library(purplish_mbedtls STATIC EXCLUDE_FROM_ALL ${_mbed})
 target_include_directories(purplish_mbedtls PUBLIC "${MBEDTLS_SRC}/include" PRIVATE "${MBEDTLS_SRC}/library")
 target_compile_options(purplish_mbedtls PRIVATE -w)
+# SHA-256 with the CPU's own instructions where it has them (checked at run time): unpacking an IPSW hashes a lot.
+target_compile_definitions(purplish_mbedtls PRIVATE MBEDTLS_SHA256_USE_ARMV8_A_CRYPTO_IF_PRESENT)
 
 # SDL3 (not in Ubuntu 24.04): external-sources/SDL, fetched only on request
 # (git submodule update --init --checkout external-sources/SDL).

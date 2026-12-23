@@ -45,6 +45,7 @@ file(GLOB _mbed "${MBEDTLS_SRC}/library/*.c")
 add_library(purplish_mbedtls STATIC EXCLUDE_FROM_ALL ${_mbed})
 target_include_directories(purplish_mbedtls PUBLIC "${MBEDTLS_SRC}/include" PRIVATE "${MBEDTLS_SRC}/library")
 target_compile_options(purplish_mbedtls PRIVATE -w)
+target_compile_definitions(purplish_mbedtls PRIVATE MBEDTLS_SHA256_USE_ARMV8_A_CRYPTO_IF_PRESENT)   # as cmake/linux.cmake
 set(PURPLISH_COMPAT_DIR "${N}/plat/linux/compat")
 
 # The GL host (GPL-2), for gles_scenes.
