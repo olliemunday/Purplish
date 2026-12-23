@@ -63,16 +63,24 @@ namespace {
 // --- helpers -----------------------------------------------------------------------------------
 
 std::map<uint64_t, std::string> g_names;   // ident -> label in the log
+std::mutex g_names_mu;                      // the stress run closes from several threads
 
 void xclose(int fd) {   // what kern::hostio::close does
 #ifndef __APPLE__
     plat_kqueue_fd_closed(fd);
 #endif
+    {
+        std::lock_guard<std::mutex> g(g_names_mu);
+        g_names.erase((uint64_t)fd);
+    }
     close(fd);
-    g_names.erase((uint64_t)fd);
 }
 
-int name(int fd, const char* n) { g_names[(uint64_t)fd] = n; return fd; }
+int name(int fd, const char* n) {
+    std::lock_guard<std::mutex> g(g_names_mu);
+    g_names[(uint64_t)fd] = n;
+    return fd;
+}
 
 void msleep(int ms) { usleep((useconds_t)ms * 1000); }
 
