@@ -4,7 +4,8 @@
 #   tools/android-tests.sh [options] [test...]        a test is a label (--list) or its part before ':'
 #     --api 30|36     image rulecheck<api> (default: both)
 #     --app           run inside an installed app (untrusted_app domain and filter) instead of as adb shell
-#     --asan          AddressSanitizer build, the NDK's runtime next to the programs
+#     --asan          AddressSanitizer build, the NDK's runtime next to the programs. Use --api 30: on the API 36
+#                     image any ASan program dies of SIGILL when it starts a thread (NDK r29)
 #     --src DIR       build the tests of another checkout (which is only read)
 #     --work DIR      shell mode: folder on the device that holds the tests' files (default /data/local/tmp/pt)
 #     --keep          leave the emulator running (the next call needs REUSE=1)
@@ -67,7 +68,7 @@ while [ $# -gt 0 ]; do
     --keep) keep=1 ;;
     --build-only) buildonly=1 ;;
     --list) echo "$TESTS"; exit 0 ;;
-    -*) sed -n '2,17p' "$0" >&2; exit 2 ;;
+    -*) sed -n '2,19p' "$0" >&2; exit 2 ;;
     *) pick+=("$1") ;;
     esac
     shift
@@ -251,9 +252,9 @@ for api in $apis; do
         for p in runner $progs; do
             [ -x "$B/$p" ] || continue
             strip_to "$B/$p" "$B/$p.stripped"
-            adbs push "$B/$p.stripped" "/data/local/tmp/pt/bin/$p" >/dev/null </dev/null
+            adbs push "$B/$p.stripped" "/data/local/tmp/pt/bin/$p" >/dev/null 2>&1 </dev/null
         done
-        [ $asan = 1 ] && adbs push "$asanlib" /data/local/tmp/pt/bin/ >/dev/null </dev/null
+        [ $asan = 1 ] && adbs push "$asanlib" /data/local/tmp/pt/bin/ >/dev/null 2>&1 </dev/null
         adbs shell "chmod 755 /data/local/tmp/pt/bin/*" </dev/null
         echo "# files in $work: $(adbs shell "stat -f -c %T '$work'" </dev/null | tr -d '\r')" | tee -a "$R/env.txt"
     fi
@@ -274,7 +275,7 @@ for api in $apis; do
         read -r code secs rss <<<"$res"
         last=$(grep -v -E '^(#|$)' "$log" | tail -n 1 | cut -c1-110)
         if [ "$label" = kqueue ] && [ "$code" = 0 ]; then
-            last="$(grep -v '^#' "$log" | diff - "$src/native/plat/tests/kqueue_test.macos.txt" | grep -c '^<') lines differ from the macOS log"
+            last="$(grep -v -E '^(#|WARNING: linker)' "$log" | diff - "$src/native/plat/tests/kqueue_test.macos.txt" | grep -c '^<') lines differ from the macOS log"
         fi
         if [ "$code" != 0 ]; then
             failed=1

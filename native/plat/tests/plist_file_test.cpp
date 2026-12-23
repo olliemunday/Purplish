@@ -1,6 +1,7 @@
 // plat/plist_file.h replace_file against what fopen(path, "wb") did before it: mode and attributes kept,
 // symlinks followed, hard links kept together, read-only and non-files refused, nothing left behind.
 #include <dirent.h>
+#include <cerrno>
 
 #include <cstdlib>
 
