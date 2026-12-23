@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "ipa_server.h"
+#include "ipsw.h"
+#include "jb_boot.h"
 #include "store_server.h"
 
 namespace seed_apps {
@@ -207,6 +209,7 @@ struct Command {
     std::vector<std::string> ipas;
     bool installer = false, started = false;
     std::string guest_dir, store_dir, catalog;
+    std::string jailbreak;   // --jailbreak: the user's bootstrap file
 };
 Command& command() {
     static Command c;
@@ -440,6 +443,56 @@ bool follow(const std::string& overlay, const std::string& name, const std::func
     }
 }
 
+namespace {
+std::string jailbreak_dir(const std::string& overlay) { return absolute(overlay) + ".jailbreak"; }
+}  // namespace
+
+bool jailbreak(const Boot& boot, const std::string& file, const ipsw::Bootstrap& expect, std::string* error) {
+    const bool installer = boot.profile.rfind("ios1.", 0) == 0;   // AppTapp Installer, as the apps do
+    const char* name = installer ? "Installer-2.63.zip" : "freeze.tar.gz";
+    const std::string dir = jailbreak_dir(boot.overlay), kept = dir + "/" + name, cut = dir + "/unpacking";
+    struct stat st;
+    const bool unfinished = stat(cut.c_str(), &st) == 0;
+    const bool done = !unfinished && stat(kept.c_str(), &st) == 0;
+    if (!file.empty() && boot.profile.rfind("ios1.1", 0) == 0) { *error = "iPhone OS 1.1 can't be jailbroken yet"; return false; }
+
+    jb::Files f;
+    f.rootfs = boot.rootfs;
+    f.overlay = boot.overlay;
+    f.bootstrap = kept;
+    f.installer = installer;
+    const std::string wrapper = boot.guest_dir + "/syslogd-wrap.guest", uicache = boot.guest_dir + "/uicache.guest";
+    if (access(wrapper.c_str(), R_OK) == 0 && access(uicache.c_str(), R_OK) == 0) { f.syslogd_wrap = wrapper; f.uicache = uicache; }
+
+    if (!file.empty() && !done) {
+        // fetch_bootstrap would download for an empty or http source: only a local path gets there.
+        if (file[0] != '/') { *error = "--jailbreak takes a local file, not " + file; return false; }
+        mkdir(dir.c_str(), 0700);
+        unlink(kept.c_str());   // an earlier copy would be taken without reading the file given now
+        std::string why;
+        if (!ipsw::fetch_bootstrap(expect, file, kept, nullptr, &why)) {
+            if (!unfinished) rmdir(dir.c_str());
+            *error = "cannot use " + file + " as " + name + " (" + why + ")";
+            return false;
+        }
+        Fd mark(open(cut.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
+        if (!mark) { *error = "cannot write " + cut + " (" + strerror(errno) + ")"; return false; }
+        f.install = true;
+    } else if (!file.empty()) {
+        logf("jailbreak: this overlay is jailbroken already; %s is not unpacked again", file.c_str());
+    } else if (unfinished) {
+        logf("jailbreak: the last one did not finish; run again with --jailbreak <%s>", name);
+    }
+    const jb::Outcome r = jb::apply(f);
+    if (!r.ok) { *error = "jailbreak failed: " + r.error; return false; }
+    if (f.install) {
+        unlink(cut.c_str());
+        logf("jailbreak: unpacked %llu files", (unsigned long long)r.files);
+    }
+    if (installer) setenv("PURPLISH_APPTAPP_DIR", dir.c_str(), 1);   // the folder apptapp::set_dir sets
+    return true;
+}
+
 bool take_option(int argc, char** argv, int* i) {
     Command& c = command();
     const std::string a = argv[*i];
@@ -447,6 +500,7 @@ bool take_option(int argc, char** argv, int* i) {
     if (*i + 1 >= argc) return false;
     if (a == "--install") c.ipas.push_back(absolute(argv[++*i]));   // now: ios-user's folder changes later
     else if (a == "--guest-dir") c.guest_dir = absolute(argv[++*i]);
+    else if (a == "--jailbreak") c.jailbreak = absolute(argv[++*i]);
     else if (a == "--store-dir") {
         const char* d = argv[++*i];
         mkdir(d, 0755);
@@ -466,7 +520,7 @@ bool is_client(const std::string& root, bool have_program) {
 int run_client(const std::string& overlay_arg) {
     if (overlay_arg.empty()) { logf("FAILED: --install needs --overlay"); return 2; }
     const std::string overlay = absolute(overlay_arg);
-    if (!locked_by_other(overlay)) {
+    if (!locked_by_other(overlay) || !seeded(overlay)) {
         logf("FAILED: no ios-user started with --install or --installer is running on %s", overlay.c_str());
         return 1;
     }
@@ -487,13 +541,17 @@ void boot(const std::string& root, const std::string& overlay, const std::string
     Command& c = command();
     const bool asked = c.installer || !c.ipas.empty();
     const bool first = !c.started;
-    if (!asked && (overlay.empty() || !seeded(overlay))) return;
+    const bool breaking = !c.jailbreak.empty();
+    struct stat st;
+    const bool broken = !overlay.empty() &&
+                        (ipsw::overlay_jailbroken(overlay) || stat(jailbreak_dir(overlay).c_str(), &st) == 0);
+    if (!asked && !breaking && !broken && (overlay.empty() || !seeded(overlay))) return;
     // Errors before the first boot end the run; a warm reboot only reports them.
     auto give_up = [&](const std::string& why) {
         logf("FAILED: %s", why.c_str());
-        if (asked && first) exit(2);
+        if ((asked || breaking) && first) exit(2);
     };
-    if (overlay.empty()) return give_up("--install needs --overlay");
+    if (overlay.empty()) return give_up("--install and --jailbreak need --overlay");
     // One ios-user per overlay: a second one would seed under the first and drop its files. Held until the process
     // ends, which also tells run_client that someone is here.
     static int lock = -1;
@@ -520,6 +578,11 @@ void boot(const std::string& root, const std::string& overlay, const std::string
     b.store_dir = c.store_dir;
     b.catalog = c.catalog;
     std::string error;
+    if (breaking || broken) {   // before the installer: both may wrap syslogd
+        const ipsw::Bootstrap& expect = profile.rfind("ios1.", 0) == 0 ? ipsw::installer_ios1() : ipsw::cydia_bootstrap_ios6();
+        if (!jailbreak(b, c.jailbreak, expect, &error)) return give_up(error);
+    }
+    if (!asked && !seeded(overlay)) { c.started = true; return; }
     if (!seed(b, &error)) return give_up(error);
     if (!first) return;
     c.started = true;

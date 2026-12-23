@@ -10,6 +10,8 @@
 #include <functional>
 #include <string>
 
+namespace ipsw { struct Bootstrap; }
+
 namespace seed_apps {
 
 struct Boot {
@@ -24,6 +26,9 @@ struct Boot {
 bool seed(const Boot& boot, std::string* error);
 bool seeded(const std::string& overlay);           // an earlier boot put the installer into this overlay
 void set_home(std::function<void()> press);        // the App Store presses Home after a purchase
+// --jailbreak. file: the user's copy of expect ("" = none given this run); nothing is ever downloaded. A checked copy
+// is kept in <overlay>.jailbreak/ and unpacked once; later boots of the overlay only run the boot part of jb::apply.
+bool jailbreak(const Boot& boot, const std::string& file, const ipsw::Bootstrap& expect, std::string* error);
 void stopping();   // the run is ending: says which install it cuts off (signals are caught without this)
 
 // Copies the IPA at path into the running guest's inbox; *name is what the guest's status lines call it.

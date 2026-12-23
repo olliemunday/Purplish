@@ -5,6 +5,11 @@
 //                                    (same FIXTURE and PURPLISH_IPA_PORT for both)
 // Damaged IPAs and hostile requests run off Apple only (in the Linux machine, under the sanitizers).
 #include "../../../apprt/shared/ipa_server.h"
+#ifndef __APPLE__
+#include "../../../apprt/shared/seed_apps.h"
+#include "../../ipsw/ipsw.h"
+#include "../crypto.h"
+#endif
 #include "../../../apprt/shared/store_server.h"
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -666,6 +671,63 @@ void hostile(const std::string&) {
 
 }  // namespace
 
+#ifndef __APPLE__
+// ios-user's --jailbreak, with a two-file stand-in for Installer's zip and its own size and hash.
+void jailbreak_checks() {
+    const std::string w = g_fix + "/jb", ov = w + "/ov", state = ov + ".jailbreak", file = w + "/standin.zip";
+    remove_tree(w);
+    for (const std::string& d : {w, ov, w + "/root"}) mkdir(d.c_str(), 0755);
+    const std::string z = zip({{"Installer.app/", "", false}, {"Installer.app/Info.plist", "stand-in", false},
+                             {"Installer.app/Installer", "bin", false}});
+    put(file, z);
+    uint8_t md[plat::crypto::kSha256Len];
+    plat::crypto::sha256(z.data(), z.size(), md);
+    std::string hex;
+    for (uint8_t b : md) { char h[3]; snprintf(h, sizeof h, "%02x", b); hex += h; }
+    const ipsw::Bootstrap expect = {"http://127.0.0.1:1/never-fetched", hex.c_str(), z.size()};
+
+    seed_apps::Boot b;
+    b.overlay = ov;
+    b.rootfs = w + "/root";
+    b.profile = "ios1.0:m68ap";
+    std::string err;
+    auto run = [&](const std::string& f) { err.clear(); return seed_apps::jailbreak(b, f, expect, &err); };
+    const std::string app = ov + "/Applications/Installer.app/Info.plist";
+    auto there = [](const std::string& p) { return access(p.c_str(), F_OK) == 0; };
+
+    put(w + "/short.zip", z.substr(1));
+    CHECK(!run(w + "/short.zip") && err.find("unexpected size") != std::string::npos, "jailbreak: wrong size: " + err);
+    std::string flipped = z;
+    flipped[flipped.size() / 2] ^= 1;
+    put(w + "/flipped.zip", flipped);
+    CHECK(!run(w + "/flipped.zip") && err.find("SHA-256") != std::string::npos, "jailbreak: wrong hash: " + err);
+    CHECK(!run(w + "/no-such-file"), "jailbreak: missing file");
+    CHECK(!run("http://127.0.0.1:1/x.zip") && err.find("local file") != std::string::npos, "jailbreak: a URL: " + err);
+    CHECK(run("") && !there(app) && !there(state), "jailbreak: no file, nothing unpacked: " + err);
+    b.profile = "ios1.1:n45ap";
+    CHECK(!run(file) && err.find("1.1") != std::string::npos, "jailbreak: 1.1 refused: " + err);
+    CHECK(!there(app) && !there(state), "jailbreak: refusals leave nothing");
+
+    b.profile = "ios1.0:m68ap";
+    unsetenv("PURPLISH_APPTAPP_DIR");
+    CHECK(run(file), "jailbreak: install: " + err);
+    CHECK(there(app) && there(state + "/Installer-2.63.zip") && !there(state + "/unpacking"), "jailbreak: unpacked and kept");
+    const char* repo = getenv("PURPLISH_APPTAPP_DIR");
+    CHECK(repo && std::string(repo).find(".jailbreak") != std::string::npos, "jailbreak: repository folder");
+
+    unlink(file.c_str());
+    unlink((ov + "/Applications/Installer.app/Installer").c_str());
+    unsetenv("PURPLISH_APPTAPP_DIR");
+    CHECK(run("") && getenv("PURPLISH_APPTAPP_DIR"), "jailbreak: later boot needs no file: " + err);
+    put(file, z);
+    CHECK(run(file) && !there(ov + "/Applications/Installer.app/Installer"), "jailbreak: unpacked once only");
+    put(state + "/unpacking", "");   // a run that was killed while unpacking
+    CHECK(run(file) && there(ov + "/Applications/Installer.app/Installer") && !there(state + "/unpacking"),
+          "jailbreak: a cut-off unpack is done again: " + err);
+    unsetenv("PURPLISH_APPTAPP_DIR");
+}
+#endif
+
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_DFL);   // the servers must not need it ignored
     setvbuf(stderr, nullptr, _IOLBF, 0);
@@ -715,6 +777,9 @@ int main(int argc, char** argv) {
     CHECK(homes.load() > 0, "a purchase presses Home");
 #ifndef __APPLE__
     hostile(base);
+#ifndef __APPLE__
+    jailbreak_checks();
+#endif
 #endif
     if (argc != 4) remove_tree(g_fix);
     fprintf(stderr, "servers_test: %d checks, %d failed\n", g_checks.load(), g_fails.load());
