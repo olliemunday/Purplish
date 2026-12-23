@@ -53,6 +53,7 @@ std::vector<uint32_t> picture(int w, int h, int stride, int t) {
 struct Log {
     std::vector<std::vector<TouchPoint>> touches;
     std::vector<std::pair<Button, bool>> buttons;
+    std::vector<host::MotionSample> motion;
     int closed = 0;
     void clear() { touches.clear(), buttons.clear(); }
     host::DisplayCallbacks callbacks() {
@@ -60,6 +61,7 @@ struct Log {
         cb.touches = [this](const std::vector<TouchPoint>& p) { touches.push_back(p); };
         cb.button = [this](Button b, bool down) { buttons.push_back({b, down}); };
         cb.closed = [this] { closed++; };
+        cb.motion = [this](const host::MotionSample& m) { motion.push_back(m); };
         return cb;
     }
 };
@@ -97,20 +99,23 @@ void event(SDL_EventType type) {
     SDL_PushEvent(&e);
 }
 
-// What is on screen against the source frame: exact at whole-pixel 1:1, at block centres when scaled.
-void compare(host::Display& d, int gw, int gh, int t, const char* what) {
+// What is on screen against the source frame: exact at whole-pixel 1:1, at block centres when scaled. turn: the
+// device's quarter turns (1 = its top to the left).
+void compare(host::Display& d, int gw, int gh, int t, const char* what, int turn = 0) {
     std::vector<uint32_t> shot;
     int w = 0, h = 0;
     CHECK(host::sdl_readback(d, shot, w, h), "%s: %s", what, SDL_GetError());
     if (shot.empty()) return;
-    const host::Letterbox box = host::Letterbox::fit(w, h, gw, gh);
+    const int sw = turn ? gh : gw, sh = turn ? gw : gh;
+    const host::Letterbox box = host::Letterbox::fit(w, h, sw, sh);
     const bool exact = box.scale == 1 && box.x == std::floor(box.x) && box.y == std::floor(box.y);
     long long bad = 0, seen = 0, lit = 0;
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             const uint32_t got = shot[(size_t)y * w + x] & 0xffffff;
-            const double fx = (x + 0.5 - box.x) / box.scale, fy = (y + 0.5 - box.y) / box.scale;
-            if (fx < -1 || fy < -1 || fx > gw + 1 || fy > gh + 1) {
+            const double u = (x + 0.5 - box.x) / box.scale, v = (y + 0.5 - box.y) / box.scale;
+            const double fx = turn > 0 ? gw - v : turn < 0 ? v : u, fy = turn > 0 ? u : turn < 0 ? gh - u : v;
+            if (u < -1 || v < -1 || u > sw + 1 || v > sh + 1) {
                 lit += got != 0;
                 continue;
             }
@@ -257,6 +262,61 @@ void check_window(const char* dir) {
     CHECK(log.touches.size() == 3 && log.touches[2].size() == 2 && log.touches[2][1].phase == TouchPhase::Ended,
           "held touches: %zu calls", log.touches.size());
 
+    // The ring/silent switch is a level, so focus loss leaves it alone.
+    log.clear();
+    key(SDLK_M, true), key(SDLK_M, false);
+    event(SDL_EVENT_WINDOW_FOCUS_LOST);
+    key(SDLK_M, true), key(SDLK_M, false);
+    pump(*d);
+    CHECK(log.buttons.size() == 2 && log.buttons[0].first == Button::Ringer && !log.buttons[0].second &&
+              log.buttons[1].second, "ringer: %zu calls", log.buttons.size());
+
+    // Turned: the window swaps its sides, the picture turns, touches follow, gravity is reported.
+    for (const int turn : {1, -1}) {
+        const char* name = turn > 0 ? "turned left" : "turned right";
+        int before_w = 0, before_h = 0, now_w = 0, now_h = 0;
+        SDL_GetWindowSize(host::sdl_window(*d), &before_w, &before_h);
+        log.motion.clear();
+        key(turn > 0 ? SDLK_LEFT : SDLK_RIGHT, true, false, SDL_KMOD_LCTRL);
+        pump(*d);
+        SDL_GetWindowSize(host::sdl_window(*d), &now_w, &now_h);
+        // As wide as it was high, in the turned picture's shape.
+        CHECK(now_w == before_h && now_w * 320 == now_h * 480, "%s: window %dx%d after %dx%d", name, now_w, now_h, before_w, before_h);
+        d->present(f1.data(), 333);
+        set_size(*d, 480, 400);   // the turned picture is 480x320: bars above and below
+        compare(*d, 320, 480, 5, name, turn);
+        CHECK(!log.motion.empty() && log.motion.back().ax == -turn && log.motion.back().ay == 0, "%s: gravity", name);
+        // A press where the picture's (10, 20) now lies.
+        const double u = turn > 0 ? 20.5 : 480 - 20.5, v = turn > 0 ? 320 - 10.5 : 10.5;
+        log.clear();
+        mouse((float)u, (float)(40 + v), 1);
+        mouse((float)u, (float)(40 + v), 0);
+        pump(*d);
+        CHECK(log.touches.size() == 2 && log.touches[0].at(0).x == 10 && log.touches[0].at(0).y == 20, "%s: %d,%d", name,
+              log.touches.empty() ? -1 : log.touches[0].at(0).x, log.touches.empty() ? -1 : log.touches[0].at(0).y);
+        key(turn > 0 ? SDLK_RIGHT : SDLK_LEFT, true, false, SDL_KMOD_LCTRL);
+        pump(*d);
+        set_size(*d, 400, 480);
+        compare(*d, 320, 480, 5, "upright again");
+        log.motion.clear();
+        for (const uint64_t until = SDL_GetTicks() + 2300; SDL_GetTicks() < until;) host::sdl_pump(*d, 20);
+        CHECK(!log.motion.empty() && log.motion.back().ay == -1, "%s: upright gravity", name);
+        const size_t sent = log.motion.size();
+        for (const uint64_t until = SDL_GetTicks() + 200; SDL_GetTicks() < until;) host::sdl_pump(*d, 20);
+        CHECK(log.motion.size() == sent, "%s: gravity still sent when upright", name);
+    }
+
+    // Minimised: frames are taken but not drawn until the window is back.
+    event(SDL_EVENT_WINDOW_MINIMIZED);
+    pump(*d);
+    const uint64_t shown = d->framesShown();
+    d->present(f1.data(), 333);
+    pump(*d);
+    CHECK(d->framesShown() == shown, "drawn while minimised");
+    event(SDL_EVENT_WINDOW_RESTORED);
+    pump(*d);
+    CHECK(d->framesShown() == shown + 1, "not drawn after restore");
+
     // More events at once than one turn of the loop takes: none may be lost.
     log.clear();
     mouse(140, 100, 1);
@@ -293,10 +353,18 @@ void check_window(const char* dir) {
     compare(*d, 320, 480, 5, "after window loss");
     if (dir) CHECK(d->savePNG(std::string(dir) + "/sdl_demo.png"), "savePNG");
 
+    // Closing first asks the host to shut down and keeps the window; again stops at once.
+    int asked = 0;
+    host::sdl_set_close_request(*d, [&asked] { return ++asked, true; });
+    event(SDL_EVENT_WINDOW_CLOSE_REQUESTED);
+    event(SDL_EVENT_WINDOW_CLOSE_REQUESTED);   // the same click twice over
+    pump(*d);
+    CHECK(asked == 1 && log.closed == 0 && host::sdl_pump(*d, 0), "asked %d, closed %d", asked, log.closed);
+    SDL_Delay(1100);
     event(SDL_EVENT_WINDOW_CLOSE_REQUESTED);
     event(SDL_EVENT_QUIT);
     pump(*d);
-    CHECK(log.closed == 1 && !host::sdl_pump(*d, 0), "closed %d times", log.closed);
+    CHECK(asked == 1 && log.closed == 1 && !host::sdl_pump(*d, 0), "asked %d, closed %d times", asked, log.closed);
     d.reset();
 
     // Frames and quit() from another thread while run() has the loop.

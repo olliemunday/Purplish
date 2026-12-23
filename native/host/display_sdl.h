@@ -39,6 +39,9 @@ std::unique_ptr<Display> create_sdl_display(int width, int height, const std::st
 // window is closed or quit() was called. For a host whose loop is not ours to block.
 bool sdl_pump(Display& d, int wait_ms);
 SDL_Window* sdl_window(Display& d);
+// What closing the window does first: true = the host is shutting iOS down, so the window stays until the run
+// ends (closing it again stops at once). Without one, or when it says false, closing ends the loop.
+void sdl_set_close_request(Display& d, std::function<bool()> shutdown);
 // What the window shows now (0xXXRRGGBB, w*h words at the surface's pixel size).
 bool sdl_readback(Display& d, std::vector<uint32_t>& out, int& w, int& h);
 
