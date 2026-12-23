@@ -6,13 +6,14 @@
 
 <p align="center">
   <b>Classic iOS, running on your iPhone.</b><br>
-  <sub>iPhone OS 1 to iOS 8</sub>
+  <sub>iPhone OS 1 to iOS 10</sub>
 </p>
 
 <br>
 
 Purplish brings back the iPhone as it used to be. It boots real iOS inside an
-app on a modern iPhone, from the very first iPhone OS 1.0 to iOS 8: the lock
+app on a modern iPhone, from the very first iPhone OS 1.0 to iOS 10, as an
+old iPhone, iPod touch or iPad: the lock
 screen, the Home screen, the built-in apps and the App Store games of the time.
 
 Point it at an Apple firmware file and Purplish builds the system for you on
@@ -39,8 +40,8 @@ Not every app works yet, but most do. Each update makes it more stable.
 
 ## Devices and iOS versions
 
-Pick a phone in the device carousel, then its iOS version. Each phone has its
-own 3D model, in its original colours.
+Pick a device in the carousel, then its iOS version. Each device has its own 3D
+model, in its original colours.
 
 ### Stable
 
@@ -53,19 +54,38 @@ own 3D model, in its original colours.
 
 ### Beta
 
-These boot to the Home screen and most built-in apps open, but expect more
-broken apps than on iOS 6.1.3.
+These boot to the Home screen, but expect more broken apps than in the stable
+list. Some are early bring-up.
+
+**iPhone**
 
 | Device | iOS versions |
 | --- | --- |
 | iPhone (2007) | 1.0, 3.0 |
-| iPod touch (2007) | 1.1 |
 | iPhone 3G | 2.0, 2.2.1, 3.0 |
 | iPhone 3GS | 3.0, 3.1.3, 4.3.5, 5.1.1 |
 | iPhone 4 | 4.0, 4.2.1, 4.3.3, 4.3.5, 5.0, 5.1.1, 7.1.2 |
 | iPhone 4S | 5.0, 5.1.1 |
-| iPhone 5 | 7.1.2 |
+| iPhone 5 | 7.1.2, 9.3.5, 10.3.3 |
 | iPhone 5s | 7.0.1, 7.1.2, 8.0 (64-bit) |
+| iPhone 6 | 8.0 (64-bit) |
+| iPhone 6s | 9.3.5 (64-bit) |
+
+**iPod touch**
+
+| Device | iOS versions |
+| --- | --- |
+| iPod touch (2007) | 1.1, 3.1.3 |
+| iPod touch 2G | 2.2.1, 3.1.3, 4.2.1 |
+| iPod touch 4G | 6.1.6 |
+| iPod touch 5G | 6.1.3 |
+
+**iPad**
+
+| Device | iOS versions |
+| --- | --- |
+| iPad (1st generation) | 3.2 |
+| iPad mini | 6.1.3 |
 
 ## What works
 
