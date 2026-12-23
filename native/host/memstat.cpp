@@ -4,6 +4,7 @@
 // the rest, from TASK_VM_INFO + malloc_zone_statistics + the pool counters.
 // ios_user_mem_tags (every minute or so, a region walk): dirty + compressed bytes per VM tag. Our own anonymous
 // mappings carry VM_MAKE_TAG(240..) (mem/guest_mem.h kTag*), so they are told apart from untagged memory.
+#ifdef __APPLE__
 #include "mem/guest_mem.h"
 
 #include <mach/mach.h>
@@ -148,3 +149,120 @@ extern "C" void ios_user_mem_tags(char* buf, size_t n) {
         o += snprintf(buf + o, n - o, " %s %.0f", v[i].second.c_str(), v[i].first / kMB);
     if (o < n) snprintf(buf + o, n - o, " MB");
 }
+#else   // Linux and Android: the same hooks from plat/meminfo.h, the allocator and /proc/self/smaps
+#include <malloc.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "mem/guest_mem.h"
+#include "plat/meminfo.h"
+
+#ifdef OAKNUT_DUAL_MAP
+extern "C" bool purplish_jit_pool_mem(size_t* live, size_t* resident, size_t* size);   // cpu/dual_map.cpp
+#endif
+
+namespace {
+constexpr double kMB = 1048576.0;
+
+double heap_bytes() {
+#ifdef __GLIBC__
+    const struct mallinfo2 m = mallinfo2();
+    return (double)m.uordblks + (double)m.hblkhd;
+#else
+    const struct mallinfo m = mallinfo();   // bionic: size_t fields, large blocks in hblkhd
+    return (double)(size_t)m.uordblks + (double)(size_t)m.hblkhd;
+#endif
+}
+}  // namespace
+
+// As on Apple, but: the address space figure is only given where it is a real limit (39-bit VA, as on many
+// Android kernels, or RLIMIT_AS); available memory is MemAvailable / cgroup / budget (plat/meminfo.h).
+extern "C" void ios_user_host_headroom(long* va_free_mb, long* ram_avail_mb) {
+    *va_free_mb = *ram_avail_mb = -1;
+    plat::MemInfo m;
+    if (!plat::mem_info(&m)) return;
+    static const char* fake_va = getenv("IOSUSER_FAKE_VA_FREE_MB");
+    if (fake_va) {
+        static const uint64_t vs0 = m.virtual_size;
+        *va_free_mb = atol(fake_va) - (long)(((int64_t)m.virtual_size - (int64_t)vs0) >> 20);
+    } else if (m.va_free >= 0 && m.va_free < (int64_t)(1ull << 42)) {
+        *va_free_mb = (long)(m.va_free >> 20);
+    }
+    static const char* fake_ram = getenv("IOSUSER_JIT_BUDGET_MB");
+    if (fake_ram) *ram_avail_mb = atol(fake_ram) - (long)(m.footprint >> 20);
+    else if (m.ram_available >= 0) *ram_avail_mb = (long)(m.ram_available >> 20);
+}
+
+extern "C" uint64_t ios_user_gfx_bytes() { return 0; }   // no per-process graphics ledger
+
+extern "C" void ios_user_mem_line(char* buf, size_t n) {
+    plat::MemInfo m;
+    if (!plat::mem_info(&m)) { snprintf(buf, n, "mem: ?"); return; }
+    const double fp = m.footprint / kMB, heap = heap_bytes() / kMB;
+    mem::PoolStats p;
+    mem::pool_stats(p);
+    const double guest = p.frames_in_use * 4096 / kMB;
+    const double kept = (p.frames_free * 4096.0 - (double)p.released_host_pages * p.host_page) / kMB;
+    double jit = 0;
+#ifdef OAKNUT_DUAL_MAP
+    size_t live = 0, res = 0, sz = 0;
+    if (purplish_jit_pool_mem(&live, &res, &sz)) jit = res / kMB;
+#endif
+    const double known = guest + std::max(0.0, kept) + jit + heap;
+    snprintf(buf, n, "mem: guest %.0f MB (+%.0f free kept), jit %.0f, malloc %.0f, other %.0f MB of %.0f (mapped %.0f, available %.0f)",
+             guest, std::max(0.0, kept), jit, heap, fp - known, fp, m.virtual_size / kMB,
+             m.ram_available < 0 ? -1.0 : m.ram_available / kMB);
+}
+
+// Dirty + swapped memory by mapping name (anonymous ones may be named "[anon:...]"), files left out.
+extern "C" void ios_user_mem_tags(char* buf, size_t n) {
+    std::map<std::string, uint64_t> by_name;
+    if (FILE* f = fopen("/proc/self/smaps", "re")) {
+        char line[512];
+        std::string name;
+        uint64_t pss_dirty = 0, dirty = 0, swap = 0;
+        bool have_pss_dirty = false, skip = true;
+        auto flush = [&] {
+            if (!skip) by_name[name] += ((have_pss_dirty ? pss_dirty : dirty) + swap) << 10;
+            pss_dirty = dirty = swap = 0;
+            have_pss_dirty = false;
+        };
+        while (fgets(line, sizeof line, f)) {
+            unsigned long long lo, hi, v;
+            int at = 0;
+            char perms[8];
+            if (sscanf(line, "%llx-%llx %7s %*s %*s %*s %n", &lo, &hi, perms, &at) == 3 && at) {
+                flush();
+                name = line + at;
+                while (!name.empty() && name.back() == '\n') name.pop_back();
+                if (name.empty()) name = "anon";
+                // Files are the file's, not ours; a memfd (the JIT pool) is ours.
+                skip = name[0] == '/' && name.compare(0, 7, "/memfd:") != 0;
+                if (!name.compare(0, 7, "/memfd:")) name = name.substr(7, name.find(" (deleted)") - 7);
+            } else if (sscanf(line, "Pss_Dirty: %llu", &v) == 1) {
+                pss_dirty = v;
+                have_pss_dirty = true;
+            } else if (sscanf(line, "Private_Dirty: %llu", &v) == 1 || sscanf(line, "Shared_Dirty: %llu", &v) == 1) {
+                dirty += v;
+            } else if (sscanf(line, "SwapPss: %llu", &v) == 1) {
+                swap = v;
+            }
+        }
+        flush();
+        fclose(f);
+    }
+    std::vector<std::pair<uint64_t, std::string>> v;
+    for (auto& [nm, b] : by_name) if (b >= (1u << 20)) v.push_back({b, nm});
+    std::sort(v.rbegin(), v.rend());
+    size_t o = snprintf(buf, n, "mem tags (dirty+swapped):");
+    for (size_t i = 0; i < v.size() && i < 10 && o < n; i++)
+        o += snprintf(buf + o, n - o, " %s %.0f", v[i].second.c_str(), v[i].first / kMB);
+    if (o < n) snprintf(buf + o, n - o, " MB");
+}
+#endif
