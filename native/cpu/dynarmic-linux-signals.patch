@@ -1,0 +1,59 @@
+From 3e906e4f21a412e5f2e3b7ecb8c55b52fc3dbbf2 Mon Sep 17 00:00:00 2001
+From: Ollie Munday <olliemunday@gmail.com>
+Date: Wed, 23 Dec 2026 03:05:04 +0000
+Subject: [PATCH] Linux: keep an embedder's alternate signal stack and take
+ SIGBUS too (POSIX fastmem handler)
+
+---
+ .../backend/exception_handler_posix.cpp       | 28 +++++++++++--------
+ 1 file changed, 17 insertions(+), 11 deletions(-)
+
+diff --git a/src/dynarmic/backend/exception_handler_posix.cpp b/src/dynarmic/backend/exception_handler_posix.cpp
+index 2d6d6ea6..1ba9c61d 100644
+--- a/src/dynarmic/backend/exception_handler_posix.cpp
++++ b/src/dynarmic/backend/exception_handler_posix.cpp
+@@ -88,16 +88,21 @@ void RegisterHandler() {
+ SigHandler::SigHandler() {
+     const size_t signal_stack_size = std::max<size_t>(SIGSTKSZ, 2 * 1024 * 1024);
+ 
+-    signal_stack_memory = std::malloc(signal_stack_size);
+-
+-    stack_t signal_stack;
+-    signal_stack.ss_sp = signal_stack_memory;
+-    signal_stack.ss_size = signal_stack_size;
+-    signal_stack.ss_flags = 0;
+-    if (sigaltstack(&signal_stack, nullptr) != 0) {
+-        fmt::print(stderr, "dynarmic: POSIX SigHandler: init failure at sigaltstack\n");
+-        supports_fast_mem = false;
+-        return;
++    // Purplish: an embedder's own alternate stack on this thread is kept (SA_ONSTACK uses it). Threads without
++    // one take the fault on their normal stack, which is fine for a fastmem fault in emitted code.
++    stack_t current{};
++    if (sigaltstack(nullptr, &current) != 0 || (current.ss_flags & SS_DISABLE)) {
++        signal_stack_memory = std::malloc(signal_stack_size);
++
++        stack_t signal_stack;
++        signal_stack.ss_sp = signal_stack_memory;
++        signal_stack.ss_size = signal_stack_size;
++        signal_stack.ss_flags = 0;
++        if (sigaltstack(&signal_stack, nullptr) != 0) {
++            fmt::print(stderr, "dynarmic: POSIX SigHandler: init failure at sigaltstack\n");
++            supports_fast_mem = false;
++            return;
++        }
+     }
+ 
+     struct sigaction sa;
+@@ -110,7 +115,8 @@ SigHandler::SigHandler() {
+         supports_fast_mem = false;
+         return;
+     }
+-#ifdef __APPLE__
++// Purplish: Linux raises SIGBUS too (alignment faults of exclusives, a mapped file past its end).
++#if defined(__APPLE__) || defined(__linux__)
+     if (sigaction(SIGBUS, &sa, &old_sa_bus) != 0) {
+         fmt::print(stderr, "dynarmic: POSIX SigHandler: could not set SIGBUS handler\n");
+         supports_fast_mem = false;
+-- 
+2.54.0 (Apple Git-157)
+
