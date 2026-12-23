@@ -354,7 +354,12 @@ Node& build_tree() {
             uint64_t v[2] = {};
             size_t l = sizeof v;
             if (sysctlbyname("kern.monotonicclock_usecs", v, &l, nullptr, 0) == 0 && v[0]) return (int64_t)v[0];
-            timespec ts; clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+            timespec ts;
+#ifdef __APPLE__
+            clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+#else
+            clock_gettime(CLOCK_BOOTTIME, &ts);   // counts sleep, as Darwin's raw clock does
+#endif
             return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
         });
         lquad(kn, 0x105, "monotonicclock_rate_usecs", [] { return (int64_t)30; });   // tick of that clock (host value)
