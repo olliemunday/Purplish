@@ -586,6 +586,11 @@ struct Pool {
         top = size;
         rx = (char*)x; rw = (char*)w; on = true;
         if (give_back) { given.assign(size / kPg, 0); freed_at.assign(size / kPg, 0); }
+#ifndef __APPLE__
+        // A memfd page holds no memory until it is first written: start every page as "given back", so that
+        // resident figures are exact and the governor's red level does not count untouched pages as free.
+        if (give_back) { given.assign(size / kPg, 1); given_bytes = size; }
+#endif
         next_report = 8u << 20;
         fprintf(stderr, "[jit] pool %zu MB ready at RX %p RW %p, %s\n", mb, (void*)rx, (void*)rw, purplish_jit_mode());
         jit_step("jit: pool %zu MB ready at RX %p RW %p, %s (%s)", mb, (void*)rx, (void*)rw, purplish_jit_mode(), g_mode_why);
@@ -1164,6 +1169,8 @@ extern "C" bool purplish_jit_pool_mem(size_t* live, size_t* resident, size_t* si
     // the high-water mark were never touched.
 #if TARGET_OS_IPHONE
     const size_t touched = g_pool.size;
+#elif !defined(__APPLE__)
+    const size_t touched = g_pool.given.empty() ? g_pool.hw() : g_pool.size;   // given[] covers untouched pages
 #else
     const size_t touched = g_pool.hw();
 #endif
