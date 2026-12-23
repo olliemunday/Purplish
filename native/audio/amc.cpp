@@ -37,6 +37,10 @@
 #include "kern/iokit/registry.h"
 #include "kern/iokit/user_client.h"
 #include "profile/profile.h"
+#ifndef __APPLE__
+#include "kern/host_vm.h"
+#include "plat/platform.h"
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -65,9 +69,13 @@ constexpr uint32_t kQueueBytes = 16384;
 constexpr uint32_t kQueueEntries = kBuffers * 2;
 
 void* block(uint32_t n) {
+#ifdef __APPLE__
     void* p = aligned_alloc(16384, n);
     memset(p, 0, n);
     return p;
+#else   // the driver maps it into the task, so it must be shared memory (zeroed already)
+    return kern::host_alloc((n + plat::page_size() - 1) & ~(plat::page_size() - 1));
+#endif
 }
 
 // One IOStream queue in shared memory.

@@ -5,7 +5,7 @@
 
 namespace plat {
 struct MemInfo {
-    uint64_t footprint = 0;       // bytes: Pss (/proc/self/smaps_rollup), NOT RSS, which counts
+    uint64_t footprint = 0;       // bytes: Pss + SwapPss (/proc/self/smaps_rollup), NOT RSS, which counts
                                   // an aliased page once per view
     uint64_t virtual_size = 0;    // bytes of address space mapped
     int64_t va_free = -1;         // bytes of address space left; -1 unknown
