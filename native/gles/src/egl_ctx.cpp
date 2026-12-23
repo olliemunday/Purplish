@@ -347,7 +347,8 @@ Es1 es1_mode() {
             return Es1::kNone;
         }
         if (problem) {
-            fprintf(stderr, "[gles-es1] OpenGL ES 1.1 guests are drawn with ES 3 (%s)\n", problem);
+            fprintf(stderr, "[gles-es1] OpenGL ES 1.1 guests are drawn with ES 3 by the layer (%s%s)\n",
+                    layer ? "" : "the driver's ES 1.1: ", problem);
             return Es1::kLayer;
         }
         fprintf(stderr, "[gles-egl] OpenGL ES 1.1 guests use the driver's ES 1.1 (%s)\n",

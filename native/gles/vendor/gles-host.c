@@ -2254,7 +2254,7 @@ static void gles_draw_tex(float x, float y, float z, float w, float h)
     glPopAttrib();
 #else
 #ifdef GLES_HOST_EGL
-    if (gles_es1 && w != 0 && h != 0) es1_DrawTexf(x, y, z, w, h, gles_es1_crop);
+    if (gles_es1) es1_DrawTexf(x, y, z, w, h, gles_es1_crop);
 #endif
     (void)x; (void)y; (void)z; (void)w; (void)h;
 #endif
