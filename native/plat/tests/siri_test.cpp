@@ -102,7 +102,7 @@ Report report(const std::string& city, double lat, double lon) {
     r.code = 11, r.sunrise = "08:04", r.sunset = "15:54", r.observed = "21:45", r.tz = "Europe/London";
     if (g_empty_days) return r;
     for (int i = 0; i < 7; i++) r.days.push_back({1 + (2 + i) % 7, 12 - i, 4 - i, city == "dryville" ? 5 : 80 - 12 * i, (12 + 5 * i) % 48});
-    for (int i = 0; i < 24; i++) r.hours.push_back({(21 + i) % 24, 10 - i % 5, (i * 7) % 60, (27 + i) % 48});
+    for (int i = 0; i < 3; i++) r.hours.push_back({(23 + i) % 24, 10 - i, (i * 23) % 60, (27 + i) % 48});
     return r;
 }
 }
