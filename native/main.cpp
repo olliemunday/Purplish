@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 
 #include "plat/clock.h"
+#include "plat/hostinfo.h"
 #include "cpu/dynarmic_a32.h"
 #include "gfx/gfx.h"
 #include "bio/mesa.h"
@@ -77,7 +78,9 @@ static void usage() {
     exit(2);
 }
 
+#ifdef __APPLE__
 extern "C" int _NSGetExecutablePath(char* buf, uint32_t* bufsize);   // <mach-o/dyld.h> clashes with kern/ipc names
+#endif
 // --on-reboot warm: the host app's say after the guest's tasks have ended (all of iOS is down). 1 = boot iOS again,
 // 0 = end the run. Called on a host thread; may block (e.g. until the user starts iOS again). This weak default (Mac:
 // no host app) returns -1: RB_AUTOBOOT boots again, RB_HALT ends the run. apprt/ios/main.mm defines the real one.
@@ -1319,8 +1322,13 @@ int main(int argc, char** argv) {
         fflush(stderr);
         for (int fd = 3; fd < 4096; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
         char self[PATH_MAX];
+#ifdef __APPLE__
         uint32_t sz = sizeof self;
         if (_NSGetExecutablePath(self, &sz) != 0) strlcpy(self, argv[0], sizeof self);
+#else
+        const std::string exe = plat::executable_path();
+        snprintf(self, sizeof self, "%s", exe.empty() ? argv[0] : exe.c_str());
+#endif
         if (start_cwd[0]) chdir(start_cwd);
         setenv("IOSUSER_RESTARTED", "1", 1);   // the restarted boot ignores --script (no replayed input)
         host::api::restarting();   // API clients reconnect to the same port

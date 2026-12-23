@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "plat/hostinfo.h"
 #include "net/net.h"
 
 namespace net {
@@ -252,6 +253,9 @@ void seed_known_network(const std::string& overlay) {
 void seed_region(const std::string& overlay) {
     std::string cc;
     if (const char* e = getenv("PURPLISH_REGION")) cc = e;
+#ifndef __APPLE__
+    else cc = plat::country_code();
+#else
     else if (CFLocaleRef loc = CFLocaleCopyCurrent()) {
         if (CFStringRef c = (CFStringRef)CFLocaleGetValue(loc, kCFLocaleCountryCode)) {
             char b[16];
@@ -259,6 +263,7 @@ void seed_region(const std::string& overlay) {
         }
         CFRelease(loc);
     }
+#endif
     if (cc.size() != 2) return;
     for (auto& ch : cc) ch = (char)toupper((unsigned char)ch);
     std::string dir = overlay + "/private/var/mobile/Library/Preferences";

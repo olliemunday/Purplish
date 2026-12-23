@@ -22,6 +22,7 @@
 
 #include "hid/gps.h"
 #include "kern/vfs.h"
+#include "plat/hostinfo.h"
 #include "profile/profile.h"
 
 namespace kern {
@@ -72,6 +73,7 @@ static void seed_timezone(const std::string& root, const std::string& overlay) {
     struct stat st;
     if (lstat(link.c_str(), &st) == 0) return;
     std::string name;
+#ifdef __APPLE__
     char buf[1024];
     ssize_t n = readlink("/etc/localtime", buf, sizeof buf - 1);
     if (n > 0) {
@@ -80,6 +82,9 @@ static void seed_timezone(const std::string& root, const std::string& overlay) {
         size_t z = t.find("zoneinfo/");
         if (z != std::string::npos) name = t.substr(z + 9);
     }
+#else
+    name = plat::time_zone();
+#endif
     if (name.empty() || stat((root + "/usr/share/zoneinfo/" + name).c_str(), &st) != 0) {
         time_t now = time(nullptr);
         struct tm lt;

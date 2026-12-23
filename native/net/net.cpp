@@ -31,6 +31,7 @@
 
 #include "kern/iokit/user_client.h"
 #include "kern/kernel.h"
+#include "plat/hostinfo.h"
 #include "net/wifi.h"
 
 namespace net {
@@ -329,6 +330,7 @@ std::string ip(uint32_t a) { char b[32]; snprintf(b, sizeof b, "%u.%u.%u.%u", a 
 
 std::vector<std::string> host_dns() {
     std::vector<std::string> v;
+#ifdef __APPLE__
     if (FILE* f = fopen("/etc/resolv.conf", "r")) {
         char line[512];
         while (fgets(line, sizeof line, f)) {
@@ -360,6 +362,12 @@ std::vector<std::string> host_dns() {
             }
         }
     }
+#else
+    for (const std::string& ns : plat::dns_servers()) {
+        in_addr a;
+        if (inet_pton(AF_INET, ns.c_str(), &a) == 1) v.push_back(ns);   // IPv4 only, as above
+    }
+#endif
     if (v.empty()) v = {"8.8.8.8", "1.1.1.1"};
     return v;
 }
