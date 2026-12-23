@@ -5,7 +5,8 @@
 //   - 'aach' adds SBR, 'aacp' SBR and parametric stereo. SBR streams start 962 frames short.
 //   - channels come in the bitstream's order: centre first, LFE last (not libavcodec's order).
 //   - mono to stereo copies the channel; stereo to mono is 0.7071 (L + R); 5.1 to stereo is
-//     L + 0.7071 (C + Ls), likewise right, without the LFE.
+//     L + 0.7071 (C + Ls), likewise right, without the LFE. 3.0 and 5.0 to stereo keep L and R
+//     only; 4.0 keeps the first two channels, C and L.
 //   - a core stream asked for at twice its rate is interpolated and starts 32 frames short.
 #include "audio/aac_host.h"
 
@@ -79,7 +80,14 @@ bool build_mix(const AVChannelLayout& layout, int want, float (&mix)[kMaxChannel
         }
         return o == want;
     }
-    if (want != 2 || have != 6) return false;
+    if (want != 2 || have < 3 || have > 6) return false;
+    if (have < 6) {
+        const int left = av_channel_layout_index_from_channel(&layout, have == 4 ? AV_CHAN_FRONT_CENTER : AV_CHAN_FRONT_LEFT);
+        const int right = av_channel_layout_index_from_channel(&layout, have == 4 ? AV_CHAN_FRONT_LEFT : AV_CHAN_FRONT_RIGHT);
+        if (left < 0 || right < 0) return false;
+        mix[0][left] = mix[1][right] = 1;
+        return true;
+    }
     for (int i = 0; i < have; i++) {
         switch (av_channel_layout_channel_from_index(&layout, (unsigned)i)) {
         case AV_CHAN_FRONT_LEFT: mix[0][i] = 1; break;
@@ -376,7 +384,7 @@ Decoder* create(const Format& in, const Format& out, const void* cookie, size_t 
         d->in_channels = (int)in.channels;
         d->extra = asc;
     }
-    const bool downmix = out.channels == 2 && c.channel_config == 6;
+    const bool downmix = out.channels == 2 && c.channel_config >= 3 && c.channel_config <= 6;   // 3.0 to 5.1
     if (d->in_channels != (int)out.channels && !(d->in_channels <= 2 && out.channels <= 2) && !downmix)
         return refuse("channel count not supported");
     d->pkt = av_packet_alloc();
