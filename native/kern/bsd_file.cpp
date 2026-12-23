@@ -167,6 +167,22 @@ static bool pty_fd(Kernel& k, uint32_t fd) {
     errno = e;
     return f && f->pty;
 }
+bool unix_dgram(int s);          // kern/bsd_net.cpp
+bool unix_reset_is_eof(int s);
+// write and writev to an AF_UNIX datagram socket, as send does (bsd_net.cpp): XNU answers ENOBUFS at once
+// for a full receiver, Linux sleeps. One datagram for all of iov. False: not such a socket.
+static bool dgram_write(Kernel& k, uint32_t fd, const iovec* iov, int count, ssize_t& n) {
+    auto f = k.task().fds.get((int)fd);
+    if (!f || f->fd < 0) return false;
+    if (f->udgram < 0) f->udgram = unix_dgram(f->fd);
+    if (!f->udgram) return false;
+    msghdr m{};
+    m.msg_iov = const_cast<iovec*>(iov);
+    m.msg_iovlen = (size_t)count;
+    n = hostio::sendmsg(f->fd, &m, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n < 0 && errno == EAGAIN) errno = ENOBUFS;
+    return true;
+}
 #endif
 Ret sys_read(Kernel& k, const uint32_t* a) {
     if (!k.mem().is_mapped(a[1]) && a[2]) return Ret::fail(EFAULT);
@@ -174,6 +190,7 @@ Ret sys_read(Kernel& k, const uint32_t* a) {
     ssize_t n = hostio::read(k.hfd(a[0]), buf.data(), a[2]);
 #ifndef __APPLE__
     if (n < 0 && errno == ECONNRESET && pty_fd(k, a[0])) n = 0;
+    if (n < 0 && unix_reset_is_eof(k.hfd(a[0]))) n = 0;
 #endif
     buf.done(n);
     if (stats::on && n > 0) stats::fd_read(k.hfd(a[0]), -1, n);
@@ -188,7 +205,13 @@ Ret sys_write(Kernel& k, const uint32_t* a) {
         pty::write_hook(k, *f, buf.data(), a[2], r);
         return r;
     }
+#ifdef __APPLE__
     ssize_t n = hostio::write(k.hfd(a[0]), buf.data(), a[2]);
+#else
+    const iovec one = {buf.data(), a[2]};
+    ssize_t n;
+    if (!dgram_write(k, a[0], &one, 1, n)) n = hostio::write(k.hfd(a[0]), buf.data(), a[2]);
+#endif
     // Debug knob: IOSUSER_ECHO_STDERR=1 copies every guest write to fd 2 to host stderr (daemons'
     // stderr is usually a launchd pipe or /dev/null, which hides assertion messages).
     static const bool echo = getenv("IOSUSER_ECHO_STDERR") != nullptr;
@@ -231,7 +254,12 @@ Ret sys_writev(Kernel& k, const uint32_t* a) {
         pty::write_hook(k, *f, all.data(), all.size(), r);
         return r;
     }
+#ifdef __APPLE__
     ssize_t n = hostio::writev(k.hfd(a[0]), iov.data(), (int)a[2]);
+#else
+    ssize_t n;
+    if (!dgram_write(k, a[0], iov.data(), (int)a[2], n)) n = hostio::writev(k.hfd(a[0]), iov.data(), (int)a[2]);
+#endif
     static const bool echo = getenv("IOSUSER_ECHO_STDERR") != nullptr;   // as sys_write (CFLog writes with writev)
     if (echo && a[0] == 2 && n > 0) {
         std::string all;
@@ -254,6 +282,7 @@ Ret sys_readv(Kernel& k, const uint32_t* a) {
     ssize_t n = hostio::readv(k.hfd(a[0]), iov.data(), (int)a[2]);
 #ifndef __APPLE__
     if (n < 0 && errno == ECONNRESET && pty_fd(k, a[0])) n = 0;
+    if (n < 0 && unix_reset_is_eof(k.hfd(a[0]))) n = 0;
 #endif
     for (size_t i = 0, left = n > 0 ? (size_t)n : 0; i < sp.size(); i++) { size_t c = std::min(left, iov[i].iov_len); sp[i].done((long)c); left -= c; }
     if (stats::on && n > 0) stats::fd_read(k.hfd(a[0]), -1, n);

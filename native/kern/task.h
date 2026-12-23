@@ -53,6 +53,9 @@ struct HostFile {
     std::shared_ptr<void> fsev; // /dev/fsevents clone (kern/bsd_file.cpp): owns the pipe write end, closed with the file
     std::shared_ptr<struct PtyEnd> pty;   // pty master or slave (kern/pty.cpp)
     std::shared_ptr<void> necp; // iOS 10 necp_open client fd (kern/syscalls_ios10.cpp): clients + pipe write end; fork-close
+#ifndef __APPLE__
+    int8_t udgram = -1;         // an AF_UNIX datagram socket, so writes must not wait: asked at the first write
+#endif
     explicit HostFile(int f, bool k = false) : fd(f), keep(k) {}
     ~HostFile();
 };

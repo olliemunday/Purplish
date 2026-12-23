@@ -48,6 +48,29 @@ bool sock_peer_connecting(int hfd, const sockaddr* to, socklen_t tolen);
 void sock_peer_connect_failed(int hfd);
 void sock_peer_accepted(int hfd);
 #endif
+#ifndef __APPLE__
+// Also for read and write on a socket (kern/bsd_file.cpp).
+// An AF_UNIX datagram to a full receiver: XNU answers ENOBUFS at once (uipc_send, sbappendaddr),
+// Linux sleeps (a logger would hang on a syslog socket nobody reads yet). Such sends do not wait.
+bool unix_dgram(int s) {
+    int v = 0;
+    socklen_t l = sizeof v;
+    if (hostio::getsockopt(s, SOL_SOCKET, SO_TYPE, &v, &l) || v != SOCK_DGRAM) return false;
+    l = sizeof v;
+    return !hostio::getsockopt(s, SOL_SOCKET, SO_DOMAIN, &v, &l) && v == AF_UNIX;
+}
+// A receive that just failed with ECONNRESET on an AF_UNIX stream is EOF on XNU: unp_disconnect sets no
+// so_error (only datagram peers get one), Linux does when data or a pending connection was left behind.
+bool unix_reset_is_eof(int s) {
+    if (errno != ECONNRESET) return false;
+    int v = 0;
+    socklen_t l = sizeof v;
+    if (hostio::getsockopt(s, SOL_SOCKET, SO_DOMAIN, &v, &l) || v != AF_UNIX) { errno = ECONNRESET; return false; }
+    l = sizeof v;
+    if (hostio::getsockopt(s, SOL_SOCKET, SO_TYPE, &v, &l) || v == SOCK_DGRAM) { errno = ECONNRESET; return false; }
+    return true;
+}
+#endif
 namespace {
 
 // --- guest <-> host socket ABI ----------------------------------------------------------------
@@ -80,26 +103,6 @@ void to_guest(sockaddr_storage& s, socklen_t& l) {
     if (hl > 2 && h.ss_family == AF_UNIX && !((const sockaddr_un*)&h)->sun_path[0]) hl = sizeof(sa_family_t);
     memset(&s, 0, sizeof s);
     l = plat::sock::addr_to_guest((const sockaddr*)&h, hl, &s, sizeof s);
-}
-// An AF_UNIX datagram to a full receiver: XNU answers ENOBUFS at once (uipc_send, sbappendaddr),
-// Linux sleeps (a logger would hang on a syslog socket nobody reads yet). Such sends do not wait.
-bool unix_dgram(int s) {
-    int v = 0;
-    socklen_t l = sizeof v;
-    if (hostio::getsockopt(s, SOL_SOCKET, SO_TYPE, &v, &l) || v != SOCK_DGRAM) return false;
-    l = sizeof v;
-    return !hostio::getsockopt(s, SOL_SOCKET, SO_DOMAIN, &v, &l) && v == AF_UNIX;
-}
-// A receive that just failed with ECONNRESET on an AF_UNIX stream is EOF on XNU: unp_disconnect sets no
-// so_error (only datagram peers get one), Linux does when data or a pending connection was left behind.
-bool unix_reset_is_eof(int s) {
-    if (errno != ECONNRESET) return false;
-    int v = 0;
-    socklen_t l = sizeof v;
-    if (hostio::getsockopt(s, SOL_SOCKET, SO_DOMAIN, &v, &l) || v != AF_UNIX) { errno = ECONNRESET; return false; }
-    l = sizeof v;
-    if (hostio::getsockopt(s, SOL_SOCKET, SO_TYPE, &v, &l) || v == SOCK_DGRAM) { errno = ECONNRESET; return false; }
-    return true;
 }
 // Linux refuses ports below 1024 to an unprivileged process (EACCES).
 inline bool port_refused(int e) { return e == EADDRINUSE || e == EACCES; }
