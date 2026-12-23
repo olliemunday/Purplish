@@ -88,8 +88,8 @@ public:
     bool is_setuid(const std::string& h) const;   // host S_ISUID, or recorded above
 
 #ifndef __APPLE__
-    // Hard links where the host refuses link() (Android), or with IOSUSER_NO_HARDLINKS=1. The file stays
-    // under one name; the other names are marked empty files that resolve() and resolve_write() follow, so
+    // Hard links without the host's link(), which Android refuses; IOSUSER_HARDLINKS=1 uses link() where it
+    // works. The file stays under one name; the other names are marked empty files that resolve() and resolve_write() follow, so
     // both names reach one file. The names of each such file are listed in <overlay>/.ios-user-links.
     // Arguments are canonical guest paths in the overlay.
     int make_link(const std::string& from, const std::string& to) const;   // 0 or a host errno
@@ -99,6 +99,7 @@ public:
     int rename_file(const std::string& from, const std::string& to, std::string from_host, std::string to_host) const;
     // Names of the file at host path h: what st_nlink must say. 0 when the host already says it.
     unsigned link_count(const std::string& h) const;
+    unsigned link_count(int fd) const;   // the file an open descriptor names
     std::string link_target(const std::string& h) const;   // where the content of host path h is (h if not a link)
 #endif
 

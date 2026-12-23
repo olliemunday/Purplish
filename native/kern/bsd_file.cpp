@@ -484,6 +484,13 @@ static void guest_stat(Kernel& k, const std::string& g, struct stat& s) {
     }
     s.st_dev = k.vfs.guest_dev(g);
 }
+#ifndef __APPLE__
+// A file with several names keeps it under one; the host's link count there is 1 (Vfs::link_count).
+template <class K>
+static void linked_stat(const Vfs& v, const K& h, fa::HStat& s) {
+    if (unsigned n = v.link_count(h)) s.st_nlink = n;
+}
+#endif
 Ret do_stat(Kernel& k, const uint32_t* a, bool is64, bool l) {
     if (struct stat ps; pty::stat_hook(k, k.str(a[0]), ps)) return put_stat(k, a[1], fa::from_stat(ps), is64);
     std::string g;
@@ -494,6 +501,9 @@ Ret do_stat(Kernel& k, const uint32_t* a, bool is64, bool l) {
         return Ret::fail(errno);
     }
     if (k.trace) fprintf(stderr, "[vfs] %d %sstat %s\n", k.task().pid, l ? "l" : "", g.c_str());
+#ifndef __APPLE__
+    linked_stat(k.vfs, h, s);
+#endif
     if (h[0] == '/' && (h.rfind(k.vfs.root, 0) == 0 || (!k.vfs.overlay.empty() && h.rfind(k.vfs.overlay, 0) == 0))) guest_stat(k, g, s);
     GAttr ga;
     bool has = !k.vfs.overlay.empty() && h.rfind(k.vfs.overlay + "/", 0) == 0 && attr_read(h, -1, ga);
@@ -508,6 +518,9 @@ Ret do_fstat(Kernel& k, const uint32_t* a, bool is64) {
     auto f = k.task().fds.get((int)a[0]);
     if (!f) return Ret::fail(EBADF);
     if (fa::xfstat(f->fd, &s) < 0) return Ret::fail(errno);
+#ifndef __APPLE__
+    if (S_ISREG(s.st_mode)) linked_stat(k.vfs, f->fd, s);
+#endif
     if (S_ISREG(s.st_mode) || S_ISDIR(s.st_mode)) guest_stat(k, f->gpath, s);
     pty::fstat_hook(*f, s);
     GAttr ga;
@@ -1229,7 +1242,13 @@ static Ret pathconf_value(uint32_t name) {
     case 8: return Ret::ok(200112);     // _PC_NO_TRUNC
     case 9: return Ret::ok(0xff);       // _PC_VDISABLE
     case 10: return Ret::ok(255);       // _PC_NAME_CHARS_MAX
+#ifdef __APPLE__
     case 11: return Ret::ok(0);         // _PC_CASE_SENSITIVE (HFS+ default volume)
+#else
+    // iOS root volumes are HFSX with a case-sensitive catalog (signature "HX", keyCompareType 0xBC in the
+    // 3.1.3, 6.1.6 and 10.3.3 root images). The data volume is made at restore, so no image shows it.
+    case 11: return Ret::ok(1);         // _PC_CASE_SENSITIVE
+#endif
     case 12: return Ret::ok(1);         // _PC_CASE_PRESERVING
     case 13: return Ret::ok(1);         // _PC_EXTENDED_SECURITY_NP
     case 14: return Ret::ok(0);         // _PC_AUTH_OPAQUE_NP
@@ -1400,7 +1419,12 @@ static Ret build_attrs(Kernel& k, const fa::HStat& s, const std::string& gpath, 
             // (all zero said "no persistent object ids, no hard links, ..."; iOS 9 LaunchServices then failed every
             // bundle registration with -10810). Not claimed: CASE_SENSITIVE (host lookups may fold case),
             // PATH_FROM_ID (no fsgetpath), SEARCHFS / EXCHANGEDATA / COPYFILE / NAMEDSTREAMS.
-            const uint32_t cap[8] = {0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 | 0x10000,
+#ifdef __APPLE__
+            constexpr uint32_t caseSensitive = 0;
+#else
+            constexpr uint32_t caseSensitive = 0x100;   // VOL_CAP_FMT_CASE_SENSITIVE, as in pathconf_value
+#endif
+            const uint32_t cap[8] = {0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 | 0x10000 | caseSensitive,
                                      0x2 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x4000, 0, 0,
                                      0x3ffff, 0x7fff, 0, 0};
             // iOS 9 only for now (fsgetpath, which PATH_FROM_ID promises, is in ios9_table); older profiles keep the
@@ -1490,6 +1514,9 @@ Ret sys_getattrlistbulk(Kernel& k, const uint32_t* a) {
         std::string g = base + "/" + e.name;
         fa::HStat st;
         if (fa::xlstat(k.vfs.resolve(g, "/", false).c_str(), &st) < 0) { f->dpos++; continue; }
+#ifndef __APPLE__
+        linked_stat(k.vfs, k.vfs.overlay + g, st);
+#endif
         std::vector<uint8_t> rec;
         if (Ret r = build_attrs(k, st, g, al, rec); r.err) return r;
         while (rec.size() & 7) rec.push_back(0);
@@ -1508,6 +1535,9 @@ Ret sys_getattrlist(Kernel& k, const uint32_t* a) {
     std::string h = k.hpath(a[0], !(a[4] & 1));   // FSOPT_NOFOLLOW
     fa::HStat s;
     if (((a[4] & 1) ? fa::xlstat(h.c_str(), &s) : fa::xstat(h.c_str(), &s)) < 0) return Ret::fail(errno);
+#ifndef __APPLE__
+    linked_stat(k.vfs, h, s);
+#endif
     return do_getattrlist(k, s, g, a[1], a[2], a[3], a[4]);
 }
 // setattrlist(path, attrlist*, buf, size, options): stores times (access / modification), the mode and
@@ -1561,6 +1591,9 @@ Ret sys_fgetattrlist(Kernel& k, const uint32_t* a) {
     if (!f) return Ret::fail(EBADF);
     fa::HStat s;
     if (fa::xfstat(f->fd, &s) < 0) return Ret::fail(errno);
+#ifndef __APPLE__
+    if (S_ISREG(s.st_mode)) linked_stat(k.vfs, f->fd, s);
+#endif
     std::string g = f->gpath;
     if (g.empty()) {
         char p[MAXPATHLEN];

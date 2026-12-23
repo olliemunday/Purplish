@@ -655,9 +655,10 @@ static bool is_alias(const std::string& h) {
     return lstat(h.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0 &&
            plat::xattr_get({h.c_str(), -1, true}, kLinkMark, &c, 1) == 1;
 }
+// Off unless IOSUSER_HARDLINKS=1: Android refuses link(), and a Linux run should exercise what Android needs.
 static bool real_links() {
-    static const bool off = [] { const char* e = getenv("IOSUSER_NO_HARDLINKS"); return e && *e && *e != '0'; }();
-    return !off;
+    static const bool on = [] { const char* e = getenv("IOSUSER_HARDLINKS"); return e && *e && *e != '0'; }();
+    return on;
 }
 
 // The name in the group that holds the file ("" if none is left).
@@ -753,6 +754,12 @@ unsigned Vfs::link_count(const std::string& h) const {
     unsigned n = 0;
     for (auto& m : *it->second) n += m == c || is_alias(overlay + m);
     return n;
+}
+
+unsigned Vfs::link_count(int fd) const {
+    if (!ln_any.load(std::memory_order_acquire)) return 0;
+    char p[MAXPATHLEN];
+    return fileabi::fd_path(fd, p) == 0 ? link_count(std::string(p)) : 0;
 }
 
 int Vfs::make_link(const std::string& from, const std::string& to) const {

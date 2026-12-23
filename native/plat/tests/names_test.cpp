@@ -1,6 +1,6 @@
-// kern/vfs.cpp on a scratch overlay: hard links where the host has none (IOSUSER_NO_HARDLINKS=1) and
-// real ones without it, unlink and rename of linked names, restarts, kills and threads. Linux only:
-// on Apple hosts the code under test does not exist.
+// kern/vfs.cpp on a scratch overlay: hard links without link() (the default) and real ones with
+// IOSUSER_HARDLINKS=1, unlink and rename of linked names, restarts, kills and threads. Linux only: on Apple
+// hosts the code under test does not exist.
 //   names_test DIR [seconds-of-kill-loop] [seconds-of-threads]
 #include <cstdio>
 #ifdef __APPLE__
@@ -96,6 +96,10 @@ static void basics(const std::string& dir, bool fallback) {
     CK(lstat((v.overlay + "/d/b").c_str(), &st) == 0 && (fallback ? st.st_size == 0 && st.st_nlink == 1 : st.st_nlink == 2));
     CK(read_file("/d/b") == "one");
     CK(nlink_of("/d/a") == 2 && nlink_of("/d/b") == 2);
+    if (int fd = open(v.resolve("/d/b", "/", true).c_str(), O_RDONLY); fd >= 0) {
+        CK(v.link_count(fd) == (fallback ? 2u : 0u));   // 0: the host's own count is right
+        close(fd);
+    }
     write_file("/d/b", "two");   // writing one name writes the file
     CK(read_file("/d/a") == "two");
     CK(v.make_link("/d/b", "/d/c") == 0 && nlink_of("/d/c") == 3 && read_file("/d/c") == "two");
@@ -250,8 +254,8 @@ int main(int argc, char** argv) {
     if (argc < 2) { puts("usage: names_test DIR [kill-seconds] [thread-seconds]"); return 2; }
     const std::string dir = std::string(argv[1]) + "/names";
     mkdir(dir.c_str(), 0755);
-    const char* off = getenv("IOSUSER_NO_HARDLINKS");
-    const bool fallback = off && *off && *off != '0';
+    const char* on = getenv("IOSUSER_HARDLINKS");
+    const bool fallback = !(on && *on && *on != '0');
     printf("real links: %s\n", fallback ? "off" : "on");
     basics(dir, fallback);
     unicode(dir);

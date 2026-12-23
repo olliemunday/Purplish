@@ -169,6 +169,28 @@ int copy_bytes(const std::string& from, const std::string& to, mode_t mode, int*
 
 int do_remove(const Vfs& v, const std::string& path);
 
+#ifndef __APPLE__
+// Takes the names under overlay path `h` (guest `g`) one at a time: a name may hold the content of names that
+// stay (Vfs::unlink_file). Directories are left for remove_host_tree.
+int unlink_names(const Vfs& v, const std::string& g, const std::string& h) {
+    namespace fs = std::filesystem;
+    struct stat st;
+    if (lstat(h.c_str(), &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return v.unlink_file(g, h);
+    chmod(h.c_str(), 0755);
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(h, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (it->is_directory(ec) && !it->is_symlink(ec)) chmod(it->path().c_str(), 0755);
+        else names.push_back(it->path().string());
+    }
+    for (auto& q : names)
+        if (int e = v.unlink_file(q.substr(v.overlay.size()), q)) return e;
+    return 0;
+}
+#endif
+
 // Copies guest `gs` to the new guest path `gd`. owner: guest owner for the copies (nullptr: keep the source's).
 int copy_guest(const Vfs& v, const std::string& gs, const std::string& gd, const kern::GAttr* owner) {
     std::string hs = v.resolve(gs, "/", false);
@@ -208,8 +230,12 @@ int do_remove(const Vfs& v, const std::string& path) {
     struct stat st;
     if (lstat(h.c_str(), &st) != 0) return errno;
     bool lower = v.lower_exists(g);
-    if (in_overlay(v, h))
+    if (in_overlay(v, h)) {
+#ifndef __APPLE__
+        if (int e = unlink_names(v, g, h)) return e;
+#endif
         if (int e = remove_host_tree(h)) return e;
+    }
     if (lower) v.add_whiteout(g);   // hides the rootfs object and everything under it
     v.remove_opaque(g);
     return 0;
@@ -249,7 +275,11 @@ int do_move(const Vfs& v, const std::string& from, const std::string& to) {
         return do_remove(v, gf);
     }
     std::string ht = v.resolve_write(gt, "/", false);
+#ifdef __APPLE__
     if (rename(hf.c_str(), ht.c_str()) != 0) return errno;
+#else
+    if (int e = v.rename_file(gf, gt, hf, ht)) return e;
+#endif
     if (lower) v.add_whiteout(gf);   // the rootfs object at the old name stays hidden
     if (v.is_opaque(gf)) { v.remove_opaque(gf); v.add_opaque(gt); }
     else if (S_ISDIR(sf.st_mode)) {

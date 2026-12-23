@@ -2081,6 +2081,10 @@ Ret proc_pidfdinfo(Kernel& k, int pid, uint32_t flavor, int fd, uint32_t buf, ui
     auto v64 = [&](int off, uint64_t x) { memcpy(v + off, &x, 8); };
     v32(0, (uint32_t)st.st_dev);
     uint16_t m = (uint16_t)st.st_mode, nl = (uint16_t)st.st_nlink;
+#ifndef __APPLE__
+    if (S_ISREG(st.st_mode))
+        if (unsigned n = k.vfs.link_count(f->fd)) nl = (uint16_t)n;
+#endif
     memcpy(v + 4, &m, 2); memcpy(v + 6, &nl, 2);
     v64(8, (uint64_t)st.st_ino); v32(16, 0); v32(20, 0);   // all host files are owned by root
 #ifdef __APPLE__
