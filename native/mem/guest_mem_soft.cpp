@@ -729,7 +729,6 @@ void GuestMem::dump_host_va(const char* why) { dump_host_vm(why, true); }
 static void dump_host_vm(const char* why, bool force) {
     static std::atomic<bool> once{false};
     if (!force && once.exchange(true)) return;   // a forced (script) dump leaves the one failure dump armed
-    static const char* nm[VA_N] = {"page tables", "frame pool", "file shared", "file private", "anon shared", "share_range", "vm_remap"};
 #ifdef __APPLE__
     vm_address_t a = 0; vm_size_t sz = 0;
     uint64_t total = 0, hi = 0, nreg = 0, bytag[256] = {}, ntag[256] = {}, hist[8] = {}, big_a[12] = {}, big_s[12] = {}; int big_t[12] = {};
@@ -761,6 +760,7 @@ static void dump_host_vm(const char* why, bool force) {
             fprintf(stderr, "[mem]   task range 0x%llx-0x%llx (%llu MB): %llu MB mapped inside\n", (unsigned long long)ti.min_address,
                     (unsigned long long)ti.max_address, (unsigned long long)((ti.max_address - ti.min_address) >> 20), (unsigned long long)(inrange >> 20));
         }
+        static const char* nm[VA_N] = {"page tables", "frame pool", "file shared", "file private", "anon shared", "share_range", "vm_remap"};
         for (int k = 0; k < VA_N; k++)
             fprintf(stderr, "[mem]   ours: %-12s %6lld MB in %lld\n", nm[k], (long long)(g_va[k].load() >> 20), (long long)g_va_n[k].load());
     }
@@ -789,6 +789,7 @@ static void dump_host_vm(const char* why, bool force) {
     }
     fprintf(stderr, "[mem] host VM at %s: %llu mappings (%llu shared), %llu MB mapped\n", why, (unsigned long long)n,
             (unsigned long long)shared, (unsigned long long)(total >> 20));
+    static const char* nm[VA_N] = {"page tables", "frame pool", "file shared", "file private", "anon shared", "share_range", "vm_remap"};
     for (int k = 0; k < VA_N; k++)
         fprintf(stderr, "[mem]   ours: %-12s %6lld MB in %lld\n", nm[k], (long long)(g_va[k].load() >> 20), (long long)g_va_n[k].load());
 #endif
