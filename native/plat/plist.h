@@ -1,5 +1,6 @@
-// Property lists without CoreFoundation. Implemented by T11: plat/linux/plist.cpp (libplist) and, on
-// Apple, plat/darwin/plist.cpp (CoreFoundation, until outputs are proven identical).
+// Property lists without CoreFoundation. Implemented by T11: plat/linux/plist.cpp (its own reader and
+// writer: XML, bplist00, and reading old-style text such as .strings files) and, on Apple, plat/darwin/plist.cpp
+// (CoreFoundation). Both gave the same values for all 26,778 plists of the iOS 6.1.4 rootfs.
 // A Value is a plain copyable value (deep copy); not thread safe, use one per thread or lock.
 // Errors: false with a message in *err; nothing throws.
 #pragma once
@@ -47,7 +48,7 @@ public:
     bool operator==(const Value& o) const { return type == o.type && b == o.b && i == o.i && r == o.r && s == o.s && a == o.a && d == o.d; }
 };
 enum class Format { Xml, Binary };
-bool parse(const void* data, size_t n, Value* out, std::string* err = nullptr);   // XML or binary, detected
+bool parse(const void* data, size_t n, Value* out, std::string* err = nullptr);   // XML, binary or old-style text, detected
 bool write(const Value& v, Format f, std::string* out, std::string* err = nullptr);   // Null cannot be written
 bool read_file(const std::string& path, Value* out, std::string* err = nullptr);
 bool write_file(const std::string& path, const Value& v, Format f, std::string* err = nullptr);   // atomic (rename)

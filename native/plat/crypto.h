@@ -25,5 +25,5 @@ bool aes_gcm_encrypt(const void* key, size_t keylen, const void* iv, size_t ivle
                      const void* in, void* out, size_t n, uint8_t tag[16]);
 }
 #if defined(__APPLE__) && !defined(PLAT_CRYPTO_PORTABLE)
-#include "plat/darwin/crypto_inline.h"
+#include "darwin/crypto_inline.h"   // relative: ipsw/ also builds without native/ on the include path
 #endif

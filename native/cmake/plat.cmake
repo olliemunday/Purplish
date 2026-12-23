@@ -4,7 +4,7 @@ if (NOT APPLE)
     list(TRANSFORM SRC_PLAT PREPEND "${_native}/")
     add_library(purplish_plat STATIC ${SRC_PLAT})
     target_include_directories(purplish_plat BEFORE PUBLIC "${PURPLISH_COMPAT_DIR}" "${_native}")
-    target_link_libraries(purplish_plat PUBLIC purplish_mbedtls PkgConfig::PLIST PkgConfig::CURL PkgConfig::FFMPEG
+    target_link_libraries(purplish_plat PUBLIC purplish_mbedtls PkgConfig::CURL PkgConfig::FFMPEG
         PkgConfig::SQLITE BZip2::BZip2 ZLIB::ZLIB nlohmann_json::nlohmann_json Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(purplish_plat PRIVATE -Wall -Wno-unused-parameter)
     if (NOT ANDROID)

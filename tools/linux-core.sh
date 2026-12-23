@@ -61,6 +61,7 @@ ndk_check() {   # compile only: no link, no packages (Android has none of the di
         [ -f "$N/$f" ] || continue
         n=$((n + 1))
         "$NDK_CXX" -std=c++20 -fsigned-char -Wall -Wno-unused-parameter -fsyntax-only $compat -I"$N" -I"$N/ipsw" \
+            -I"$N/../external-sources/mbedtls/include" \
             "$N/$f" || { echo "  NDK: $f fails"; bad=1; }
     done
     echo "NDK: $n port files checked, $([ $bad = 0 ] && echo all pass || echo FAILURES)"
@@ -74,6 +75,7 @@ ndk_check() {   # compile only: no link, no packages (Android has none of the di
             case $f in mem/guest_mem.cpp) continue ;; esac   # SOFTMEM=ON uses guest_mem_soft.cpp
             if "$NDK_CXX" -std=c++20 -fsigned-char -fsyntax-only -ferror-limit=0 -w -DIOSUSER_SOFTMEM=1 -DOAKNUT_DUAL_MAP \
                 -DPURPLISH_APT7_INC='"/dev/null"' $compat -I. -Iipsw -I../apprt/shared \
+                -I../external-sources/mbedtls/include \
                 -I../external-sources/dynarmic/src -I../external-sources/dynarmic/externals/oaknut/include \
                 -isystem "$boost" "$f" 2>"$out/err"; then ok=$((ok + 1)); else
                 ko=$((ko + 1)); echo "  core $f: $(grep -m1 -E 'error:' "$out/err" | sed 's/.*error: //')"; fi

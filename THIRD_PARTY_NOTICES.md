@@ -156,7 +156,7 @@ line:
 
 ## Linux build: distribution libraries (not redistributed here)
 
-Linux builds link the system's libplist (LGPL-2.1-or-later), libcurl (curl licence),
+Linux builds link the system's libcurl (curl licence),
 FFmpeg libavcodec / libavutil (LGPL-2.1-or-later, or GPL as the distribution builds it),
 SQLite (public domain), bzip2 (bzip2 licence) and nlohmann/json (MIT). A binary release
 must carry their notices and meet their terms; revisit this list before shipping one.
