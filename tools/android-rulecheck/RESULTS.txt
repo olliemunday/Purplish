@@ -1,0 +1,189 @@
+T02 rule check results, 2026-12-23
+Machine: OrbStack "purplish-linux", Ubuntu 24.04 arm64, kernel 7.2.12-orbstack, clang 18, btrfs home disk, run as a
+normal user. Android: NOT RUN (no SDK on this Mac; app/ and run-emulator.sh are unbuilt).
+
+================ READING ================
+
+1. Aliasing for T20: MAP_SHARED|MAP_ANONYMOUS sources, second view by mremap(p, 0, len, MREMAP_MAYMOVE[|MREMAP_FIXED]).
+   Both methods passed every functional check here (both directions, unmap either side, sub-range, MAP_FIXED over an
+   existing mapping, ring, one-view protection).
+   Why mremap: it works from a pointer and a length, like vm_remap, so host_alias()/host_alias_at() keep their
+   signatures; no fd or offset registry; no fds; MADV_REMOVE frees the pages through either view.
+   Numbers over 5 runs on the Linux disk, 5,000 aliases of 16 KiB:
+                          alias ns    unalias ns   region create ns   fds
+     mremap (anon)        540-790     390-710      770-990            0
+     memfd per region     560-970     430-820      1590-3300          5000
+     memfd one pool       510-615     330-460      595-665            1
+   maps lines: 10,026 after 5,000 regions + 5,000 aliases, the same for all three (nothing merges); 5,027 for 5,000
+   aliases of one region. Android's usual vm.max_map_count is 65530 (not checked here; this machine has 1048576), so
+   budget about 30,000 aliased regions, less the JIT, stacks and runtime.
+
+   What T20 must respect (all measured):
+   a. The source must be MAP_SHARED. mremap(0) of private memory gives EINVAL. That includes the frame pool or file
+      maps if mach.cpp's host_alias(host_pages(..)) can point into them.
+   b. The range must lie inside ONE mmap object. A range spanning two succeeds, then SIGBUSes past the first.
+   c. A page later replaced with MAP_FIXED is not followed: the alias shows the original object's page.
+   d. The alias takes the source mapping's protection (read-only source gives a read-only alias; mprotect can lift it).
+   e. MADV_DONTNEED does not free shared memory (data stays). Use MADV_REMOVE. Private memory: MADV_DONTNEED.
+   f. statm/Rss count an aliased page once per view (64 MiB in two views reads as 128 MiB); Pss counts it once.
+      T21's meminfo should use Pss (/proc/self/smaps_rollup) or its own accounting.
+   If Android refuses either mremap(0) or MADV_REMOVE, the fallback is one memfd pool (all checks passed, fastest),
+   at the cost of a pointer -> offset registry.
+
+2. host_tbi_ok: hardcode it for Linux arm64. Load/store, LDXR/STXR and LSE atomics all work with bit 63, bit 62 and
+   both set. TBI for user data pointers is part of the arm64 Linux ABI. Hardcoding also avoids the probe's temporary
+   SIGSEGV handler, which section 3 rule 10 says to leave alone. For Android, confirm with the app first.
+   System calls are different: a tagged pointer gives EFAULT by default and works once a thread has enabled
+   PR_SET_TAGGED_ADDR_CTRL. Android's C library may enable that for apps (unverified). So code must strip tags before
+   any system call and never count on either result.
+
+3. What T24 needs a sidecar (or a workaround) for:
+   - Symlinks and FIFOs: user.* xattrs give EPERM.
+   - Sockets: allowed on this 7.2 kernel; older kernels (Android's) are documented to refuse. Not tested. Treat as
+     sidecar too.
+   - Size: btrfs takes a 16,220-byte value and 128 x 1 KiB on one file. ext4 (test image) takes at most 4040 bytes and
+     only 3 x 1 KiB per file, then ENOSPC. So the sidecar must also catch ENOSPC, on ordinary files too.
+   - Permission bits: setxattr on a 0444 file and getxattr on a 0000 file give EACCES even to the owner. Keep the host
+     file u+rw (dirs u+rwx) and store the guest mode in the record.
+   - Hard links work here; Android refuses them (AOSP policy, not tested). Keep the switch that makes link() fail.
+
+4. Other facts for later tasks:
+   - inotify: unlinking a file that is still open gives the file watch only ATTRIB; DELETE_SELF waits for the last
+     close. The parent directory watch gets DELETE at once. Matters for NOTE_DELETE.
+   - AF_UNIX: 108-byte relative names work. "/proc/self/fd/N/name" works for any depth and avoids chdir, which is
+     process-wide and unsafe in a threaded emulator.
+   - All blocking calls tested return EINTR for a SIGUSR2 without SA_RESTART; pthread_cond_wait does not return.
+   - Threads: 1000 x 512 KiB started; 2 maps lines and 576 KiB of address space each.
+   - Nothing landed below 4 GiB in 4,000 mappings. User address space is 48 bits here; Android kernels are often 39.
+   - CTR_EL0 has IDC=1, so this run does not exercise data-cache cleaning. __builtin___clear_cache stays required.
+
+5. The shared Mac folder (/Volumes, virtiofs over case-insensitive APFS) must not hold a guest root or test data:
+   no O_TMPFILE, no birth time, case-insensitive names, epoll_ctl on a regular file succeeds, and the longest relative
+   socket path is 79 bytes. xattrs, FIFOs, symlinks and hard links behaved as on the Linux disk.
+
+================ LINUX, own disk (btrfs) ================
+env.page_size INFO 4096 bytes
+env.kernel INFO Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64
+env.hwcap INFO AT_HWCAP=0x2fb3ffff AT_HWCAP2=0x386181 LSE(atomics)=yes
+env.ctr_el0 INFO 0x9444c004 IDC=1 DIC=0 (1 = that cache maintenance step is not needed on this CPU)
+env.cpus INFO 12 online
+env.limits INFO uid=501 open files soft=1048576 hard=1048576, processes soft=48183
+env.max_map_count INFO 1048576
+env.va_bits INFO highest user address space: 48 bits (262144 GiB); plain mmap gave 0xffffac9ab000, stack at 0xfffff8022548
+env.va_reservable INFO 262142 GiB reservable as PROT_NONE in 20 mappings (1 GiB minimum chunk)
+jit.memfd_create PASS ok
+jit.views PASS RW view ok, RX view ok
+jit.write_run_patch PASS first 0x11112222, patched 0x33334444, fault none
+jit.threads PASS 10000 patches, 7342497 calls on 7 other threads, wrong patched=0 others=0
+jit.cross_thread PASS 10000 functions written here, run on another thread after ISB, wrong=0
+jit.time INFO write+flush+run 128.0 ns, run alone 0.8 ns (3 instructions, 100000 rounds)
+jit.give_back PASS MADV_REMOVE on RW view ok, RX view then reads 0x0
+jit.anon_mprotect_rx INFO ok, runs
+jit.anon_rwx INFO allowed
+tag.bit63 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.bit62 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.bits63+62 PASS load/store ok, LDXR/STXR ok, LSE ok, fault none
+tag.syscall_abi_off.bit63 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=0, prctl ok)
+tag.syscall_abi_off.bit62 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=0, prctl ok)
+tag.syscall_abi_off.bits63+62 INFO write() EFAULT, read() EFAULT (inherited TAGGED_ADDR_CTRL=0, prctl ok)
+tag.syscall_abi_on.bit63 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=0, prctl ok)
+tag.syscall_abi_on.bit62 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=0, prctl ok)
+tag.syscall_abi_on.bits63+62 INFO write() ok, read() ok (inherited TAGGED_ADDR_CTRL=0, prctl ok)
+alias.memfd.both_ways PASS writes through either view seen by the other
+alias.memfd.unmap_alias PASS unmapping one alias leaves source and other alias intact
+alias.memfd.subrange PASS 3 pages at page offset 3
+alias.memfd.fixed_over PASS alias placed over an existing mapping, neighbours untouched (ok)
+alias.memfd.ring PASS second half of a region re-pointed at its first half
+alias.memfd.prot_one_view PASS mprotect(alias, R) ok: alias write faults=1, source writable=1, alias sees source write=1
+alias.memfd.alias_of_alias PASS ok
+alias.memfd.ro_source INFO alias of a read-only view is writable
+alias.memfd.unmap_source PASS source unmapped, alias still reads and writes
+alias.mremap.both_ways PASS writes through either view seen by the other
+alias.mremap.unmap_alias PASS unmapping one alias leaves source and other alias intact
+alias.mremap.subrange PASS 3 pages at page offset 3
+alias.mremap.fixed_over PASS alias placed over an existing mapping, neighbours untouched (ok)
+alias.mremap.ring PASS second half of a region re-pointed at its first half
+alias.mremap.prot_one_view PASS mprotect(alias, R) ok: alias write faults=1, source writable=1, alias sees source write=1
+alias.mremap.alias_of_alias PASS ok
+alias.mremap.ro_source INFO alias of a read-only view is read-only; mprotect to RW: ok, then writable
+alias.mremap.unmap_source PASS source unmapped, alias still reads and writes
+alias.mremap.private_source INFO mremap(0) of MAP_PRIVATE memory: EINVAL
+alias.mremap.two_objects INFO range over two mappings: call succeeds, but the part from the second mapping faults (SIGBUS past the first object)
+alias.mremap.replaced_page INFO alias over a replaced page shows the ORIGINAL object's page (vm_remap would show the new page)
+alias.memfd.cost_many_regions PASS 5000 aliases of 16 KiB: alias 862 ns, unalias 489 ns, region create 1841 ns; maps lines +5000 for sources, +5000 for aliases (total 10026); fds +5000
+alias.memfd_pool.cost_many_regions PASS 5000 aliases of 16 KiB: alias 512 ns, unalias 330 ns, region create 651 ns; maps lines +5000 for sources, +5000 for aliases (total 10026); fds +1
+alias.mremap.cost_many_regions PASS 5000 aliases of 16 KiB: alias 612 ns, unalias 425 ns, region create 790 ns; maps lines +5000 for sources, +5000 for aliases (total 10026); fds +0
+alias.memfd.cost_one_region PASS 5000 aliases of 16 KiB: alias 563 ns, unalias 428 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 5027); fds +1
+alias.mremap.cost_one_region PASS 5000 aliases of 16 KiB: alias 540 ns, unalias 393 ns, region create 0 ns; maps lines +1 for sources, +5000 for aliases (total 5027); fds +0
+give.anon_shared.MADV_REMOVE PASS ok in 2.6 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1
+give.anon_shared.MADV_DONTNEED INFO ok: statm RSS -65536 KiB, pages still cached=16384, data zeroed=0
+give.anon_shared.via_alias PASS ok in 2.6 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1
+give.anon_shared.ro_view INFO MADV_REMOVE through a read-only view: ok
+give.memfd.MADV_REMOVE PASS ok in 3.6 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
+give.memfd.PUNCH_HOLE PASS ok in 2.8 ms: statm RSS -131072 KiB, smaps Rss -131072 Pss -65536 KiB (64 MiB, 2 views), pages still cached=0, zero=1, other view zero=1, file KiB 65536->0
+give.memfd.MADV_DONTNEED INFO ok: statm RSS -65536 KiB, pages still cached=16384, data zeroed=0, file KiB 65536->65536
+give.private.MADV_DONTNEED PASS ok in 1.0 ms: statm RSS -65536 KiB, smaps Rss -65536 Pss -65536 KiB (64 MiB, 1 view), pages still cached=0, zero=1
+give.private.MADV_REMOVE INFO EINVAL
+place.above_4g PASS 4000 mappings without a hint, 0 below 4 GiB; range 0xfff8ea600000..0xffffac9ab000
+place.existing_low INFO 0 mappings of this process already below 4 GiB (lowest 0x0)
+file.dir INFO /home/ollie/build/t02/run/rc.6957
+file.xattr.file PASS set ok, get ok, list ok, remove ok
+file.xattr.dir PASS set ok, get ok, list ok, remove ok
+file.xattr.symlink INFO lsetxattr: set EPERM (needs a sidecar)
+file.xattr.fifo INFO set EPERM (needs a sidecar)
+file.xattr.socket INFO set ok, get ok, list ok, remove ok
+file.xattr.mode_bits INFO setxattr on a 0444 file: EACCES; getxattr on a 0000 file: EACCES
+file.xattr.missing PASS getxattr of an absent name: ENODATA (61)
+file.xattr.max_value INFO largest single value 16220 bytes, above that ENOSPC
+file.xattr.many INFO 128 attributes of 1024 bytes on one file (stopped at cap)
+file.mkfifo PASS ok
+file.symlink PASS ok
+file.hardlink INFO link(): allowed (Android app domains refuse it)
+file.name_200 PASS create: ok
+file.name_255 PASS create: ok
+file.name_256 PASS create: ENAMETOOLONG
+file.case INFO names are case-sensitive
+file.unix.relative PASS bind+connect "sock" after chdir: ok
+file.unix.max_path INFO longest relative socket path 108 bytes, then ENAMETOOLONG
+file.unix.deep_dir PASS relative bind in a directory with a 273-byte path: ok
+file.unix.procfd PASS bind+connect "/proc/self/fd/3/sock" for that directory without chdir: ok
+file.flock PASS lock ok, second open while held EAGAIN, after unlock ok
+file.o_tmpfile PASS ok
+file.o_tmpfile_link INFO linkat() of an O_TMPFILE: ok
+file.inotify.write PASS file watch: MODIFY; dir watch: MODIFY
+file.inotify.attrib PASS file watch: ATTRIB; dir watch: ATTRIB
+file.inotify.rename PASS file watch: MOVE_SELF; dir watch: MOVED_FROM|MOVED_TO
+file.inotify.unlink_open PASS unlink while open: file watch: ATTRIB; dir watch: DELETE
+file.inotify.last_close INFO then close: file watch: CLOSE_WRITE|DELETE_SELF|IGNORED
+file.statx_btime PASS birth time reported (1797989085.913315612)
+thread.start PASS 1000 of 1000 threads with 512 KiB stacks started, 11 us each
+thread.cost INFO maps lines 26 -> 2026, virtual 34 -> 597 MiB (576 KiB per thread), resident +12 KiB per thread
+signal.read PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.poll PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.epoll_wait PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.futex_wait PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+signal.cond_wait PASS handler ran 1 time(s), returned because of the signal: no (0 early returns)
+signal.connect PASS handler ran 1 time(s), interrupted: ret=-1 EINTR
+epoll.pollable PASS poll(epfd): 0 before, 1 after an event
+epoll.nested PASS epfd inside another epoll: add ok, wait=1
+epoll.eventfd PASS eventfd write wakes epoll
+epoll.regular_file PASS epoll_ctl ADD on a regular file: EPERM
+epoll.edge PASS EPOLLET: 1, then 0 unread, then 1 after a new write
+epoll.oneshot PASS EPOLLONESHOT: 1, then 0, then 1 after EPOLL_CTL_MOD
+epoll.timerfd PASS 20 ms timer woke epoll after 20.55 ms
+summary INFO pass=68 fail=0
+rulecheck DONE
+
+================ LINUX, dir on the shared Mac folder: file/epoll lines that differ ================
+file.xattr.max_value INFO largest single value 65536 bytes (kernel limit)
+file.case INFO names are case-INSENSITIVE
+file.unix.max_path INFO longest relative socket path 79 bytes, then EINVAL
+file.o_tmpfile FAIL EOPNOTSUPP
+file.statx_btime FAIL birth time not reported (0.000000000)
+epoll.regular_file FAIL epoll_ctl ADD on a regular file: ok
+summary INFO pass=65 fail=3
+
+================ LINUX, dir on a temporary ext4 image: file lines that differ ================
+file.xattr.max_value INFO largest single value 4040 bytes, above that ENOSPC
+file.xattr.many INFO 3 attributes of 1024 bytes on one file, then ENOSPC
+summary INFO pass=68 fail=0
