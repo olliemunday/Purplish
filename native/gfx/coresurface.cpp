@@ -10,8 +10,12 @@
 
 // GL bridge (native/gles): a written surface makes bound surface textures compare their memory
 // again. Weak: absent when the core is built without the bridge (IOS_USER_GLES=OFF).
+#ifdef IOS_USER_GLES
 extern "C" void gles_ios_surface_written(void) __attribute__((weak));
 static inline void surfaceWritten() { if (gles_ios_surface_written) gles_ios_surface_written(); }
+#else
+static inline void surfaceWritten() {}   // no gles/: a weak reference alone does not link on Apple
+#endif
 
 namespace gfx {
 namespace {

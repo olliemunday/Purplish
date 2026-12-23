@@ -893,6 +893,7 @@ int main(int argc, char** argv) {
     // speed; backboardd, SpringBoard, stock and UIKit-only apps stay at 120. Test switch: PURPLISH_VSYNC_APP_MATCH=
     // <text> also caps GL users whose executable path holds it. The guard clears the hook before `k` goes away.
     // GL presents of the same apps are paced too (gles_pace).
+#ifdef IOS_USER_GLES   // the capped apps are the GL users: nothing to cap without gles/
     struct VsyncCapGuard { ~VsyncCapGuard() { g_vsync_caps = false; gfx::set_vsync_cap(nullptr); } } vsync_cap_guard;
     g_vsync_caps = false;
     if (vsync_hz > 60) {
@@ -904,6 +905,7 @@ int main(int argc, char** argv) {
             return t && t->gl_used.load(std::memory_order_relaxed) ? vsync_cap_hz(t->exe) : 0;
         });
     }
+#endif
     // Persistent JIT block cache (cpu/jit_pcache.cpp), A32 and A64: load it, or record system code into it.
     // Each boot: an iOS restart in the app may have turned it off or reset it.
     if (const char* pc = getenv("IOSUSER_JIT_PCACHE"); !(pc && *pc)) cpu::jit_pcache_init("");
