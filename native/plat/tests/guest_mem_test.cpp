@@ -152,7 +152,11 @@ static void give_back() {
     mem::pool_stats(st);
     printf("give back: RSS %zu MB, %zu MB with %u MB written, %zu MB after unmap; released %zu groups of %zu KB, in use %zu frames\n",
            r0 >> 10, r1 >> 10, n >> 20, r2 >> 10, st.released_host_pages, st.host_page >> 10, st.frames_in_use);
+#ifndef __SANITIZE_THREAD__   // ThreadSanitizer's shadow memory stays resident and hides the drop
     CHECK(r1 > r0 + (n >> 10) * 9 / 10 && r2 < r0 + (n >> 10) / 10);
+#else
+    (void)r1; (void)r2;
+#endif
     CHECK(a.map(0x10000000, n, R | W) && a.r32(0x10000000) == 0);
     for (uint32_t o = 0; o < n; o += 4096) {   // every frame taken again, zero before the store
         a.w32(0x10000000 + o + 4, 1);
