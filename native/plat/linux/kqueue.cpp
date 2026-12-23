@@ -139,7 +139,7 @@ struct KQ {
     // For a kqueue around this one: kevent() scans of this one so far, and at the last count_pending that
     // number mixed with which knotes were pending.
     uint64_t scans = 0, holds = 0;
-    bool watched = false;   // another kqueue has a knote on this one
+    bool watched = false;   // another kqueue has an EV_CLEAR knote on this one
     std::vector<int> subs;
     std::map<Key, std::unique_ptr<Knote>> notes;
     std::unordered_map<uint64_t, Knote*> by_serial;
@@ -629,7 +629,7 @@ int create(KQ& kq, const Key& key, const struct kevent& c) {
         else if (err) return err == ELOOP ? EINVAL : err;
         else {
             put();
-            if (kn.kind == Kind::Kq) {
+            if (kn.kind == Kind::Kq && kn.clear()) {
                 auto under = g.kqs.find((int)kn.key.ident);
                 if (under != g.kqs.end()) under->second->watched = true;
             }
@@ -780,6 +780,8 @@ int apply(KQ& kq, const struct kevent& c) {
         return err;
     }
     case Kind::User:
+        // a file change that happened before this trigger is queued before it
+        if (kq.watches && (c.fflags & NOTE_TRIGGER)) drain_inotify();
         user_touch(kn, c);
         if (kn.enabled && kn.triggered) activate_by_change(kq, kn);
         else unqueue(kq, kn);

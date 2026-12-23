@@ -1522,6 +1522,13 @@ void test_order() {
     poll_line("poll kqueue after both", kq);
     in_order(kq, "socket, user");
     poll_line("poll kqueue after taking", kq);
+    int f = open("order.file", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    C(kq, f, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE, 0, 5);
+    put(f, "z");
+    C(kq, 7, EVFILT_USER, 0, NOTE_TRIGGER, 0, 3);
+    in_order(kq, "file written, then user");
+    xclose(f);
+    unlink("order.file");
     xclose(kq);
     xclose(a[0]);
     xclose(a[1]);

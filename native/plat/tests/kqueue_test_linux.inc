@@ -537,6 +537,18 @@ int bench() {
         change1(kq, 1, EVFILT_USER, EV_DELETE);
         change1(kq, s[0], EVFILT_READ, EV_DELETE);
     }
+    if (on("nested")) {   // as kern/bsd_kqueue.cpp keeps a guest kqueue: a level knote on it in another one
+        int outer = kqueue();
+        change1(outer, kq, EVFILT_READ, EV_ADD);
+        char b;
+        change1(kq, s[0], EVFILT_READ, EV_ADD);
+        timed("write, event through an outer kqueue, take, read", N, [&] {
+            if (write(s[1], "x", 1) != 1 || kevent(outer, nullptr, 0, &e, 1, &zero) != 1 ||
+                kevent(kq, nullptr, 0, &e, 1, &zero) != 1 || read(s[0], &b, 1) != 1) abort();
+        });
+        change1(kq, s[0], EVFILT_READ, EV_DELETE);
+        xclose(outer);
+    }
     if (on("adddel"))
         timed("add a read knote and delete it", N / 2, [&] {
             change1(kq, s[0], EVFILT_READ, EV_ADD);
