@@ -289,11 +289,21 @@ int dial() {
     if (connect(s, (sockaddr*)&a, sizeof a) != 0) { close(s); return -1; }
     return s;
 }
+// A server that closes early must not end the test with SIGPIPE.
+ssize_t say(int s, const std::string& rq) {
+#ifdef __APPLE__
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    return send(s, rq.data(), rq.size(), 0);
+#else
+    return send(s, rq.data(), rq.size(), MSG_NOSIGNAL);
+#endif
+}
 Reply raw_request(const std::string& rq) {
     Reply r;
     int s = dial();
     if (s < 0) return r;
-    if (send(s, rq.data(), rq.size(), 0) != (ssize_t)rq.size()) { close(s); return r; }
+    if (say(s, rq) != (ssize_t)rq.size()) { close(s); return r; }
     std::string all;
     char b[65536];
     for (ssize_t n; (n = recv(s, b, sizeof b, 0)) > 0;) all.append(b, (size_t)n);
@@ -396,7 +406,7 @@ void ipa_requests(const std::string& base) {
     for (int k = 0; k < 4; k++) {
         int s = dial();
         const std::string rq = "GET /i/big.ipa HTTP/1.1\r\n\r\n";
-        CHECK(s >= 0 && send(s, rq.data(), rq.size(), 0) == (ssize_t)rq.size(), "early close: send");
+        CHECK(s >= 0 && say(s, rq) == (ssize_t)rq.size(), "early close: send");
         char b4[100];
         CHECK(recv(s, b4, sizeof b4, 0) > 0, "early close: recv");
         close(s);
@@ -567,7 +577,9 @@ void api_checks(const std::string& base) {
 }
 
 #ifndef __APPLE__
-// Input nobody should send. Never on the Mac or iPhone: this runs in the Linux machine, under the sanitizers.
+// Input nobody should send. Never on the Mac or iPhone: this runs in the Linux machine, under the sanitizers
+// (ASAN_OPTIONS=max_allocation_size_mb=512, so an oversized allocation fails loudly). Needs ipsw/zip.cpp to check the
+// central directory's size and extra field lengths.
 void hostile(const std::string&) {
     const std::string w = g_fix + "/work/";
     const std::string good = slurp(w + kSpaces);
@@ -582,6 +594,17 @@ void hostile(const std::string&) {
         put(w + "bad.ipa", bad);
         std::string id;
         ipa_read_info(w + "bad.ipa", &id, nullptr, nullptr, nullptr);
+    }
+    {   // a zip64 extra field that says it is longer than the extra area is
+        std::string z = zip({{"Payload/Z.app/Info.plist", "x", false}});
+        const size_t cd = z.find(std::string("PK\x01\x02", 4)), name = strlen("Payload/Z.app/Info.plist");
+        for (int k = 0; k < 4; k++) z[cd + 24 + k] = (char)0xff;           // usize: in the zip64 field
+        z[cd + 30] = 4;                                                    // four bytes of extra field ...
+        z.insert(cd + 46 + name, std::string("\x01\x00\xf0\xff", 4));        // ... claiming 65520
+        const size_t end = z.size() - 22;
+        z[end + 12] = (char)(z[end + 12] + 4);                             // the directory grew
+        put(w + "extra.ipa", z);
+        CHECK(raw_request("GET /m/extra.ipa HTTP/1.1\r\n\r\n").status == 404, "lying extra field");
     }
     put(w + "text.ipa", "this is not a zip file at all, only some text");
     CHECK(raw_request("GET /m/text.ipa HTTP/1.1\r\n\r\n").status == 404, "not a zip");
