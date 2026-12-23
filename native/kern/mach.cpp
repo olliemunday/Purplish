@@ -601,6 +601,7 @@ static int32_t insert_at(Kernel& k, Task& t, uint32_t name, Right r) {
     if (r.type == PORT_SEND) { ne.type = TYPE_SEND; ne.urefs = 1; s.rev[p] = name; }
     else if (r.type == PORT_RECEIVE) { ne.type = TYPE_RECEIVE; p->receiver = &t; s.rev[p] = name; }
     else ne.type = TYPE_SEND_ONCE;
+    p->named(r.type == PORT_SEND_ONCE);
     s.names[name] = std::move(ne);
     return KERN_SUCCESS;
 }
