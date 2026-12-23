@@ -42,11 +42,10 @@ struct UdifDev : BlockDev {
     const std::vector<uint8_t>* load(size_t idx) {
         for (auto it = cache.begin(); it != cache.end(); ++it)
             if (it->idx == idx) { cache.splice(cache.begin(), cache, it); return &cache.front().data; }
-        const Chunk& c = chunks[idx];
+        const Chunk& c = chunks[idx];   // zlib or bzip2; hdiutil writes these in MiB pieces
+        if (c.len > (64u << 20) || c.clen > (64u << 20)) { lasterr = "dmg chunk too large"; return nullptr; }
         std::vector<uint8_t> d((size_t)c.len, 0);
-        if (c.type == 1) {
-            if (!src->read(c.coff, d.data(), d.size())) { lasterr = "dmg raw read"; return nullptr; }
-        } else if (c.type == 0x80000005 || c.type == 0x80000006) {
+        if (c.type == 0x80000005 || c.type == 0x80000006) {
             std::vector<uint8_t> in((size_t)c.clen);
             if (!src->read(c.coff, in.data(), in.size())) { lasterr = "dmg chunk read"; return nullptr; }
             if (c.type == 0x80000005) {
@@ -56,8 +55,6 @@ struct UdifDev : BlockDev {
                 unsigned n = (unsigned)d.size();
                 if (BZ2_bzBuffToBuffDecompress((char*)d.data(), &n, (char*)in.data(), (unsigned)in.size(), 0, 0) != BZ_OK || n != d.size()) { lasterr = "dmg bzip2 chunk"; return nullptr; }
             }
-        } else if (c.type == 0 || c.type == 2) {
-            // zero fill / ignore: already zeros
         } else {
             lasterr = "unsupported dmg chunk type"; return nullptr;
         }
@@ -67,17 +64,21 @@ struct UdifDev : BlockDev {
     }
 
     bool read(uint64_t off, void* buf, size_t len) override {
-        if (off + len > total) return false;
+        if (len > total || off > total - len) return false;
         uint8_t* p = (uint8_t*)buf;
         while (len) {
             size_t lo = 0, hi = chunks.size();
             while (lo + 1 < hi) { size_t m = (lo + hi) / 2; if (chunks[m].out <= off) lo = m; else hi = m; }
             const Chunk& c = chunks[lo];
             if (off < c.out || off >= c.out + c.len) return false;   // hole
-            auto* d = load(lo);
-            if (!d) return false;
             size_t in = (size_t)(off - c.out), take = (size_t)std::min<uint64_t>(len, c.len - in);
-            memcpy(p, d->data() + in, take);
+            if (c.type == 0 || c.type == 2) memset(p, 0, take);   // zero fill / ignore: free space, can be very large
+            else if (c.type == 1) { if (!src->read(c.coff + in, p, take)) { lasterr = "dmg raw read"; return false; } }
+            else {
+                auto* d = load(lo);
+                if (!d) return false;
+                memcpy(p, d->data() + in, take);
+            }
             p += take; off += take; len -= take;
         }
         return true;
@@ -90,7 +91,7 @@ DevPtr open_udif(DevPtr src, std::vector<DmgPart>* parts, std::string* err) {
     uint8_t k[512];
     if (sz < 512 || !src->read(sz - 512, k, 512) || memcmp(k, "koly", 4) != 0) { setErr(err, "not a UDIF dmg (no koly)"); return nullptr; }
     uint64_t dataFork = be64(k + 24), xmlOff = be64(k + 216), xmlLen = be64(k + 224);
-    if (xmlLen == 0 || xmlOff + xmlLen > sz) { setErr(err, "dmg has no plist"); return nullptr; }
+    if (xmlLen == 0 || xmlLen > (64u << 20) || xmlLen > sz || xmlOff > sz - xmlLen) { setErr(err, "dmg has no plist"); return nullptr; }
     std::string xml(xmlLen, 0);
     if (!src->read(xmlOff, &xml[0], xmlLen)) { setErr(err, "dmg plist read"); return nullptr; }
     size_t b = xml.find("<key>blkx</key>");

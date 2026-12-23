@@ -30,7 +30,7 @@ struct EncDev : BlockDev {
         return crypto::aes_cbc(false, aes, 16, mac, ct.data(), out, bsize);
     }
     bool read(uint64_t off, void* buf, size_t len) override {
-        if (off + len > dsize) return false;
+        if (len > dsize || off > dsize - len) return false;
         uint8_t* p = (uint8_t*)buf;
         std::vector<uint8_t> tmp(bsize);
         while (len) {
@@ -87,7 +87,7 @@ DevPtr open_encrcdsa(DevPtr src, const uint8_t key36[36], std::string* err) {
     d->bsize = be32(h + 0x34);
     d->dsize = be64(h + 0x38);
     d->doff = be64(h + 0x40);
-    if (d->bsize == 0 || d->bsize > (1u << 20) || d->doff + d->dsize > src->size()) { setErr(err, "bad encrcdsa header"); return nullptr; }
+    if (d->bsize == 0 || d->bsize > (1u << 20) || d->bsize % 16 || d->doff > src->size() || d->dsize > src->size() - d->doff) { setErr(err, "bad encrcdsa header"); return nullptr; }
     memcpy(d->aes, key36, 16);
     memcpy(d->hmac, key36 + 16, 20);
     return d;
@@ -117,7 +117,7 @@ bool im4p_payload(const std::vector<uint8_t>& img, const std::vector<uint8_t>& k
     p += len;
     for (int i = 0; i < 2; i++) { if (!hdr(0x16, len)) { setErr(err, "bad IM4P header"); return false; } p += len; }   // type, version
     if (!hdr(0x04, len)) { setErr(err, "no IM4P payload"); return false; }
-    const uint8_t* d = &img[p];
+    const uint8_t* d = img.data() + p;
     if (key.empty()) { out->assign(d, d + len); return true; }
     if (iv.size() != 16 || (key.size() != 16 && key.size() != 24 && key.size() != 32)) { setErr(err, "bad IM4P key/iv size"); return false; }
     size_t n = len & ~(size_t)15;

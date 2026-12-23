@@ -65,6 +65,7 @@ bool Zip::open(DevPtr dev, std::string* err) {
             count = u64(z + 32); cdsize = u64(z + 40); cdoff = u64(z + 48);
         }
     }
+    if (cdsize > sz) { setErr(err, "bad zip end record"); return false; }
     std::vector<uint8_t> cd(cdsize);
     if (!dev_->read(cdoff, cd.data(), cdsize)) { setErr(err, "cannot read central directory"); return false; }
     size_t p = 0;
@@ -80,6 +81,7 @@ bool Zip::open(DevPtr dev, std::string* err) {
         const uint8_t* x = &cd[p + 46 + nl];
         for (size_t q = 0; q + 4 <= xl;) {
             uint16_t id = u16(x + q), l = u16(x + q + 2);
+            if (q + 4 + l > xl) break;
             if (id == 1) {
                 size_t r = q + 4;
                 if (e.usize == 0xFFFFFFFF && r + 8 <= q + 4 + l) { e.usize = u64(x + r); r += 8; }
@@ -137,6 +139,7 @@ bool Zip::extract(const ZipEntry& e, const std::string& dest, const std::functio
                 wr += have;
             } while (zs.avail_in && zr != Z_STREAM_END);
         }
+        if (ok && wr > e.usize) { setErr(err, "size mismatch extracting " + e.name); ok = false; }   // never fill the disk
         if (ok && cb && !cb(wr, e.usize)) { setErr(err, "cancelled"); ok = false; }
     }
     if (e.method == 8) inflateEnd(&zs);
@@ -149,6 +152,7 @@ bool Zip::extract(const ZipEntry& e, const std::string& dest, const std::functio
 bool Zip::read_all(const ZipEntry& e, std::vector<uint8_t>* out, std::string* err) {
     uint64_t off;
     if (!data_off(e, &off, err)) return false;
+    if (e.csize > dev_->size() || e.usize > (1u << 28)) { setErr(err, "bad size: " + e.name); return false; }   // whole entries in memory: small ones only
     std::vector<uint8_t> in(e.csize);
     if (!dev_->read(off, in.data(), in.size())) { setErr(err, "read error"); return false; }
     if (e.method == 0) { *out = std::move(in); return true; }
