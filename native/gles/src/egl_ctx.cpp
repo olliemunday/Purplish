@@ -7,6 +7,14 @@
  * gles_egl_create alone. Android's drivers (or ANGLE) and Mesa builds with GLES1 have it; some Mesa
  * packages are built without, and then only ES 2.0 guests get contexts.
  *
+ * The bridge binds a context and lets it go again around every guest GL trap, and letting go flushes by
+ * default: the driver then submits the trap's few commands on their own (on a tiled GPU that also splits
+ * the render pass). With EGL_KHR_context_flush_control contexts are made to keep their commands when
+ * released. What that flush gave is kept by hand: before a context of a sharegroup is bound, a sibling
+ * that let go with commands pending is flushed, and so is a context about to be destroyed, so every
+ * context of the group still sees all that was done before. PURPLISH_GL_EGL_FLUSH=1 keeps the old way.
+ * Calls into this file are made one at a time (the bridge's lock).
+ *
  * EGL has no sharegroup object: a group here is a context that is never made current, which every
  * context of the group shares with, so the group's objects outlive any one context.
  *
@@ -34,8 +42,16 @@ namespace {
 
 constexpr uint32_t kContextTag = 0x45474c43, kGroupTag = 0x45474c47;   // gles_egl_release takes either
 
+#ifndef EGL_CONTEXT_RELEASE_BEHAVIOR_KHR
+#define EGL_CONTEXT_RELEASE_BEHAVIOR_KHR 0x2097
+#define EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR 0
+#endif
+
+struct Context;
+
 struct Group {
     uint32_t tag = kGroupTag;
+    Context* unflushed = nullptr;   // released without a flush; only one can be, since binding a sibling flushes it
     std::atomic<int> refs{1};
     EGLContext root = EGL_NO_CONTEXT;
     bool es2 = false;
@@ -47,6 +63,7 @@ struct Context {
     EGLSurface surface = EGL_NO_SURFACE;
     Group* group = nullptr;
     bool fresh = true;
+    bool no_flush = false;          // its release keeps the pending commands
     std::atomic<bool> lost{false};
 };
 
@@ -65,6 +82,7 @@ bool has_word(const char* list, const char* word) {
 struct Display {
     EGLDisplay dpy = EGL_NO_DISPLAY;
     bool surfaceless = false;
+    bool flush_control = false;
 
     Display() {
         const char* client = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
@@ -84,8 +102,10 @@ struct Display {
         }
         surfaceless = has_word(eglQueryString(dpy, EGL_EXTENSIONS), "EGL_KHR_surfaceless_context") &&
                       !env_on("PURPLISH_GL_EGL_PBUFFER");
-        fprintf(stderr, "[gles-egl] EGL %d.%d (%s), %s\n", major, minor, eglQueryString(dpy, EGL_VENDOR),
-                surfaceless ? "surfaceless" : "1x1 pbuffers");
+        flush_control = has_word(eglQueryString(dpy, EGL_EXTENSIONS), "EGL_KHR_context_flush_control") &&
+                        !env_on("PURPLISH_GL_EGL_FLUSH");
+        fprintf(stderr, "[gles-egl] EGL %d.%d (%s), %s, release %s\n", major, minor, eglQueryString(dpy, EGL_VENDOR),
+                surfaceless ? "surfaceless" : "1x1 pbuffers", flush_control ? "keeps pending work" : "flushes");
     }
 };
 
@@ -121,6 +141,18 @@ struct Thread {
     }
 };
 thread_local Thread t_thread;
+
+// Runs what `c` still has pending. It is current nowhere else: a thread lets go before the bridge's lock is
+// released. The caller binds what it wants afterwards.
+void flush_released(Context* c) {
+    c->group->unflushed = nullptr;
+    if (!c->lost && eglMakeCurrent(display().dpy, c->surface, c->surface, c->ctx)) glFlush();
+}
+
+// This thread is about to stop having `c` current.
+void leaving(Context* c) {
+    if (c && c->no_flush) c->group->unflushed = c;
+}
 
 void group_unref(Group* g) {
     if (--g->refs) return;
@@ -170,7 +202,7 @@ void* gles_egl_create(bool es2, void* sharegroup, void** sharegroup_out) {
         fprintf(stderr, "[gles-egl] no config for OpenGL ES %d\n", version);
         return nullptr;
     }
-    const EGLint attribs[] = {EGL_CONTEXT_CLIENT_VERSION, version, EGL_NONE};
+    EGLint attribs[] = {EGL_CONTEXT_CLIENT_VERSION, version, EGL_NONE, EGL_NONE, EGL_NONE};
     const bool new_group = !g;
     if (new_group) {
         EGLContext root = eglCreateContext(d.dpy, config, EGL_NO_CONTEXT, attribs);
@@ -186,7 +218,14 @@ void* gles_egl_create(bool es2, void* sharegroup, void** sharegroup_out) {
     }
     Context* c = new Context;
     c->group = g;
-    c->ctx = eglCreateContext(d.dpy, config, g->root, attribs);
+    if (d.flush_control) {
+        attribs[2] = EGL_CONTEXT_RELEASE_BEHAVIOR_KHR;
+        attribs[3] = EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR;
+        c->ctx = eglCreateContext(d.dpy, config, g->root, attribs);
+        c->no_flush = c->ctx != EGL_NO_CONTEXT;
+        attribs[2] = EGL_NONE;
+    }
+    if (c->ctx == EGL_NO_CONTEXT) c->ctx = eglCreateContext(d.dpy, config, g->root, attribs);
     if (c->ctx != EGL_NO_CONTEXT && !d.surfaceless) {
         const EGLint size[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
         c->surface = eglCreatePbufferSurface(d.dpy, config, size);
@@ -212,11 +251,14 @@ bool gles_egl_set_current(void* ctx) {
     Context* c = static_cast<Context*>(ctx);
     if (!c) {
         if (!t_thread.used) return true;
+        leaving(t_thread.current);
         t_thread.current = nullptr;
         return eglMakeCurrent(display().dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     }
     if (c->lost) return false;
     t_thread.used = true;
+    if (t_thread.current != c) leaving(t_thread.current);
+    if (c->group->unflushed && c->group->unflushed != c) flush_released(c->group->unflushed);
     if (!eglMakeCurrent(display().dpy, c->surface, c->surface, c->ctx)) {
         EGLint e = eglGetError();
         if (e == EGL_CONTEXT_LOST) c->lost = true;
@@ -227,6 +269,7 @@ bool gles_egl_set_current(void* ctx) {
         return false;
     }
     t_thread.current = c;
+    if (c->group->unflushed == c) c->group->unflushed = nullptr;
     if (c->fresh) {
         c->fresh = false;
         if (c->surface != EGL_NO_SURFACE) {   // as with no surface, and as EAGL: no drawable, an empty viewport
@@ -264,6 +307,14 @@ void gles_egl_release(void* obj) {
     Context* c = static_cast<Context*>(obj);
     Display& d = display();
     if (t_thread.current == c && eglGetCurrentContext() == c->ctx) gles_egl_set_current(nullptr);
+    if (c->group->unflushed == c) {   // its objects may live on in the group
+        Context* before = t_thread.current;
+        t_thread.used = true;
+        flush_released(c);
+        eglMakeCurrent(d.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        t_thread.current = nullptr;
+        if (before && before != c) gles_egl_set_current(before);
+    }
     // A context another thread still holds current is destroyed when that thread lets go of it.
     if (c->ctx != EGL_NO_CONTEXT) eglDestroyContext(d.dpy, c->ctx);
     if (c->surface != EGL_NO_SURFACE) eglDestroySurface(d.dpy, c->surface);
