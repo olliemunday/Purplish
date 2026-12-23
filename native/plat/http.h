@@ -3,6 +3,10 @@
 // Each call blocks its thread. A Client belongs to one thread at a time and reuses connections;
 // fetch() is thread safe. Transport failure: status 0 and `error`; HTTP errors are just a status.
 // Redirects are followed, certificates checked.
+// A sink gets 2xx bodies only; other bodies go to `body` (1 MiB cap with a sink). A bad range reply
+// gives status 0 and an error starting `range: `. Headers are kept on failure. https never redirects
+// to http. No compression is asked for unless Request::compressed; a gzip or deflate body is always
+// decoded, and one that does not reach its end marker gives status 0 and an error.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +23,10 @@ struct Request {
     Headers headers;
     int64_t range_from = -1, range_to = -1;   // inclusive bytes; range_to -1 = to the end
     int timeout_s = 30;                       // without progress, not for the whole transfer
+    bool compressed = false;                  // ask for gzip (ignored with a range)
+    // Polled during the transfer, at least about once a second, also while the server is silent.
+    // True stops it: status 0, error "cancelled". Runs on the fetching thread.
+    std::function<bool()> cancel = {};
 };
 struct Response {
     long status = 0;

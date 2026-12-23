@@ -3,6 +3,7 @@
 // Beyond the header:
 //  - A sink only ever gets the body of a 2xx reply. Other bodies go to Response::body (at most
 //    1 MiB when a sink is set), so an error page never lands in the caller's file.
+//  - gzip and deflate are inflated here, not by libcurl, which accepts a stream that stops early.
 //  - A ranged request succeeds only as a 206 whose Content-Range matches it and whose body has
 //    exactly that many bytes (or a 200 when the range was "bytes=0-"). Anything else gives status 0
 //    and an error starting "range: ". No compression is asked for on ranged requests.
@@ -27,10 +28,12 @@ void set_ca_file(const std::string&) {}
 }
 #else
 #include <curl/curl.h>
+#include <zlib.h>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 namespace plat::http {
 namespace {
@@ -85,7 +88,39 @@ struct Xfer {
     std::string fail;             // why we stopped it ourselves
     clock_type::time_point last;  // last progress, for the idle timeout
     curl_off_t dl = 0, ul = 0;
+    z_stream z = {};              // set up while `coded`
+    bool coded = false, ended = false;   // a gzip or deflate body; its end marker has been seen
+    std::vector<unsigned char> plain;
 
+    ~Xfer() { reset_coding(); }
+    void reset_coding() {
+        if (coded) inflateEnd(&z);
+        coded = ended = false;
+        z = {};
+    }
+    // All values of a comma-separated header, lower-cased, without "identity".
+    std::vector<std::string> tokens(const char* name) const {
+        std::vector<std::string> out;
+        for (auto& h : r->headers) {
+            if (h.first != name) continue;
+            std::string v = lower(h.second) + ",", t;
+            for (char c : v) {
+                if (c == ',') {
+                    if (!t.empty() && t != "identity") out.push_back(t);
+                    t.clear();
+                } else if (c != ' ' && c != '\t') t += c;
+            }
+        }
+        return out;
+    }
+
+    bool cancelled() {
+        if (!rq->cancel) return false;
+        bool stop = true;   // a callback that throws stops the transfer too
+        try { stop = rq->cancel(); } catch (...) {}
+        if (stop) fail = "cancelled";
+        return stop;
+    }
     long status() const {
         long c = 0;
         curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &c);
@@ -94,14 +129,32 @@ struct Xfer {
     // Run once the final headers are in: before the first body byte, or at the end if there is none.
     bool check() {
         checked = true;
+        if (rq->method == "HEAD") return true;
+        for (auto& t : tokens("transfer-encoding"))
+            if (t != "chunked") { fail = "unexpected Transfer-Encoding " + t; return false; }
+        return check_range() && check_coding();
+    }
+    bool check_coding() {
+        std::vector<std::string> enc = tokens("content-encoding");
+        if (enc.empty()) return true;
+        if (enc.size() > 1 || (enc[0] != "gzip" && enc[0] != "x-gzip" && enc[0] != "deflate")) {
+            fail = "compressed body: cannot decode " + enc[0];
+            return false;
+        }
+        if (inflateInit2(&z, 15 + 32) != Z_OK) { fail = "out of memory"; return false; }   // gzip or zlib
+        coded = true;
+        plain.resize(64 << 10);
+        return true;
+    }
+    bool check_range() {
         if (!ranged) return true;
         long c = status();
         if (c < 200 || c >= 300) return true;
         bool whole = rq->range_from == 0 && rq->range_to < 0;
         if (c == 200 && whole) return true;
         if (c != 206) { fail = "range: server ignored Range (HTTP " + std::to_string(c) + ")"; return false; }
-        std::string enc = lower(r->header("content-encoding"));
-        if (!enc.empty() && enc != "identity") { fail = "range: compressed partial reply (" + enc + ")"; return false; }
+        std::vector<std::string> enc = tokens("content-encoding");
+        if (!enc.empty()) { fail = "range: compressed partial reply (" + enc[0] + ")"; return false; }
         std::string cr = r->header("content-range");
         int64_t s = 0, e = 0, total = 0;
         bool ok = parse_content_range(cr, &s, &e, &total) && s == rq->range_from;
@@ -112,6 +165,41 @@ struct Xfer {
         if (!ok) { fail = "range: bad Content-Range \"" + cr + "\""; return false; }
         expect = e - s + 1;
         return true;
+    }
+    // Body bytes, already decoded.
+    bool deliver(const char* p, size_t len) {
+        long c = status();
+        if (c >= 200 && c < 300) {
+            if (expect >= 0 && got + len > (uint64_t)expect) { fail = "range: body longer than Content-Range"; return false; }
+            got += len;
+            if (*sink) {
+                if (!(*sink)(p, len)) { fail = "aborted by sink"; return false; }
+            } else r->body.append(p, len);
+        } else {
+            size_t take = len;
+            if (*sink) take = std::min(len, kErrorBodyCap - std::min(kErrorBodyCap, r->body.size()));
+            r->body.append(p, take);
+        }
+        return true;
+    }
+    bool inflate_piece(char* p, size_t len) {
+        z.next_in = reinterpret_cast<Bytef*>(p);
+        z.avail_in = (uInt)len;
+        for (;;) {
+            if (ended) {
+                if (!z.avail_in) return true;
+                inflateReset(&z);   // gzip files may be several members end to end
+                ended = false;
+            }
+            z.next_out = plain.data();
+            z.avail_out = (uInt)plain.size();
+            int rc = inflate(&z, Z_NO_FLUSH);
+            if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) { fail = "compressed body is damaged"; return false; }
+            size_t n = plain.size() - z.avail_out;
+            if (n && !deliver(reinterpret_cast<char*>(plain.data()), n)) return false;
+            if (rc == Z_STREAM_END) ended = true;
+            else if ((!z.avail_in && z.avail_out) || (rc == Z_BUF_ERROR && !n)) return true;   // needs more
+        }
     }
 };
 
@@ -125,6 +213,7 @@ size_t on_header(char* p, size_t size, size_t n, void* ud) {
         if (line.compare(0, 5, "HTTP/") == 0) {   // a new reply: 100 Continue, redirect or the final one
             x.r->headers.clear();
             x.r->body.clear();
+            x.reset_coding();
             x.checked = false;
             x.expect = -1;
             x.got = 0;
@@ -144,18 +233,7 @@ size_t on_body(char* p, size_t size, size_t n, void* ud) {
     size_t len = size * n;
     try {
         if (!x.checked && !x.check()) return 0;
-        long c = x.status();
-        if (c >= 200 && c < 300) {
-            if (x.expect >= 0 && x.got + len > (uint64_t)x.expect) { x.fail = "range: body longer than Content-Range"; return 0; }
-            x.got += len;
-            if (*x.sink) {
-                if (!(*x.sink)(p, len)) { x.fail = "aborted by sink"; return 0; }
-            } else x.r->body.append(p, len);
-        } else {
-            size_t take = len;
-            if (*x.sink) take = std::min(len, kErrorBodyCap - std::min(kErrorBodyCap, x.r->body.size()));
-            x.r->body.append(p, take);
-        }
+        if (!(x.coded ? x.inflate_piece(p, len) : x.deliver(p, len))) return 0;
         x.last = clock_type::now();   // time spent in the sink is not the server's
     } catch (...) { x.fail = "exception while receiving"; return 0; }
     return len;
@@ -165,6 +243,7 @@ size_t on_body(char* p, size_t size, size_t n, void* ud) {
 int on_progress(void* ud, curl_off_t, curl_off_t dl, curl_off_t, curl_off_t ul) {
     Xfer& x = *static_cast<Xfer*>(ud);
     auto now = clock_type::now();
+    if (x.cancelled()) return 1;
     if (dl != x.dl || ul != x.ul) { x.dl = dl; x.ul = ul; x.last = now; }
     else if (x.rq->timeout_s > 0 && now - x.last > std::chrono::seconds(x.rq->timeout_s)) {
         x.fail = "timed out: nothing received for " + std::to_string(x.rq->timeout_s) + " s";
@@ -201,6 +280,7 @@ Response Client::fetch(const Request& rq, const Sink& sink) {
     x.h = h; x.rq = &rq; x.sink = &sink; x.r = &r;
     x.ranged = rq.range_from >= 0 && rq.method != "HEAD";
     x.last = clock_type::now();
+    if (x.cancelled()) { r.error = x.fail; return r; }
 
     char errbuf[CURL_ERROR_SIZE] = {0};
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
@@ -257,8 +337,12 @@ Response Client::fetch(const Request& rq, const Sink& sink) {
     if (rq.range_from >= 0) {
         add("Range: bytes=" + std::to_string(rq.range_from) + "-" +
             (rq.range_to >= 0 ? std::to_string(rq.range_to) : std::string()));
-        add("Accept-Encoding: identity");
-    } else curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");   // everything built in, decoded for us
+    }
+    bool asks = rq.compressed && rq.range_from < 0;
+    bool own = false;   // the caller wrote its own Accept-Encoding
+    for (auto& h2 : rq.headers) own = own || lower(h2.first) == "accept-encoding";
+    if (rq.range_from >= 0 || !own) add(asks ? "Accept-Encoding: gzip" : "Accept-Encoding: identity");
+    curl_easy_setopt(h, CURLOPT_HTTP_CONTENT_DECODING, 0L);   // inflate_piece does it
     curl_easy_setopt(h, CURLOPT_HTTPHEADER, list);
 
     CURLcode rc = listed ? curl_easy_perform(h) : CURLE_OUT_OF_MEMORY;
@@ -266,6 +350,7 @@ Response Client::fetch(const Request& rq, const Sink& sink) {
     if (rc == CURLE_OK) {
         if (!x.checked) x.check();
         if (x.fail.empty() && x.expect >= 0 && x.got != (uint64_t)x.expect) x.fail = "range: body shorter than Content-Range";
+        if (x.fail.empty() && x.coded && !x.ended && status != 204 && status != 304) x.fail = "compressed body cut short";
     }
     curl_easy_reset(h);   // drops every pointer to this call's locals before the handle outlives them
     curl_slist_free_all(list);
