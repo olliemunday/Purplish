@@ -40,7 +40,7 @@ std::string iana_from(std::string t) {
     if (!t.empty() && t[0] == ':') t.erase(0, 1);
     const size_t z = t.find("zoneinfo/");
     if (z != std::string::npos) return t.substr(z + 9);
-    if (t.empty() || t[0] == '/') return {};
+    if (t.empty() || t[0] == '/' || t.find(',') != std::string::npos) return {};
     return t.find('/') != std::string::npos || t == "UTC" ? t : std::string();
 }
 }

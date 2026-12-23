@@ -23,6 +23,9 @@ int main() {
     CHECK(plat::country_code() == "GB");
     setenv("LANG", "C.UTF-8", 1);
     CHECK(plat::country_code().empty());
+    unsetenv("PURPLISH_TZ");
+    setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0", 1);   // a POSIX rule, not a zone name
+    CHECK(plat::time_zone() != getenv("TZ"));
     plat::set_time_zone("Asia/Tokyo");
     plat::set_dns_servers({"1.2.3.4"});
     plat::set_country_code("JP");
