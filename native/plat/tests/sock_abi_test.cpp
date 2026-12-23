@@ -1,4 +1,4 @@
-// plat/sock_abi.h (and plat/linux/sock_opts.h) test. Usage: sock_abi_test [fuzz seconds, default 20].
+// plat/sock_abi.h test. Usage: sock_abi_test [fuzz seconds, default 20].
 //
 // On macOS this calls PURE FUNCTIONS ONLY: no sockets, nothing reaches the kernel. Never add a test that
 // sends a malformed, truncated or oddly aligned control message on macOS: xnu panics on some of them.
@@ -25,7 +25,6 @@
 
 #ifdef __APPLE__
 #include <sys/ucred.h>
-static_assert(IPV6_2292PKTINFO == 19 && IPV6_2292HOPLIMIT == 20, "RFC 2292 numbers");
 static_assert(sizeof(struct xucred) == sizeof(kern::gabi::xucred_) && sizeof(struct linger) == sizeof(kern::gabi::linger_));
 static_assert(sizeof(struct in_pktinfo) == 12 && sizeof(struct in6_pktinfo) == 20 && sizeof(struct cmsghdr) == 12);
 #else
@@ -35,7 +34,6 @@ static_assert(sizeof(struct in_pktinfo) == 12 && sizeof(struct in6_pktinfo) == 2
 #include <chrono>
 #include <random>
 #include "plat/errno_map.h"
-#include "plat/linux/sock_opts.h"
 #endif
 
 using namespace kern::gabi;
@@ -165,6 +163,26 @@ static void test_control_refused() {
 }
 
 #ifdef __APPLE__
+static void test_apple_options() {   // converters only, no socket
+    ps::HostOpt h;
+    int32_t tv32[2] = {3, 500};
+    EQ(ps::opt_set_to_host(SOL_SOCKET_, SO_RCVTIMEO_, tv32, 8, {}, &h), 0);
+    timeval tv;
+    EQ(h.len, sizeof tv); memcpy(&tv, h.data(), sizeof tv); EQ(tv.tv_sec, 3); EQ(tv.tv_usec, 500);
+    EQ(ps::opt_set_to_host(SOL_SOCKET_, SO_RCVTIMEO_, tv32, 4, {}, &h), EINVAL);
+    int32_t back[2] = {};
+    uint32_t n = 0;
+    EQ(ps::opt_value_to_guest(SOL_SOCKET_, SO_SNDTIMEO_, &tv, sizeof tv, {}, back, 8, &n), 0);
+    EQ(n, 8); EQ(back[0], 3); EQ(back[1], 500);
+    uint8_t big[100] = {1, 2, 3};
+    EQ(ps::opt_set_to_host(IPPROTO_IP_, IP_OPTIONS_, big, sizeof big, {}, &h), 0);
+    EQ(h.len, 100); CHECK(h.data() == big); EQ(h.level, IPPROTO_IP_);
+    ps::OptQuery q;
+    EQ(ps::opt_get_query(SOL_SOCKET_, SO_TYPE_, {}, &q), 0); EQ(q.name, SO_TYPE_); EQ(q.len, ps::kOptValueMax);
+    uint8_t two[2];
+    EQ(ps::opt_value_to_guest(SOL_SOCKET_, SO_TYPE_, big, 4, {}, two, 2, &n), 0); EQ(n, 2); EQ(two[1], 2);
+}
+
 static void test_apple_control_to_guest() {   // the inline on a made-up msghdr, no socket
     int fds[3] = {100000, 100001, 100002};   // no such descriptors: close() just fails
     auto in = gcmsg(SOL_SOCKET_, SCM_RIGHTS_, fds, 12);
@@ -225,7 +243,7 @@ static int set_opt(int fd, int level, int name, const void* v, uint32_t n, ps::O
     int e = ps::opt_set_to_host(level, name, v, n, ctx, &h);
     if (e == ps::kOptIgnore) return 0;
     if (e) return e;
-    return setsockopt(fd, h.level, h.name, h.val, h.len) ? errno : 0;
+    return setsockopt(fd, h.level, h.name, h.data(), h.len) ? errno : 0;
 }
 static int set_int(int fd, int level, int name, int v) { return set_opt(fd, level, name, &v, 4); }
 
@@ -281,7 +299,7 @@ static void test_option_table() {
         {V6, IPV6_V6ONLY_, h6, IPV6_V6ONLY}, {V6, IPV6_RECVTCLASS_, h6, IPV6_RECVTCLASS}, {V6, IPV6_TCLASS_, h6, IPV6_TCLASS},
         {V6, IPV6_RECVHOPLIMIT_, h6, IPV6_RECVHOPLIMIT}, {V6, IPV6_HOPLIMIT_, h6, IPV6_HOPLIMIT},
         {V6, IPV6_RECVPKTINFO_, h6, IPV6_RECVPKTINFO}, {V6, IPV6_PKTINFO_, h6, IPV6_PKTINFO},
-        {V6, 19 /* 2292PKTINFO */, h6, 2}, {V6, 20 /* 2292HOPLIMIT */, h6, 8},
+        {V6, IPV6_2292PKTINFO_, h6, 2}, {V6, IPV6_2292HOPLIMIT_, h6, 8},
         {T, TCP_NODELAY_, ht, TCP_NODELAY}, {T, TCP_MAXSEG_, ht, TCP_MAXSEG}, {T, TCP_NOPUSH_, ht, TCP_CORK},
         {T, TCP_KEEPALIVE_, ht, TCP_KEEPIDLE}, {T, TCP_KEEPINTVL_, ht, TCP_KEEPINTVL}, {T, TCP_KEEPCNT_, ht, TCP_KEEPCNT},
     };
@@ -304,7 +322,7 @@ static void test_option_table() {
         EQ(ps::opt_get_query(o.gl, o.gn, {}, &q), ps::kOptIgnore);
     }
     // no host equivalent
-    struct { int gl, gn; } none[] = {{S, SO_ACCEPTCONN_}, {S, SO_LABEL_}, {S, SO_ISDEFUNCT_}, {S, SO_DELEGATED_}, {S, 0x1086},
+    struct { int gl, gn; } none[] = {{S, SO_ACCEPTCONN_}, {S, SO_LABEL_}, {S, SO_ISDEFUNCT_}, {S, SO_DELEGATED_}, {S, SO_TRAFFIC_CLASS_},
         {S, SO_NECP_ATTRIBUTES_}, {S, SO_NUMRCVPKT_}, {S, SO_NKE_}, {T, TCP_INFO_}, {V6, 0x7fff}, {17, 1}, {S, 29}};
     for (auto& o : none) {
         int hl, hn, one = 1;
@@ -771,9 +789,9 @@ static void test_ip_control() {
 
     for (bool old : {false, true}) {   // RFC 3542 and RFC 2292 numbers
         Fd s6(udp_bound(true, nullptr, &a6)), c6(socket(AF_INET6, SOCK_DGRAM, 0));
-        const int want_pi = old ? 19 : IPV6_PKTINFO_, want_hl = old ? 20 : IPV6_HOPLIMIT_;
-        EQ(set_int(s6, IPPROTO_IPV6_, old ? 19 : IPV6_RECVPKTINFO_, 1), 0);
-        EQ(set_int(s6, IPPROTO_IPV6_, old ? 20 : IPV6_RECVHOPLIMIT_, 1), 0);
+        const int want_pi = old ? IPV6_2292PKTINFO_ : IPV6_PKTINFO_, want_hl = old ? IPV6_2292HOPLIMIT_ : IPV6_HOPLIMIT_;
+        EQ(set_int(s6, IPPROTO_IPV6_, old ? IPV6_2292PKTINFO_ : IPV6_RECVPKTINFO_, 1), 0);
+        EQ(set_int(s6, IPPROTO_IPV6_, old ? IPV6_2292HOPLIMIT_ : IPV6_RECVHOPLIMIT_, 1), 0);
         if (!old) EQ(set_int(s6, IPPROTO_IPV6_, IPV6_RECVTCLASS_, 1), 0);
         const int hops = 9, tclass = 0x20;
         auto ctl = gcmsg(IPPROTO_IPV6_, want_hl, &hops, 4);
@@ -944,6 +962,7 @@ int main(int argc, char** argv) {
 #ifdef __APPLE__
     (void)argc; (void)argv;
     test_apple_control_to_guest();
+    test_apple_options();
 #else
     alarm(120);
     test_option_table();

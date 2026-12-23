@@ -1,11 +1,10 @@
-// Darwin guest <-> Linux/Android host socket ABI (plat/sock_abi.h, plat/linux/sock_opts.h).
+// Darwin guest <-> Linux/Android host socket ABI (plat/sock_abi.h).
 // Everything here is a whitelist: an unknown guest number never reaches the host (guest AF 17 is
 // AF_ROUTE, host 17 is AF_PACKET). "xnu:" comments come from reading xnu-2782.1.97, not from probes.
 //
 // Interface indexes: the guest sees lo0 = 1 and en0 = 2 (kern/bsd_net.cpp). Host loopback is 1 too; any
 // other guest index is sent as 0 (the default route) and any other host index is reported as en0.
 #include "plat/sock_abi.h"
-#include "plat/linux/sock_opts.h"
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -41,9 +40,6 @@ namespace {
 
 using namespace kern::gabi;
 
-// RFC 2292 forms, what iOS binaries built without __APPLE_USE_RFC_3542 use (netinet6/in6.h).
-constexpr int kIpv6_2292PktInfo = 19, kIpv6_2292HopLimit = 20;
-constexpr int kTrafficClass = 0x1086;               // SO_TRAFFIC_CLASS (private), also a control message type
 constexpr int kTfNodelay = 4, kTfNopush = 0x1000;   // xnu tcp_var.h: getsockopt returns the flag bit
 constexpr int kLingerHz = 100;                      // SO_LINGER counts ticks, SO_LINGER_SEC seconds
 
@@ -139,8 +135,8 @@ constexpr Opt kOpts[] = {
     {IPPROTO_IPV6_, IPV6_HOPLIMIT_, IPPROTO_IPV6, IPV6_HOPLIMIT, Kind::Int},
     {IPPROTO_IPV6_, IPV6_RECVPKTINFO_, IPPROTO_IPV6, IPV6_RECVPKTINFO, Kind::Int},
     {IPPROTO_IPV6_, IPV6_PKTINFO_, IPPROTO_IPV6, IPV6_PKTINFO, Kind::PktInfo6},
-    {IPPROTO_IPV6_, kIpv6_2292PktInfo, IPPROTO_IPV6, IPV6_2292PKTINFO, Kind::Int},
-    {IPPROTO_IPV6_, kIpv6_2292HopLimit, IPPROTO_IPV6, IPV6_2292HOPLIMIT, Kind::Int},
+    {IPPROTO_IPV6_, IPV6_2292PKTINFO_, IPPROTO_IPV6, IPV6_2292PKTINFO, Kind::Int},
+    {IPPROTO_IPV6_, IPV6_2292HOPLIMIT_, IPPROTO_IPV6, IPV6_2292HOPLIMIT, Kind::Int},
     {IPPROTO_IPV6_, IPV6_BOUND_IF_, 0, 0, Kind::Ignore},
 
     {IPPROTO_TCP_, TCP_NODELAY_, IPPROTO_TCP, TCP_NODELAY, Kind::NodelayFlag},
@@ -246,12 +242,12 @@ bool cmsg_to_guest(int level, int type, const uint8_t* data, size_t n, bool is64
     }
     if (level == IPPROTO_IPV6) {
         if (type == IPV6_PKTINFO || type == IPV6_2292PKTINFO) {
-            if (!same(IPPROTO_IPV6_, type == IPV6_PKTINFO ? IPV6_PKTINFO_ : kIpv6_2292PktInfo, sizeof(in6_pktinfo))) return false;
+            if (!same(IPPROTO_IPV6_, type == IPV6_PKTINFO ? IPV6_PKTINFO_ : IPV6_2292PKTINFO_, sizeof(in6_pktinfo))) return false;
             map_index_at(out + 16, ifindex_to_guest);
             return true;
         }
         if (type == IPV6_HOPLIMIT) return same(IPPROTO_IPV6_, IPV6_HOPLIMIT_, 4);
-        if (type == IPV6_2292HOPLIMIT) return same(IPPROTO_IPV6_, kIpv6_2292HopLimit, 4);
+        if (type == IPV6_2292HOPLIMIT) return same(IPPROTO_IPV6_, IPV6_2292HOPLIMIT_, 4);
         if (type == IPV6_TCLASS) return same(IPPROTO_IPV6_, IPV6_TCLASS_, 4);
     }
     return false;
@@ -260,7 +256,7 @@ bool cmsg_to_guest(int level, int type, const uint8_t* data, size_t n, bool is64
 // One guest control message appended to `out` in host form, or dropped. 0 or errno.
 int cmsg_to_host(const cmsghdr_& h, const uint8_t* data, size_t n, std::vector<uint8_t>& out, const FdMap& fd_to_host) {
     if (h.cmsg_level == SOL_SOCKET_) {
-        if (h.cmsg_type == kTrafficClass) return 0;   // a hint
+        if (h.cmsg_type == SO_TRAFFIC_CLASS_) return 0;   // a hint
         if (h.cmsg_type != SCM_RIGHTS_) return EINVAL;   // SCM_CREDS and friends: xnu refuses them on AF_UNIX
         std::vector<int> fds(n / 4);
         if (!fds.empty()) memcpy(fds.data(), data, n);
@@ -275,13 +271,13 @@ int cmsg_to_host(const cmsghdr_& h, const uint8_t* data, size_t n, std::vector<u
         p.ipi_ifindex = (int)ifindex_to_host((uint32_t)p.ipi_ifindex);
         host_cmsg(out, IPPROTO_IP, IP_PKTINFO, &p, sizeof p);
     } else if (h.cmsg_level == IPPROTO_IPV6_) {
-        if (h.cmsg_type == IPV6_PKTINFO_ || h.cmsg_type == kIpv6_2292PktInfo) {
+        if (h.cmsg_type == IPV6_PKTINFO_ || h.cmsg_type == IPV6_2292PKTINFO_) {
             in6_pktinfo p;
             if (n != sizeof p) return EINVAL;
             memcpy(&p, data, sizeof p);
             p.ipi6_ifindex = ifindex_to_host(p.ipi6_ifindex);
             host_cmsg(out, IPPROTO_IPV6, IPV6_PKTINFO, &p, sizeof p);
-        } else if (h.cmsg_type == IPV6_HOPLIMIT_ || h.cmsg_type == kIpv6_2292HopLimit || h.cmsg_type == IPV6_TCLASS_) {
+        } else if (h.cmsg_type == IPV6_HOPLIMIT_ || h.cmsg_type == IPV6_2292HOPLIMIT_ || h.cmsg_type == IPV6_TCLASS_) {
             if (n != 4) return EINVAL;
             host_cmsg(out, IPPROTO_IPV6, h.cmsg_type == IPV6_TCLASS_ ? IPV6_TCLASS : IPV6_HOPLIMIT, data, 4);
         } else {

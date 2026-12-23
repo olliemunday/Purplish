@@ -270,6 +270,15 @@ static_assert(kern::gabi::SO_DELEGATED_UUID_ == SO_DELEGATED_UUID);
 #ifdef SO_NECP_ATTRIBUTES
 static_assert(kern::gabi::SO_NECP_ATTRIBUTES_ == SO_NECP_ATTRIBUTES);
 #endif
+#ifdef SO_TRAFFIC_CLASS
+static_assert(kern::gabi::SO_TRAFFIC_CLASS_ == SO_TRAFFIC_CLASS);
+#endif
+#ifdef IPV6_2292PKTINFO
+static_assert(kern::gabi::IPV6_2292PKTINFO_ == IPV6_2292PKTINFO);
+#endif
+#ifdef IPV6_2292HOPLIMIT
+static_assert(kern::gabi::IPV6_2292HOPLIMIT_ == IPV6_2292HOPLIMIT);
+#endif
 GABI_SAME(LOCAL_PEERCRED);
 GABI_SAME(LOCAL_PEERPID);
 GABI_SAME(LOCAL_PEEREPID);

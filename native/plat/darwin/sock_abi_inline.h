@@ -2,6 +2,7 @@
 #pragma once
 #include <cerrno>
 #include <cstring>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace plat::sock {
@@ -33,7 +34,7 @@ inline uint32_t addr_to_guest(const sockaddr* h, socklen_t hlen, void* g, uint32
 inline int control_to_host(const void* g, size_t glen, std::vector<uint8_t>& out, const FdMap& map) {
     out.clear();
     if (!glen) return 0;
-    if (!g || glen < sizeof(cmsghdr) || glen > 2048 /* MCLBYTES */) return EINVAL;
+    if (!g || glen < sizeof(cmsghdr) || glen > kGuestControlMax) return EINVAL;
     out.assign((const uint8_t*)g, (const uint8_t*)g + glen);
     for (size_t off = 0; glen - off >= sizeof(cmsghdr);) {
         cmsghdr c;
@@ -91,5 +92,49 @@ inline size_t control_to_guest(const msghdr& h, void* g, size_t cap, const FdMap
     }
     if (truncated) *truncated = (n < total && cap) || (h.msg_flags & MSG_CTRUNC);
     return n;
+}
+inline size_t control_to_guest_abi(const msghdr& h, void* g, size_t cap, const FdMap& map, bool* truncated, bool) {
+    return control_to_guest(h, g, cap, map, truncated);
+}
+// Option values are the host's, except struct timeval for a 32-bit guest (8 bytes, the host's is 16).
+inline bool opt_is_timeval32(int level, int name, const OptCtx& c) {
+    return !c.is64 && level == SOL_SOCKET && (name == SO_SNDTIMEO || name == SO_RCVTIMEO);
+}
+inline int opt_set_to_host(int level, int name, const void* gval, uint32_t glen, const OptCtx& ctx, HostOpt* out) {
+    out->level = level;
+    out->name = name;
+    out->len = glen;
+    out->ext = gval;
+    if (!opt_is_timeval32(level, name, ctx)) return 0;
+    int32_t g[2];
+    if (glen != sizeof g) return EINVAL;
+    memcpy(g, gval, sizeof g);
+    timeval tv{};
+    tv.tv_sec = g[0];
+    tv.tv_usec = g[1];
+    memcpy(out->val, &tv, sizeof tv);
+    out->len = sizeof tv;
+    out->ext = nullptr;
+    return 0;
+}
+inline int opt_get_query(int level, int name, const OptCtx&, OptQuery* q) {
+    *q = OptQuery{level, name, kOptValueMax, 0};
+    return 0;
+}
+inline int opt_value_to_guest(int level, int name, const void* hval, socklen_t hlen, const OptCtx& ctx, void* gval,
+                              uint32_t cap, uint32_t* glen) {
+    int32_t g[2];
+    if (opt_is_timeval32(level, name, ctx) && hlen >= sizeof(timeval)) {
+        timeval tv;
+        memcpy(&tv, hval, sizeof tv);
+        g[0] = (int32_t)tv.tv_sec;
+        g[1] = (int32_t)tv.tv_usec;
+        hval = g;
+        hlen = sizeof g;
+    }
+    const uint32_t n = hlen < cap ? (uint32_t)hlen : cap;
+    if (n && gval) memcpy(gval, hval, n);
+    if (glen) *glen = n;
+    return 0;
 }
 }
