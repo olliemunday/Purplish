@@ -152,7 +152,9 @@ thread_local Thread t_thread;
 // released. The caller binds what it wants afterwards.
 void flush_released(Context* c) {
     c->group->unflushed = nullptr;
-    if (!c->lost && eglMakeCurrent(display().dpy, c->surface, c->surface, c->ctx)) glFlush();
+    if (c->lost) return;
+    if (eglMakeCurrent(display().dpy, c->surface, c->surface, c->ctx)) glFlush();
+    else fprintf(stderr, "[gles-egl] pending work of a released context not flushed: 0x%x\n", eglGetError());
 }
 
 // This thread is about to stop having `c` current.
