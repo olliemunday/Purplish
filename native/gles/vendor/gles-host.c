@@ -2173,6 +2173,13 @@ static void gles_draw_sized_points(CPUState *cpu, uint32_t first,
  * ponytail: immediate mode; a VBO path only matters if a game DrawTex-es
  * thousands of sprites a frame.
  */
+#ifdef GLES_HOST_EGL
+static const GLint *gles_es1_crop(GLuint texture)
+{
+    return gh.crop ? g_hash_table_lookup(gh.crop, GUINT_TO_POINTER((guint)texture)) : NULL;
+}
+#endif
+
 static void gles_draw_tex(float x, float y, float z, float w, float h)
 {
 #ifndef GLES_HOST_EAGL
@@ -2246,6 +2253,9 @@ static void gles_draw_tex(float x, float y, float z, float w, float h)
     glMatrixMode(mode);
     glPopAttrib();
 #else
+#ifdef GLES_HOST_EGL
+    if (gles_es1 && w != 0 && h != 0) es1_DrawTexf(x, y, z, w, h, gles_es1_crop);
+#endif
     (void)x; (void)y; (void)z; (void)w; (void)h;
 #endif
 }

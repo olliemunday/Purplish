@@ -18,8 +18,8 @@ extern "C" {
 
 /* A new context: ES 3 when es2 (an ES 2.0 guest), else ES 1.1. sharegroup: one returned earlier for a
  * context of the same API, or NULL. On success returns the context and, if sharegroup_out, the
- * retained sharegroup it is in. Initialises EGL on first use. NULL on failure, which for ES 1.1 includes
- * a host driver without it (there is no ES1-on-ES2 translation). */
+ * retained sharegroup it is in. Initialises EGL on first use. NULL on failure. An ES 1.1 context is the
+ * driver's, or an ES 3 one under the layer of es1_gl.h (egl_ctx.cpp's es1_mode). */
 void *gles_egl_create(bool es2, void *sharegroup, void **sharegroup_out);
 /* On this thread; NULL releases (which flushes). False: the context is current on another thread, or
  * lost (every later call on it fails too). */
@@ -32,8 +32,8 @@ bool gles_egl_current_es1(void);        /* this thread's context is an ES 1.1 on
  * listed). When not, the bridge swaps red and blue itself on upload. */
 bool gles_egl_bgra_in_rgba(void);
 
-/* Whether the host has an OpenGL ES 1.1 the bridge can use (with OES_framebuffer_object; tried once). When not, ES1 guest contexts are refused when the guest
- * makes them, as an unsupported API. PURPLISH_GL_ES1=0 says no. */
+/* Whether ES1 guests get contexts (decided once, on the first ask or ES 1.1 context). When not, they are
+ * refused when the guest makes them, as an unsupported API. PURPLISH_GL_ES1=0 says no. */
 bool gles_egl_es1(void);
 /* PURPLISH_GL_EGL_KEEP=1: the bridge leaves a context current between calls. Only for guests whose
  * contexts never move between host threads; a move then fails. Default 0. */

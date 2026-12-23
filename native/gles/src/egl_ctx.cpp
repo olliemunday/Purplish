@@ -3,9 +3,9 @@
  * made current without a surface (EGL_KHR_surfaceless_context), or on a 1x1 pbuffer of their own where
  * that is missing (PURPLISH_GL_EGL_PBUFFER=1 forces it).
  *
- * OpenGL ES 1.1 is the host driver's own, as on iPhone (kEAGLRenderingAPIOpenGLES1); the choice is in
- * gles_egl_create alone. Android's drivers (or ANGLE) and Mesa builds with GLES1 have it; some Mesa
- * packages are built without, and then only ES 2.0 guests get contexts.
+ * OpenGL ES 1.1 is the host driver's own, as on iPhone (kEAGLRenderingAPIOpenGLES1), where that passes
+ * a short test; else the context is an ES 3 one with the layer of es1_gl.h, which the bridge's calls then
+ * go to (es1_mode). PURPLISH_GL_ES1: 0 refuses ES1 guests, "layer" and "driver" choose.
  *
  * The bridge binds a context and lets it go again around every guest GL trap, and letting go flushes by
  * default: the driver then submits the trap's few commands on their own (on a tiled GPU that also splits
@@ -22,6 +22,8 @@
  */
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <GLES/gl.h>
+#include <GLES/glext.h>
 #include <GLES2/gl2.h>
 
 #include <atomic>
@@ -30,6 +32,7 @@
 #include <cstring>
 
 #include "egl_ctx.h"
+#include "es1_gl.h"
 
 #ifndef EGL_PLATFORM_SURFACELESS_MESA
 #define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
@@ -54,7 +57,9 @@ struct Group {
     Context* unflushed = nullptr;   // released without a flush; only one can be, since binding a sibling flushes it
     std::atomic<int> refs{1};
     EGLContext root = EGL_NO_CONTEXT;
-    bool es2 = false;
+    bool es2 = false;               // the guest's API
+    bool es3 = false;               // the host context's version: also an ES1 guest's under the layer
+    es1_share* share1 = nullptr;    // the layer's
 };
 
 struct Context {
@@ -64,6 +69,7 @@ struct Context {
     Group* group = nullptr;
     bool fresh = true;
     bool no_flush = false;          // its release keeps the pending commands
+    es1_context* es1 = nullptr;     // the layer's state, of an ES1 guest's ES 3 context
     std::atomic<bool> lost{false};
 };
 
@@ -157,6 +163,7 @@ void leaving(Context* c) {
 void group_unref(Group* g) {
     if (--g->refs) return;
     eglDestroyContext(display().dpy, g->root);
+    if (g->share1) es1_share_free(g->share1);
     delete g;
 }
 
@@ -188,17 +195,22 @@ void probe_bgra(bool es3) {
 
 extern "C" {
 
-void* gles_egl_create(bool es2, void* sharegroup, void** sharegroup_out) {
+}  // extern "C"
+
+namespace {
+
+// A context for a guest of API es2, on a host context of ES 3 (es3) or ES 1.1; layer: the ES 1.1 layer's.
+void* create_context(bool es2, bool es3, bool layer, void* sharegroup, void** sharegroup_out) {
     Display& d = display();
     if (d.dpy == EGL_NO_DISPLAY) return nullptr;
     t_thread.used = true;
     eglBindAPI(EGL_OPENGL_ES_API);   // per thread
 
     Group* g = static_cast<Group*>(sharegroup);
-    if (g && (g->tag != kGroupTag || g->es2 != es2)) return nullptr;
+    if (g && (g->tag != kGroupTag || g->es2 != es2 || g->es3 != es3)) return nullptr;
     EGLConfig config;
-    const int version = es2 ? 3 : 1;
-    if (!choose_config(d, es2, &config)) {
+    const int version = es3 ? 3 : 1;
+    if (!choose_config(d, es3, &config)) {
         fprintf(stderr, "[gles-egl] no config for OpenGL ES %d\n", version);
         return nullptr;
     }
@@ -213,6 +225,8 @@ void* gles_egl_create(bool es2, void* sharegroup, void** sharegroup_out) {
         g = new Group;
         g->root = root;
         g->es2 = es2;
+        g->es3 = es3;
+        if (layer) g->share1 = es1_share_new();
     } else {
         g->refs++;
     }
@@ -236,6 +250,11 @@ void* gles_egl_create(bool es2, void* sharegroup, void** sharegroup_out) {
         if (new_group) group_unref(g);        // and ours
         return nullptr;
     }
+    if (layer && !(c->es1 = es1_context_new(g->share1))) {
+        gles_egl_release(c);
+        if (new_group) group_unref(g);
+        return nullptr;
+    }
     // A new group's first ref (ours) goes to the caller as *sharegroup_out; the context holds its own.
     if (new_group) g->refs++;
     if (sharegroup_out) {
@@ -247,12 +266,115 @@ void* gles_egl_create(bool es2, void* sharegroup, void** sharegroup_out) {
     return c;
 }
 
+// The driver's ES 1.1 does what the bridge and iOS need of it, tried on a context of its own; why not.
+// Android emulator: its software driver has ES1 contexts without OES_framebuffer_object (and hands out the
+// entry points all the same), its host-GPU driver refuses glAlphaFunc and ignores GL_DECAL.
+const char* driver_es1_problem() {
+    void* before = gles_egl_get_current();
+    void* group = nullptr;
+    void* c = create_context(false, false, false, nullptr, &group);
+    const char* problem = "no context";
+    if (c && gles_egl_set_current(c)) {
+        const char* list = (const char*)glGetString(GL_EXTENSIONS);
+        auto gen_fb = (PFNGLGENFRAMEBUFFERSOESPROC)eglGetProcAddress("glGenFramebuffersOES");
+        auto bind_fb = (PFNGLBINDFRAMEBUFFEROESPROC)eglGetProcAddress("glBindFramebufferOES");
+        auto gen_rb = (PFNGLGENRENDERBUFFERSOESPROC)eglGetProcAddress("glGenRenderbuffersOES");
+        auto bind_rb = (PFNGLBINDRENDERBUFFEROESPROC)eglGetProcAddress("glBindRenderbufferOES");
+        auto storage = (PFNGLRENDERBUFFERSTORAGEOESPROC)eglGetProcAddress("glRenderbufferStorageOES");
+        auto attach = (PFNGLFRAMEBUFFERRENDERBUFFEROESPROC)eglGetProcAddress("glFramebufferRenderbufferOES");
+        auto del_fb = (PFNGLDELETEFRAMEBUFFERSOESPROC)eglGetProcAddress("glDeleteFramebuffersOES");
+        auto del_rb = (PFNGLDELETERENDERBUFFERSOESPROC)eglGetProcAddress("glDeleteRenderbuffersOES");
+        if (!list || !strstr(list, "GL_OES_framebuffer_object") || !gen_fb || !bind_fb || !gen_rb || !bind_rb ||
+            !storage || !attach || !del_fb || !del_rb) {
+            problem = "no OES_framebuffer_object";
+        } else {
+            GLuint fb = 0, rb = 0, tex = 0;
+            gen_fb(1, &fb);
+            bind_fb(GL_FRAMEBUFFER_OES, fb);
+            gen_rb(1, &rb);
+            bind_rb(GL_RENDERBUFFER_OES, rb);
+            storage(GL_RENDERBUFFER_OES, GL_RGBA4_OES, 1, 1);
+            attach(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, rb);
+            while (glGetError() != GL_NO_ERROR) {}
+            glAlphaFunc(GL_GREATER, 0.1f);
+            const bool alpha_ok = glGetError() == GL_NO_ERROR;
+            // DECAL: a half-transparent red texel over green is half of each.
+            static const uint8_t texel[4] = {255, 0, 0, 128};
+            static const float quad[8] = {-1, -1, 1, -1, -1, 1, 1, 1}, uv[8] = {};
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+            glEnable(GL_TEXTURE_2D);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+            glViewport(0, 0, 1, 1);
+            glColor4f(0, 1, 0, 1);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            glVertexPointer(2, GL_FLOAT, 0, quad);
+            glTexCoordPointer(2, GL_FLOAT, 0, uv);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            uint8_t px[4] = {};
+            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            const bool decal_ok = px[0] > 90 && px[0] < 170 && px[1] > 90 && px[1] < 170;
+            problem = !alpha_ok ? "glAlphaFunc refused" : !decal_ok ? "GL_DECAL drawn wrong" : nullptr;
+            glDeleteTextures(1, &tex);
+            bind_fb(GL_FRAMEBUFFER_OES, 0);
+            del_fb(1, &fb);
+            del_rb(1, &rb);
+        }
+    }
+    gles_egl_set_current(before);
+    gles_egl_release(c);
+    gles_egl_release(group);
+    return problem;
+}
+
+enum class Es1 { kNone, kDriver, kLayer };
+
+// How ES1 guest contexts are made, decided once.
+Es1 es1_mode() {
+    static const Es1 mode = [] {
+        const char* e = getenv("PURPLISH_GL_ES1");
+        const bool layer = e && !strcmp(e, "layer"), driver = e && !strcmp(e, "driver");
+        if (e && !layer && !driver && !strcmp(e, "0")) {
+            fprintf(stderr, "[gles-egl] OpenGL ES 1.1 guests refused (PURPLISH_GL_ES1=0)\n");
+            return Es1::kNone;
+        }
+        const char* problem = layer ? "PURPLISH_GL_ES1=layer" : driver_es1_problem();
+        if (driver && problem) {
+            fprintf(stderr, "[gles-egl] OpenGL ES 1.1 guests refused (PURPLISH_GL_ES1=driver, driver: %s)\n", problem);
+            return Es1::kNone;
+        }
+        if (problem) {
+            fprintf(stderr, "[gles-es1] OpenGL ES 1.1 guests are drawn with ES 3 (%s)\n", problem);
+            return Es1::kLayer;
+        }
+        fprintf(stderr, "[gles-egl] OpenGL ES 1.1 guests use the driver's ES 1.1 (%s)\n",
+                driver ? "PURPLISH_GL_ES1=driver" : "it passed the test");
+        return Es1::kDriver;
+    }();
+    return mode;
+}
+
+}  // namespace
+
+extern "C" {
+
+void* gles_egl_create(bool es2, void* sharegroup, void** sharegroup_out) {
+    if (es2) return create_context(true, true, false, sharegroup, sharegroup_out);
+    const Es1 mode = es1_mode();
+    if (mode == Es1::kNone) return nullptr;
+    return create_context(false, mode == Es1::kLayer, mode == Es1::kLayer, sharegroup, sharegroup_out);
+}
+
 bool gles_egl_set_current(void* ctx) {
     Context* c = static_cast<Context*>(ctx);
     if (!c) {
         if (!t_thread.used) return true;
         leaving(t_thread.current);
         t_thread.current = nullptr;
+        gles_es1 = nullptr;
         return eglMakeCurrent(display().dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     }
     if (c->lost) return false;
@@ -269,6 +391,7 @@ bool gles_egl_set_current(void* ctx) {
         return false;
     }
     t_thread.current = c;
+    gles_es1 = c->es1;
     if (c->group->unflushed == c) c->group->unflushed = nullptr;
     if (c->fresh) {
         c->fresh = false;
@@ -276,7 +399,7 @@ bool gles_egl_set_current(void* ctx) {
             glViewport(0, 0, 0, 0);
             glScissor(0, 0, 0, 0);
         }
-        probe_bgra(c->group->es2);
+        probe_bgra(c->group->es3);
     }
     return true;
 }
@@ -285,7 +408,7 @@ void* gles_egl_get_current(void) {
     return t_thread.used && eglGetCurrentContext() != EGL_NO_CONTEXT ? t_thread.current : nullptr;
 }
 
-bool gles_egl_bgra_in_rgba(void) { return t_thread.current && g_bgra[t_thread.current->group->es2] > 0; }
+bool gles_egl_bgra_in_rgba(void) { return t_thread.current && g_bgra[t_thread.current->group->es3] > 0; }
 
 bool gles_egl_current_es1(void) { return t_thread.current && !t_thread.current->group->es2; }
 
@@ -294,6 +417,7 @@ void gles_egl_release_thread(void) {
     eglReleaseThread();
     t_thread.current = nullptr;
     t_thread.used = false;
+    gles_es1 = nullptr;
 }
 
 void gles_egl_release(void* obj) {
@@ -307,6 +431,13 @@ void gles_egl_release(void* obj) {
     Context* c = static_cast<Context*>(obj);
     Display& d = display();
     if (t_thread.current == c && eglGetCurrentContext() == c->ctx) gles_egl_set_current(nullptr);
+    if (c->es1) {   // its programs are the group's objects: delete them on it
+        void* before = gles_egl_get_current();
+        const bool current = gles_egl_set_current(c);
+        es1_context_free(c->es1, current);
+        c->es1 = nullptr;
+        gles_egl_set_current(before);
+    }
     if (c->group->unflushed == c) {   // its objects may live on in the group
         Context* before = t_thread.current;
         t_thread.used = true;
@@ -323,28 +454,7 @@ void gles_egl_release(void* obj) {
     delete c;
 }
 
-bool gles_egl_es1(void) {
-    static const bool have = [] {
-        const char* e = getenv("PURPLISH_GL_ES1");
-        if (e && !atoi(e)) return false;
-        void* group = nullptr;
-        void* c = gles_egl_create(false, nullptr, &group);
-        // The bridge draws into framebuffer objects, an extension in ES 1.1: the Android emulator has ES1
-        // contexts without it (and hands out its entry points all the same).
-        bool fbo = false;
-        void* before = gles_egl_get_current();
-        if (c && gles_egl_set_current(c)) {
-            const char* list = (const char*)glGetString(GL_EXTENSIONS);
-            fbo = list && strstr(list, "GL_OES_framebuffer_object");
-            gles_egl_set_current(before);
-            if (!fbo) fprintf(stderr, "[gles-egl] OpenGL ES 1.1 here has no OES_framebuffer_object: ES1 refused\n");
-        }
-        gles_egl_release(c);
-        gles_egl_release(group);
-        return fbo;
-    }();
-    return have;
-}
+bool gles_egl_es1(void) { return es1_mode() != Es1::kNone; }
 
 bool gles_egl_keep_current(void) {
     static const bool keep = env_on("PURPLISH_GL_EGL_KEEP");
@@ -353,6 +463,8 @@ bool gles_egl_keep_current(void) {
 
 void* gles_egl_proc(const char* name) {
     if (display().dpy == EGL_NO_DISPLAY) return nullptr;
+    if (es1_mode() == Es1::kLayer)
+        if (void* p = es1_proc(name)) return p;
     return reinterpret_cast<void*>(eglGetProcAddress(name));
 }
 
