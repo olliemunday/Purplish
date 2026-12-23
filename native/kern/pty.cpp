@@ -21,6 +21,7 @@
 #include <mutex>
 #include <vector>
 
+#include "kern/guest_abi.h"
 #include "kern/hostio.h"
 
 namespace kern {
@@ -68,7 +69,15 @@ struct PtyEnd {
         if (master) { p->master_open = false; return; }
         // Last slave gone (its host fd is already closed: ~HostFile closes fd before its members):
         // drop our copy too, so the master reads EOF (ptmx_read: !TS_CONNECTED).
-        if (--p->slaves == 0 && p->s >= 0) { hostio::close(p->s); p->s = -1; }
+        if (--p->slaves == 0 && p->s >= 0) {
+#ifndef __APPLE__
+            // Linux gives the master ECONNRESET, not EOF, if its peer closes with input unread.
+            char b[4096];
+            while (hostio::recvfrom(p->s, b, sizeof b, MSG_DONTWAIT, nullptr, nullptr) > 0) {}
+#endif
+            hostio::close(p->s);
+            p->s = -1;
+        }
     }
 };
 
@@ -199,7 +208,7 @@ void input(Pty& p, const uint8_t* b, size_t n, std::string& in, std::string& ech
             c = '\r';
         }
         if (t.lflag & kISIG) {
-            int sig = is_cc(t, kVINTR, c) ? SIGINT : is_cc(t, kVQUIT, c) ? SIGQUIT : is_cc(t, kVSUSP, c) ? SIGTSTP : 0;
+            int sig = is_cc(t, kVINTR, c) ? gabi::SIGINT_ : is_cc(t, kVQUIT, c) ? gabi::SIGQUIT_ : is_cc(t, kVSUSP, c) ? gabi::SIGTSTP_ : 0;
             if (sig) {
                 if (!(t.lflag & kNOFLSH)) { p.line.clear(); in.clear(); drain(p.s); }
                 if (doecho) echo_char(t, echo, c);
@@ -268,14 +277,14 @@ bool open_slave(Kernel& k, const std::shared_ptr<Pty>& p, int flags, Ret& r) {
         if (fd < 0) { r = Ret::fail(errno); return true; }
         p->slaves++;
         Task& t = k.task();
-        if (!(flags & O_NOCTTY) && session_of(t) == t.pid && !p->sid && !has_ctty) {
+        if (!(flags & gabi::O_NOCTTY_) && session_of(t) == t.pid && !p->sid && !has_ctty) {
             p->sid = t.pid;
             p->pgrp = pgrp_of(t);
         }
     }
-    if (flags & O_NONBLOCK) hostio::fcntl(fd, F_SETFL, hostio::fcntl(fd, F_GETFL) | O_NONBLOCK);
+    if (flags & gabi::O_NONBLOCK_) hostio::fcntl(fd, F_SETFL, hostio::fcntl(fd, F_GETFL) | O_NONBLOCK);
     auto f = new_end(fd, p, false);
-    int gfd = k.task().fds.install(f, 0, (flags & O_CLOEXEC) != 0);
+    int gfd = k.task().fds.install(f, 0, (flags & gabi::O_CLOEXEC_) != 0);
     r = gfd < 0 ? Ret::fail(EMFILE) : Ret::ok(gfd);
     return true;
 }
@@ -302,9 +311,9 @@ bool open_hook(Kernel& k, const std::string& guest_path, int flags, Ret& r) {
             p->idx = idx;
             g_ptys[idx] = p;
         }
-        if (flags & O_NONBLOCK) hostio::fcntl(p->m, F_SETFL, hostio::fcntl(p->m, F_GETFL) | O_NONBLOCK);
+        if (flags & gabi::O_NONBLOCK_) hostio::fcntl(p->m, F_SETFL, hostio::fcntl(p->m, F_GETFL) | O_NONBLOCK);
         auto f = new_end(p->m, p, true);
-        int gfd = k.task().fds.install(f, 0, (flags & O_CLOEXEC) != 0);
+        int gfd = k.task().fds.install(f, 0, (flags & gabi::O_CLOEXEC_) != 0);
         r = gfd < 0 ? Ret::fail(EMFILE) : Ret::ok(gfd);
         if (k.trace) fprintf(stderr, "[pty] %d open /dev/ptmx -> fd %d (ttys%03d)\n", k.task().pid, gfd, p->idx);
         return true;
@@ -318,7 +327,7 @@ bool open_hook(Kernel& k, const std::string& guest_path, int flags, Ret& r) {
     if (g == "/dev/tty") {   // cttyopen: the caller's controlling terminal, if it is one of ours
         auto p = ctty_of(k.task());
         if (!p) return false;   // host /dev/tty path (vfs.cpp)
-        return open_slave(k, p, flags | O_NOCTTY, r);
+        return open_slave(k, p, flags | gabi::O_NOCTTY_, r);
     }
     return false;
 }
@@ -413,7 +422,7 @@ bool ioctl_hook(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, Ret& r) {
             memcpy(p.ws, w, sizeof w);
             pg = p.pgrp;
         }
-        if (changed) signal_pgrp(k, pg, SIGWINCH);
+        if (changed) signal_pgrp(k, pg, gabi::SIGWINCH_);
         r = Ret::ok(0);
         return true;
     }
@@ -497,11 +506,20 @@ bool ioctl_hook(Kernel& k, HostFile& f, uint32_t cmd, uint32_t arg, Ret& r) {
     return false;   // FIONBIO, FIONREAD, FIOCLEX...: the generic handlers work on the host socket
 }
 
+// st_rdev goes to the guest, so it is Darwin's encoding (major << 24 | minor), not the host's.
+static inline dev_t tty_dev(int major, int minor) {
+#ifdef __APPLE__
+    return makedev(major, minor);
+#else
+    return (dev_t)major << 24 | (dev_t)minor;
+#endif
+}
+
 bool fstat_hook(HostFile& f, struct stat& s) {
     if (!f.pty) return false;
     // ptmx and ptsd majors are dynamic in xnu (cdevsw_add(-15)); the first free slots on iOS 6 are 15 / 16.
     s.st_mode = S_IFCHR | (f.pty->master ? 0666 : f.pty->p->mode);
-    s.st_rdev = f.pty->master ? makedev(15, 0) : makedev(16, f.pty->p->idx);
+    s.st_rdev = f.pty->master ? tty_dev(15, 0) : tty_dev(16, f.pty->p->idx);
     if (!f.pty->master) { s.st_uid = f.pty->p->uid; s.st_gid = f.pty->p->gid; }
     s.st_size = 0;
     s.st_blocks = 0;
@@ -538,7 +556,7 @@ bool stat_hook(Kernel& k, const std::string& guest_path, struct stat& s) {
     const int idx = p ? p->idx : -1;
     memset(&s, 0, sizeof s);
     s.st_mode = S_IFCHR | (p ? p->mode : 0666);
-    s.st_rdev = idx < 0 ? makedev(15, 0) : makedev(16, idx);
+    s.st_rdev = idx < 0 ? tty_dev(15, 0) : tty_dev(16, idx);
     s.st_nlink = 1;
     s.st_uid = p ? p->uid : 0;
     s.st_gid = p ? p->gid : 4;   // tty
