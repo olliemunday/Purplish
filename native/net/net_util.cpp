@@ -97,9 +97,25 @@ void reset_caches() {
     for (auto& f : resets()) f();
 }
 
+// Nested deeper than NSJSONSerialization allows: nlohmann copies a tree by recursion and would run out of stack.
+static bool too_deep(const std::string& text) {
+    int depth = 0;
+    for (size_t i = 0; i < text.size(); i++) {
+        const char c = text[i];
+        if (c == '"') {
+            for (i++; i < text.size() && text[i] != '"'; i++)
+                if (text[i] == '\\') i++;
+        } else if (c == '[' || c == '{') {
+            if (++depth > 513) return true;
+        } else if (c == ']' || c == '}') depth--;
+    }
+    return false;
+}
 Json parse(const std::string& text) {
+    if (too_deep(text)) return {};
     Json j = Json::parse(text, nullptr, false);
-    return j.is_discarded() ? Json() : j;
+    if (j.is_discarded()) return {};
+    return j;
 }
 const Json& field(const Json& obj, const char* key) {
     if (!obj.is_object()) return kNull;

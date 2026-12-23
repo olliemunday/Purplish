@@ -272,7 +272,7 @@ struct Mutator {
             case 6: s.resize(pick((unsigned)s.size())); break;                                   // cut off
             case 7: for (int i = 0; i < 8; i++) s[pick((unsigned)s.size())] = (char)rng(); break;   // noise, bad UTF-8
             case 8: s.insert(pick((unsigned)s.size()), "\xff\xfe\xc0\x80"); break;
-            default: s = pick(2) ? std::string(100000, '[') : "{\"results\":1e999999}"; break;
+            default: s = pick(2) ? "{\"results\":" + std::string(100000, '[') + std::string(100000, ']') + "}" : "{\"results\":1e999999}"; break;
         }
         return s;
     }
@@ -518,6 +518,17 @@ void sample_checks() {
     expect("tile error", one(cases[18]), "503 Service Unavailable");
     expect("no places", one(cases[23]), none.c_str());
     for (int i : {26, 31, 36, 37, 40}) expect("no answer", one(cases[i]), "ok=0");
+
+    // A reply that is valid but nested too deep counts as no reply (copying it would overflow the stack).
+    const std::string nest = std::string(200000, '[') + std::string(200000, ']');
+    const std::string deep = R"({"current":{},"daily":{},"results":[],"chart":{"result":[{"meta":)" + nest +
+                             R"(}]},"query":{"pages":)" + nest + R"(},"claims":{},"features":)" + nest + "}";
+    net::util::set_transport([&](const std::string&) -> Got { return {200, deep, "application/json", ""}; });
+    for (int i : {0, 2, 7, 9, 15, 23, 26, 36, 37})
+        expect("deep reply", one(cases[i]), i == 2 ? "<results><results></results>" : i == 9 ? "<list></list>" : i == 23 ? "200 OK" : i == 0 ? "<results></results>" : "ok=0");
+    auto depth = [](int n) { return net::util::parse(std::string(n, '[') + std::string(n, ']')).is_array(); };
+    if (!depth(513) || depth(514)) g_failures++, puts("FAIL nesting limit");
+    if (!net::util::parse("{\"a\":\"" + std::string(600, '[') + "\\\"[\"}").is_object()) g_failures++, puts("FAIL brackets in a string");
 
     // A megabyte of request must not exhaust a stack.
     use_samples();
