@@ -24,13 +24,16 @@ namespace {
 std::mutex g_mu;
 std::string g_proc = "/proc", g_cgroup = "/sys/fs/cgroup";
 std::atomic<uint64_t> g_limit{0};
-// smaps_rollup walks every page table under the mmap lock: 12 ms for a booted iOS 6 (830 MB resident), which
-// the governor's polling turned into 2% of a core with the guest idle. Keep the answer for half a second (the
-// governor looks again 1 s after a kill and must see the memory gone), and longer while the resident size from
-// statm stays within kPssStep of what it was at that read.
+// smaps_rollup walks every page table under the mmap lock: 12 ms for a booted iOS 6 (830 MB resident), and the
+// governor asks every 250 ms. So between reads the footprint is the last Pss plus the change in statm's resident
+// size. It is read again after kPssMaxAge, and sooner once the resident size has moved too far: kPssStepNear while
+// little memory is left (the governor's thresholds start at 1000 MB), kPssStepFar otherwise.
 uint64_t g_pss = 0, g_pss_resident = 0;   // bytes; g_pss_resident: statm's figure when g_pss was read
 std::chrono::steady_clock::time_point g_pss_at{};
-constexpr uint64_t kPssStep = 4ull << 20;
+constexpr auto kPssMaxAge = std::chrono::seconds(30);
+constexpr auto kPssGapNear = std::chrono::milliseconds(500), kPssGapFar = std::chrono::milliseconds(2000);
+constexpr uint64_t kPssStepNear = 4ull << 20, kPssStepFar = 32ull << 20;
+constexpr int64_t kPssNear = 1536ll << 20;
 
 bool read_file(const std::string& path, std::string* out) {
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -138,24 +141,6 @@ bool mem_info(MemInfo* out) {
     if (!size) { errno = EIO; return false; }
     out->virtual_size = size * page_size();
 
-    const auto now = std::chrono::steady_clock::now();
-    const uint64_t rss = resident * page_size();
-    const bool moved = rss > g_pss_resident + kPssStep || rss + kPssStep < g_pss_resident;
-    if (g_pss_at == std::chrono::steady_clock::time_point{} || now - g_pss_at >= std::chrono::seconds(5) ||
-        (moved && now - g_pss_at >= std::chrono::milliseconds(500))) {
-        std::string roll;
-        uint64_t pss = 0, swap = 0;
-        if (read_file(g_proc + "/self/smaps_rollup", &roll) && field(roll, "Pss:", &pss)) {
-            field(roll, "SwapPss:", &swap);   // swapped (zram) pages are still ours, as Darwin counts compressed ones
-            g_pss = (pss + swap) << 10;
-        } else {
-            g_pss = rss;   // counts an aliased page once per view: too high, never too low
-        }
-        g_pss_resident = rss;
-        g_pss_at = now;
-    }
-    out->footprint = g_pss;
-
     const uint64_t range = va_range();
     if (range > out->virtual_size) out->va_free = (int64_t)(range - out->virtual_size);
     struct rlimit rl{};
@@ -175,7 +160,33 @@ bool mem_info(MemInfo* out) {
         if (sysinfo(&si) == 0) take((int64_t)(((uint64_t)si.freeram + si.bufferram) * (si.mem_unit ? si.mem_unit : 1)));
     }
     take(cgroup_headroom());
-    if (const uint64_t lim = g_limit.load(std::memory_order_relaxed)) take(lim > out->footprint ? (int64_t)(lim - out->footprint) : 0);
+
+    const uint64_t rss = resident * page_size();
+    const uint64_t limit = g_limit.load(std::memory_order_relaxed);
+    auto estimate = [&]() -> uint64_t {
+        if (rss >= g_pss_resident) return g_pss + (rss - g_pss_resident);
+        const uint64_t down = g_pss_resident - rss;
+        return g_pss > down ? g_pss - down : 0;
+    };
+    const auto now = std::chrono::steady_clock::now();
+    const auto age = now - g_pss_at;
+    const bool near = (avail >= 0 && avail < kPssNear) || (limit && limit < estimate() + (uint64_t)kPssNear);
+    const uint64_t moved = rss > g_pss_resident ? rss - g_pss_resident : g_pss_resident - rss;
+    if (g_pss_at == std::chrono::steady_clock::time_point{} || age >= kPssMaxAge ||
+        (moved > (near ? kPssStepNear : kPssStepFar) && age >= (near ? kPssGapNear : kPssGapFar))) {
+        std::string roll;
+        uint64_t pss = 0, swap = 0;
+        if (read_file(g_proc + "/self/smaps_rollup", &roll) && field(roll, "Pss:", &pss)) {
+            field(roll, "SwapPss:", &swap);   // swapped (zram) pages are still ours, as Darwin counts compressed ones
+            g_pss = (pss + swap) << 10;
+        } else {
+            g_pss = rss;   // counts an aliased page once per view: too high, never too low
+        }
+        g_pss_resident = rss;
+        g_pss_at = now;
+    }
+    out->footprint = estimate();
+    if (limit) take(limit > out->footprint ? (int64_t)(limit - out->footprint) : 0);
     out->ram_available = avail;
     return true;
 }
