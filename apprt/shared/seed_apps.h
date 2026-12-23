@@ -24,6 +24,7 @@ struct Boot {
 bool seed(const Boot& boot, std::string* error);
 bool seeded(const std::string& overlay);           // an earlier boot put the installer into this overlay
 void set_home(std::function<void()> press);        // the App Store presses Home after a purchase
+void stopping();   // the run is ending: says which install it cuts off (signals are caught without this)
 
 // Copies the IPA at path into the running guest's inbox; *name is what the guest's status lines call it.
 // Refused while another install is in progress.

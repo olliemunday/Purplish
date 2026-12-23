@@ -765,6 +765,13 @@ int main(int argc, char** argv) {
         // Also publishes CMHIDTouchscreen / CMHIDButtons, and on iOS 4+ CMHIDAccelerometer / CMHIDGyro
         // (motion events use each version's IOHIDEvent layout; iOS 3 has no gyro and stays without).
         hid::registerUserClients(hidDev, motion_sensors(), profile::os().version[0] == '6');
+#ifdef PURPLISH_SEED_APPS   // T43: the App Store goes Home after a purchase
+        seed_apps::set_home([hidDev] {
+            hidDev->button(hid::Button::Home, true);
+            usleep(120000);
+            hidDev->button(hid::Button::Home, false);
+        });
+#endif
     }
     // Networking (net/): en0 Wi-Fi over host sockets; seeds the overlay's network preferences and
     // publishes the Wi-Fi IOKit entries (before load_device_tree). --net off: lo0 only.
@@ -1178,6 +1185,9 @@ int main(int argc, char** argv) {
         stats_exit();
         cpu::jit_pcache_finish();
         perf::flush_exit();   // IOSUSER_PERF: last [perf] line, pending [jank]s, [perf-hist]
+#ifdef PURPLISH_SEED_APPS   // T43: an install cut off by this exit is reported
+        seed_apps::stopping();
+#endif
         if (getenv("IOSUSER_DUMP_THREADS")) k.dump_threads();
         size_t live_tasks = 0, live_threads = 0;
         {

@@ -3,6 +3,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -237,6 +238,39 @@ bool locked_by_other(const std::string& overlay) {
     return flock(fd.fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;
 }
 
+// The line to print if this process ends while an install is under way. A signal handler reads it.
+char g_cut_line[320];
+std::atomic<int> g_cut_len{0};
+
+void say_cut() {
+    const int n = g_cut_len.exchange(0);
+    if (n > 0 && write(2, g_cut_line, (size_t)n) < 0) {}
+}
+
+void on_stop_signal(int sig) {
+    say_cut();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void watch_for_stop(const std::string& name) {
+    static bool hooked = false;
+    if (!hooked) {
+        hooked = true;
+        for (int sig : {SIGINT, SIGTERM, SIGHUP}) {
+            struct sigaction old{};
+            if (sigaction(sig, nullptr, &old) != 0 || old.sa_handler != SIG_DFL) continue;   // taken: leave it
+            struct sigaction sa{};
+            sa.sa_handler = on_stop_signal;
+            sigaction(sig, &sa, nullptr);
+        }
+    }
+    g_cut_len = 0;
+    int n = snprintf(g_cut_line, sizeof g_cut_line,
+                     "[install] FAILED %s: ios-user was stopped before iOS reported it installed; install it again\n", name.c_str());
+    g_cut_len = n < (int)sizeof g_cut_line ? n : (int)sizeof g_cut_line - 1;
+}
+
 // Hand over one IPA and follow it, with the fixed DONE / FAILED lines.
 bool install_one(const std::string& overlay, const std::string& path, const std::function<bool()>& stop) {
     const double t0 = now_s();
@@ -244,7 +278,10 @@ bool install_one(const std::string& overlay, const std::string& path, const std:
     ipa_read_info(path, &bundle, nullptr, &title, nullptr);
     if (hand_over(overlay, path, &name, &error)) {
         logf("%s: %s (%s) handed to iOS", name.c_str(), title.c_str(), bundle.c_str());
-        if (follow(overlay, name, stop, &error)) {
+        watch_for_stop(name);
+        const bool ok = follow(overlay, name, stop, &error);
+        g_cut_len = 0;
+        if (ok) {
             logf("DONE %s: installed %s in %.0f s", name.c_str(), bundle.c_str(), now_s() - t0);
             return true;
         }
@@ -285,7 +322,7 @@ bool seed(const Boot& b, std::string* error) {
     struct stat st;
     if (fstatat(sbin.fd, "syslogd.real", &st, AT_SYMLINK_NOFOLLOW) != 0 &&
         !put_file(sbin.fd, "syslogd.real", syslogd.c_str(), "", 0755))
-        return fail("cannot copy " + syslogd + " (" + strerror(errno) + ")");
+        return fail(std::string("cannot copy iOS's syslogd into the overlay (") + strerror(errno) + ")");
     if (!put_file(bin.fd, "appinstalld", inst.c_str(), "", 0755) || !put_file(sbin.fd, "syslogd", wrap.c_str(), "", 0755))
         return fail(std::string("cannot write the installer into the overlay (") + strerror(errno) + ")");
 
@@ -300,8 +337,10 @@ bool seed(const Boot& b, std::string* error) {
     for (int d : {inbox.fd, work.fd})
         for (const std::string& n : names_in(d))
             if (ends_with(n, ".ipa") || ends_with(n, ".part")) {
-                logf("%s: dropped (left over from an earlier run)", n.c_str());
                 unlinkat(d, n.c_str(), 0);
+                if (n[0] == '.') continue;   // a half-copied file, or appinstalld's second name for one
+                logf("%s: the last run ended %s; dropped, install it again", n.c_str(),
+                     d == work.fd ? "while installing it" : "before iOS started installing it");
             }
 
     // App Store-style installs (placeholder icon and progress): appinstalld reads the server's URL from "server".
@@ -326,6 +365,8 @@ bool seed(const Boot& b, std::string* error) {
     } else logf("the overlay's preference folders are not plain folders: App Store installs are off");
     return true;
 }
+
+void stopping() { say_cut(); }
 
 std::string check_ipa(const std::string& path, const std::string& os_version) {
     struct stat st;
@@ -389,7 +430,7 @@ bool follow(const std::string& overlay, const std::string& name, const std::func
         }
         if (field[2] == name && field[0] == "done") return true;
         if (field[2] == name && field[0] == "failed") { *error = field[3].empty() ? "iOS reported a failure" : field[3]; return false; }
-        if (stop && stop()) { *error = "stopped"; return false; }
+        if (stop && stop()) { *error = "the ios-user running iOS ended before iOS reported it installed; install it again"; return false; }
         if (boot != g_boots) { *error = "iOS restarted during the install"; return false; }
         const double t = now_s() - t0;
         if (!waiting_said && !seen && t > 20) { logf("waiting for the installer in iOS (it starts with iOS)"); waiting_said = true; }
@@ -411,8 +452,10 @@ bool take_option(int argc, char** argv, int* i) {
         mkdir(d, 0755);
         c.store_dir = absolute(d);
         c.installer = true;
-    } else if (a == "--store-catalog") c.catalog = absolute(argv[++*i]);
-    else return false;
+    } else if (a == "--store-catalog") {
+        c.catalog = absolute(argv[++*i]);
+        c.installer = true;
+    } else return false;
     return true;
 }
 
@@ -451,6 +494,17 @@ void boot(const std::string& root, const std::string& overlay, const std::string
         if (asked && first) exit(2);
     };
     if (overlay.empty()) return give_up("--install needs --overlay");
+    // One ios-user per overlay: a second one would seed under the first and drop its files. Held until the process
+    // ends, which also tells run_client that someone is here.
+    static int lock = -1;
+    if (lock < 0) {
+        lock = open(overlay.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) {
+            close(lock);
+            lock = -1;
+            return give_up("another ios-user is running on " + overlay);
+        }
+    }
     // A restarted boot (--on-reboot restart) runs the same command line again: install only once.
     const bool restarted = getenv("IOSUSER_RESTARTED") != nullptr;
     if (first && !restarted)
@@ -469,9 +523,6 @@ void boot(const std::string& root, const std::string& overlay, const std::string
     if (!seed(b, &error)) return give_up(error);
     if (!first) return;
     c.started = true;
-    // Held until the process ends: tells run_client that someone is here.
-    static int lock = open(overlay.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) logf("another ios-user uses this overlay");
     logf("apps can be installed (helpers from %s)", b.guest_dir.c_str());
     if (restarted || c.ipas.empty()) return;
     std::thread([overlay, ipas = c.ipas] {
