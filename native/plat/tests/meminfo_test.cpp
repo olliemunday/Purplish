@@ -14,7 +14,14 @@ int main() { puts("meminfo_test: skipped on Apple"); return 0; }
 #include <string>
 #include <thread>
 
+#include "mem/guest_mem.h"
 #include "plat/meminfo.h"
+
+// host/memstat.cpp's hooks, and the one thing it takes from the guest memory code.
+extern "C" void ios_user_host_headroom(long* va_free_mb, long* ram_avail_mb);
+extern "C" void ios_user_mem_line(char* buf, size_t n);
+extern "C" void ios_user_mem_tags(char* buf, size_t n);
+namespace mem { void pool_stats(PoolStats& out) { out = PoolStats{}; } }
 
 namespace plat { void meminfo_test_roots(const char* proc, const char* cgroup); }
 
@@ -53,6 +60,22 @@ int main(int argc, char** argv) {
           (double)(int64_t)(b.footprint - a.footprint) / MB);
     CHECK(b.virtual_size >= a.virtual_size + 128 * MB, "virtual size");
     CHECK(a.va_free - b.va_free >= (int64_t)(128 * MB), "va free did not shrink");
+    {   // host/memstat.cpp
+        long va = 0, ram = 0;
+        ios_user_host_headroom(&va, &ram);
+        CHECK(va == -1 && ram > 0, "headroom: va %ld ram %ld", va, ram);   // 48-bit VA: not a real limit
+        char line[512];
+        ios_user_mem_line(line, sizeof line);
+        printf("%s\n", line);
+        CHECK(!strncmp(line, "mem: guest 0 MB", 15), "mem line");
+        ios_user_mem_tags(line, sizeof line);
+        printf("%s\n", line);
+        const char* anon = strstr(line, " anon ");
+        CHECK(anon && atoi(anon + 6) >= 60 && atoi(anon + 6) < 100, "64 MB touched is not in the tags");
+        char small[16];
+        ios_user_mem_tags(small, sizeof small);
+        CHECK(strlen(small) < sizeof small, "small buffer");
+    }
     munmap(p, 128 * MB);
 
     plat::set_ram_limit(b.footprint + 40 * MB);
