@@ -170,7 +170,12 @@ void linux_skipped_hook() {
     check(get1(kq, e, 100) == 1 && (uintptr_t)e.udata == 2, "it reports the new knote only");
     take(q[0], 1);
     put(p[1], "stale");
-    check(get1(kq, e, 100) == 0, "data on the old file delivers nothing");
+    struct timespec c0, c1;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+    check(get1(kq, e, 300) == 0, "data on the old file delivers nothing");
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+    const long cpu_ms = (c1.tv_sec - c0.tv_sec) * 1000 + (c1.tv_nsec - c0.tv_nsec) / 1000000;
+    check(cpu_ms < 30, "and the 300 ms wait does not spin");
     close(keep);
     xclose(q[0]);
     xclose(q[1]);

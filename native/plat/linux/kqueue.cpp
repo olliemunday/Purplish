@@ -119,6 +119,7 @@ struct KQ {
     int ep = -1;     // our dup of it
     int evfd = -1;
     bool evset = false, dead = false, inotify = false;
+    bool orphans = false;   // the last harvest met a registration no knote owns
     uint64_t epoch = 1;
     std::vector<int> subs;
     std::map<Key, std::unique_ptr<Knote>> notes;
@@ -888,7 +889,8 @@ void harvest(KQ& kq, const epoll_event* evs, int n) {
             harvest(kq, sub, m);
         } else {
             auto it = kq.by_serial.find(tag);
-            if (it == kq.by_serial.end() || !it->second->enabled) continue;
+            if (it == kq.by_serial.end()) { kq.orphans = true; continue; }
+            if (!it->second->enabled) continue;
             Knote& kn = *it->second;
             kn.revents = evs[i].events;
             kn.epoch = kq.epoch;
@@ -1037,7 +1039,7 @@ extern "C" int kevent(int fd, const struct kevent* changes, int nchanges, struct
         }
         kq = it->second;
     }
-    int n = 0;
+    int n = 0, spins = 0;
     for (int i = 0; i < nchanges; i++) {
         const struct kevent c = changes[i];   // `events` may be the same array
         const int err = apply(*kq, c);
@@ -1080,10 +1082,18 @@ extern "C" int kevent(int fd, const struct kevent* changes, int nchanges, struct
             return -1;
         }
         kq->epoch++;
+        kq->orphans = false;
         harvest(*kq, evs, r);
         n = scan(*kq, events, nevents);
         sync_event(*kq);
         if (n) return n;
+        // An fd closed without plat_kqueue_fd_closed while a dup keeps its file open leaves a
+        // registration that cannot be removed, and a level one is reported for ever: do not spin.
+        if (kq->orphans && ++spins > 4) {
+            lk.unlock();
+            usleep(2000);
+            lk.lock();
+        }
         if (timeout) {
             if (!wait_ns) return 0;
             const uint64_t now = plat::clock_ns(CLOCK_MONOTONIC);
