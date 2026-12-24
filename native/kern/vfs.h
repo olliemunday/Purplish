@@ -86,6 +86,12 @@ public:
     // note_mode: the guest asked for `mode` on host file `h` (chmod / fchmod / bootstrap extraction).
     void note_mode(const std::string& h, int fd, uint32_t mode) const;
     bool is_setuid(const std::string& h) const;   // host S_ISUID, or recorded above
+    // Whether the guest's owner and mode of host path `h` may be in the attribute of kern/gattr.h: overlay files, and off
+    // Apple the files of a rootfs whose folder is marked because its package added owner bits (the mark is read once).
+    bool keeps_attr(const std::string& h) const;
+    bool any_attr() const;   // false: no path keeps one
+    // The guest's mode of `h`, whose host mode is `host`: what a copy into the overlay must carry.
+    mode_t guest_mode(const std::string& h, mode_t host) const;
 
 #ifndef __APPLE__
     // Hard links without the host's link(), which Android refuses; IOSUSER_HARDLINKS=1 uses link() where it
@@ -104,6 +110,10 @@ public:
 #endif
 
 private:
+#ifndef __APPLE__
+    mutable std::atomic<int> widened{-1};   // the rootfs folder's mark: -1 not read yet
+    bool rootfs_widened() const;
+#endif
     void wh_ensure() const { if (!wh_loaded.load(std::memory_order_acquire)) wh_load(); }
     void wh_load() const;
     void wh_log(char op, char kind, const std::string& p) const;

@@ -199,7 +199,7 @@ int copy_guest(const Vfs& v, const std::string& gs, const std::string& gd, const
     struct stat st;
     if (lstat(hs.c_str(), &st) != 0) return errno;
     kern::GAttr a;
-    if (!(in_overlay(v, hs) && kern::attr_read(hs, -1, a))) a = {0, 0, (uint32_t)(st.st_mode & 07777)};
+    if (!(v.keeps_attr(hs) && kern::attr_read(hs, -1, a))) a = {0, 0, (uint32_t)(st.st_mode & 07777)};
     if (owner) { a.uid = owner->uid; a.gid = owner->gid; }
     std::string hd = v.resolve_write(gd, "/", false);
     if (S_ISLNK(st.st_mode)) {

@@ -25,6 +25,7 @@ std::string copy_up(Kernel& k, const std::string& canon, uint64_t max_bytes) {
     std::string r = k.vfs.root + canon;
     struct stat sr;
     if (stat(r.c_str(), &sr) != 0 || !S_ISREG(sr.st_mode) || (uint64_t)sr.st_size > max_bytes) return "";
+    sr.st_mode = k.vfs.guest_mode(r, sr.st_mode);   // the copy carries the guest's mode, not a widened one
     std::string o = k.vfs.resolve_write(canon);
     int in = open(r.c_str(), O_RDONLY), out = open(o.c_str(), O_WRONLY | O_CREAT | O_EXCL, host_mode(sr.st_mode, false) & 0777);
     bool ok = in >= 0 && out >= 0;

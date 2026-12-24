@@ -161,6 +161,7 @@ std::string writable(Kernel& k, uint32_t path, bool follow) {
     if (in_overlay(k, h)) return h;
     struct stat sr;
     if (stat(h.c_str(), &sr) != 0) return h;
+    sr.st_mode = k.vfs.guest_mode(h, sr.st_mode);   // the copy carries the guest's mode, not a widened one
     std::string o = k.vfs.resolve_write(g, k.cwd(), follow);
 #ifdef __APPLE__
     if (S_ISDIR(sr.st_mode)) { mkdir(o.c_str(), sr.st_mode & 07777); return o; }

@@ -537,7 +537,7 @@ Ret do_stat(Kernel& k, const uint32_t* a, bool is64, bool l) {
 #endif
     if (h[0] == '/' && (h.rfind(k.vfs.root, 0) == 0 || (!k.vfs.overlay.empty() && h.rfind(k.vfs.overlay, 0) == 0))) guest_stat(k, g, s);
     GAttr ga;
-    bool has = !k.vfs.overlay.empty() && h.rfind(k.vfs.overlay + "/", 0) == 0 && attr_read(h, -1, ga);
+    bool has = k.vfs.keeps_attr(h) && attr_read(h, -1, ga);
     return put_stat(k, a[1], s, is64, has ? &ga : nullptr);
 }
 Ret sys_stat(Kernel& k, const uint32_t* a) { return do_stat(k, a, false, false); }
@@ -1357,9 +1357,9 @@ static Ret build_attrs(Kernel& k, const fa::HStat& s, const std::string& gpath, 
     auto host_uid = [&](uint32_t u) { return u == getuid() ? 0u : u; };
     GAttr ga;
     bool has_ga = false;
-    if (!gpath.empty() && gpath[0] == '/' && !k.vfs.overlay.empty()) {
+    if (!gpath.empty() && gpath[0] == '/' && k.vfs.any_attr()) {
         std::string h = k.vfs.resolve(gpath, "/", true);
-        has_ga = h.rfind(k.vfs.overlay + "/", 0) == 0 && attr_read(h, -1, ga);
+        has_ga = k.vfs.keeps_attr(h) && attr_read(h, -1, ga);
     }
     std::string name = gpath == "/" || gpath.empty() ? "/" : gpath.substr(gpath.find_last_of('/') + 1);
 #ifndef __APPLE__

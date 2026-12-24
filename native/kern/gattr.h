@@ -2,7 +2,9 @@
 // guest root owns what it likes and ignores them (dpkg creates dirs and files with mode 0 and fills them
 // before chmod). So the host file always carries owner rw (rwx for dirs) on top of the guest mode, and the
 // guest values live in a host xattr (it follows the inode: rename, link, rootfs copy-up keep it). A file
-// without the xattr is root:root with its host mode. Rootfs files never have one.
+// without the xattr is root:root with its host mode. Rootfs files have one only off Apple, where the package gives a
+// file the owner rw bits its image mode lacks (rule 9 of the port plan); the rootfs folder is then marked
+// (kWidenedXattr) and Vfs::keeps_attr() says which paths to ask.
 // Used by the guest kernel (bsd_file.cpp) and the host's file manager (guestfs.cpp).
 #pragma once
 #include <sys/stat.h>
@@ -20,6 +22,7 @@ namespace kern {
 
 struct GAttr { uint32_t uid = 0, gid = 0, mode = 0; };
 static constexpr const char* kAttrXattr = "com.purplish.attr";
+static constexpr const char* kWidenedXattr = "com.purplish.widened";   // on the rootfs folder; any value
 inline mode_t host_mode(uint32_t m, bool dir) { return (mode_t)((m & 07777) | (dir ? 0700 : 0600)); }
 inline bool attr_needed(const GAttr& a, bool dir) {   // does the host file not say it all?
     const uint32_t need = dir ? 0700 : 0600;

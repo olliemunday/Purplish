@@ -1,5 +1,6 @@
 #include "profile/profile.h"
 #include "kern/vfs.h"
+#include "kern/gattr.h"
 #ifndef __APPLE__
 #include "kern/file_abi.h"
 #include "kern/vfs_nfd.h"
@@ -401,6 +402,47 @@ unsigned Vfs::guest_dev(const std::string& n) const {
     }
     if (!root_dev) root_dev = stat(root.c_str(), &st) == 0 ? (unsigned)st.st_dev : 1;
     return root_dev;
+}
+
+// --- guest owner and mode (kern/gattr.h) -----------------------------------------------------------------
+namespace {
+bool below(const std::string& h, const std::string& dir) {
+    return !dir.empty() && h.size() > dir.size() && h[dir.size()] == '/' && h.compare(0, dir.size(), dir) == 0;
+}
+}  // namespace
+
+#ifndef __APPLE__
+bool Vfs::rootfs_widened() const {
+    int w = widened.load(std::memory_order_relaxed);
+    if (w < 0) {
+        char v[4];
+        w = plat::xattr_get({root.c_str()}, kWidenedXattr, v, sizeof v) > 0;
+        widened.store(w, std::memory_order_relaxed);
+    }
+    return w != 0;
+}
+#endif
+
+bool Vfs::keeps_attr(const std::string& h) const {
+    if (below(h, overlay)) return true;
+#ifdef __APPLE__
+    return false;
+#else
+    return (below(h, root) || h == root) && rootfs_widened();
+#endif
+}
+
+bool Vfs::any_attr() const {
+#ifdef __APPLE__
+    return !overlay.empty();
+#else
+    return !overlay.empty() || rootfs_widened();
+#endif
+}
+
+mode_t Vfs::guest_mode(const std::string& h, mode_t host) const {
+    GAttr a;
+    return keeps_attr(h) && attr_read(h, -1, a) ? (mode_t)((host & ~07777) | (a.mode & 07777)) : host;
 }
 
 // --- set-user-ID marks -------------------------------------------------------------------------------
