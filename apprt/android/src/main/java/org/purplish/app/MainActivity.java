@@ -459,6 +459,10 @@ public class MainActivity extends Activity implements FrameView.Core {
         if (s.equals(said)) return;
         said = s;
         status.setText(s);
-        Log.i(CoreService.TAG, "activity: " + s.split("\n")[0]);
+        // A reason it could not start may name a file: the line stops before it.
+        String line = s.split("\n")[0];
+        int at = line.indexOf('/');
+        if (at >= 0) line = line.substring(0, line.lastIndexOf(' ', at) + 1) + "...";
+        Log.i(CoreService.TAG, "activity: " + line);
     }
 }
