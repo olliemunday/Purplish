@@ -375,8 +375,9 @@ bool seed(const Boot& b, std::string* error) {
             if (ends_with(n, ".ipa") || ends_with(n, ".part")) {
                 unlinkat(d, n.c_str(), 0);
                 if (n[0] == '.') continue;   // a half-copied file, or appinstalld's second name for one
-                logf("%s: the last run ended %s; dropped, install it again", n.c_str(),
-                     d == work.fd ? "while installing it" : "before iOS started installing it");
+                logf("%s: the last run ended %s; dropped, %s", n.c_str(),
+                     d == work.fd ? "while installing it" : "before iOS started installing it",
+                     b.queue_kept ? "it is handed over again" : "install it again");
             }
 
     // App Store-style installs (placeholder icon and progress): appinstalld reads the server's URL from "server".

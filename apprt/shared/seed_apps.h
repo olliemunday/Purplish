@@ -20,6 +20,7 @@ struct Boot {
     std::string os_version;          // "6.1.4"
     std::string guest_dir;           // the *.guest helpers (tools/prebuild-guest.sh: <out>/guest)
     std::string store_dir, catalog;  // stock App Store: a folder of installable IPAs and a catalog.db ("" = none)
+    bool queue_kept = false;         // the caller has its own copy of what was handed over and gives it again
 };
 
 // Before iOS boots, and again before a warm reboot. False: IPAs cannot be installed (*error says why).
