@@ -46,6 +46,7 @@ final class Sensors implements LocationListener, DisplayManager.DisplayListener 
     private long lastFixMs;
     private boolean saidNoPermission;
     private long retryMs;   // no provider would take us: when to try again
+    private boolean saidNoProvider;
 
     Sensors(Context context, Core core) {
         this.context = context;
@@ -108,10 +109,13 @@ final class Sensors implements LocationListener, DisplayManager.DisplayListener 
             }
         }
         if (on == 0) {
+            if (!saidNoProvider) Log.i(TAG, "location: the phone has no provider for this permission");
+            saidNoProvider = true;
             retryMs = SystemClock.elapsedRealtime() + INTERVAL_MS;
             return;
         }
         listening = want;
+        saidNoProvider = false;
         Log.i(TAG, "location: on, " + (want == 2 ? "precise" : "approximate"));
         // The last place the phone knew, if it is recent: the guest need not wait for the first new one.
         if (known != null && SystemClock.elapsedRealtimeNanos() - known.getElapsedRealtimeNanos() < 120_000_000_000L)
