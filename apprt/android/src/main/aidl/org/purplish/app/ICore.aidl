@@ -20,7 +20,8 @@ interface ICore {
     /** One JSON object: app.h's status plus "fw", "exit" (how the last run ended), "log" (the last line)
      *  and "install" (purplish_app_install_status, app names without ".ipa"); also "running", "started", "pid",
      *  "exitAsked" and "restarting": true from a restart asked in iOS until the core of the next boot starts, so
-     *  "exit" is only text to show. "phase" is "ended" when nothing runs. */
+     *  "exit" is only text to show; in a new process it is false while "exit" is still "". "phase" is "ended" when
+     *  nothing runs. */
     String status();
     void listen(ICoreListener listener);
 
