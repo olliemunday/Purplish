@@ -32,7 +32,10 @@ PORT=${PORT:-5590}
 export PURPLISH_ANDROID_DEPS=${PURPLISH_ANDROID_DEPS:-$HOME/Developer/ios-android-deps}
 
 # label | limit (s) | environment | program and arguments (@T@: an empty folder on the device)
-TESTS='alias|120||alias_test @T@
+TESTS='aaudio:cycle|120||aaudio_test cycle
+aaudio:lost|120||aaudio_test lost
+aaudio:idle|180||aaudio_test idle
+alias|120||alias_test @T@
 alias:memfd|120|PURPLISH_ALIAS=memfd|alias_test @T@
 crypto|120||crypto_test
 errno|60||errno_test
