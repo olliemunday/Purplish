@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "plat/android/screen.h"
@@ -16,8 +17,9 @@ extern "C" bool ios_user_request_reboot(int howto);    // main.cpp
 #ifdef IOS_USER_GLES
 extern "C" void gles_host_set_app_active(int active);   // gles/src/host.cpp: the guest's GL calls wait while 0
 #endif
-// Low memory (T74): defined, it gets purplish_app_trim_memory's level.
-extern "C" void purplish_android_trim_memory(int level) __attribute__((weak));
+extern "C" int ios_user_memory_pressure(const char* why);   // main.cpp
+// Sound out and the microphone (audio/, T71): pause while the app is not active, carry on after. Defined there.
+extern "C" void purplish_audio_set_active(bool active) __attribute__((weak));
 
 namespace {
 
@@ -151,16 +153,25 @@ void purplish_app_set_active(bool active) {
 #ifdef IOS_USER_GLES
         gles_host_set_app_active(0);
 #endif
+        if (purplish_audio_set_active) purplish_audio_set_active(false);
     } else {
 #ifdef IOS_USER_GLES
         gles_host_set_app_active(1);
 #endif
         if (g_renderer) g_renderer->set_active(true);
+        if (purplish_audio_set_active) purplish_audio_set_active(true);
     }
 }
 
+// ComponentCallbacks2's levels: 10 and 15 are memory running low, 20 and up that the app is not on screen or the
+// process is next in line. Off the caller's thread: it takes the kernel lock.
 void purplish_app_trim_memory(int level) {
-    if (purplish_android_trim_memory) purplish_android_trim_memory(level);
+    static std::atomic<bool> busy{false};
+    if (level < 10 || busy.exchange(true)) return;
+    std::thread([] {
+        ios_user_memory_pressure("the app's trim memory");
+        busy = false;
+    }).detach();
 }
 
 size_t purplish_app_status(char* buf, size_t n) {
