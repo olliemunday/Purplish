@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <poll.h>
@@ -189,6 +190,7 @@ void replace_file(const std::string& path, const void* p, size_t n, mode_t mode)
 // ---- IPA metadata ----
 struct IpaInfo {
     std::string bundle_id, version, title, min_os;
+    std::string executable;   // CFBundleExecutable; after read_ipa, the program's name in the zip
     std::vector<uint8_t> icon;
 };
 
@@ -229,6 +231,7 @@ bool parse_info_plist(const std::vector<uint8_t>& data, IpaInfo* info, std::vect
     info->title = cfstr(dget(p, "CFBundleDisplayName"));
     if (info->title.empty()) info->title = cfstr(dget(p, "CFBundleName"));
     info->min_os = cfstr(dget(p, "MinimumOSVersion"));
+    info->executable = cfstr(dget(p, "CFBundleExecutable"));
     add_names(dget(dget(dget(p, "CFBundleIcons"), "CFBundlePrimaryIcon"), "CFBundleIconFiles"), *icons);
     add_names(dget(p, "CFBundleIconFiles"), *icons);
     add_names(dget(p, "CFBundleIconFile"), *icons);
@@ -349,6 +352,7 @@ bool parse_info_plist(const std::vector<uint8_t>& data, IpaInfo* info, std::vect
     info->title = plstr(dget(p, "CFBundleDisplayName"));
     if (info->title.empty()) info->title = plstr(dget(p, "CFBundleName"));
     info->min_os = plstr(dget(p, "MinimumOSVersion"));
+    info->executable = plstr(dget(p, "CFBundleExecutable"));
     add_names(dget(dget(dget(p, "CFBundleIcons"), "CFBundlePrimaryIcon"), "CFBundleIconFiles"), *icons);
     add_names(dget(p, "CFBundleIconFiles"), *icons);
     add_names(dget(p, "CFBundleIconFile"), *icons);
@@ -429,6 +433,8 @@ bool read_ipa_unchecked(const std::string& path, IpaInfo* info, bool want_icon) 
     std::vector<std::string> icons;
     if (!parse_info_plist(data, info, &icons)) { logf("%s: Info.plist does not parse", path.c_str()); return false; }
     if (info->bundle_id.empty()) { logf("%s: no CFBundleIdentifier", path.c_str()); return false; }
+    // "Payload/X.app/" + the program ("X" when the Info.plist names none).
+    info->executable = app + (info->executable.empty() ? app.substr(8, app.size() - 13) : info->executable);
     if (!want_icon) return true;
     if (icons.size() > kMaxIconNames) icons.resize(kMaxIconNames);
     icons.push_back("Icon.png");
@@ -984,4 +990,110 @@ bool ipa_macho_armv6_only(const std::string& path) {
         return true;
     }
     return le(0) == 0xfeedface && le(4) == 12 && le(8) == 6;   // thin armv6
+}
+
+std::string ipa_guest_os_version(const std::string& rootfs) {
+    std::vector<uint8_t> b;
+    std::string version, xml;
+    if (!read_whole(rootfs + "/System/Library/CoreServices/SystemVersion.plist", &b) || !system_version(b, &version, &xml))
+        return "";
+    return version;
+}
+
+namespace {
+struct Slice {
+    uint32_t cputype = 0, subtype = 0;
+    bool encrypted = false;
+};
+// The slices of the Mach-O file f (thin or fat), with whether each one's FairPlay protection is still on.
+std::vector<Slice> macho_slices(FILE* f) {
+    auto at = [&](uint64_t off, void* p, size_t n) { return fseeko(f, (off_t)off, SEEK_SET) == 0 && fread(p, 1, n, f) == n; };
+    auto be = [](const unsigned char* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; };
+    auto le = [](const unsigned char* p) { return (uint32_t)p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; };
+    std::vector<uint64_t> offsets;
+    unsigned char h[28];
+    if (!at(0, h, 8)) return {};
+    if (be(h) == 0xcafebabe) {
+        const uint32_t n = std::min<uint32_t>(be(h + 4), 20);
+        for (uint32_t i = 0; i < n; i++) {
+            unsigned char a[20];
+            if (at(8 + i * 20, a, sizeof a)) offsets.push_back(be(a + 8));
+        }
+    } else offsets.push_back(0);
+    std::vector<Slice> out;
+    for (uint64_t off : offsets) {
+        if (!at(off, h, sizeof h) || (le(h) != 0xfeedface && le(h) != 0xfeedfacf)) continue;
+        Slice s;
+        s.cputype = le(h + 4);
+        s.subtype = le(h + 8) & 0x00ffffff;
+        const uint32_t ncmds = le(h + 16), size = le(h + 20);
+        std::vector<unsigned char> cmds(std::min<uint32_t>(size, 1u << 20));
+        if (!cmds.empty() && at(off + (le(h) == 0xfeedfacf ? 32 : 28), cmds.data(), cmds.size()))
+            for (size_t p = 0, i = 0; i < ncmds && p + 8 <= cmds.size(); i++) {
+                const uint32_t cmd = le(&cmds[p]), len = le(&cmds[p + 4]);
+                if (len < 8 || len > cmds.size() - p) break;
+                if ((cmd == 0x21 || cmd == 0x2c) && len >= 20 && le(&cmds[p + 16]) != 0) s.encrypted = true;   // cryptid
+                p += len;
+            }
+        out.push_back(s);
+    }
+    return out;
+}
+// How well a slice suits the processor: 0 = it cannot run there.
+int slice_rank(const Slice& s, IpaCpu cpu) {
+    if (s.cputype != 12) return 0;   // CPU_TYPE_ARM
+    switch (s.subtype) {
+        case 0: return 1;
+        case 5: return 2;                                   // v4t
+        case 7: return 3;                                   // v5tej
+        case 6: return 4;                                   // v6
+        case 9: return cpu == IpaCpu::armv6 ? 0 : 5;        // v7
+        case 11: return cpu == IpaCpu::armv7s ? 6 : 0;      // v7s
+        default: return 0;
+    }
+}
+}  // namespace
+
+std::string ipa_check_binary(const std::string& path, IpaCpu cpu, const std::string& scratch_dir) {
+    IpaInfo info;
+    if (!read_ipa(path, &info, false)) return "";
+    const std::string name = info.title.empty() ? info.bundle_id : info.title;
+    std::string tmp = scratch_dir + "/program.XXXXXX";
+    std::vector<Slice> slices;
+    try {
+        ipsw::Zip z;
+        std::string err;
+        const ipsw::ZipEntry* e = z.open(path, &err) ? z.find(info.executable) : nullptr;
+        if (!e || e->usize > (1u << 30)) return "";
+        const int fd = mkstemp(tmp.data());
+        if (fd < 0) return "";
+        close(fd);
+        if (z.extract(*e, tmp, nullptr, &err)) {
+            if (FILE* f = fopen(tmp.c_str(), "rb")) {
+                slices = macho_slices(f);
+                fclose(f);
+            }
+        } else logf("%s: %s", path.c_str(), err.c_str());
+        unlink(tmp.c_str());
+    } catch (const std::exception& ex) {   // as read_ipa: a damaged zip
+        logf("%s: %s", path.c_str(), ex.what());
+        unlink(tmp.c_str());
+        return "";
+    }
+    if (slices.empty()) return "";   // not a Mach-O we can read: let iOS decide
+    const Slice* best = nullptr;
+    bool arm32 = false, arm64 = false;
+    for (const Slice& s : slices) {
+        arm32 = arm32 || s.cputype == 12;
+        arm64 = arm64 || s.cputype == 0x0100000c;
+        if (slice_rank(s, cpu) > (best ? slice_rank(*best, cpu) : 0)) best = &s;
+    }
+    if (!best) {
+        if (arm32) return name + " is built for a newer processor than this iPhone has.";
+        if (arm64) return name + " is built for 64-bit devices only. This iPhone is 32-bit.";
+        return name + " has no code for an iPhone processor.";
+    }
+    if (best->encrypted)
+        return name + " is encrypted: it still has the App Store's copy protection. Only a decrypted IPA can be installed.";
+    return "";
 }
