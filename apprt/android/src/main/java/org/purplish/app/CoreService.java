@@ -90,6 +90,7 @@ public class CoreService extends Service {
                 launch(intent.getExtras() == null ? new Bundle() : intent.getExtras());
             } catch (Throwable e) {
                 Log.e(TAG, "core: cannot start", e);
+                note("core: cannot start: " + e);   // the activity shows the end of the log
                 Process.killProcess(Process.myPid());
             }
         }
@@ -236,12 +237,16 @@ public class CoreService extends Service {
             String s = "javacheck: NullPointerException " + npe + "/200000, StackOverflowError " + soe
                     + "/50 (depth " + depth + ")";
             Log.i(TAG, s);
-            try (FileOutputStream log = new FileOutputStream(new File(getFilesDir(), "log/core.log"), true)) {
-                log.write((s + "\n").getBytes(StandardCharsets.UTF_8));
-            } catch (IOException e) {
-                Log.e(TAG, "javacheck: log", e);
-            }
+            note(s);
         }, "javacheck");
         t.start();
+    }
+
+    private void note(String line) {
+        try (FileOutputStream log = new FileOutputStream(new File(getFilesDir(), "log/core.log"), true)) {
+            log.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.e(TAG, "log", e);
+        }
     }
 }

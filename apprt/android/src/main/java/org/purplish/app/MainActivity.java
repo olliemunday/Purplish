@@ -128,7 +128,8 @@ public class MainActivity extends Activity {
     private void handle(Intent intent) {
         if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0) return;
         Bundle e = intent.getExtras();
-        if (e == null) return;
+        // Opened again from the recent apps list, Android hands over the old intent: don't boot again.
+        if (e == null || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         view = e.getBoolean("view", true);
         if (e.getBoolean("stop")) stop();
         else if (e.getBoolean("start") || e.containsKey("args")) start(e);
