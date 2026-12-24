@@ -1,7 +1,7 @@
 # The port's plat/tests programs, built with the NDK (tools/android-tests.sh configures this).
-# native/CMakeLists.txt cannot be used as it is: it needs libcurl, FFmpeg, SQLite and bzip2, which the NDK lacks.
-# So this repeats the core's compiler settings and reuses cmake/sources-linux.cmake, cmake/plat.cmake and each
-# plat/tests/<name>.cmake. -DPURPLISH_SRC=<tree> builds another checkout's tests.
+# native/CMakeLists.txt is not used: this repeats the core's compiler settings and reuses cmake/sources-linux.cmake,
+# cmake/plat.cmake and each plat/tests/<name>.cmake. -DPURPLISH_SRC=<tree> builds another checkout's tests.
+# libcurl, FFmpeg, SQLite and bzip2, which the NDK lacks, come from tools/android-deps.sh (run it first).
 cmake_minimum_required(VERSION 3.20)
 project(purplish-android-tests CXX C)
 
@@ -26,12 +26,38 @@ list(APPEND _dyn_src "${DYNARMIC_SRC}/src/dynarmic/backend/exception_handler_gen
 set_property(TARGET dynarmic PROPERTY SOURCES "${_dyn_src}")
 target_compile_definitions(dynarmic PUBLIC OAKNUT_DUAL_MAP)
 
-# The platform library without what needs a missing package (http: curl; h264, aac: FFmpeg).
 include("${N}/cmake/sources-linux.cmake")
-list(FILTER SRC_PLAT EXCLUDE REGEX "plat/(linux/h264_ffmpeg|linux/aac_ffmpeg|http)\\.cpp")
-foreach(_t PkgConfig::CURL PkgConfig::FFMPEG PkgConfig::SQLITE BZip2::BZip2)
-    add_library(${_t} INTERFACE IMPORTED GLOBAL)
-endforeach()
+if (NOT PURPLISH_ANDROID_DEPS)
+    set(PURPLISH_ANDROID_DEPS "$ENV{PURPLISH_ANDROID_DEPS}")
+endif()
+if (NOT PURPLISH_ANDROID_DEPS)
+    set(PURPLISH_ANDROID_DEPS "$ENV{HOME}/Developer/ios-android-deps")
+endif()
+set(_deps "${PURPLISH_ANDROID_DEPS}")
+function(purplish_dep name type file)
+    if (NOT EXISTS "${_deps}/lib/${file}")
+        message(FATAL_ERROR "${_deps}/lib/${file} is missing: run tools/android-deps.sh")
+    endif()
+    add_library(${name} ${type} IMPORTED GLOBAL)
+    set_target_properties(${name} PROPERTIES IMPORTED_LOCATION "${_deps}/lib/${file}"
+        INTERFACE_INCLUDE_DIRECTORIES "${_deps}/include")
+    if (type STREQUAL "SHARED")
+        set_target_properties(${name} PROPERTIES IMPORTED_SONAME "${file}")
+    endif()
+endfunction()
+purplish_dep(PkgConfig::CURL STATIC libcurl.a)
+set_target_properties(PkgConfig::CURL PROPERTIES INTERFACE_COMPILE_DEFINITIONS CURL_STATICLIB)
+purplish_dep(purplish_avutil SHARED libavutil.so)
+purplish_dep(purplish_avcodec SHARED libavcodec.so)
+add_library(PkgConfig::FFMPEG INTERFACE IMPORTED GLOBAL)
+target_link_libraries(PkgConfig::FFMPEG INTERFACE purplish_avcodec purplish_avutil)
+purplish_dep(PkgConfig::SQLITE STATIC libsqlite3.a)
+set_target_properties(PkgConfig::SQLITE PROPERTIES INTERFACE_LINK_LIBRARIES m)
+purplish_dep(BZip2::BZip2 STATIC libbz2.a)
+add_library(sqlite3 INTERFACE)   # seed_test.cmake names the system's library
+target_link_libraries(sqlite3 INTERFACE PkgConfig::SQLITE)
+# The runner finds the FFmpeg libraries through LD_LIBRARY_PATH; no folder of this Mac goes into the programs.
+set(CMAKE_SKIP_BUILD_RPATH ON)
 find_package(ZLIB REQUIRED)
 # nlohmann/json is headers only: this folder alone, not all of Homebrew's include folder.
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/json")
@@ -54,6 +80,14 @@ if (EXISTS "${N}/gles/CMakeLists.txt")
     add_subdirectory("${N}/gles" gles EXCLUDE_FROM_ALL)
 endif()
 
+# apptapp_test and siri_test read their expected output from beside their own source (__FILE__), so that name has to
+# be the folder on the device that the runner copies plat/tests/data into.
+if (NOT PURPLISH_TEST_DIR)
+    set(PURPLISH_TEST_DIR /data/local/tmp/pt)
+endif()
+set_source_files_properties("${N}/plat/tests/apptapp_test.cpp" "${N}/plat/tests/siri_test.cpp"
+    PROPERTIES COMPILE_OPTIONS "-fmacro-prefix-map=${N}/plat/tests=${PURPLISH_TEST_DIR}")
+
 include("${N}/cmake/plat.cmake")
 
 # native/ipsw: ipsw_test, and ipsw2root for a whole firmware. The latter is a manual step (no firmware is in git):
@@ -63,12 +97,9 @@ include("${N}/cmake/plat.cmake")
 #   adb -s emulator-$PORT shell 'cd /data/local/tmp && ./ipsw2root <ipsw> --package pkg --profile ios6.1.6:n81ap'
 # then compare pkg with a Mac's package of the same IPSW (rootfs.manifest.tsv has the guest's owners and modes).
 if (EXISTS "${N}/plat/tests/ipsw_test.cpp")
-    add_library(bz2 INTERFACE)
-    target_include_directories(bz2 INTERFACE "${CMAKE_CURRENT_LIST_DIR}/compat")
+    add_library(bz2 INTERFACE)   # native/ipsw links it by this name
+    target_link_libraries(bz2 INTERFACE BZip2::BZip2)
     add_subdirectory("${N}/ipsw" ipsw EXCLUDE_FROM_ALL)
-    get_target_property(_ipsw_src purplish_ipsw SOURCES)
-    list(REMOVE_ITEM _ipsw_src http_dev.cpp)
-    set_property(TARGET purplish_ipsw PROPERTY SOURCES ${_ipsw_src} "${CMAKE_CURRENT_LIST_DIR}/no_http.cpp")
 endif()
 
 # jit_fastmem_test needs the fork's Linux signal change, which the pinned submodule does not have: build the handler
@@ -98,5 +129,8 @@ if (EXISTS "${N}/tools/guestfs/guestfs_test.cpp" AND EXISTS "${N}/plat/tests/nam
     target_include_directories(guestfs_test PRIVATE "${N}")
     target_link_libraries(guestfs_test PRIVATE purplish_plat)
 endif()
+
+add_executable(certs_test EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/certs_test.c")
+target_link_libraries(certs_test PRIVATE PkgConfig::CURL purplish_mbedtls)
 
 add_executable(runner "${CMAKE_CURRENT_LIST_DIR}/runner.c")
