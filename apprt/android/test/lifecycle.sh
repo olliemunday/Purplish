@@ -112,6 +112,41 @@ mark
 start
 expect "reopened activity finds the core" "activity: running, pid $pid"
 
+corelog() { adbs shell run-as $PKG cat files/log/core.log </dev/null; }
+logged() {   # logged <name> <extended regex>
+    local n=0
+    until corelog | grep -qE "$2"; do
+        n=$((n + 1))
+        [ $n -le 40 ] || { echo "FAIL $1: not in core.log: $2"; fails=$((fails + 1)); return; }
+        sleep 0.5
+    done
+    echo "ok   $1: $(corelog | grep -E "$2" | tail -1 | cut -c1-150)"
+}
+
+fresh
+run "$API"
+expect "start" "activity: running"
+adbs shell svc wifi disable </dev/null
+logged "a network change reaches the core" "dummy: network changed"
+adbs shell svc wifi enable </dev/null
+
+# Only the activity's process dies; the next activity has to get the core's arguments from the service.
+fresh
+run "$API --exit 3 --after 25"
+expect "start" "activity: running"
+pid=$(corepid)
+adbs shell input keyevent KEYCODE_HOME </dev/null
+sleep 1
+adbs shell run-as $PKG kill "$(adbs shell pidof $PKG </dev/null | tr -d '\r')" </dev/null
+sleep 1
+mark
+start
+expect "a new activity finds the core" "activity: running, pid $pid"
+expect "  and restarts it on exit 3" "core ended: exit status 3" 40
+expect "  in a new process" "activity: running, pid" 10
+logged "  with the first arguments" "argv\\[[0-9]+\\] = --exit"
+logged "  marked as a restart" "dummy: IOSUSER_RESTARTED=1"
+
 n=$(adbs shell run-as $PKG ls files/log </dev/null | grep -c '^core')
 [ "$n" = 5 ] && echo "ok   5 logs kept" || { echo "FAIL logs kept: $n"; fails=$((fails + 1)); }
 fresh

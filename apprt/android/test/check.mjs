@@ -3,8 +3,10 @@
 //   adb forward tcp:7341 tcp:7341
 //   TOKEN=$(adb shell run-as org.purplish.app cat files/api.token)
 //   node apprt/android/test/check.mjs "ws://127.0.0.1:7341/?token=$TOKEN" [--tap x,y] [--swipe x0,y0,x1,y1]
-//        [--png out.png] [--lit <seconds>] [--quit]
+//        [--png out.png] [--lit <seconds>] [--home] [--before out.png] [--quit]
 //   --lit: first wait until most of the screen is lit (a boot), at most that long.
+//   --home: then press Home (wakes a sleeping screen). --before: a PNG taken before the tap or swipe.
+//   Unlocking an iPhone 5 (640x1136): --home --swipe 115,1039,600,1039
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { PurplishClient } from '../../electron/src/client.js';
@@ -60,6 +62,11 @@ try {
     console.log(`lit after ${((Date.now() - t0) / 1000).toFixed(1)} s`);
     await sleep(1500);
   }
+  if (rest.includes('--home')) {
+    await c.press('home');
+    await sleep(1500);
+  }
+  if (opt('--before')) png(opt('--before'), c.pixels, c.width, c.height);
   const at = (x, y) => Array.from(c.pixels.subarray((y * c.width + x) * 4, (y * c.width + x) * 4 + 3)).join(',');
   const tap = opt('--tap'), swipe = opt('--swipe');
   if (tap) {
