@@ -12,7 +12,7 @@
 # tools/bootlock.sh.
 # Env: PORT (5620), OUT (~/Developer/ios-android-gate), BASELINE (~/Developer/ios-linux-baseline),
 # FIRMWARE (the 6.1.4 n41ap folder with rootfs/, DeviceTree.bin, rootfs.manifest.tsv), CORE_ARGS (-D... for
-# tools/android-core.sh: where curl, SQLite and bzip2 are), HOME_WAIT (s to reach Home, 420), IDLE_MAX (% of a
+# tools/android-core.sh; by default the .a libraries of DEPS, ~/Developer/ios-android-deps), HOME_WAIT (s to reach Home, 420), IDLE_MAX (% of a
 # core at Home, 30), KEEP=1 (leave the emulator running).
 set -u
 set -o pipefail
@@ -55,10 +55,10 @@ limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 R="$OUT/api$api"
 rm -rf "${R:?}"
 mkdir -p "$R" || exit 2
-failed=0 ran=0
+failed=0 ran=0 skipped=0
 fail() { echo "FAIL  $*"; failed=$((failed + 1)); }
 pass() { echo "PASS  $*"; ran=$((ran + 1)); }
-skip() { echo "SKIP  $*"; }
+skip() { echo "SKIP  $*"; skipped=$((skipped + 1)); }
 wanted() { local p; for p in "${parts[@]}"; do [ "$p" = "$1" ] && return 0; done; return 1; }
 
 # ---- emulator
@@ -87,10 +87,34 @@ echo "emulator: API $sdk, $page byte pages"
 
 # ---- the build (for guest and boot)
 B="" CORE=""
+# Without CORE_ARGS: the real libraries in DEPS that are there as .a files, copied to a prefix of their own, because
+# headers of a library without its .a (FFmpeg as .so only) would be compiled against and then fail to link.
+default_core_args() {
+    local d=${DEPS:-$HOME/Developer/ios-android-deps} p="$OUT/deps" a=""
+    [ -d "$d/lib" ] || return 0
+    rm -rf "${p:?}"
+    mkdir -p "$p/include" "$p/lib"
+    if [ -f "$d/lib/libcurl.a" ]; then
+        cp -R "$d/include/curl" "$p/include/" && cp "$d/lib/libcurl.a" "$p/lib/" && a="$a -DPURPLISH_CURL_DIR=$p"
+    fi
+    if [ -f "$d/lib/libsqlite3.a" ]; then
+        cp "$d"/include/sqlite3*.h "$p/include/" && cp "$d/lib/libsqlite3.a" "$p/lib/" && a="$a -DPURPLISH_SQLITE_DIR=$p"
+    fi
+    if [ -f "$d/lib/libbz2.a" ]; then
+        cp "$d/include/bzlib.h" "$p/include/" && cp "$d/lib/libbz2.a" "$p/lib/" && a="$a -DPURPLISH_BZIP2_DIR=$p"
+    fi
+    if [ -f "$d/lib/libavcodec.a" ] && [ -f "$d/lib/libavutil.a" ]; then
+        a="$a -DPURPLISH_FFMPEG_DIR=$d"
+    else
+        a="$a -DPURPLISH_FFMPEG_DIR="
+    fi
+    echo "$a"
+}
 build_core() {
     [ -f "$here/android-core.sh" ] || { skip "build: no tools/android-core.sh yet"; return 1; }
+    local args=${CORE_ARGS-$(default_core_args)}
     # shellcheck disable=SC2086
-    "$here/android-core.sh" -n gate ${CORE_ARGS:-} ios-user libpurplish.so >"$R/build.log" 2>&1 ||
+    "$here/android-core.sh" -n gate $args ios-user libpurplish.so >"$R/build.log" 2>&1 ||
         { fail "build: tools/android-core.sh ($R/build.log)"; return 1; }
     B="$HOME/Developer/ios-android-gate"
     CORE="$B/libpurplish.so"
@@ -164,18 +188,46 @@ guest_part() {
 wanted guest && guest_part
 
 # ---- boot inside the app
-# Compares a screen picture with the baseline's (pnglite.py): the mean difference of the thumbnail cells, below the
-# status bar (lock screen: below the clock).
+# Compares a screen picture with the baseline's: pnglite.py reads both, then per cell of its grid the mean of each
+# of R, G and B, from a row downwards (3: below the status bar; 13: below the lock screen's clock). Prints the mean
+# difference and the percentage of cells that differ by more than 30 in some channel. compare.py's own measure is
+# not used: it sums the channels, and lets a blank dock or a blank row of icons pass.
 picdiff() {   # picdiff <png> <baseline png> <first row>
-    python3 -c 'import sys
+    python3 -I - "$BASELINE" "$1" "$2" "$3" <<'EOF'
+import sys
 sys.path.insert(0, sys.argv[1])
 import pnglite
+
+def cells(path, first):
+    w, h, ch, rows = pnglite.read(path)
+    out = []
+    for gy in range(first, pnglite.GH):
+        for gx in range(pnglite.GW):
+            s = [0, 0, 0]
+            for dy in (0.2, 0.5, 0.8):
+                row = rows[int((gy + dy) * h / pnglite.GH)]
+                for dx in (0.2, 0.5, 0.8):
+                    i = int((gx + dx) * w / pnglite.GW) * ch
+                    for c in range(3):
+                        s[c] += row[i + min(c, ch - 1)]
+            out.append([v / 9 for v in s])
+    return (w, h), out
+
 try:
-    print("%.1f" % pnglite.diff(pnglite.thumb(sys.argv[2]), pnglite.thumb(sys.argv[3]), (int(sys.argv[4]), pnglite.GH)))
+    size_a, a = cells(sys.argv[2], int(sys.argv[4]))
+    size_b, b = cells(sys.argv[3], int(sys.argv[4]))
+    if size_a != size_b:
+        print("999 100 size %dx%d, not %dx%d" % (size_a + size_b))
+    else:
+        d = [[abs(x - y) for x, y in zip(p, q)] for p, q in zip(a, b)]
+        print("%.1f %.1f" % (sum(map(sum, d)) / (3 * len(d)), 100 * sum(max(c) > 30 for c in d) / len(d)))
 except Exception as e:
-    print("999 " + str(e))' "$BASELINE" "$1" "$2" "$3"
+    print("999 100 " + str(e))
+EOF
 }
-near() { awk -v d="${1%% *}" 'BEGIN { exit !(d <= 10) }'; }
+near() {   # near "<mean> <percent> ..."
+    awk -v d="$1" 'BEGIN { split(d, v, " "); exit !(d != "" && v[1] <= 3 && v[2] <= 1.2) }'
+}
 cpu_ticks() {   # utime + stime of a process
     adbs shell su 0 cat "/proc/$1/stat" </dev/null 2>/dev/null | sed 's/.*) //' | awk '{ print $12 + $13 }'
 }
@@ -214,7 +266,7 @@ boot_one() {   # boot_one <off|on>
             return
         fi
     done
-    pass "boot GL $gl: Home after $((SECONDS - t0)) s, difference $d_home from the baseline"
+    pass "boot GL $gl: Home after $((SECONDS - t0)) s; mean difference and % of cells off the baseline: $d_home"
     sleep 10
     pid=$(adbs shell pidof "$PKG:core" </dev/null | tr -d '\r')
     a=$(cpu_ticks "$pid") && sleep 20 && b=$(cpu_ticks "$pid")
@@ -259,5 +311,5 @@ boot_part() {
 wanted boot && boot_part
 
 [ $ran -gt 0 ] || fail "nothing ran"
-if [ $failed = 0 ]; then echo "PASS ($ran checks, API $api)"; else echo "FAIL ($failed failed, $ran passed, API $api)"; fi
+if [ $failed = 0 ]; then echo "PASS ($ran checks, $skipped skipped, API $api)"; else echo "FAIL ($failed failed, $ran passed, $skipped skipped, API $api)"; fi
 [ $failed = 0 ]
