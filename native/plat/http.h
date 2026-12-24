@@ -49,6 +49,7 @@ private:
     std::unique_ptr<Impl> impl;
 };
 inline Response fetch(const Request& r, const Sink& sink = {}) { Client c; return c.fetch(r, sink); }
-// CA bundle for hosts without a system one (Android). Set before the first request.
+// A CA bundle file to trust instead of the default. Set before the first request. Without it, Android uses the
+// folder of certificates named by PURPLISH_CA_PATH.
 void set_ca_file(const std::string& pem_path);
 }

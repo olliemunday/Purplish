@@ -9,6 +9,8 @@
 //   PURPLISH_TZ         IANA time zone of the host, e.g. Europe/London
 //   PURPLISH_ZONEINFO   a folder of TZif files, or Android's one-file tzdata
 //   PURPLISH_DNS        DNS servers, comma separated
+//   PURPLISH_CA_PATH    the folder of root certificates for the core's own HTTPS requests, one PEM file each:
+//                       /apex/com.android.conscrypt/cacerts where it exists, else /system/etc/security/cacerts
 //   PURPLISH_RAM_LIMIT_MB  host memory the whole process may use; the guest's memory management keeps clear of it
 // Output goes to stdout and stderr, which an app has to redirect itself.
 #pragma once

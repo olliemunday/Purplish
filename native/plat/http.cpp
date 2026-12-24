@@ -33,6 +33,11 @@ void set_ca_file(const std::string&) {}
 #else
 #include <curl/curl.h>
 #include <zlib.h>
+#ifdef __ANDROID__
+#include <dirent.h>
+#include <sys/stat.h>
+#include <memory>
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -45,7 +50,62 @@ using clock_type = std::chrono::steady_clock;
 constexpr size_t kErrorBodyCap = 1 << 20;
 
 std::mutex g_ca_mu;
-std::string g_ca_file;   // empty: libcurl's built-in default
+std::string g_ca_file;   // empty: libcurl's built-in default; on Android, the folder PURPLISH_CA_PATH
+
+#ifdef __ANDROID__
+// Android has no file of root certificates, only a folder with one per file, each followed by its text form. Opening
+// them for every new connection is slow, so the certificates are kept in memory and the folder is read again only when
+// it is another one or had files added, removed or replaced. nullptr: there is no usable folder.
+std::shared_ptr<const std::string> folder_certs() {
+    static std::mutex mu;
+    static std::shared_ptr<const std::string> certs;
+    static std::string seen;
+    static struct stat was{};
+    static bool loaded = false;
+    const char* env = getenv("PURPLISH_CA_PATH");
+    const std::string path = env ? env : "";
+    std::lock_guard<std::mutex> g(mu);
+    struct stat st{};
+    if (path.empty() || stat(path.c_str(), &st) != 0) st = {};
+    if (loaded && path == seen && st.st_dev == was.st_dev && st.st_ino == was.st_ino &&
+        st.st_mtim.tv_sec == was.st_mtim.tv_sec && st.st_mtim.tv_nsec == was.st_mtim.tv_nsec)
+        return certs;
+    loaded = true;
+    seen = path;
+    was = st;   // taken before the files are read: a change made meanwhile is seen next time
+
+    static const char kBegin[] = "-----BEGIN CERTIFICATE-----", kEnd[] = "-----END CERTIFICATE-----";
+    std::string all, one;
+    if (DIR* d = path.empty() ? nullptr : opendir(path.c_str())) {
+        std::vector<char> buf(1 << 16);
+        while (dirent* e = readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            FILE* f = fopen((path + "/" + e->d_name).c_str(), "rbe");
+            if (!f) continue;
+            one.clear();
+            for (size_t n; one.size() < (1u << 20) && (n = fread(buf.data(), 1, buf.size(), f)) > 0;)
+                one.append(buf.data(), n);
+            fclose(f);
+            for (size_t b = 0; (b = one.find(kBegin, b)) != std::string::npos;) {
+                size_t q = one.find(kEnd, b);
+                if (q == std::string::npos) break;
+                q += sizeof kEnd - 1;
+                all.append(one, b, q - b);
+                all += '\n';
+                b = q;
+            }
+        }
+        closedir(d);
+    }
+    if (!all.empty()) certs = std::make_shared<const std::string>(std::move(all));
+    else {
+        certs.reset();
+        if (path.empty()) fprintf(stderr, "[android] PURPLISH_CA_PATH not set: no root certificates, HTTPS will fail\n");
+        else fprintf(stderr, "[android] PURPLISH_CA_PATH %s: no certificates there, HTTPS will fail\n", path.c_str());
+    }
+    return certs;
+}
+#endif
 
 bool global_init() {
     static std::once_flag once;
@@ -307,6 +367,19 @@ Response Client::fetch(const Request& rq, const Sink& sink) {
         curl_easy_setopt(h, CURLOPT_PROXY_CAINFO, ca.c_str());
         curl_easy_setopt(h, CURLOPT_PROXY_CAPATH, nullptr);
     }
+#ifdef __ANDROID__
+    // For http: too, which may redirect to https:. Held until the handle is reset: curl gets the bytes, not a copy.
+    std::shared_ptr<const std::string> certs;
+    if (ca.empty() && (certs = folder_certs())) {
+        curl_blob blob{const_cast<char*>(certs->c_str()), certs->size() + 1, CURL_BLOB_NOCOPY};   // with its NUL
+        curl_easy_setopt(h, CURLOPT_CAINFO_BLOB, &blob);
+        curl_easy_setopt(h, CURLOPT_PROXY_CAINFO_BLOB, &blob);
+        curl_easy_setopt(h, CURLOPT_CAINFO, nullptr);
+        curl_easy_setopt(h, CURLOPT_CAPATH, nullptr);
+        curl_easy_setopt(h, CURLOPT_PROXY_CAINFO, nullptr);
+        curl_easy_setopt(h, CURLOPT_PROXY_CAPATH, nullptr);
+    }
+#endif
 
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, (long)std::max(rq.timeout_s, 0));
     curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
