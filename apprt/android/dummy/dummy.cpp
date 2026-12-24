@@ -102,6 +102,8 @@ ANativeWindow* g_window;
 int g_window_frames;   // drawn into this window
 std::string g_touch = "none";
 int g_battery = -1, g_charging = -1, g_external = -1, g_trim = 0;
+int g_installed, g_refused;
+std::string g_last_app;
 std::atomic<bool> g_active{true}, g_lit{false};
 std::atomic<int> g_phase{0}, g_shutdown{0}, g_frames{0}, g_presented{0};
 std::atomic<unsigned> g_wanted{0};
@@ -241,12 +243,22 @@ void purplish_app_before_boot(const char* overlay, const char* package, const ch
 
 bool purplish_app_install_ipa(const char* path, char* why, size_t n) {
     struct stat st{};
+    std::lock_guard<std::mutex> lk(g_app_mu);
     if (stat(path, &st)) return snprintf(why, n, "no such file"), false;
-    if (strstr(path, "refuse")) return snprintf(why, n, "the dummy refuses this one"), false;
+    if (strstr(path, "refuse")) return g_refused++, snprintf(why, n, "the dummy refuses this one"), false;
+    g_installed++;
+    // Not ASCII, and beyond 16 bits: what a name may be.
+    g_last_app = "Caf\xc3\xa9 \xf0\x9f\x8e\xae";
     printf("dummy: install %s, %lld bytes\n", strrchr(path, '/') ? strrchr(path, '/') + 1 : path, (long long)st.st_size);
     fflush(stdout);
     unlink(path);
     return true;
+}
+
+size_t purplish_app_install_status(char* buf, size_t n) {
+    std::lock_guard<std::mutex> lk(g_app_mu);
+    return (size_t)snprintf(buf, n, "{\"waiting\":0,\"now\":\"\",\"done\":%d,\"failed\":%d,\"last\":\"%s\",\"error\":\"\"}",
+                            g_installed, g_refused, g_last_app.c_str());
 }
 
 int purplish_app_shut_down(bool force) {

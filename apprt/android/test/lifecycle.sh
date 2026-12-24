@@ -124,7 +124,7 @@ part_start() {
     [ "$(count 'argv\[[0-9]+\] = (--headless|--api)$')" = 0 ] && pass "  neither --headless nor --api" ||
         fail "  --headless or --api given: $(corelog | grep -E 'argv.*(--headless|--api)')"
     sh_ run-as $PKG ls files/api.token >/dev/null 2>&1 && fail "  an API token file is left" || pass "  no token file"
-    logged "  before_boot came first" "dummy: before boot, overlay /nowhere/overlay, package /nowhere, work /"
+    logged "  before_boot came first" "dummy: before boot, overlay /nowhere/overlay, package /nowhere, work /.*/files$"
 }
 
 part_ends() {
@@ -347,10 +347,11 @@ part_host() {
     mark
     ask install:@files@/test.ipa
     expect "install an app through the binder" "activity: install: queued"
-    logged "  the core takes the copy" "dummy: install [0-9]+-test.ipa, 4 bytes"
+    logged "  the core takes the copy, by its name" "dummy: install test.ipa, 4 bytes"
     mark
     ask install:@files@/refuse.ipa
     expect "  a refusal gives the reason" "activity: install: the dummy refuses this one"
+    has "  the queue is in the status" "$(status)" '"install":\{"waiting":0,"now":"","done":1,"failed":1,"last":"Café 🎮"'
     [ -z "$(sh_ run-as $PKG ls cache/ipa)" ] && pass "  no copy is left" || fail "  copies left in cache/ipa"
 }
 

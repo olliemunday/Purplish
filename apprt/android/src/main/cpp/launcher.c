@@ -48,7 +48,7 @@ struct start {
 
 #define APP_FUNCTIONS(X) \
     X(set_window) X(touches) X(button) X(motion) X(battery) X(location) X(location_clear) X(wanted) X(set_active) \
-    X(trim_memory) X(status) X(before_boot) X(install_ipa) X(shut_down)
+    X(trim_memory) X(status) X(before_boot) X(install_ipa) X(install_status) X(shut_down)
 #define DECLARE(name) __typeof__(&purplish_app_##name) name;
 static struct { APP_FUNCTIONS(DECLARE) } g_app;   // written once, before g_loaded
 #undef DECLARE
@@ -323,37 +323,43 @@ JNI(void, nativeBattery, jint percent, jboolean charging, jboolean external) {
     }
 }
 
-// app.h's status JSON, or null while the library is not loaded.
-JNI(jstring, nativeStatus) {
-    if (!atomic_load(&g_loaded)) return NULL;
+// Text from the core as its UTF-8 bytes: NewStringUTF takes modified UTF-8 only, and an app's name may have any.
+static jbyteArray bytes(JNIEnv *env, const char *text, size_t n) {
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)n);
+    if (out) (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)text);
+    return out;
+}
+
+// One of app.h's "writes JSON, returns its length or what it needs" functions.
+static jbyteArray json(JNIEnv *env, size_t (*say)(char *, size_t)) {
     char small[1024], *big = NULL, *at = small;
-    size_t cap = sizeof small, n = g_app.status(small, sizeof small);
+    size_t cap = sizeof small, n = say(small, sizeof small);
     for (int i = 0; i < 3 && n >= cap; i++) {
         cap = n + 256;
         char *more = realloc(big, cap);
         if (!more) break;
         at = big = more;
-        n = g_app.status(big, cap);
+        n = say(big, cap);
     }
-    jstring out = n < cap ? (*env)->NewStringUTF(env, at) : NULL;
+    jbyteArray out = n < cap ? bytes(env, at, n) : NULL;
     free(big);
     return out;
 }
 
-// null: queued. Else why not.
-JNI(jstring, nativeInstallIpa, jstring jpath) {
-    char why[256] = "iOS is still starting";
-    if (atomic_load(&g_loaded)) {
-        char *path = dup_jstring(env, jpath);
-        if (path && g_app.install_ipa(path, why, sizeof why)) {
-            free(path);
-            return NULL;
-        }
-        free(path);
-        for (char *c = why; *c; c++)
-            if ((unsigned char)*c >= 0x80) *c = '?';   // NewStringUTF takes modified UTF-8 only
+// Both null while the library is not loaded.
+JNI(jbyteArray, nativeStatus) { return atomic_load(&g_loaded) ? json(env, g_app.status) : NULL; }
+JNI(jbyteArray, nativeInstallStatus) { return atomic_load(&g_loaded) ? json(env, g_app.install_status) : NULL; }
+
+// null: queued. Else why not. The path comes as UTF-8 too: it names a file.
+JNI(jbyteArray, nativeInstallIpa, jbyteArray jpath) {
+    char why[256] = "iOS is still starting", path[1024];
+    const jsize n = (*env)->GetArrayLength(env, jpath);
+    if (atomic_load(&g_loaded) && n < (jsize)sizeof path) {
+        (*env)->GetByteArrayRegion(env, jpath, 0, n, (jbyte *)path);
+        path[n] = 0;
+        if (g_app.install_ipa(path, why, sizeof why)) return NULL;
     }
-    return (*env)->NewStringUTF(env, why);
+    return bytes(env, why, strlen(why));
 }
 
 JNI(jint, nativeShutDown, jboolean force) {

@@ -103,8 +103,9 @@ public class CoreService extends Service {
     private static native void nativeSetActive(boolean active);
     private static native void nativeTrimMemory(int level);
     private static native void nativeBattery(int percent, boolean charging, boolean external);
-    private static native String nativeStatus();
-    private static native String nativeInstallIpa(String path);
+    private static native byte[] nativeStatus();   // UTF-8, as the two below
+    private static native byte[] nativeInstallStatus();
+    private static native byte[] nativeInstallIpa(byte[] path);
     private static native int nativeShutDown(boolean force);
     static native int nativeWanted();
     static native void nativeMotion(float[] accel, float[] gyro, float[] mag);
@@ -360,7 +361,12 @@ public class CoreService extends Service {
             new File(logs, i == 1 ? "core.log" : "core." + (i - 1) + ".log").renameTo(new File(logs, "core." + i + ".log"));
         File log = new File(logs, "core.log");
         File[] left = new File(getCacheDir(), "ipa").listFiles();   // installs an ended run did not take
-        if (left != null) for (File f : left) f.delete();
+        if (left != null)
+            for (File dir : left) {
+                File[] in = dir.listFiles();
+                if (in != null) for (File f : in) f.delete();
+                dir.delete();
+            }
 
         // All of the environment before the libraries: the core reads some variables in static constructors.
         setenv("HOME", files.getPath());
@@ -392,15 +398,13 @@ public class CoreService extends Service {
         String fw = options.getString("fw", "");
         runningFw = !fw.isEmpty() ? fw : profile != null ? profile.replace(':', '-') : "";
         new File(files, "ov").mkdirs();
-        File work = new File(files, "work");
-        work.mkdirs();
         synchronized (activeLock) {
             nativeSetActive(active);
         }
         boolean known = overlay != null && root != null;
         launched = true;
         rc = nativeStart(getApplicationInfo().nativeLibraryDir + "/libpurplish.so", argv.toArray(new String[0]),
-                known ? overlay : null, known ? new File(root).getParent() : null, known ? work.getPath() : null);
+                known ? overlay : null, known ? new File(root).getParent() : null, known ? files.getPath() : null);
         if (rc != 0) throw new IOException("nativeStart: errno " + rc);
         started = true;
         main.post(this::watch);
@@ -564,7 +568,7 @@ public class CoreService extends Service {
         if (to == null) return;
         JSONObject s = status();
         String key = s.optString("phase") + s.optInt("width") + "x" + s.optInt("height") + s.optBoolean("lit")
-                + s.optInt("wanted") + s.optBoolean("running") + s.optBoolean("started") + s.optString("exit") + s.optString("fw");
+                + s.optInt("wanted") + s.optString("install") + s.optBoolean("running") + s.optBoolean("started") + s.optString("exit") + s.optString("fw");
         boolean send;
         synchronized (ui) {
             send = to == listener && !key.equals(sentKey);
@@ -584,17 +588,23 @@ public class CoreService extends Service {
 
     private JSONObject status() {
         try {
-            String core = launched ? nativeStatus() : null;
+            String core = launched ? utf8(nativeStatus()) : null;
+            String install = launched ? utf8(nativeInstallStatus()) : null;
             JSONObject s = core != null ? new JSONObject(core) : new JSONObject()
                     .put("phase", isClaimed() ? "starting" : "ended").put("width", 0).put("height", 0)
                     .put("lit", false).put("frames", 0).put("presented", 0).put("wanted", 0).put("error", "");
             RunRecord.End end = ended;
+            if (install != null) s.put("install", new JSONObject(install));
             return s.put("fw", runningFw).put("running", isClaimed()).put("started", started).put("pid", Process.myPid()).put("api", port)
                     .put("exit", end == null ? "" : end.text).put("exitAsked", end != null && end.asked)
                     .put("log", lastLogLine());
         } catch (JSONException e) {
             throw new IllegalStateException("the core's status is not JSON", e);
         }
+    }
+
+    private static String utf8(byte[] b) {
+        return b == null ? null : new String(b, StandardCharsets.UTF_8);
     }
 
     private String lastLogLine() {
@@ -615,21 +625,24 @@ public class CoreService extends Service {
         try (ParcelFileDescriptor fd = ipa) {
             if (!launched) return "iOS is not running";
             if (fd == null) return "no file";
-            String safe = name == null ? "" : name.substring(name.lastIndexOf('/') + 1)
-                    .replaceAll("[^A-Za-z0-9._ -]", "_");
-            if (safe.length() > 100) safe = safe.substring(safe.length() - 100);
-            File dir = new File(getCacheDir(), "ipa");
+            // The core's name for it: the file's own, without what would lead elsewhere.
+            String safe = name == null ? "" : name.replaceAll("[/\\p{Cntrl}]", "_");
+            while (safe.getBytes(StandardCharsets.UTF_8).length > 200) safe = safe.substring(safe.length() / 4);
+            if (safe.isEmpty() || safe.equals(".") || safe.equals("..")) safe = "app.ipa";
+            File dir = new File(getCacheDir(), "ipa/" + System.nanoTime());   // of its own, so the name can stay
             dir.mkdirs();
-            File copy = new File(dir, System.nanoTime() + "-" + (safe.isEmpty() ? "app.ipa" : safe));
+            File copy = new File(dir, safe);
             try (InputStream in = new FileInputStream(fd.getFileDescriptor());
                     OutputStream out = new FileOutputStream(copy)) {
                 Guest.copy(in, out);
             } catch (IOException e) {
                 copy.delete();
+                dir.delete();
                 return "cannot copy the file";
             }
-            String why = nativeInstallIpa(copy.getPath());
-            if (why != null) copy.delete();
+            String why = utf8(nativeInstallIpa(copy.getPath().getBytes(StandardCharsets.UTF_8)));
+            copy.delete();   // the core has taken it away, unless it refused it
+            dir.delete();
             Log.i(TAG, "core: install " + (why == null ? "queued" : "refused"));
             return why;
         } catch (IOException e) {   // closing
