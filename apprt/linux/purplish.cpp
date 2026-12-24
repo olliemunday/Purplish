@@ -1,11 +1,13 @@
 // purplish: build and start iOS devices from a terminal. All the logic is apprt/shared/host_*; this reads the command
-// line, prints, and replaces itself with ios-user. See usage() below.
+// line, prints, and replaces itself with ios-user, or prints what it would start (plan). See usage() below.
 #include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <memory>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -30,6 +32,13 @@ int usage() {
           "  boot [device] [--ipsw FILE|URL] [--headless] [--package DIR] [--script FILE] [--png-dir DIR --png-every SEC]\n"
           "       [-- ios-user arguments]     builds first if needed (downloading the IPSW if there is none);\n"
           "                                   headless by itself where there is no display\n"
+          "       [--no-build]                use what is there: never build or download\n"
+          "       [--no-installer]            without the app installer and the app fixes\n"
+          "  plan [device] [boot's options] [--out FILE] [--hold-lock]\n"
+          "                                   prepare a boot and print it as one JSON object instead of starting it;\n"
+          "                                   never builds. --hold-lock: keep the device's lock, for a program that\n"
+          "                                   runs this command in its own process\n"
+          "                                   With --package and no device, the package says which device it is for\n"
           "  reset <device>                   erase the phone's data, keep the package\n"
           "  erase <device>                   delete the package\n"
           "  jailbreak <device> [--source FILE|URL] [--cancel]\n"
@@ -40,6 +49,17 @@ int usage() {
           "else ~/.local/share/purplish.\n",
           stderr);
     return 2;
+}
+
+// `plan`: the JSON object, to --out (readable by its owner only: it holds the environment) or to stdout.
+bool write_plan(const std::string& out, const BootPlan& plan, const std::vector<std::string>& log) {
+    const std::string json = plan_json(plan, log) + "\n";
+    if (out.empty()) return fputs(json.c_str(), stdout) >= 0 && fflush(stdout) == 0;
+    const int fd = open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    bool ok = fd >= 0 && write(fd, json.data(), json.size()) == (ssize_t)json.size();
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    if (!ok) fprintf(stderr, "purplish: %s: %s\n", out.c_str(), strerror(errno));
+    return ok;
 }
 
 int die(const std::string& what) {
@@ -120,7 +140,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> args;
     InstallOptions install_options;
     BootOptions boot_options;
-    std::string source;
+    std::string source, out;
+    bool hold_lock = false;
     bool cancel = false, headless = !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY");
 
     for (int i = 1; i < argc; i++) {
@@ -144,6 +165,10 @@ int main(int argc, char** argv) {
         else if (a == "--keep-download") install_options.keep_download = true;
         else if (a == "--rebuild") install_options.rebuild = true;
         else if (a == "--package") boot_options.external = absolute(value());
+        else if (a == "--no-build") boot_options.no_build = true;
+        else if (a == "--no-installer") boot_options.installer = false;
+        else if (a == "--out") out = absolute(value());
+        else if (a == "--hold-lock") hold_lock = true;
         else if (a == "--script") boot_options.script = absolute(value());
         else if (a == "--png-dir") boot_options.png_dir = absolute(value());
         else if (a == "--png-every") boot_options.png_every = atof(value().c_str());
@@ -169,10 +194,24 @@ int main(int argc, char** argv) {
     }
     if (const char* r = getenv("PURPLISH_RESOURCES")) h.resource_dirs.push_back(absolute(r));
     if (ios_user.empty()) ios_user = own_dir() + "/ios-user";
-    h.log = [](const std::string& line) { fprintf(stderr, "purplish: %s\n", line.c_str()); };
+    std::vector<std::string> said;   // what `plan` puts into its "log"
+    h.log = [&said](const std::string& line) {
+        fprintf(stderr, "purplish: %s\n", line.c_str());
+        said.push_back(line);
+    };
     install_options.progress = show_progress;
 
     const std::string cmd = args[0];
+    const bool planning = cmd == "plan";
+    // For `boot` and `plan`, errors: `plan` reports them in the object too, for a caller that cannot read stderr.
+    auto fail = [&](const std::string& why) {
+        if (planning) {
+            BootPlan failed;
+            failed.error = why;
+            write_plan(out, failed, said);
+        }
+        return die(why);
+    };
     const Device selected = selected_device(h);
     if (cmd == "list") {
         for (const Device& d : devices()) print_status(h, d, selected);
@@ -182,13 +221,16 @@ int main(int argc, char** argv) {
     Device d = selected;
     const bool all = cmd == "set" && args.size() > 1 && args[1] == "all";
     if (args.size() > 1 && !all) {
-        if (!find_device(args[1], &d)) return die("unknown device " + args[1] + " (see 'purplish list')");
+        if (!find_device(args[1], &d)) return fail("unknown device " + args[1] + " (see 'purplish list')");
     } else if (args.size() == 1) {
-        if (cmd == "boot") {
+        if ((cmd == "boot" || planning) && !boot_options.external.empty()) {
+            std::string why;
+            if (!device_of_package(boot_options.external, &d, &why)) return fail(why);
+        } else if (cmd == "boot") {
             // 'boot --ipsw FILE' means the device that file is for.
             if (!install_options.source.empty() && !find_device_by_ipsw(install_options.source, &d))
                 return die("do not know which device " + install_options.source + " is for: name it");
-        } else if (cmd != "status") return usage();
+        } else if (!planning && cmd != "status") return usage();
     }
 
     std::string err;
@@ -221,14 +263,20 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "safemode") return request_safe_mode(h, d, &err) ? 0 : die(err);
-    if (cmd != "boot") return usage();
+    if (cmd != "boot" && !planning) return usage();
 
-    if (access(ios_user.c_str(), X_OK) != 0) return die("no ios-user at " + ios_user + " (give --ios-user)");
-    if (boot_options.external.empty() && (status(h, d).state != PackageState::Ready || install_options.rebuild)) {
+    if (planning) boot_options.no_build = true;
+    if (boot_options.no_build && (install_options.rebuild || !install_options.source.empty()))
+        return fail("--rebuild and --ipsw build a package: not with --no-build or plan");
+    if (!planning && access(ios_user.c_str(), X_OK) != 0) return die("no ios-user at " + ios_user + " (give --ios-user)");
+    if (needs_build(h, d, boot_options, install_options.rebuild)) {
         if (const int rc = build(h, d, install_options)) return rc;
     }
-    DeviceLock lock(h, d);
-    if (!lock.held()) return die(lock.error());
+    // Held before anything of the package is read. --hold-lock: never released, so that it lasts as long as the
+    // process, which goes on to run iOS itself.
+    auto held = std::make_unique<DeviceLock>(h, d);
+    DeviceLock& lock = *held;
+    if (!lock.held()) return fail(lock.error());
     // What the caller set wins over the settings files.
     for (char** e = environ; *e; e++) {
         const std::string v = *e;
@@ -238,6 +286,12 @@ int main(int argc, char** argv) {
     }
     if (headless) boot_options.extra_args.insert(boot_options.extra_args.begin(), "--headless");
     const BootPlan plan = prepare_boot(h, d, lock, boot_options);
+    if (planning) {
+        if (!write_plan(out, plan, said)) return 1;
+        if (!plan.ok) return die(plan.error);
+        if (hold_lock) held.release();
+        return 0;
+    }
     if (!plan.ok) return die(plan.error);
     for (const EnvVar& e : plan.env)
         if (e.set) setenv(e.name.c_str(), e.value.c_str(), 1);

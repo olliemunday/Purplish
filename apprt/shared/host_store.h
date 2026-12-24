@@ -59,13 +59,14 @@ public:
     DeviceLock& operator=(const DeviceLock&) = delete;
     bool held() const { return held_; }
     const std::string& error() const { return error_; }
+    const std::string& path() const { return path_; }   // the lock file
     // Keep the lock in a program this process replaces itself with (execv).
     void keep_on_exec() const;
 
 private:
     int fd_ = -1;
     bool held_ = false;
-    std::string error_;
+    std::string error_, path_;
 };
 
 enum class PackageState {

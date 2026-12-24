@@ -66,7 +66,8 @@ Layout layout(const Host& h, const Device& d, const std::string& external) {
 
 DeviceLock::DeviceLock(const Host& h, const Device& d) {
     if (!make_dirs(h.state_dir, &error_)) return;
-    const std::string path = Names(h, d).lock;
+    path_ = Names(h, d).lock;
+    const std::string& path = path_;
     fd_ = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd_ < 0) {
         error_ = path + ": " + strerror(errno);

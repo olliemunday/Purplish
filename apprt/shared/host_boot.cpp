@@ -1,6 +1,8 @@
 #include "host_boot.h"
 
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <mutex>
@@ -115,6 +117,45 @@ bool make_overlay(const Host& h, const Layout& l, std::string* err) {
 }
 
 // The jailbreak step (jb_boot.h) with this host's files: a queued .jailbreak installs now.
+// What seed_apps::default_guest_dir() reads in ios-user, from the environment the plan gives it.
+std::string guest_dir(const fsutil::KeyValues& env) {
+    auto value = [&](const char* key) -> std::string {
+        if (const std::string* v = find_value(env, key)) return *v;
+        const char* e = getenv(key);
+        return e ? e : "";
+    };
+    if (const std::string v = value("PURPLISH_GUEST_DIR"); !v.empty()) return v;
+    if (const std::string v = value("PURPLISH_GUEST_PREBUILT"); !v.empty()) return v + "/guest";
+#ifdef PURPLISH_GUEST_DIR_DEFAULT
+    return PURPLISH_GUEST_DIR_DEFAULT;
+#else
+    return "";
+#endif
+}
+
+void json_string(std::string& out, const std::string& s) {
+    out += '"';
+    for (const char c : s) {
+        if (c == '"' || c == '\\') (out += '\\') += c;
+        else if (c == '\n') out += "\\n";
+        else if ((unsigned char)c < 0x20) {
+            char u[8];
+            snprintf(u, sizeof u, "\\u%04x", c);
+            out += u;
+        } else out += c;
+    }
+    out += '"';
+}
+
+void json_list(std::string& out, const std::vector<std::string>& v) {
+    out += '[';
+    for (size_t i = 0; i < v.size(); i++) {
+        if (i) out += ',';
+        json_string(out, v[i]);
+    }
+    out += ']';
+}
+
 void apply_jailbreak(const Host& h, const Device& d, const Layout& l, BootPlan* plan) {
     jb::Files f;
     f.rootfs = l.rootfs;
@@ -142,6 +183,58 @@ void mark_primed(const Host& h, const Device& d, const std::string& external) {
     if (!write_file(layout(h, d, external).primed_stamp, "", &err)) h.say(err);
 }
 
+bool needs_build(const Host& h, const Device& d, const BootOptions& o, bool rebuild) {
+    return !o.no_build && o.external.empty() && (rebuild || status(h, d).state != PackageState::Ready);
+}
+
+bool device_of_package(const std::string& dir, Device* out, std::string* why) {
+    std::string board = stamp_value(dir, "board");
+    const std::string build = package_build(dir);
+    for (char& c : board) c = (char)tolower((unsigned char)c);
+    if (!board.empty() && !build.empty())
+        for (const Device& d : devices())
+            if (d.board == board && d.build == build) {
+                *out = d;
+                return true;
+            }
+    if (why)
+        *why = "cannot tell which device " + dir + " is for (" +
+               (!is_dir(dir) ? std::string("there is no such folder")
+                : board.empty() ? std::string("its stamp names no board")
+                : build.empty() ? std::string("its rootfs names no iOS build")
+                                : "there is no iOS " + build + " for " + board) +
+               "): name the device";
+    return false;
+}
+
+std::string plan_json(const BootPlan& p, const std::vector<std::string>& log) {
+    std::string out = std::string("{\"ok\":") + (p.ok ? "true" : "false");
+    auto text = [&](const char* key, const std::string& v) {
+        out += std::string(",\"") + key + "\":";
+        json_string(out, v);
+    };
+    text("error", p.error);
+    text("device", p.device);
+    out += ",\"argv\":";
+    json_list(out, p.argv);
+    out += ",\"env\":{";
+    for (size_t i = 0; i < p.env.size(); i++) {
+        if (i) out += ',';
+        json_string(out, p.env[i].name);
+        out += ':';
+        if (p.env[i].set) json_string(out, p.env[i].value);
+        else out += "null";
+    }
+    out += '}';
+    text("overlay", p.overlay);
+    text("lock", p.lock);
+    out += std::string(",\"new_install\":") + (p.new_install ? "true" : "false");
+    text("jailbreak_error", p.jailbreak_error);
+    out += ",\"log\":";
+    json_list(out, log);
+    return out + "}";
+}
+
 BootPlan prepare_boot(const Host& h, const Device& d, const DeviceLock& lock, const BootOptions& o) {
     BootPlan plan;
     auto fail = [&](const std::string& m) {
@@ -153,10 +246,15 @@ BootPlan prepare_boot(const Host& h, const Device& d, const DeviceLock& lock, co
     const bool external = !o.external.empty();
     if (!external && !recover(h, d, lock, &err)) return fail(err);
     const Layout l = layout(h, d, o.external);
+    plan.device = d.id;
+    plan.overlay = l.overlay;
+    plan.lock = lock.path();
     if (external) {
         if (!is_dir(l.rootfs) || access(l.devicetree.c_str(), R_OK) != 0 || !is_dir(l.overlay_base))
             return fail(l.package + " needs rootfs/, DeviceTree.bin and overlay-base/");
-    } else if (!is_own_package(l.package, d, &err)) return fail(err);
+    } else if (access(l.package.c_str(), F_OK) != 0)
+        return fail("there is no package for " + d.id + " at " + l.package + ": build it first (purplish build " + d.id + ")");
+    else if (!is_own_package(l.package, d, &err)) return fail(err);
     else if (!ipsw::package_ready(l.package)) return fail(l.package + " is not complete: build it again");
 
     if (!make_overlay(h, l, &err)) return fail(err);
@@ -189,13 +287,21 @@ BootPlan prepare_boot(const Host& h, const Device& d, const DeviceLock& lock, co
         plan.env.push_back({"IOSUSER_JIT_PCACHE", on ? l.pcache : "", on});
     }
 
-    if (o.seed_apps) o.seed_apps(BootContext{h, d, l}, plan.env);
+    bool installer = o.installer;
+    if (installer) {
+        const std::string dir = guest_dir(env), v6 = version_major(d) <= 2 ? "-armv6" : "";
+        installer = !dir.empty() && access((dir + "/appinstalld" + v6 + ".guest").c_str(), R_OK) == 0 &&
+                    access((dir + "/syslogd-wrap" + v6 + ".guest").c_str(), R_OK) == 0;
+        if (!installer) h.say("apps cannot be installed or fixed: no guest helpers in \"" + dir + "\"");
+    }
     if (o.mark_primed) mark_primed(h, d, o.external);
 
     // iPhone OS 1.x and 2.x run without the GL override; ios-user turns GL off itself where there is none.
     plan.argv = {"ios-user", "--root", l.rootfs, "--overlay", l.overlay, "--devicetree", l.devicetree, "--profile", d.id,
                  "--net", value("PURPLISH_NET", "on"), "--gl", value("PURPLISH_GL", version_major(d) <= 2 ? "off" : "on"),
                  "--on-reboot", "warm"};
+    // "if possible": a boot goes on without them where --installer would end it.
+    if (installer) plan.argv.push_back("--installer-if-possible");
     if (o.png_every > 0 && !o.png_dir.empty()) {
         if (!make_dirs(o.png_dir, &err)) return fail(err);
         plan.argv.insert(plan.argv.end(), {"--png-dir", o.png_dir, "--png-every", std::to_string(o.png_every)});

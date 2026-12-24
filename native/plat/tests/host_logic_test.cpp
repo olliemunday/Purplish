@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -373,10 +374,9 @@ static void test_boot() {
     o.png_dir = g_base + "/boot/png shots";
     o.png_every = 2;
     o.extra_args = {"--verbose"};
-    o.seed_apps = [](const BootContext&, std::vector<EnvVar>& env) { env.push_back({"SEEDED", "1", true}); };
     p = boot(h, d, o);
     CHECK(arg(p, "--gl") == "off" && env_of(p, "IOSUSER_JIT_PCACHE")->value == "/mine");
-    CHECK(arg(p, "--png-dir") == o.png_dir && env_of(p, "SEEDED") && p.argv[p.argv.size() - 2] == "--verbose");
+    CHECK(arg(p, "--png-dir") == o.png_dir && p.argv[p.argv.size() - 2] == "--verbose");
     CHECK(set_setting(h, &d, "PURPLISH_GL", "", &err) && arg(boot(h, d), "--gl") == "off");
     CHECK(!set_setting(h, &d, "A=B", "x", &err) && !set_setting(h, &d, "A", "x\ny", &err));
 
@@ -500,6 +500,128 @@ struct Item {
     std::string name, data;
     int mode = 0644;
 };
+static bool has(const BootPlan& p, const char* a) {
+    for (const std::string& s : p.argv)
+        if (s == a) return true;
+    return false;
+}
+
+// `purplish plan` and what `boot` does before it: the installer, never building, the lock, a package's own device.
+static void test_plan() {
+    Host h = host("plan");
+    const Device d = dev("ios3.1.3:n45ap");
+    const Layout l = layout(h, d);
+    const char* const flag = "--installer-if-possible";
+    put_ipsw(h, d);   // install() downloads Apple's where there is none
+
+    // Never building: a missing package is an error that says what to run, and nothing is made of it.
+    BootOptions never;
+    never.no_build = true;
+    CHECK(needs_build(h, d, BootOptions{}, false) && !needs_build(h, d, never, false) && !needs_build(h, d, never, true));
+    BootPlan p = boot(h, d, never);
+    CHECK(!p.ok && p.error.find("there is no package") != std::string::npos &&
+          p.error.find("purplish build " + d.id) != std::string::npos);
+    CHECK(!fs::exists(l.package) && !fs::exists(l.overlay));
+    put(l.package + "/rootfs/sbin/launchd", "half a package");
+    p = boot(h, d, never);
+    CHECK(!p.ok && p.error.find("is not a package") != std::string::npos && !fs::exists(l.overlay));
+    std::string err;
+    CHECK(fs::remove_tree(l.package, &err));
+
+    CHECK(install_fake(h, d).ok());
+    CHECK(!needs_build(h, d, BootOptions{}, false) && needs_build(h, d, BootOptions{}, true));
+    // A rebuild cut off between its two renames: the lock holder's recover() finishes it, nothing is built.
+    stop_at(h, "moved-old");
+    CHECK(!install_fake(h, d, "two", true).ok() && !fs::exists(l.package));
+    h.stop_at = {};
+    p = boot(h, d, never);
+    CHECK(p.ok && get(l.rootfs + "/sbin/launchd") == "two");
+
+    // The installer: asked for where the guest helpers are, and before the caller's arguments.
+    const std::string guest = g_base + "/plan/guest";
+    BootOptions o;
+    o.env = {{"PURPLISH_GUEST_DIR", guest}};
+    o.extra_args = {"--installer"};
+    g_log.clear();
+    p = boot(h, d, o);
+    CHECK(p.ok && !has(p, flag) && g_log.find("no guest helpers") != std::string::npos);
+    put(guest + "/appinstalld.guest", "x");
+    put(guest + "/syslogd-wrap.guest", "x");
+    p = boot(h, d, o);
+    CHECK(p.ok && has(p, flag) && p.argv[p.argv.size() - 3] == flag);
+    o.env = {{"PURPLISH_GUEST_PREBUILT", g_base + "/plan"}};
+    CHECK(has(boot(h, d, o), flag));
+    o.installer = false;
+    CHECK(!has(boot(h, d, o), flag));
+    CHECK(p.device == d.id && p.overlay == l.overlay && p.lock == h.state_dir + "/" + d.package + ".lock");
+
+    // The lock: while somebody holds it a plan fails and touches nothing.
+    {
+        DeviceLock first(h, d);
+        CHECK(first.held() && first.path() == p.lock);
+        CHECK(fs::remove_tree(l.overlay, &err));
+        const BootPlan busy = boot(h, d);
+        CHECK(!busy.ok && busy.error.find("in use") != std::string::npos && !fs::exists(l.overlay));
+    }
+    // Two processes that start at once, each keeping the lock as `plan --hold-lock` does: one plans, one is told.
+    for (int round = 0; round < 3; round++) {
+        int go[2];
+        CHECK(pipe(go) == 0);
+        pid_t child[2];
+        for (pid_t& c : child) {
+            c = fork();
+            if (c != 0) continue;
+            close(go[1]);
+            char byte;
+            if (read(go[0], &byte, 1) != 0) _exit(9);   // both wake when the parent closes the pipe
+            DeviceLock mine(h, d);
+            const BootPlan q = prepare_boot(h, d, mine, {});
+            if (!q.ok) _exit(q.error.find("in use") != std::string::npos ? 3 : 4);
+            usleep(700000);
+            _exit(0);
+        }
+        close(go[0]);
+        close(go[1]);
+        int code[2] = {-1, -1};
+        for (int i = 0; i < 2; i++) {
+            int status = 0;
+            if (child[i] > 0 && waitpid(child[i], &status, 0) == child[i] && WIFEXITED(status)) code[i] = WEXITSTATUS(status);
+        }
+        CHECK((code[0] == 0 && code[1] == 3) || (code[0] == 3 && code[1] == 0));
+    }
+
+    // A package says which device it is for: the board in its stamp, the build in its rootfs.
+    Device of;
+    std::string why;
+    CHECK(device_of_package(l.package, &of, &why) && of.id == d.id);
+    put(l.package + "/.purplish-package", "version\t4\nipsw\tipod.ipsw\n");
+    CHECK(!device_of_package(l.package, &of, &why) && why.find("names no board") != std::string::npos);
+    put(l.package + "/.purplish-package", "version\t4\nboard\tN45AP\n");
+    CHECK(device_of_package(l.package, &of, &why) && of.id == d.id);
+    put(l.rootfs + "/System/Library/CoreServices/SystemVersion.plist", "<key>ProductBuildVersion</key><string>9Z999</string>");
+    CHECK(!device_of_package(l.package, &of, &why) && why.find("9Z999") != std::string::npos);
+    CHECK(!device_of_package(g_base + "/plan/none", &of, &why) && why.find("no such folder") != std::string::npos);
+    bool unique = true;   // board and build name one row, or the above would be a guess
+    const std::vector<Device> all = devices();
+    for (size_t i = 0; i < all.size(); i++)
+        for (size_t j = i + 1; j < all.size(); j++)
+            if (all[i].board == all[j].board && all[i].build == all[j].build) unique = false;
+    CHECK(unique);
+
+    // The JSON `plan` prints.
+    BootPlan j;
+    j.ok = true;
+    j.device = "ios6.1.4:n41ap";
+    j.argv = {"ios-user", "--overlay", "/a \"b\"\\c\nd\x01 é"};
+    j.env = {{"A", "1", true}, {"B", "", false}};
+    j.overlay = "/o";
+    j.lock = "/l";
+    CHECK(plan_json(j, {"one"}) ==
+          "{\"ok\":true,\"error\":\"\",\"device\":\"ios6.1.4:n41ap\",\"argv\":[\"ios-user\",\"--overlay\","
+          "\"/a \\\"b\\\"\\\\c\\nd\\u0001 é\"],\"env\":{\"A\":\"1\",\"B\":null},\"overlay\":\"/o\",\"lock\":\"/l\","
+          "\"new_install\":false,\"jailbreak_error\":\"\",\"log\":[\"one\"]}");
+}
+
 static void write_targz(const std::string& path, const std::vector<Item>& items) {
     gzFile g = gzopen(path.c_str(), "wb");
     if (!g) exit(1);
@@ -842,6 +964,7 @@ int main(int argc, char** argv) {
     test_build();
     test_rebuild();
     test_boot();
+    test_plan();
     test_erase_and_switch();
     test_jailbreak();
     test_download();
