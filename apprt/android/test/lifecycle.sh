@@ -391,8 +391,17 @@ part_host() {
     logged "  the core takes the copy, by its name" "dummy: install test.ipa, 4 bytes"
     mark
     ask install:@files@/refuse.ipa
-    expect "  a refusal gives the reason" "activity: install: the dummy refuses this one"
-    has "  the queue is in the status" "$(status)" '"install":\{"waiting":0,"now":"","done":1,"failed":1,"last":"Café 🎮"'
+    expect "  a refusal gives the reason" "activity: install: the dummy refuses refuse.ipa"
+    # A name that is not ASCII and goes beyond 16 bits, to the core, back in a reason and in the status.
+    sh_ run-as $PKG sh -c "'echo abc >files/Café🎮.ipa; echo abc >files/refuse🎮.ipa'"
+    mark
+    ask 'install:@files@/Café🎮.ipa'
+    expect "an emoji in the name: queued" "activity: install: queued"
+    logged "  the core gets that name" "dummy: install Café🎮.ipa, 4 bytes"
+    mark
+    ask 'install:@files@/refuse🎮.ipa'
+    expect "  and in a reason" "activity: install: the dummy refuses refuse🎮.ipa"
+    has "  and in the status" "$(status)" '"install":\{"waiting":0,"now":"","done":2,"failed":2,"last":"Café🎮.ipa"'
     [ -z "$(sh_ run-as $PKG ls cache/ipa)" ] && pass "  no copy is left" || fail "  copies left in cache/ipa"
 }
 
@@ -607,6 +616,34 @@ part_secrets() {
     [ "$n" = 0 ] && pass "no address in them" || fail "$n lines with an address"
     n=$(sh_ run-as $PKG ls files/log | grep -c '^core')
     [ "$n" = 5 ] && pass "5 logs kept" || fail "logs kept: $n"
+}
+
+# The real core once: build.sh --core's APK installed, ios6.1.4-n41ap in files/fw and a fresh overlay
+# (tools/android-device.sh firmware, overlay --gl). Takes a frame over the API (Node 22+). Run it under tools/bootlock.sh.
+part_real() {
+    frame() {   # frame <check.mjs options>
+        node "$(dirname "$0")/check.mjs" "ws://127.0.0.1:7740/?token=$(sh_ run-as $PKG cat files/api.token)" "$@" 2>&1 |
+            tail -1
+    }
+    fresh
+    adbs forward tcp:7740 tcp:7341 >/dev/null
+    start "--ez start true --es fw ios6.1.4-n41ap --es gl on"
+    expect "the real core starts" "activity: running, pid [0-9]+" 40 || return
+    pid=$(corepid)
+    sleep 5
+    frame --lit 150 | grep -q '^ok' && pass "  and its screen lights up" || fail "  no lit frame"
+    logged "  before_boot set the installer up" "ipa-server. listening" 1 30
+    home
+    sleep 10
+    start
+    sleep 3
+    [ "$(corepid)" = "$pid" ] && pass "  to the background and back: the same iOS" || fail "  core pid '$(corepid)', was $pid"
+    frame --home | grep -q '^ok' && pass "  which still draws" || fail "  no frame after the return"
+    mark
+    start --ez stop true
+    expect "  stop through the binder" "stopped: " 40
+    has "  and no iOS is left running" "$(status)" '"running":false'
+    adbs forward --remove tcp:7740
 }
 
 for part in $PARTS; do

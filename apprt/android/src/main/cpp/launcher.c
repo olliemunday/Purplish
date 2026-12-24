@@ -352,7 +352,7 @@ JNI(jbyteArray, nativeInstallStatus) { return atomic_load(&g_loaded) ? json(env,
 
 // null: queued. Else why not. The path comes as UTF-8 too: it names a file.
 JNI(jbyteArray, nativeInstallIpa, jbyteArray jpath) {
-    char why[256] = "iOS is still starting", path[1024];
+    char why[1024] = "iOS is still starting", path[1024];   // a reason names the app; one cut off stays harmless as bytes
     const jsize n = (*env)->GetArrayLength(env, jpath);
     if (atomic_load(&g_loaded) && n < (jsize)sizeof path) {
         (*env)->GetByteArrayRegion(env, jpath, 0, n, (jbyte *)path);

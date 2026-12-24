@@ -245,11 +245,12 @@ bool purplish_app_install_ipa(const char* path, char* why, size_t n) {
     struct stat st{};
     std::lock_guard<std::mutex> lk(g_app_mu);
     if (stat(path, &st)) return snprintf(why, n, "no such file"), false;
-    if (strstr(path, "refuse")) return g_refused++, snprintf(why, n, "the dummy refuses this one"), false;
+    const std::string name = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+    if (name.find("refuse") != std::string::npos)
+        return g_refused++, snprintf(why, n, "the dummy refuses %s", name.c_str()), false;
     g_installed++;
-    // Not ASCII, and beyond 16 bits: what a name may be.
-    g_last_app = "Caf\xc3\xa9 \xf0\x9f\x8e\xae";
-    printf("dummy: install %s, %lld bytes\n", strrchr(path, '/') ? strrchr(path, '/') + 1 : path, (long long)st.st_size);
+    g_last_app = name;
+    printf("dummy: install %s, %lld bytes\n", name.c_str(), (long long)st.st_size);
     fflush(stdout);
     unlink(path);
     return true;
