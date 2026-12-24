@@ -7,7 +7,8 @@
 #           benchmarks are left out
 #   guest   the guest test programs (tools/gate/runner.py), with the NDK ios-user from adb shell
 #   boot    6.1.4 inside the app, where Android's rules apply, GL off and on: lock screen, unlock, Home (checked
-#           against tools/picture-refs before anything is measured), then idle CPU of the whole app process
+#           against tools/picture-refs before anything is measured), then idle CPU of the whole app process; the
+#           Android screen itself (screencap) is checked too, when the app shows the guest in a SurfaceView
 #   shellboot   not in "all" and not counted: the same boot from adb shell (tools/android-gate/bootdrive.py),
 #           to tell a fault of the core from one of the app
 # A part that lacks something (a script, a library, the baseline folder) is skipped with a line that says so, and
@@ -185,6 +186,13 @@ boot_one() {   # boot_one <off|on>
         fail "boot GL $gl: $({ grep -m1 '^ERROR' "$d/boot.log" || tail -1 "$d/boot.log"; } | cut -c1-220) ($d/boot.log)"
         "$here/android-device.sh" pull-log "$d/logs" >/dev/null 2>&1
     fi
+    text=$(grep -m1 '^Screen: ' "$d/boot.log" | cut -c9-220)
+    case $text in
+    "ok "*) pass "boot GL $gl: the Android screen shows Home: ${text#ok }" ;;
+    "not checked"*) skip "screen-gl-$gl" "${text#not checked, }" ;;
+    "") ;;   # Home was not reached: already a failure above
+    *) fail "boot GL $gl: the picture on the Android screen: ${text#FAIL } ($d/screen.png)" ;;
+    esac
     if text=$(lock_picture "$d/metrics.json"); then pass "boot GL $gl: lock screen: $text"
     else fail "boot GL $gl: lock screen picture: ${text:-none taken}"; fi
     pct=$(idle_cpu "$d/metrics.json")

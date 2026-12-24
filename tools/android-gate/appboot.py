@@ -6,8 +6,9 @@ CPU time of the whole app process from /proc/<pid>/stat (so threads that ended a
   appboot.py --serial S --fw ios6.1.4-n41ap --gl on|off --out DIR --refs DIR [--api-port 7000]
 
 The firmware and a fresh overlay must be in the app already (tools/android-device.sh firmware / overlay --app).
-Home is checked against the reference picture BEFORE anything is measured. Writes <out>/{metrics.json,log,home.png,
-lock.png,png/}. Exit status 0: Home was reached, is Home, and the idle window was measured.
+Home is checked against the reference picture BEFORE anything is measured. Then the Android screen itself (screencap)
+is checked against it, if the app shows a SurfaceView (screen.py; one "Screen:" line). Writes <out>/{metrics.json,
+log,home.png,lock.png,screencap.png,screen.png,png/}. Exit status 0: Home was reached, is Home, and the idle window was measured.
 """
 import argparse
 import json
@@ -22,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 import picture_check  # noqa: E402
+import screen  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "gate"))   # pnglite, which bootdrive.py imports
 import bootdrive  # noqa: E402
 
@@ -145,6 +147,16 @@ class AppBoot(bootdrive.Boot):
                 self.send("button home")
         raise RuntimeError("not on Home (first look: %s; after pressing Home: %s)" % (first, text))
 
+    def screen_check(self):
+        """One "Screen:" line for the gate: the picture on the Android screen itself. Never stops the run."""
+        try:
+            got = screen.check_home(self, self.a.out,
+                                    os.path.join(self.a.refs, "ios6.1.4-n41ap-home-gl-%s.txt" % self.a.gl))
+        except (ValueError, IndexError, subprocess.SubprocessError, OSError) as e:
+            got = (False, str(e))
+        print("Screen: " + ("not checked, the app shows no SurfaceView" if got is None
+                            else ("ok " if got[0] else "FAIL ") + got[1]), flush=True)
+
     def run(self):
         a = self.a
         os.makedirs(self.local, exist_ok=True)
@@ -156,6 +168,7 @@ class AppBoot(bootdrive.Boot):
             self.marks["lock_ok"], self.marks["lock_text"] = self.check("lock", self.latest()[1])
             print("lock: " + self.marks["lock_text"], flush=True)
             home = self.real_home()
+            self.screen_check()
             self.tick(10)
             self.idle("first", 30)
             ok, text = self.check("home", self.latest()[1])   # still there after the idle window
