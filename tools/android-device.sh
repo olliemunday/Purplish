@@ -82,10 +82,17 @@ make_avd() {   # make_avd <30|36|36-16k> <name>
 }
 
 # ---- start, stop
-emulators_up() { pgrep -f 'qemu-system' 2>/dev/null | wc -l | tr -d ' '; }
+# By the executable, not by any text in a command line (a shell that only mentions qemu is not an emulator).
+emulators_up() { ps -axo comm= 2>/dev/null | grep -c '/qemu-system'; }
 avd_in_use() {   # avd_in_use <name>: the pid of a running emulator with this AVD
-    ps -axo pid=,command= | awk -v n="$1" '/qemu-system|\/emulator / {
-        for (i = 2; i < NF; i++) if ($i == "-avd" && $(i + 1) == n) { print $1; exit } }'
+    ps -axo pid=,command= | awk -v n="$1" '$2 ~ /(\/qemu-system[^\/]*|\/emulator)$/ {
+        for (i = 3; i < NF; i++) if ($i == "-avd" && $(i + 1) == n) { print $1; exit } }'
+}
+free_to_start() {   # free_to_start <avd>: the port and the AVD are still unused
+    local pid
+    running && die "$S is already in use: set another PORT"
+    pid=$(avd_in_use "$1")
+    [ -z "$pid" ] || die "AVD $1 already runs (pid $pid) and can only run once: set AVD=<another purplish name>"
 }
 PIDFILE="$OUT/emulator-$PORT.pid"
 ours() {   # sets EPID, EAVD; true if the pidfile's process is still the emulator this script started on PORT
@@ -101,7 +108,7 @@ device_facts() {
     echo "/data: $(adbs shell df -h /data </dev/null | tr -d '\r' | tail -1 | tr -s ' ')"
 }
 cmd_start() {
-    local kind=${1:-} gpu=swiftshader_indirect avd t0 n=0 pid
+    local kind=${1:-} gpu=swiftshader_indirect avd t0 n=0 pid=
     [ -n "$kind" ] || usage
     shift
     while [ $# -gt 0 ]; do
@@ -119,14 +126,14 @@ cmd_start() {
         die "$S is already in use: set another PORT"
     fi
     make_avd "$kind" "$avd"
-    pid=$(avd_in_use "$avd")
-    [ -z "$pid" ] || die "AVD $avd already runs (pid $pid) and can only run once: set AVD=<another purplish name>"
+    free_to_start "$avd"
     while [ "$(emulators_up)" -ge 2 ]; do
         [ $n -lt "$EMU_WAIT" ] || die "two emulators are still up after $EMU_WAIT s"
         [ $n = 0 ] && echo "two emulators are up: waiting (at most $EMU_WAIT s)"
         sleep 10
         n=$((n + 10))
     done
+    free_to_start "$avd"   # the wait may have been long
     local window=-no-window
     [ "${WINDOW:-}" = 1 ] && window=
     t0=$SECONDS
