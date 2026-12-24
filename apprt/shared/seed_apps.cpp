@@ -222,7 +222,7 @@ std::function<void()>& home_hook() {
 
 struct Command {
     std::vector<std::string> ipas;
-    bool installer = false, started = false;
+    bool installer = false, try_installer = false, started = false;   // try: a failure does not end the run
     std::string guest_dir, store_dir, catalog;
     std::string jailbreak;   // --jailbreak: the user's bootstrap file
 };
@@ -544,6 +544,7 @@ bool take_option(int argc, char** argv, int* i) {
     Command& c = command();
     const std::string a = argv[*i];
     if (a == "--installer") { c.installer = true; return true; }
+    if (a == "--installer-if-possible") { c.try_installer = true; return true; }
     if (*i + 1 >= argc) return false;
     if (a == "--install") c.ipas.push_back(absolute(argv[++*i]));   // now: ios-user's folder changes later
     else if (a == "--guest-dir") c.guest_dir = absolute(argv[++*i]);
@@ -592,10 +593,10 @@ void boot(const std::string& root, const std::string& overlay, const std::string
     struct stat st;
     const bool broken = !overlay.empty() &&
                         (ipsw::overlay_jailbroken(overlay) || stat(jailbreak_dir(overlay).c_str(), &st) == 0);
-    if (!asked && !breaking && !broken && (overlay.empty() || !seeded(overlay))) return;
+    if (!asked && !c.try_installer && !breaking && !broken && (overlay.empty() || !seeded(overlay))) return;
     // Errors before the first boot end the run; a warm reboot only reports them.
     auto give_up = [&](const std::string& why) {
-        logf("FAILED: %s", why.c_str());
+        logf(c.try_installer && !asked && !breaking ? "apps cannot be installed: %s" : "FAILED: %s", why.c_str());
         if ((asked || breaking) && first) exit(2);
     };
     if (overlay.empty()) return give_up("--install and --jailbreak need --overlay");
@@ -629,7 +630,7 @@ void boot(const std::string& root, const std::string& overlay, const std::string
         const ipsw::Bootstrap& expect = profile.rfind("ios1.", 0) == 0 ? ipsw::installer_ios1() : ipsw::cydia_bootstrap_ios6();
         if (!jailbreak(b, c.jailbreak, expect, &error)) return give_up(error);
     }
-    if (!asked && !seeded(overlay)) { c.started = true; return; }
+    if (!asked && !c.try_installer && !seeded(overlay)) { c.started = true; return; }
     if (!seed(b, &error)) return give_up(error);
     if (!first) return;
     c.started = true;

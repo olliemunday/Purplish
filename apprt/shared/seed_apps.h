@@ -41,7 +41,8 @@ bool follow(const std::string& overlay, const std::string& name, const std::func
 std::string check_ipa(const std::string& path, const std::string& os_version);
 
 // ---- the ios-user command line ----
-// --install <file.ipa> (may repeat), --installer (only prepare iOS, install later), --guest-dir <dir>,
+// --install <file.ipa> (may repeat), --installer (only prepare iOS, install later), --installer-if-possible (the same,
+// but iOS boots without it where that fails: what `purplish boot` asks for), --guest-dir <dir>,
 // --store-dir <dir>, --store-catalog <file>. True: argv[*i] was one of them (*i moves past its value).
 bool take_option(int argc, char** argv, int* i);
 // "ios-user --overlay <dir> --install x.ipa" with no --root and no program: send to the ios-user already running
