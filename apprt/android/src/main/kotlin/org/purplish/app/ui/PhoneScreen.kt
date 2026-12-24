@@ -337,9 +337,9 @@ private fun SleepKey(model: AppModel) {
 
 @Composable
 private fun MenuKey(open: () -> Unit) {
-    Box(Modifier.size(48.dp).clip(CircleShape).background(Key).clickable(role = Role.Button, onClick = open),
-        Alignment.Center) {
-        Icon(Icons.Filled.MoreVert, "Menu", tint = Ink)
+    Box(Modifier.size(48.dp).clip(CircleShape).background(Key).clickable(role = Role.Button, onClick = open)
+        .semantics { contentDescription = "Menu" }, Alignment.Center) {
+        Icon(Icons.Filled.MoreVert, null, tint = Ink)
     }
 }
 
