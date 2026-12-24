@@ -57,6 +57,8 @@ endif()
 set(_stub "${CMAKE_CURRENT_LIST_DIR}/../plat/android/stub")
 if (PURPLISH_SQLITE_DIR)
     target_link_libraries(PkgConfig::SQLITE INTERFACE m)   # FTS5
+    add_library(sqlite3 INTERFACE IMPORTED GLOBAL)   # plat/tests/seed_test.cmake names the system's library
+    target_link_libraries(sqlite3 INTERFACE PkgConfig::SQLITE)
 else()
     target_include_directories(PkgConfig::SQLITE INTERFACE "${_stub}/sqlite")
     # kern/seed.cpp's trust store and activation identity need the real one. A normal variable: it is not left in the
