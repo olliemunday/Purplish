@@ -1426,7 +1426,11 @@ int main(int argc, char** argv) {
     }
 
     // Host-side restart (Erase iPhone while iOS runs): no guest shutdown, every task just ends. Warm mode only.
+#ifdef __ANDROID__
+    g_host_reboot = [&](int howto) { k.on_reboot(howto); };   // purplish_app_shut_down(force), in any reboot mode
+#else
     if (reboot_mode == RebootMode::Warm) g_host_reboot = [&](int howto) { k.on_reboot(howto); };
+#endif
     g_host_shutdown = [&]() -> bool {
         if (rebooting) return false;
         {

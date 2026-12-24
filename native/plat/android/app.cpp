@@ -1,34 +1,182 @@
-// app.h: the running core's side of the app. So far each function only keeps the last value; T70 connects the display
-// and the input, T74 the background and the memory. purplish_app_before_boot and _install_ipa are in app_install.cpp,
-// motion and location in host/sensors_android.cpp.
+// app.h: the running core's side of the app. The window, input, state and status here; drawing is
+// host/display_android.cpp, motion and location host/sensors_android.cpp, installs app_install.cpp.
 #include "plat/android/app.h"
 
 #include <android/native_window.h>
 
 #include <atomic>
-#include <cstdio>
 #include <mutex>
+#include <vector>
+
+#include "plat/android/screen.h"
+#include "plat/android/screen_logic.h"
+
+extern "C" bool ios_user_request_shutdown(void);       // main.cpp
+extern "C" bool ios_user_request_reboot(int howto);    // main.cpp
+#ifdef IOS_USER_GLES
+extern "C" void gles_host_set_app_active(int active);   // gles/src/host.cpp: the guest's GL calls wait while 0
+#endif
+// Low memory (T74): defined, it gets purplish_app_trim_memory's level.
+extern "C" void purplish_android_trim_memory(int level) __attribute__((weak));
 
 namespace {
-std::mutex g_mu;
-ANativeWindow* g_window;
-std::atomic<bool> g_active{true};
+
+// g_life: window, active and the renderer's coming and going; held while the renderer is waited for.
+// g_mu: everything read by input and status; never held across a call into the renderer that blocks.
+std::mutex g_life, g_mu;
+ANativeWindow* g_window;                  // g_life
+bool g_active = true;                     // g_life
+purplish_app::Renderer* g_renderer;       // written under both, read under either
+host::DisplayCallbacks g_cb;              // g_mu
+int g_width, g_height;                    // g_mu
+bool g_attached;                          // g_mu
+int g_ringer = -1;                        // g_mu; -1: the app never said
+int g_percent = -1;                       // g_mu
+bool g_charging, g_external;              // g_mu
+bool g_ended;                             // g_mu: purplish_core_main returned
+std::string g_error;                      // g_mu
+std::atomic<uint32_t> g_wanted{0};
+
 }  // namespace
+
+namespace purplish_app {
+
+void attach(Renderer* r, const host::DisplayCallbacks& cb, int width, int height) {
+    std::lock_guard<std::mutex> life(g_life);
+    int ringer, percent;
+    bool charging, external;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_renderer = r, g_cb = cb, g_width = width, g_height = height, g_attached = true;
+        ringer = g_ringer, percent = g_percent, charging = g_charging, external = g_external;
+    }
+    r->set_active(g_active);
+    r->set_window(g_window);
+    if (ringer >= 0 && cb.button) cb.button(host::Button::Ringer, ringer != 0);
+    if (percent >= 0 && cb.battery) cb.battery(percent, charging, external);
+}
+
+void detach(Renderer* r) {
+    std::lock_guard<std::mutex> life(g_life);
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_renderer != r) return;
+    g_renderer = nullptr, g_cb = {}, g_attached = false;
+}
+
+void resized(int width, int height) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_width = width, g_height = height;
+}
+
+void motion(const host::MotionSample& m) {
+    std::function<void(const host::MotionSample&)> f;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        f = g_cb.motion;
+    }
+    if (f) f(m);
+}
+
+void set_wanted(int bit, bool on) {
+    if (bit < 0 || bit > 31) return;
+    if (on) g_wanted |= 1u << bit;
+    else g_wanted &= ~(1u << bit);
+}
+
+void core_starting() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_ended = false, g_error.clear();
+}
+
+void core_ended(int status) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_ended = true;
+    if (status) g_error = "the core could not start (exit " + std::to_string(status) + "); see its log";
+}
+
+}  // namespace purplish_app
 
 void purplish_app_set_window(ANativeWindow* window) {
     if (window) ANativeWindow_acquire(window);
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (g_window) ANativeWindow_release(g_window);
+    std::lock_guard<std::mutex> life(g_life);
+    ANativeWindow* before = g_window;
     g_window = window;
+    if (g_renderer) g_renderer->set_window(window);
+    if (before) ANativeWindow_release(before);
 }
-void purplish_app_touches(const PurplishTouch*, int) {}
-void purplish_app_button(int, bool) {}
-void purplish_app_battery(int, bool, bool) {}
-uint32_t purplish_app_wanted(void) { return 0; }
-void purplish_app_set_active(bool active) { g_active = active; }
-void purplish_app_trim_memory(int) {}
+
+void purplish_app_touches(const PurplishTouch* t, int n) {
+    std::function<void(const std::vector<host::TouchPoint>&)> many;
+    int w, h;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        many = g_cb.touches, w = g_width, h = g_height;
+    }
+    if (!many || !t || n <= 0) return;
+    std::vector<host::TouchPoint> pts;
+    pts.reserve((size_t)n);
+    for (int i = 0; i < n; i++) pts.push_back(purplish_app::touch_point(t[i], w, h));
+    many(pts);
+}
+
+void purplish_app_button(int button, bool down) {
+    if (button < 0 || button > (int)host::Button::HomePress) return;
+    std::function<void(host::Button, bool)> f;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (button == (int)host::Button::Ringer) g_ringer = down;
+        f = g_cb.button;
+    }
+    if (f) f((host::Button)button, down);
+}
+
+void purplish_app_battery(int percent, bool charging, bool external) {
+    percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+    std::function<void(int, bool, bool)> f;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_percent = percent, g_charging = charging, g_external = external;
+        f = g_cb.battery;
+    }
+    if (f) f(percent, charging, external);
+}
+
+uint32_t purplish_app_wanted(void) { return g_wanted; }
+
+void purplish_app_set_active(bool active) {
+    std::lock_guard<std::mutex> life(g_life);
+    g_active = active;
+    if (!active) {
+        if (g_renderer) g_renderer->set_active(false);
+#ifdef IOS_USER_GLES
+        gles_host_set_app_active(0);
+#endif
+    } else {
+#ifdef IOS_USER_GLES
+        gles_host_set_app_active(1);
+#endif
+        if (g_renderer) g_renderer->set_active(true);
+    }
+}
+
+void purplish_app_trim_memory(int level) {
+    if (purplish_android_trim_memory) purplish_android_trim_memory(level);
+}
+
 size_t purplish_app_status(char* buf, size_t n) {
-    return (size_t)snprintf(buf, n, "{\"phase\":\"starting\",\"width\":0,\"height\":0,\"lit\":false,\"frames\":0,"
-                                    "\"presented\":0,\"wanted\":0,\"error\":\"\"}");
+    purplish_app::Status s;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        s.width = g_width, s.height = g_height, s.error = g_error;
+        // the renderer outlives this: detach takes g_mu before the display goes
+        if (g_renderer) g_renderer->stats(s.lit, s.frames, s.presented);
+        s.phase = g_ended ? "ended" : !g_attached ? "starting" : s.lit ? "running" : "booting";
+    }
+    s.wanted = g_wanted;
+    return purplish_app::status_json(s, buf, n);
 }
-int purplish_app_shut_down(bool) { return 0; }
+
+int purplish_app_shut_down(bool force) {
+    // force: reboot(RB_HALT) from the host, without iOS's own shutdown
+    return (force ? ios_user_request_reboot(8) : ios_user_request_shutdown()) ? 1 : 0;
+}
