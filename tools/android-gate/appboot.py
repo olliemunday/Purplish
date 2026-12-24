@@ -22,28 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 import picture_check  # noqa: E402
-
-
-class Png:
-    """What bootdrive.py takes from the baseline's pnglite module: a grey thumbnail, how lit, how different."""
-    GH, GW = picture_check.GH, picture_check.GW
-
-    @staticmethod
-    def thumb(path):
-        return [sum(c) // 3 for line in picture_check.cells(path) for c in line]
-
-    @staticmethod
-    def lit(t):
-        return sum(1 for v in t if v > 12) / len(t)
-
-    @classmethod
-    def diff(cls, a, b, rows=None):
-        r0, r1 = rows or (0, cls.GH)
-        cells = range(r0 * cls.GW, r1 * cls.GW)
-        return sum(abs(a[i] - b[i]) for i in cells) / len(cells)
-
-
-sys.modules["pnglite"] = Png
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "gate"))   # pnglite, which bootdrive.py imports
 import bootdrive  # noqa: E402
 
 PKG = "org.purplish.app"
@@ -103,9 +82,7 @@ class AppBoot(bootdrive.Boot):
         a = self.a
         self.shell("am force-stop %s; input keyevent KEYCODE_WAKEUP; svc power stayon true" % PKG)
         self.app("rm -f files/api.token files/log/core.log")
-        # -f: a new task. From API 33 the app asks to post notifications, and that dialog outlives a
-        # force-stop in the old task, where a plain start would only bring it forward.
-        self.shell("am start -f 0x10008000 -n %s/.MainActivity --ez start true --es fw %s --es gl %s" % (PKG, a.fw, a.gl))
+        self.shell("am start -n %s/.MainActivity --ez start true --es fw %s --es gl %s" % (PKG, a.fw, a.gl))
         token = ""
         for _ in range(60):
             time.sleep(1)
@@ -116,8 +93,6 @@ class AppBoot(bootdrive.Boot):
                 break
         if not self.pid:
             raise RuntimeError("the app did not start its core (on top: %s)" % self.top())
-        if "permissioncontroller" in self.top():
-            self.shell("input keyevent KEYCODE_BACK")   # closes the question; grants nothing
         subprocess.run(self.adb + ["forward", "tcp:%d" % a.api_port, "tcp:7341"], check=True, capture_output=True)
         if not self.measure():
             raise RuntimeError("cannot read the core's CPU time")

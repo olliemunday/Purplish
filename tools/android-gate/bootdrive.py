@@ -3,10 +3,10 @@
 apps. The same flow and the same sampling on an Android device (--serial) and on Linux (no --serial), so that the
 numbers can be compared. Inputs react to what is on screen (a PNG a second), so a slow build does not miss them.
 
-  bootdrive.py --work DIR --bin FILE --firmware DIR --overlay DIR --gl on|off --out DIR --pnglite DIR [...]
+  bootdrive.py --work DIR --bin FILE --firmware DIR --overlay DIR --gl on|off --out DIR [...]
 
---work, --bin, --firmware and --overlay are paths on the target; --out and --pnglite are on this machine.
---pnglite: the folder of the Linux baseline's pnglite.py. The overlay must already be past Setup.
+--work, --bin, --firmware and --overlay are paths on the target; --out is on this machine.
+The overlay must already be past Setup.
 Writes <out>/{metrics.json,log,home.png,lock.png,settings.png,calendar.png,png/}. Exit status 1 if it did not get
 where it was going.
 """
@@ -33,7 +33,7 @@ def parse_args():
     ap.add_argument("--serial", help="adb device; without it the boot runs on this machine")
     ap.add_argument("--adb")
     ap.add_argument("--su", default="2000", help="run as `su <uid>` on the device; empty: plain shell")
-    for name in ("work", "bin", "firmware", "overlay", "out", "pnglite"):
+    for name in ("work", "bin", "firmware", "overlay", "out"):
         ap.add_argument("--" + name, required=True)
     ap.add_argument("--gl", choices=["on", "off"], required=True)
     ap.add_argument("--name", default="boot")
@@ -308,7 +308,7 @@ class Boot:
 
 def main():
     a = parse_args()
-    sys.path.insert(0, a.pnglite)
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gate"))   # pnglite
     sys.exit(Boot(a).run())
 
 

@@ -3,8 +3,8 @@
 
   guesttests.py --work DIR --bin FILE --firmware DIR --baseline DIR --out DIR [--serial S] [--bench a32,t32] [name ...]
 
---work, --bin and --firmware are paths on the target; --baseline (the Linux baseline: runner.py, compare.py,
-inputs/, mac/) and --out are on this machine. The programs are copied from the baseline to <work> on the target.
+--work, --bin and --firmware are paths on the target; --baseline (the Linux baseline's inputs/ and mac/, which
+are not in git) and --out are on this machine. The programs are copied from the baseline to <work> on the target.
 --bench runs cpubench instead of the tests and compares checksums and CPU times with the Mac's.
 Exit status 1 if compare.py finds a problem, or a checksum differs.
 """
@@ -31,7 +31,8 @@ def main():
     ap.add_argument("--bench", help="a32, t32 or both (comma separated)")
     ap.add_argument("only", nargs="*")
     a = ap.parse_args()
-    sys.path.insert(0, a.baseline)
+    gate = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gate")
+    sys.path.insert(0, gate)
     import runner
     t = Target(a.serial, a.su, a.adb)
     inputs = os.path.join(a.baseline, "inputs")
@@ -95,7 +96,7 @@ def main():
         print("%-22s rc=%-4d %s" % (name, rc, v), flush=True)
     with open(os.path.join(a.out, "tests", "results.tsv"), "w") as f:
         f.writelines(rows)
-    c = subprocess.run([sys.executable, "-B", os.path.join(a.baseline, "compare.py"), os.path.join(a.baseline, "mac"),
+    c = subprocess.run([sys.executable, "-B", os.path.join(gate, "compare.py"), os.path.join(a.baseline, "mac"),
                         a.out], capture_output=True, text=True)
     problems = [x for x in c.stdout.splitlines() if x.startswith("PROBLEM: tests")]
     if not re.search(r"^compare: ", c.stdout, re.M):

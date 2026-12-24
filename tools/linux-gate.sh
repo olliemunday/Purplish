@@ -4,6 +4,8 @@
 # Builds (~/build/NAME in the VM, default "gate"), runs the port tests, the guest tests against the Mac's saved
 # results and one boot with GL off and one with GL on. Ends with PASS or FAIL and the list of failures; exit 0 or 1.
 # About 6 minutes with the core already built, plus the wait for the boot lock.
+# The guest and boot parts start from the baseline folder (not in git: inputs/ with the guest programs and the boots'
+# overlay, mac/ with the expected results). Without it they are skipped, and the last line says so: never a bare PASS.
 # Env: PURPLISH_BASELINE (~/Developer/ios-linux-baseline), PURPLISH_LINUX_VM, JOBS (4), GATE_PART (all, or any of
 #      "port guest boot"). Sanitizer, damaged-input and stress runs are not part of the gate.
 set -u
@@ -33,6 +35,15 @@ camera_host_test host_in_test api_input_test overlay_import"
 
 # --- inside Linux ---------------------------------------------------------------------------------------------
 fail() { echo "FAIL $1" >> "$W/failures"; echo "  FAIL $1"; }
+skip() { echo "$1" >> "$W/skips"; echo "  SKIP $1 part skipped: $2"; }   # skip <part> <why>
+has_baseline() {   # has_baseline <part> <what it needs in the baseline folder...>
+    local part=$1 f
+    shift
+    [ -d "$BASE" ] || { skip "$part" "no baseline folder ($BASE)"; return 1; }
+    for f in "$@"; do
+        [ -e "$BASE/$f" ] || { skip "$part" "no $f in the baseline folder ($BASE)"; return 1; }
+    done
+}
 
 run() {   # run <name> <limit s> <command...>: one port test in its own empty folder, $T
     local name=$1 limit=$2; shift 2
@@ -105,9 +116,9 @@ port_tests() {
 guest_tests() {
     echo "== guest tests"
     local s=$SECONDS
-    SCRATCH=$W/ov python3 "$BASE/runner.py" tests "$B/ios-user" "$W/out" --runs 1 > "$W/logs/guest.log" 2>&1 ||
+    SCRATCH=$W/ov python3 -B "$ROOT/tools/gate/runner.py" tests "$B/ios-user" "$W/out" --runs 1 > "$W/logs/guest.log" 2>&1 ||
         fail "guest: runner.py did not finish ($W/logs/guest.log)"
-    python3 "$BASE/compare.py" "$BASE/mac" "$W/out" > "$W/logs/compare-tests.log" 2>&1
+    python3 -B "$ROOT/tools/gate/compare.py" "$BASE/mac" "$W/out" > "$W/logs/compare-tests.log" 2>&1
     local line
     while IFS= read -r line; do fail "guest: ${line#PROBLEM: }"; done < <(grep '^PROBLEM: tests' "$W/logs/compare-tests.log")
     # A crash of compare.py also exits 1: only its last line says that it compared.
@@ -145,7 +156,7 @@ boots() {
     for gl in off on; do
         s=$SECONDS
         SCRATCH=$W/ov OVERLAY_BASE=$base LOCK_TIMEOUT=120 SETTLE=5 IDLE=5 \
-            python3 "$BASE/boot.py" "$B/ios-user" "$W/out/boot/gl-$gl" --gl $gl > "$W/logs/boot-$gl.log" 2>&1 ||
+            python3 -B "$ROOT/tools/gate/boot.py" "$B/ios-user" "$W/out/boot/gl-$gl" --gl $gl > "$W/logs/boot-$gl.log" 2>&1 ||
             fail "boot: GL $gl did not reach Home ($W/logs/boot-$gl.log)"
         echo "  GL $gl: $((SECONDS - s)) s"
     done
@@ -167,12 +178,17 @@ locked() {   # under tools/bootlock.sh
 }
 
 inside() {
-    export BASE
+    export BASE PURPLISH_BASELINE=$BASE
     folders "$1"
     chmod -R u+rwx "$W" 2>/dev/null
     rm -rf "$W"
     mkdir -p "$W/logs" "$W/t"
     : > "$W/failures"
+    : > "$W/skips"
+    case " $PARTS " in *" guest "*) has_baseline guest inputs/guest mac/tests || PARTS=${PARTS//guest/} ;; esac
+    case " $PARTS " in *" boot "*)
+        has_baseline boot inputs/overlay-base-n41ap614 inputs/overlay-attrs.tsv || PARTS=${PARTS//boot/} ;;
+    esac
     # guestfs_test is not a CMake target.
     local N=$ROOT/native
     case " $PARTS " in *" port "*)
@@ -226,20 +242,24 @@ if [ $BUILD = 1 ]; then
     echo "  $((SECONDS - START)) s"
 fi
 ARGS=$(printf '%q ' env "BASE=$BASE" "GATE_PART=$PARTS" bash "$ROOT/tools/linux-gate.sh" --inside "$NAME")
-LIST="cd ~ && $ARGS && cat ~/gate/$(printf %q "$NAME")/failures > /tmp/gate-$(printf %q "$NAME").failures"
+N=$(printf %q "$NAME")
+LIST="cd ~ && $ARGS && cat ~/gate/$N/failures > /tmp/gate-$N.failures && cat ~/gate/$N/skips > /tmp/gate-$N.skips"
 if [ "$(uname)" = Linux ]; then
     bash -c "$LIST"; RC=$?
     FAILS=$(cat "/tmp/gate-$NAME.failures" 2>/dev/null)
+    SKIPS=$(cat "/tmp/gate-$NAME.skips" 2>/dev/null)
 else
     orb -m "$VM" bash -c "$LIST"; RC=$?
     FAILS=$(orb -m "$VM" cat "/tmp/gate-$NAME.failures" 2>/dev/null)
+    SKIPS=$(orb -m "$VM" cat "/tmp/gate-$NAME.skips" 2>/dev/null)
 fi
 echo "== $((SECONDS - START)) s"
+NOT=${SKIPS:+, but skipped: $(echo $SKIPS)}
 if [ $RC = 0 ] && [ -z "$FAILS" ]; then
-    echo PASS
+    echo "PASS$NOT"
     exit 0
 fi
-echo FAIL
+echo "FAIL$NOT"
 [ $RC = 0 ] || echo "  the run inside Linux ended with $RC"
 [ -z "$FAILS" ] || sed 's/^FAIL /  /' <<< "$FAILS"
 exit 1

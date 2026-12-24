@@ -20,6 +20,7 @@ if [ -z "${PURPLISH_BOOTLOCK:-}" ]; then
   else PURPLISH_BOOTLOCK=/tmp/purplish-bootlock.d; fi
 fi
 LOCK=$PURPLISH_BOOTLOCK
+mkdir -p "$(dirname "$LOCK")" || exit 2   # a mkdir of the lock itself must fail only because it is held
 GUARD=$LOCK.break
 MAX_AGE=${PURPLISH_BOOTLOCK_MAX_AGE:-3600}
 EMPTY_GRACE=30   # a lock directory with no info yet is "just taken", not stale
