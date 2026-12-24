@@ -3,8 +3,8 @@
 #
 #   tools/android-core.sh [-n <name>] [-D...] [target ...]     into ~/Developer/ios-android-<name> (default "core")
 #
-# Targets (default: all three): ios-user (a program for adb shell), libpurplish.so (for the app, exports only
-# purplish_core_main: native/plat/android/entry.h) and purplish (the package tool).
+# Targets (default: all three): ios-user (a program for adb shell), libpurplish.so (for the app; it exports
+# purplish_core_main and purplish_core_network_changed: native/plat/android/entry.h) and purplish (the package tool).
 # Needs: the NDK (/Volumes/Android/env.sh), Homebrew's cmake, ninja, boost and nlohmann-json (headers only).
 # Env: ANDROID_NDK_HOME, JOBS (4), PURPLISH_GUEST_PREBUILT (tools/prebuild-guest.sh), BOOST_INCLUDE_DIR,
 #      PURPLISH_ANDROID_DEPS (~/Developer/ios-android-deps).
