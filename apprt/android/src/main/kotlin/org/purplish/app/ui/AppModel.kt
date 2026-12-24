@@ -392,6 +392,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     private var seenCore = false
 
     init {
+        val fresh = saved.get<ArrayList<String>>(STACK) == null
         viewModelScope.launch {
             core.status.collect {
                 heard(it)
@@ -416,8 +417,11 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         core.connect()
         tool.connect()
         refresh()
-        backends.open.forEach { push(it) }
-        if (backends.autoBoot.isNotEmpty()) boot(backends.autoBoot)
+        // Stand-ins only, and not again when the saved screens come back.
+        if (fresh) {
+            backends.open.forEach { push(it) }
+            if (backends.autoBoot.isNotEmpty()) boot(backends.autoBoot)
+        }
     }
 
     override fun onCleared() {
