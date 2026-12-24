@@ -586,6 +586,8 @@ put_overlay() {   # put_overlay <app|shell> <name> <gl> <base> <attrs> <overlay_
     fi
     dev_sh <<EOF || die "cannot prepare $root/ov/$name"
 mkdir -p "$root/ov" "$root/.ov-tools" || exit 1
+# A run under 'su 2000' leaves sockets that only that domain may delete.
+[ "$where" = shell ] && su 2000 rm -rf "$root/ov/$name" 2>/dev/null
 chmod -R u+rwx "$root/ov/$name" 2>/dev/null
 rm -rf "$root/ov/$name" && mkdir "$root/ov/$name"
 EOF
