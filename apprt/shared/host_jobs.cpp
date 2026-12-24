@@ -397,11 +397,12 @@ std::string verify(const Device& d, const std::string& path, Watch& watch, Repor
 }
 
 // install() of the file at source, its progress on the bar from `from` on.
-std::string build(const Host& h, const Device& d, const std::string& source, double from, Watch& watch, Report& report,
-                  Failure* why) {
+std::string build(const Host& h, const JobRequest& r, const Device& d, const std::string& source, double from, Watch& watch,
+                  Report& report, Failure* why) {
     std::string asked;
     InstallOptions o;
     o.source = source;
+    o.build = r.build;
     o.progress = [&](const Progress& p) {
         asked = stopped(watch.poll());
         if (!asked.empty()) return false;
@@ -480,7 +481,7 @@ std::string download_job(const Host& h, const JobRequest& r, Watch& watch, Repor
         *why = identify_ipsw(dest, d.id, &got);
         if (!why->ok()) end = "failed";
     }
-    if (end.empty()) end = build(h, d, dest, 0.78, watch, report, why);
+    if (end.empty()) end = build(h, r, d, dest, 0.78, watch, report, why);
     // A file that cannot be built from is fetched again; one that only did not fit or was stopped stays.
     if (end == "failed" && why->code != "no-space" && why->code != "running") discard();
     if (end.empty() && !r.keep) discard();
@@ -517,7 +518,7 @@ std::string file_job(const Host& h, const JobRequest& r, Watch& watch, Report& r
         } else if (const std::string blocker = install_blocker(h, d, false); !blocker.empty()) {
             *why = fail("failed", "Delete this iOS first: what is there cannot be built over.", blocker);
             end = "failed";
-        } else end = build(h, d, path, from, watch, report, why);
+        } else end = build(h, r, d, path, from, watch, report, why);
     }
     if (path == copy) unlink(copy.c_str());
     return end;

@@ -36,6 +36,7 @@ struct JobRequest {
     // What the owner of the job says while it runs, one per line: "stop cancel" or "stop pause"; "net ok", "net
     // metered" or "net none"; "gen N", a new N after the network changed (the connection is made again at once).
     std::string control_file;
+    BuildFn build = {};        // tests: instead of ipsw::build_package
 };
 // Runs one job to its end: "done", "failed", "cancelled" or "paused" (stop pause). While the network is not there or
 // not allowed it waits. Returns the final state; *why is set for "failed".

@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <csignal>
+#include <fcntl.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,7 @@
 #include <zlib.h>
 
 #include "../../../apprt/shared/host_boot.h"
+#include "../../../apprt/shared/host_jobs.h"
 #include "../../../apprt/shared/jb_boot.h"
 #include "../xattr.h"
 
@@ -50,6 +52,11 @@ static void put(const std::string& path, const std::string& data) {
 static std::string get(const std::string& path) {
     std::string s;
     return fs::read_file(path, &s) ? s : "<missing>";
+}
+
+static std::string get_all(const std::string& path) {
+    std::string s;
+    return fs::read_file(path, &s, 256u << 20) ? s : "<missing>";
 }
 
 static Device dev(const char* id) {
@@ -743,6 +750,8 @@ struct Server {
     std::atomic<bool> retag_after_probe{false};   // another file (another tag) once the probe is answered
     std::atomic<int> requests{0};
     std::atomic<long> resumed_from{-1};   // the first byte of the last request that did not start at 0
+    std::atomic<long> stall_after{-1};    // send this much of the body, once, then nothing until the client goes
+    std::atomic<bool> missing{false};     // 404 for everything
     int fd = -1, port = 0;
     std::thread thread;
 
@@ -786,6 +795,11 @@ struct Server {
             rq.append(buf, (size_t)n);
         }
         requests++;
+        if (missing) {
+            const std::string no = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send_all(c, no.data(), no.size());
+            return;
+        }
         long long from = 0, to = (long long)body.size() - 1;
         const size_t r = rq.find("Range: bytes=");
         const bool ranged = ranges && r != std::string::npos;
@@ -813,6 +827,13 @@ struct Server {
         if (cut >= 0 && n > cut) {
             n = cut;
             cut_after = -1;
+        }
+        const long stall = stall_after;
+        if (stall >= 0 && n > stall) {
+            stall_after = -1;
+            send_all(c, body.data() + from, (size_t)stall);
+            while (recv(c, buf, sizeof buf, 0) > 0) {}
+            return;
         }
         send_all(c, body.data() + from, (size_t)n);
     }
@@ -947,6 +968,422 @@ static void test_download() {
     CHECK(status(h, d).state == PackageState::Ready);
 }
 
+// ---- jobs (host_jobs): a picked file or a download to a built package ----
+
+// A made-up IPSW: what identify reads of one, and enough bytes to stop a download or a copy half way.
+static std::string fake_ipsw(const std::string& path, const Device& d, const std::string& build_no = "", size_t filler = 3000000) {
+    const std::string plist =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>"
+        "<key>DeviceMap</key><array><dict><key>BoardConfig</key><string>" + d.board + "</string></dict></array>"
+        "<key>ProductBuildVersion</key><string>" + (build_no.empty() ? d.build : build_no) + "</string>"
+        "<key>ProductType</key><string>" + d.product + "</string>"
+        "<key>ProductVersion</key><string>" + d.version + "</string></dict></plist>\n";
+    std::string big;
+    for (size_t i = 0; i < filler; i++) big.push_back((char)(i * 7 + (i >> 9)));
+    write_zip(path, {{"big.dmg", big}, {"Restore.plist", plist}});
+    return get_all(path);
+}
+
+static std::string field(const std::string& json, const std::string& key) {
+    const std::string k = "\"" + key + "\":";
+    size_t p = json.find(k);
+    if (p == std::string::npos) return "<none>";
+    p += k.size();
+    if (json[p] == '"') return json.substr(p + 1, json.find('"', p + 1) - p - 1);
+    return json.substr(p, json.find_first_of(",}", p) - p);
+}
+
+// The list's entry for one device.
+static std::string entry(const Host& h, const Device& d, const std::string& status_file = "") {
+    const std::string all = catalog_json(h, status_file);
+    const size_t p = all.find("{\"id\":\"" + d.id + "\"");
+    return p == std::string::npos ? "" : all.substr(p, all.find('}', p) - p + 1);
+}
+
+struct Ran {
+    std::string end, status;
+    Failure why;
+};
+static Ran run(const Host& h, JobRequest r) {
+    Ran out;
+    std::string err;
+    fs::make_dirs(h.state_dir, &err);
+    r.status_file = h.state_dir + "/job.status";
+    if (r.control_file.empty()) r.control_file = h.state_dir + "/job.control";
+    out.end = run_job(h, r, &out.why);
+    out.status = get(r.status_file);
+    return out;
+}
+
+static JobRequest from_file(const std::string& file, const BuildFn& build = fake()) {
+    JobRequest r;
+    r.file = file;
+    r.build = build;
+    return r;
+}
+
+static JobRequest from_url(const Device& d, const std::string& url) {
+    JobRequest r;
+    r.download = true;
+    r.device = d.id;
+    r.url = url;
+    r.build = fake();
+    return r;
+}
+
+// The read end of a pipe that another thread fills with data.
+struct Pipe {
+    int fd[2];
+    std::thread writer;
+    Pipe(const std::string& data, size_t stop_after = std::string::npos) {
+        if (pipe(fd)) exit(1);
+        writer = std::thread([this, data, stop_after] {
+            const size_t n = std::min(data.size(), stop_after);
+            for (size_t at = 0; at < n;) {
+                const ssize_t w = write(fd[1], data.data() + at, n - at);
+                if (w <= 0) break;
+                at += (size_t)w;
+            }
+            close(fd[1]);
+        });
+    }
+    std::string path() const { return "fd://" + std::to_string(fd[0]); }
+    ~Pipe() {
+        close(fd[0]);
+        writer.join();
+    }
+};
+
+static void test_identify() {
+    Host h = host("identify");
+    const Device d = dev("ios6.1.6:n81ap");
+    const std::string dir = g_base + "/identify/";
+    const std::string good = fake_ipsw(dir + "good.ipsw", d, "", 100000);
+    Device got;
+    CHECK(identify_ipsw(dir + "good.ipsw", "", &got).ok() && got.id == d.id);
+    CHECK(identify_ipsw(dir + "good.ipsw", d.id, &got).ok());
+    const int fd = open((dir + "good.ipsw").c_str(), O_RDONLY);
+    CHECK(identify_ipsw("fd://" + std::to_string(fd), "", &got).ok() && got.id == d.id);
+    CHECK(field(identify_json(h, "fd://" + std::to_string(fd)), "device") == d.id);
+    close(fd);
+    CHECK(identify_ipsw(dir + "good.ipsw", "ios6.1.4:n41ap", &got).code == "unsupported");
+    fake_ipsw(dir + "other.ipsw", d, "99Z999", 1000);
+    const Failure other = identify_ipsw(dir + "other.ipsw", "", &got);
+    CHECK(other.code == "unsupported" && other.message.find("99Z999") != std::string::npos);
+    put(dir + "text.ipsw", "this is a letter to a friend, long enough to be looked at");
+    CHECK(identify_ipsw(dir + "text.ipsw", "", &got).code == "not-ipsw");
+    write_zip(dir + "zip.ipsw", {{"hello.txt", "hello"}});
+    CHECK(identify_ipsw(dir + "zip.ipsw", "", &got).code == "not-ipsw");
+    CHECK(identify_ipsw(dir + "absent.ipsw", "", &got).code == "failed");
+#ifndef __APPLE__   // damaged files: on Linux only
+    put(dir + "cut.ipsw", good.substr(0, good.size() / 2));
+    CHECK(identify_ipsw(dir + "cut.ipsw", "", &got).code == "damaged");
+    std::string flipped = good;
+    flipped[flipped.find("ProductVersion") + 3] ^= 1;
+    put(dir + "flip.ipsw", flipped);
+    CHECK(identify_ipsw(dir + "flip.ipsw", "", &got).code == "damaged");
+#endif
+    // A pipe cannot be looked into without using it up: nothing of it is read.
+    int p[2];
+    CHECK(pipe(p) == 0 && write(p[1], "PK\3\4data", 8) == 8);
+    CHECK(identify_ipsw("fd://" + std::to_string(p[0]), "", &got).code == "cannot-tell");
+    char back[8];
+    CHECK(read(p[0], back, 8) == 8 && !memcmp(back, "PK\3\4data", 8));
+    close(p[0]), close(p[1]);
+}
+
+static void test_file_job() {
+    const Device d = dev("ios6.1.6:n81ap");
+    Host h = host("filejob");
+    const std::string dir = g_base + "/filejob/", ipsw = dir + "picked.ipsw";
+    const std::string data = fake_ipsw(ipsw, d);
+    const std::string package = h.state_dir + "/" + d.package, copy = h.state_dir + "/downloads/picked.ipsw.tmp";
+
+    Ran r = run(h, from_file(ipsw));
+    CHECK(r.end == "done" && status(h, d).state == PackageState::Ready);
+    CHECK(field(r.status, "state") == "done" && field(r.status, "device") == d.id && field(r.status, "fraction") == "1.0000");
+    CHECK(field(entry(h, d), "state") == "ready" && field(entry(h, d), "buildable") == "true");
+    CHECK(run(h, from_file(ipsw)).end == "done");   // already built
+
+    // Through a descriptor, which stays the caller's.
+    std::string err;
+    CHECK(delete_ios(h, d).ok() && field(entry(h, d), "state") == "none");
+    const int fd = open(ipsw.c_str(), O_RDONLY);
+    r = run(h, from_file("fd://" + std::to_string(fd), fake("from-fd")));
+    CHECK(r.end == "done" && fcntl(fd, F_GETFD) >= 0 && !fs::exists(copy));
+    close(fd);
+    CHECK(delete_ios(h, d).ok());
+
+    // A pipe is copied first, and the copy goes afterwards.
+    {
+        Pipe p(data);
+        bool copied = false;
+        JobRequest q = from_file(p.path(), [&](const Host& ho, const Device& de, const std::string& path, const std::string& pkg,
+                                              const ProgressFn& pr, std::string* e) {
+            copied = path == copy && get_all(path) == data;
+            return fake()(ho, de, path, pkg, pr, e);
+        });
+        q.file_size = (int64_t)data.size();
+        r = run(h, q);
+        CHECK(r.end == "done" && copied && !fs::exists(copy));
+    }
+    CHECK(delete_ios(h, d).ok());
+    {   // shorter than the picker said
+        Pipe p(data, data.size() / 2);
+        JobRequest q = from_file(p.path());
+        q.file_size = (int64_t)data.size();
+        r = run(h, q);
+        CHECK(r.end == "failed" && r.why.code == "damaged" && !fs::exists(copy) && !fs::exists(package));
+    }
+    {   // no room for the copy
+        Pipe p(data);
+        Host small = h;
+        small.free_space = [](const std::string&) { return (uint64_t)1000; };
+        JobRequest q = from_file(p.path());
+        q.file_size = (int64_t)data.size();
+        r = run(small, q);
+        CHECK(r.end == "failed" && r.why.code == "no-space" && !fs::exists(copy));
+    }
+    {   // the disk fills while the copy is made
+        const std::string big = data + std::string(40u << 20, 'x');
+        Pipe p(big);
+        Host filling = h;
+        int asked = 0;
+        filling.free_space = [&asked](const std::string&) { return asked++ ? (uint64_t)1000 : (uint64_t)1 << 50; };
+        r = run(filling, from_file(p.path()));
+        CHECK(r.end == "failed" && r.why.code == "no-space" && !fs::exists(copy));
+    }
+    {   // cancelled while a silent provider is waited for
+        int p[2];
+        CHECK(pipe(p) == 0 && write(p[1], "PK", 2) == 2);
+        JobRequest q = from_file("fd://" + std::to_string(p[0]));
+        q.control_file = dir + "control";
+        unlink(q.control_file.c_str());
+        std::thread later([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            put(q.control_file, "stop cancel\n");
+        });
+        r = run(h, q);
+        later.join();
+        CHECK(r.end == "cancelled" && field(r.status, "state") == "cancelled" && !fs::exists(copy));
+        close(p[0]), close(p[1]);
+    }
+
+    // Stopped during the build: nothing half built is left.
+    for (const char* word : {"cancel", "pause"}) {
+        const std::string control = dir + "control-" + word;
+        JobRequest q = from_file(ipsw, [&](const Host&, const Device&, const std::string&, const std::string& pkg, const ProgressFn& pr,
+                                          std::string* e) {
+            std::string x;
+            fs::make_dirs(pkg + "/rootfs", &x);
+            put(control, std::string("stop ") + word + "\n");
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            Progress p;
+            p.stage = "unzip";
+            p.done = 1, p.total = 2, p.fraction = 0.5;
+            if (!pr(p)) *e = "cancelled";
+            return false;
+        });
+        q.control_file = control;
+        unlink(control.c_str());
+        r = run(h, q);
+        CHECK(r.end == (strcmp(word, "pause") ? "cancelled" : "paused") && field(r.status, "state") == r.end);
+        CHECK(!fs::exists(package) && !fs::exists(package + ".new") && !fs::exists(package + ".new.building"));
+    }
+
+    // What the builder says, as a sentence and a code.
+    r = run(h, from_file(ipsw, fake("x", "", false)));
+    CHECK(r.end == "failed" && r.why.code == "failed" && !r.why.message.empty() && !r.why.detail.empty());
+    const std::pair<const char*, const char*> said[] = {{"write error (disk full?)", "no-space"},
+                                                        {"checksum mismatch extracting 058.dmg", "damaged"},
+                                                        {"inflate failed", "damaged"}};
+    for (const auto& s : said) {
+        const std::string text = s.first;
+        r = run(h, from_file(ipsw, [text](const Host&, const Device&, const std::string&, const std::string&, const ProgressFn&,
+                                          std::string* e) {
+            *e = text;
+            return false;
+        }));
+        CHECK(r.end == "failed" && r.why.code == s.second && r.why.detail == text);
+    }
+    r = run(h, from_file(dir + "nothing.ipsw"));
+    CHECK(r.end == "failed" && r.why.code == "failed");
+    put(dir + "text.ipsw", "not one, but long enough to have a look at it");
+    r = run(h, from_file(dir + "text.ipsw"));
+    CHECK(r.end == "failed" && r.why.code == "not-ipsw" && field(r.status, "code") == "not-ipsw");
+    {
+        JobRequest q = from_file(ipsw);
+        q.device = "ios6.1.4:n41ap";
+        r = run(h, q);
+        CHECK(r.end == "failed" && r.why.code == "unsupported");
+    }
+
+    // Killed in the middle of a build: tidy() takes what is left away, or finishes it.
+    h.stop_at = [](const char* p) { return !strcmp(p, "built"); };
+    run(h, from_file(ipsw));
+    h.stop_at = {};
+    CHECK(fs::exists(package + ".work"));
+    put(copy, "half a file");
+    tidy(h);
+    CHECK(!fs::exists(package + ".work") && !fs::exists(package + ".new") && !fs::exists(copy));
+
+    // In use: nothing of it may be built, erased or deleted.
+    CHECK(run(h, from_file(ipsw)).end == "done");
+    put(package + "/overlay/private/var/mobile/photo", std::string(100000, 'p'));
+    CHECK(field(entry(h, d), "userData") == "true" && atoll(field(entry(h, d), "userBytes").c_str()) >= 100000);
+    CHECK(atoll(field(entry(h, d), "packageBytes").c_str()) > atoll(field(entry(h, d), "userBytes").c_str()));
+    {
+        DeviceLock running(h, d);
+        CHECK(running.held());
+        CHECK(field(entry(h, d), "state") == "running");
+        CHECK(erase_data(h, d).code == "running" && delete_ios(h, d).code == "running");
+        CHECK(fs::exists(package + "/overlay/private/var/mobile/photo") && !fs::exists(package + "/.erase"));
+    }
+    CHECK(erase_data(h, d).ok() && !fs::exists(package + "/overlay") && fs::exists(package + "/rootfs"));
+    CHECK(field(entry(h, d), "userData") == "false");
+    CHECK(erase_data(h, d).ok());   // nothing there
+    CHECK(delete_ios(h, d).ok() && !fs::exists(package));
+}
+
+static void test_download_job() {
+    const Device d = dev("ios6.1.6:n81ap");
+    Host h = host("downloadjob");
+    const std::string dir = g_base + "/downloadjob/";
+    Server s;
+    s.body = fake_ipsw(dir + "served.ipsw", d);
+    const std::string dest = h.state_dir + "/downloads/" + d.filename, part = dest + ".part";
+    s.start();
+    const std::string url = s.url(d.filename);
+    std::string err;
+    CHECK(fs::make_dirs(h.state_dir, &err));
+    // Nothing but this server may be asked: the device's own address is Apple's.
+    put(h.state_dir + "/purplish.env", "PURPLISH_URL_PREFIX=http://127.0.0.1:" + std::to_string(s.port) + "/\nPURPLISH_RETRY_MS=5\n");
+    CHECK(!url_allowed(h, d.url, &err) && url_allowed(h, url, &err));
+    Ran r = run(h, from_url(d, ""));
+    CHECK(r.end == "failed" && r.why.detail.find("PURPLISH_URL_PREFIX") != std::string::npos && s.requests == 0);
+    InstallOptions own;
+    own.build = fake();
+    CHECK(install(h, d, own).code == InstallResult::Failed && s.requests == 0);
+
+    Host small = h;
+    small.free_space = [](const std::string&) { return (uint64_t)1000000; };
+    r = run(small, from_url(d, url));
+    CHECK(r.end == "failed" && r.why.code == "no-space" && s.requests == 0 && !fs::exists(dest));
+
+    s.cut_after = 1000000;
+    r = run(h, from_url(d, url));
+    CHECK(r.end == "done" && status(h, d).state == PackageState::Ready && !fs::exists(dest) && s.resumed_from > 0);
+    CHECK(field(r.status, "kind") == "download");
+    CHECK(delete_ios(h, d).ok());
+
+    // Kept, listed, built again from what is there, and deleted.
+    JobRequest keep = from_url(d, url);
+    keep.keep = true;
+    CHECK(run(h, keep).end == "done" && fs::file_size(dest) == s.body.size());
+    CHECK(atoll(field(entry(h, d), "savedIpswBytes").c_str()) == (long long)s.body.size());
+    CHECK(delete_ios(h, d).ok() && fs::exists(dest) && field(entry(h, d), "state") == "downloaded");
+    int before = s.requests;
+    CHECK(run(h, keep).end == "done" && s.requests == before);
+    CHECK(delete_ios(h, d).ok() && delete_ipsw(h, d).ok() && !fs::exists(dest) && field(entry(h, d), "state") == "none");
+
+    s.missing = true;
+    r = run(h, from_url(d, url));
+#ifdef __APPLE__   // Apple's reader does not say what the server said
+    CHECK(r.end == "failed");
+#else
+    CHECK(r.end == "failed" && r.why.code == "server" && r.why.detail.find("404") != std::string::npos);
+#endif
+    s.missing = false;
+
+    // Not on mobile data, and not without a network; both can be called off.
+    for (const char* net : {"metered", "none"}) {
+        const std::string control = dir + "control-" + net;
+        JobRequest q = from_url(d, url);
+        q.control_file = control;
+        put(control, std::string("net ") + net + "\n");
+        before = s.requests;
+        std::string seen, listed;
+        std::thread later([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            seen = get(h.state_dir + "/job.status");
+            listed = entry(h, d, h.state_dir + "/job.status");
+            put(control, std::string("net ") + net + "\nstop cancel\n");
+        });
+        r = run(h, q);
+        later.join();
+        CHECK(r.end == "cancelled" && s.requests == before);
+        CHECK(field(seen, "state") == (strcmp(net, "none") ? "waiting-wifi" : "waiting-network"));
+        CHECK(field(listed, "state") == "downloading");
+    }
+    {   // mobile data allowed by the setting
+        JobRequest q = from_url(d, url);
+        q.wifi_only = false;
+        q.control_file = dir + "control-allowed";
+        put(q.control_file, "net metered\n");
+        CHECK(run(h, q).end == "done" && delete_ios(h, d).ok());
+    }
+    {   // the network comes back
+        const std::string control = dir + "control-back";
+        JobRequest q = from_url(d, url);
+        q.control_file = control;
+        put(control, "net none\n");
+        std::thread later([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            put(control, "net ok\ngen 1\n");
+        });
+        r = run(h, q);
+        later.join();
+        CHECK(r.end == "done" && delete_ios(h, d).ok());
+    }
+
+    // Stopped half way: the part stays, is listed, and the next run carries it on.
+    s.cut_after = 1500000;
+    {
+        const std::string control = dir + "control-half";
+        unlink(control.c_str());
+        JobRequest q = from_url(d, url);
+        q.control_file = control;
+#ifndef __APPLE__   // Apple's reader cannot be stopped inside a read
+        s.cut_after = -1;
+        s.stall_after = 1500000;
+        std::thread later([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(700));
+            put(control, "stop cancel\n");
+        });
+        r = run(h, q);
+        later.join();
+        CHECK(r.end == "cancelled" && !fs::exists(dest) && fs::file_size(part) == 1500000);
+        CHECK(field(entry(h, d), "state") == "partial" && field(entry(h, d), "partialBytes") == "1500000");
+        s.resumed_from = -1;
+        CHECK(run(h, from_url(d, url)).end == "done" && s.resumed_from == 1500000 && delete_ios(h, d).ok());
+
+        // Another network: the connection that says nothing is dropped and made again.
+        s.stall_after = 1500000;
+        put(control, "net ok\ngen 1\n");
+        std::thread change([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(700));
+            put(control, "net ok\ngen 2\n");
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        r = run(h, q);
+        change.join();
+        CHECK(r.end == "done" && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20));
+        CHECK(delete_ios(h, d).ok());
+#endif
+    }
+
+    // Another device's file from the address: said, and not kept.
+    s.body = fake_ipsw(dir + "wrong.ipsw", dev("ios6.1.4:n41ap"));
+    s.etag = "\"2\"";
+    r = run(h, from_url(d, url));
+    CHECK(r.end == "failed" && r.why.code == "unsupported" && !fs::exists(dest) && !fs::exists(part));
+
+    s.body = fake_ipsw(dir + "served.ipsw", d);
+    s.stop();
+    r = run(h, from_url(d, url));   // nobody there
+    CHECK(r.end == "failed" && r.why.code == "network" && !r.why.detail.empty());
+}
+
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     const char* tmp = getenv("TMPDIR");
@@ -968,6 +1405,9 @@ int main(int argc, char** argv) {
     test_erase_and_switch();
     test_jailbreak();
     test_download();
+    test_identify();
+    test_file_job();
+    test_download_job();
 
     printf("host_logic_test: %d passed, %d failed\n", g_pass, g_fail);
     if (g_fail || (argc > 1 && !strcmp(argv[1], "--keep"))) printf("folder: %s\n%s", g_base.c_str(), g_log.c_str());
