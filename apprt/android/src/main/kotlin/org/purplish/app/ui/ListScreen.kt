@@ -72,7 +72,7 @@ fun ListScreen(model: AppModel) {
                     val expanded = open == name
                     Line(name, "iOS " + versions.joinToString { it.version },
                         Modifier.semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
-                        onClick = { open = if (expanded) "" else name },
+                        onClick = { open = if (expanded) "" else name }, endStays = true,
                         end = { Icon(if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown, null,
                             tint = MaterialTheme.colorScheme.outline) })
                     if (expanded) versions.forEach { ios ->

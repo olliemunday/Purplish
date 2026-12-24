@@ -119,14 +119,15 @@ fun Note(text: String, modifier: Modifier = Modifier, color: Color = Color.Unspe
 
 /**
  * One row: a title, a second line, something at the end (a button, a size), an arrow when a tap opens a page. extra
- * goes under the texts (a progress bar).
+ * goes under the texts (a progress bar). With large text what is at the end moves under them too, unless it stays:
+ * a switch or a mark, which does not grow with the text.
  */
 @Composable
 fun Line(title: String, second: String = "", modifier: Modifier = Modifier, onClick: (() -> Unit)? = null,
          clickLabel: String? = null, opens: Boolean = false, titleColor: Color = Color.Unspecified,
          secondColor: Color = Color.Unspecified, extra: (@Composable () -> Unit)? = null,
-         end: (@Composable () -> Unit)? = null) {
-    val large = largeText()
+         endStays: Boolean = false, end: (@Composable () -> Unit)? = null) {
+    val large = largeText() && !endStays
     Row(modifier.fillMaxWidth()
         .then(if (onClick != null) Modifier.clickable(onClickLabel = clickLabel, role = Role.Button, onClick = onClick)
               else Modifier)
@@ -151,7 +152,7 @@ fun Line(title: String, second: String = "", modifier: Modifier = Modifier, onCl
 @Composable
 fun SwitchLine(title: String, checked: Boolean, onChange: (Boolean) -> Unit, second: String = "") {
     Line(title, second, Modifier.toggleable(checked, role = Role.Switch, onValueChange = onChange),
-        end = { Switch(checked, null) })
+        endStays = true, end = { Switch(checked, null) })
 }
 
 /** The main thing a screen is for. */
