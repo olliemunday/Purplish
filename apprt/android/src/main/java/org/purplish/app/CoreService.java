@@ -701,6 +701,13 @@ public class CoreService extends Service {
             Log.i(TAG, "core: the last run: " + (ended.text.startsWith("cannot start") ? "cannot start" : ended.text)
                     + (ended.asked ? ", as asked" : ""));
             resolved.countDown();
+            // The dead run's notification can outlive it (seen: shut down, with the UI still bound).
+            if (ended.restart == null)
+                main.post(() -> {
+                    if (isClaimed()) return;
+                    stopForeground(Service.STOP_FOREGROUND_REMOVE);
+                    getSystemService(NotificationManager.class).cancel(NOTIFICATION);
+                });
             pushStatus();
         }, "purplish-exit").start();
     }

@@ -355,8 +355,12 @@ part_host() {
     [ -z "$(sh_ run-as $PKG ls cache/ipa)" ] && pass "  no copy is left" || fail "  copies left in cache/ipa"
 }
 
+# The app's notifications that are up now (the dump also has an archive of old ones).
+posted() { sh_ dumpsys notification --noredact | grep -cE "NotificationRecord\(0x[0-9a-f]+: pkg=$PKG "; }
+
 part_shutdown() {
     running "start" "$API"
+    [ "$(posted)" = 1 ] && pass "one notification is up" || fail "notifications up: $(posted)"
     note=$(sh_ dumpsys notification --noredact | grep -A40 "pkg=$PKG ")
     echo "$note" | grep -q '"Open"' && echo "$note" | grep -q '"Shut Down"' &&
         pass "the notification has Open and Shut Down" || fail "notification actions"
@@ -376,8 +380,7 @@ part_shutdown() {
     fi
     sh_ cmd statusbar collapse
     sleep 2
-    [ "$(sh_ dumpsys notification --noredact | grep -c "pkg=$PKG ")" = 0 ] && pass "  the notification is gone" ||
-        fail "  a notification is left"
+    [ "$(posted)" = 0 ] && pass "  the notification is gone" || fail "  a notification is left"
     start
     expect "  the app says it was asked" "stopped: exit status 0"
 
