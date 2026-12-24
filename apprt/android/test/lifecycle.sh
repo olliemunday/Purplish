@@ -647,7 +647,9 @@ part_real() {
     frame --home && pass "  which still draws" || fail "  no frame after the return"
     mark
     start --ez stop true
-    expect "  stop through the binder" "stopped: " 40
+    # A kill and the core's own power off after 5 s both look like a stop: the exit and the log have to agree.
+    expect "  stop through the binder, a clean shutdown" "stopped: exit status 0" 40
+    corelog | grep -q 'iOS still up' && fail "  iOS was powered off, it had not shut down" || pass "  by iOS itself"
     has "  and no iOS is left running" "$(status)" '"running":false'
     adbs forward --remove tcp:7740
 }
