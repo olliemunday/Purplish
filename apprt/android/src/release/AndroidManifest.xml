@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Gradle wants packaging.jniLibs.useLegacyPackaging instead; build.sh, which has no Gradle, needs the attribute. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <application tools:remove="android:extractNativeLibs" />
+</manifest>
