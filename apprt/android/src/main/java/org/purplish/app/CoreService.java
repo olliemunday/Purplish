@@ -195,11 +195,12 @@ public class CoreService extends Service {
 
     @Override
     public boolean onUnbind(Intent intent) {
-        synchronized (ui) {   // no client is left
+        Log.i(TAG, "core: no client is left");
+        synchronized (ui) {
             forgetListener();
         }
         detach();
-        return false;
+        return true;   // so that this is called again after the next bind
     }
 
     @Override
@@ -279,8 +280,8 @@ public class CoreService extends Service {
         claimed = false;
     }
 
+    /** Called on the UI's main thread: claims the process and returns, the launch does the waiting. */
     private boolean start(Bundle options) {
-        awaitPrevious();   // its record is replaced by this run's
         if (!claim()) {
             Log.i(TAG, "core: already running in pid " + Process.myPid() + ", start ignored");
             return false;
@@ -316,6 +317,8 @@ public class CoreService extends Service {
         }, "purplish-launch").start();
     }
 
+    private volatile boolean refused;   // the foreground, which the app has to get when it is in front again
+
     private void foreground() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("core", "Emulator", NotificationManager.IMPORTANCE_LOW));
@@ -324,15 +327,15 @@ public class CoreService extends Service {
                 getPackageManager().getLaunchIntentForPackage(getPackageName()), PendingIntent.FLAG_IMMUTABLE);
         PendingIntent shutDown = PendingIntent.getService(this, 1,
                 new Intent(this, CoreService.class).setAction(ACTION_SHUT_DOWN), PendingIntent.FLAG_IMMUTABLE);
-        Notification n = new Notification.Builder(this, "core")
+        Notification.Builder builder = new Notification.Builder(this, "core")
                 .setSmallIcon(icon)
                 .setContentTitle("Purplish")
                 .setContentText("iOS is running")
                 .setContentIntent(open)
                 .addAction(new Notification.Action.Builder(icon, "Open", open).build())
                 .addAction(new Notification.Action.Builder(icon, "Shut Down", shutDown).build())
-                .setOngoing(true)
-                .build();
+                .setOngoing(true);
+        Notification n = builder.build();
         // "specialUse": an emulator that keeps running is none of the other types, and dataSync stops
         // after 6 hours in 24 on Android 15. Below API 34 the type is not needed and not known.
         try {
@@ -340,8 +343,14 @@ public class CoreService extends Service {
                 startForeground(NOTIFICATION, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
             else
                 startForeground(NOTIFICATION, n);
+            refused = false;
         } catch (IllegalStateException e) {   // ForegroundServiceStartNotAllowedException (API 31)
             Log.w(TAG, "core: Android refuses the foreground now: " + e.getClass().getSimpleName());
+            refused = true;
+            // Without it Android may end this process at any time: an ordinary notification asks for a tap, and the
+            // app in front gets the foreground (setActive).
+            nm.notify(NOTIFICATION, builder.setContentText("iOS restarted. Tap to keep it running").setOngoing(false)
+                    .build());
         }
     }
 
@@ -351,9 +360,12 @@ public class CoreService extends Service {
             Bundle allowed = new Bundle();
             for (String name : new String[] {"fw", "package", "gl"})
                 if (options.getString(name) != null) allowed.putString(name, options.getString(name));
+            if (options.getBoolean("restarted")) allowed.putBoolean("restarted", true);
             options = allowed;
         }
+        awaitPrevious();   // the last run's record is replaced by this run's
         RunRecord.running(this, options);
+        if (options.getBoolean("restarted")) setenv("IOSUSER_RESTARTED", "1");   // as the core's own: no --script again
         File files = getFilesDir();
         File logs = new File(files, "log");
         logs.mkdirs();
@@ -504,7 +516,10 @@ public class CoreService extends Service {
         // does that too, so only after a while.
         main.removeCallbacks(backgroundTrim);
         if (!a && launched) main.postDelayed(backgroundTrim, BACKGROUND_TRIM_MS);
-        if (a) pushStatus();
+        if (a) {
+            if (refused) main.post(this::foreground);
+            pushStatus();
+        }
     }
 
     /** The UI is gone: nothing is drawn any more. */
@@ -654,10 +669,13 @@ public class CoreService extends Service {
 
     private boolean shutDown(boolean force) {
         if (!isClaimed()) return false;
+        RunRecord.stopping(this);   // first: the core can be gone before this returns
         int asked = launched ? nativeShutDown(force) : 0;
         Log.i(TAG, "core: shut down" + (force ? ", forced" : "") + (asked == 1 ? "" : ": the core cannot be asked"));
-        if (asked != 1 && !force) return false;
-        RunRecord.stopping(this);
+        if (asked != 1 && !force) {
+            RunRecord.notStopping(this);
+            return false;
+        }
         try {
             startService(new Intent(this, CoreService.class).setAction(ACTION_ENDING));
         } catch (IllegalStateException e) {   // in the background: the new process finds the run was asked to stop

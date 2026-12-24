@@ -2,12 +2,14 @@
 # The service's life cycle with the stand-in core (build.sh without --core), driven by `adb shell am start`: the test
 # screen reaches the core through ICore alone. Needs the app installed with `adb install -g -r` on a device or emulator.
 #   apprt/android/test/lifecycle.sh [adb serial [part...]]      (default emulator-5610, every part)
-# Parts, about a minute each: start ends kill restart away ui screen host shutdown plan tool secrets.
+# Parts, about a minute each: start ends record kill restart away ui screen host shutdown plan tool secrets.
+# Not in the default list: late (5 minutes: a guest restart long after the app was left), real (the real core,
+# build.sh --core, with its firmware on the device; take tools/bootlock.sh).
 # Uses $ANDROID_HOME/platform-tools/adb. Exit status 1 if a check failed.
 set -u
 S=${1:-emulator-5610}
 [ $# -gt 0 ] && shift
-PARTS=${*:-start ends kill restart away ui screen host shutdown plan tool secrets}
+PARTS=${*:-start ends record kill restart away ui screen host shutdown plan tool secrets}
 adbs() { "${ANDROID_HOME:?}/platform-tools/adb" -s "$S" "$@"; }
 sh_() { adbs shell "$@" </dev/null; }
 PKG=org.purplish.app
@@ -156,6 +158,23 @@ part_ends() {
     expect "ended while the activity was away" "core ended: exit status 5"
 }
 
+part_record() {
+    # A run record with no exit record behind it: what a reboot or a flat battery leaves, and the worst case.
+    record() {   # record <since, in ms>
+        printf '{"pid":999999,"since":%s,"options":{}}' "$1" | adbs shell "run-as $PKG sh -c 'cat >files/run.json'"
+    }
+    for when in "just now|$(sh_ date +%s | tr -d '\r')000|3" "before the phone started|1000|3"; do
+        IFS='|' read -r name since limit <<<"$when"
+        fresh
+        sh_ run-as $PKG mkdir -p files
+        record "$since"
+        mark
+        run "$API"
+        expect "a run record from $name: start returns" "activity: starting" "$limit"
+        expect "  and iOS runs" "activity: running, pid" 25
+    done
+}
+
 part_kill() {
     # What the next process says of a run that was killed under it. `run-as kill` is what the system's low memory
     # killer does, but Android records it as a signal, not as a lack of memory.
@@ -259,6 +278,16 @@ part_ui() {
     logged "the power button" "dummy: app button 1 0"
 
     # The activity is closed, then the UI's process is killed: the iOS runs on, and a new screen finds it.
+    mark
+    sh_ input keyevent KEYCODE_BACK
+    expect "BACK: no client is left" "core: no client is left"
+    start
+    expect "  opened again" "activity: running, pid $pid"
+    mark
+    sh_ input keyevent KEYCODE_BACK
+    expect "  and BACK is told again" "core: no client is left"
+    start
+    expect "  opened again" "activity: running, pid $pid"
     n=$(count 'dummy: window taken away')
     sh_ input keyevent KEYCODE_BACK
     logged "BACK takes the window away" "dummy: window taken away" $((n + 1))
@@ -369,6 +398,30 @@ part_host() {
 
 # The app's notifications that are up now (the dump also has an archive of old ones).
 posted() { sh_ dumpsys notification --noredact | grep -cE "NotificationRecord\(0x[0-9a-f]+: pkg=$PKG "; }
+
+# A guest restart minutes after the app was left, the UI's process gone and the screen off: past any grace Android
+# gives a service of an app that was just in front.
+part_late() {
+    running "start" "$API --exit 3 --after 300"
+    pid=$(corepid)
+    home
+    sleep 1
+    kill_ui
+    sh_ input keyevent KEYCODE_SLEEP
+    mark
+    sleep 290
+    [ "$(corepid)" = "$pid" ] && pass "still the first run after 290 s" || fail "core pid '$(corepid)', was $pid"
+    logged "booted again" "dummy: IOSUSER_RESTARTED=1" 1 60
+    sleep 3
+    new=$(corepid)
+    [ -n "$new" ] && [ "$new" != "$pid" ] && pass "  in a new process: $new" || fail "  core pid '$new', was $pid"
+    sh_ dumpsys activity services $PKG/.CoreService | grep -q 'isForeground=true' &&
+        pass "  in the foreground" || fail "  not a foreground service"
+    said | grep -q 'refuses the foreground' && fail "  Android refused the foreground"
+    [ -z "$(uipid)" ] && pass "  with no UI process" || fail "  a UI process came back"
+    sh_ input keyevent KEYCODE_WAKEUP
+    sh_ wm dismiss-keyguard >/dev/null 2>&1
+}
 
 part_shutdown() {
     running "start" "$API"

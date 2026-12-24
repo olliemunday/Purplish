@@ -5,6 +5,7 @@ import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.os.Bundle;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
 
 import org.json.JSONException;
@@ -53,6 +54,12 @@ final class RunRecord {
         note(c, "asked", Boolean.TRUE);
     }
 
+    /** The request was refused after all. */
+    static synchronized void notStopping(Context c) {
+        askedToStop = false;
+        note(c, "asked", Boolean.FALSE);
+    }
+
     static synchronized void failed(Context c, String why) {
         note(c, "error", why);
     }
@@ -91,6 +98,8 @@ final class RunRecord {
         int pid = run.optInt("pid");
         long since = run.optLong("since"), deadline = System.currentTimeMillis() + RECORD_WAIT_MS;
         ApplicationExitInfo info = null;
+        // From before the phone last started (a reboot, a flat battery): what is not there now will not come.
+        boolean old = since < System.currentTimeMillis() - SystemClock.elapsedRealtime();
         // Android writes the record a little after the process is gone, and fills in the reason and status later
         // still (seen: no reason on Android 11, a native crash with signal 0 on Android 16).
         while (true) {
@@ -100,7 +109,7 @@ final class RunRecord {
                     info = i;
                     break;
                 }
-            if (info != null && !incomplete(info) || System.currentTimeMillis() > deadline) break;
+            if (info != null && !incomplete(info) || old || System.currentTimeMillis() > deadline) break;
             try {
                 Thread.sleep(100);
             } catch (InterruptedException e) {
@@ -115,7 +124,7 @@ final class RunRecord {
         if (!end.asked && error.isEmpty() && info != null && info.getReason() == ApplicationExitInfo.REASON_EXIT_SELF
                 && info.getStatus() == REBOOT && info.getTimestamp() - since > MIN_RUN_MS) {
             end.restart = fromJson(run.optJSONObject("options"));
-            end.restart.putString("env.IOSUSER_RESTARTED", "1");   // as the core's own restart: no --script again
+            end.restart.putBoolean("restarted", true);
         }
         try {
             write(c, "exit.json", new JSONObject().put("text", end.text).put("asked", end.asked));
