@@ -51,6 +51,15 @@ struct State {
     std::string os_version;
     IpaCpu cpu = IpaCpu::armv7;
     bool worker = false;
+    // For purplish_app_install_status.
+    bool busy = false;            // the oldest queued job is with iOS
+    std::string now, last, error; // app names; why `last` failed ("" = it did not)
+    unsigned done = 0, failed = 0;
+    void finished(const std::string& app, const std::string& why) {
+        (why.empty() ? done : failed)++;
+        last = app;
+        error = why;
+    }
 };
 State& state() {
     static State* s = new State;   // never destroyed: the worker may be waiting on it when the process exits
@@ -146,6 +155,50 @@ std::string queue_key(const std::string& overlay) {
     return base_name(overlay) + "-" + b;
 }
 
+// The app's name on its icon, for the status; the file's name when it has none.
+std::string app_name(const std::string& ipa) {
+    std::string title;
+    if (!ipa_read_info(ipa, nullptr, nullptr, &title, nullptr) || title.empty()) title = base_name(ipa);
+    return title;
+}
+
+// A JSON string of plain ASCII, whatever the bytes are: what is not UTF-8 becomes U+FFFD.
+std::string json_string(const std::string& s) {
+    std::string out = "\"";
+    auto unit = [&](unsigned u) {
+        char b[8];
+        snprintf(b, sizeof b, "\\u%04x", u);
+        out += b;
+    };
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) {
+            if (c == '"' || c == '\\') out += '\\';
+            if (c >= 0x20 && c != 0x7f) out += (char)c;
+            else unit(c);
+            i++;
+            continue;
+        }
+        const int more = c >= 0xf0 && c <= 0xf4 ? 3 : c >= 0xe0 && c <= 0xef ? 2 : c >= 0xc2 && c <= 0xdf ? 1 : 0;
+        unsigned cp = more ? c & (0x3f >> more) : 0;
+        int got = 0;
+        for (; got < more && i + 1 + got < s.size() && ((unsigned char)s[i + 1 + got] & 0xc0) == 0x80; got++)
+            cp = cp << 6 | ((unsigned char)s[i + 1 + got] & 0x3f);
+        if (!more || got != more || (more == 2 && (cp < 0x800 || (cp >= 0xd800 && cp < 0xe000))) ||
+            (more == 3 && (cp < 0x10000 || cp > 0x10ffff))) {
+            unit(0xfffd);
+            i++;
+            continue;
+        }
+        if (cp >= 0x10000) {
+            unit(0xd800 + ((cp - 0x10000) >> 10));
+            unit(0xdc00 + ((cp - 0x10000) & 0x3ff));
+        } else unit(cp);
+        i += 1 + more;
+    }
+    return out + "\"";
+}
+
 // One thread for the whole run. It sleeps without waking while the queue is empty.
 void worker() {
     State& s = state();
@@ -162,19 +215,30 @@ void worker() {
             s.wake.wait_for(lk, std::chrono::milliseconds(500));
             continue;
         }
+        lk.unlock();
+        const std::string app = app_name(job.file);
+        lk.lock();
         if (job.tries >= kMaxTries) {
             logf("FAILED %s: iOS gave no answer %d times; dropped", name.c_str(), job.tries);
             remove_job(job.dir);
+            s.finished(app, "iOS gave no answer, several times.");
             continue;
         }
+        s.busy = true;
+        s.now = app;
         lk.unlock();
         std::string guest_name, error;
         if (!seed_apps::hand_over(overlay, job.file, &guest_name, &error)) {
             const bool busy = error == "another app is installing";
             if (!busy || !busy_said) logf("%s: %s", name.c_str(), error.c_str());
             busy_said = busy;
-            if (!busy) remove_job(job.dir);
             lk.lock();
+            s.busy = false;
+            s.now.clear();
+            if (!busy) {
+                remove_job(job.dir);
+                s.finished(app, error);
+            }
             if (busy) s.wake.wait_for(lk, std::chrono::seconds(2));
             continue;
         }
@@ -188,7 +252,12 @@ void worker() {
         if (ok) logf("DONE %s", guest_name.c_str());
         else logf("FAILED %s: %s", guest_name.c_str(), error.c_str());
         // A warm restart of iOS inside this process: it goes in again.
-        if (ok || error != "iOS restarted during the install") remove_job(moved ? counted : job.dir);
+        s.busy = false;
+        s.now.clear();
+        if (ok || error != "iOS restarted during the install") {
+            remove_job(moved ? counted : job.dir);
+            s.finished(app, ok ? "" : error);
+        }
     }
 }
 
@@ -266,7 +335,12 @@ bool purplish_app_install_ipa(const char* path, char* why, size_t n) {
     std::string name = base_name(src);
     auto refuse = [&](const std::string& reason) {
         logf("%s: refused: %s", name.c_str(), reason.c_str());
-        if (why && n) snprintf(why, n, "%s", reason.c_str());
+        if (why && n) {
+            size_t len = std::min(reason.size(), n - 1);
+            while (len && len < reason.size() && ((unsigned char)reason[len] & 0xc0) == 0x80) len--;   // no half a character
+            memcpy(why, reason.data(), len);
+            why[len] = 0;
+        }
         if (!src.empty()) unlink(src.c_str());
         return false;
     };
@@ -304,5 +378,21 @@ bool purplish_app_install_ipa(const char* path, char* why, size_t n) {
 }
 
 size_t purplish_app_install_status(char* buf, size_t n) {
-    return (size_t)snprintf(buf, n, "{\"waiting\":0,\"now\":\"\",\"done\":0,\"failed\":0,\"last\":\"\",\"error\":\"\"}");
+    State& s = state();
+    std::string json;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        size_t waiting = s.queue.empty() ? 0 : jobs_in(s.queue).size();
+        if (s.busy && waiting) waiting--;
+        json = "{\"waiting\":" + std::to_string(waiting) + ",\"now\":" + json_string(s.now) +
+               ",\"done\":" + std::to_string(s.done) + ",\"failed\":" + std::to_string(s.failed) +
+               ",\"last\":" + json_string(s.last) + ",\"error\":" + json_string(s.error) + "}";
+    }
+    // Whole or nothing.
+    if (buf && n) {
+        const size_t len = json.size() < n ? json.size() : 0;
+        memcpy(buf, json.data(), len);
+        buf[len] = 0;
+    }
+    return json.size();
 }

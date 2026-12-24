@@ -103,10 +103,11 @@ std::string fat(const std::vector<std::string>& slices) {
 const uint32_t kArm = 12, kArm64 = 0x0100000c;
 
 // Writes an IPA of the app `id` and returns its path.
-std::string ipa(const std::string& file, const std::string& id, const std::string& program, const std::string& min_os = "") {
+std::string ipa(const std::string& file, const std::string& id, const std::string& program, const std::string& min_os = "",
+                bool titled = true) {
     std::string plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>"
-                        "<key>CFBundleIdentifier</key><string>" + id + "</string><key>CFBundleExecutable</key><string>Run</string>"
-                        "<key>CFBundleDisplayName</key><string>" + id + "</string>";
+                        "<key>CFBundleIdentifier</key><string>" + id + "</string><key>CFBundleExecutable</key><string>Run</string>";
+    if (titled) plist += "<key>CFBundleDisplayName</key><string>" + id + "</string>";
     if (!min_os.empty()) plist += "<key>MinimumOSVersion</key><string>" + min_os + "</string>";
     plist += "</dict></plist>";
     const std::string path = g_dir + "/in/" + file;
@@ -143,6 +144,7 @@ void stand_in(const std::string& overlay, const std::string& log) {
             closedir(d);
             if (name.empty()) continue;
             const bool bad = name.rfind("fails", 0) == 0;
+            if (name.rfind("slow", 0) == 0 && !exists(log + ".go")) continue;
             unlink((media + "/inbox/" + name).c_str());
             put(media + "/status.tmp", std::string(bad ? "failed" : "done") + "\t100\t" + name + "\t" +
                                            (bad ? "installd said no" : "Installed") + "\n");
@@ -187,6 +189,22 @@ void run(const std::function<void()>& body) {
     int st = 0;
     waitpid(pid, &st, 0);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "a run failed");
+}
+
+std::string status() {
+    char buf[4096];
+    const size_t len = purplish_app_install_status(buf, sizeof buf);
+    CHECK(len == strlen(buf), "the length returned is the object's");
+    for (const char* p = buf; *p; p++) CHECK((unsigned char)*p >= 0x20 && (unsigned char)*p < 0x7f, "plain ASCII");
+    return buf;
+}
+void expect_status(const std::string& want) {
+    const std::string got = status();
+    CHECK(got == want, "status: " + got + " expected " + want);
+}
+std::string json(int waiting, const std::string& now, int done, int failed, const std::string& last, const std::string& error) {
+    return "{\"waiting\":" + std::to_string(waiting) + ",\"now\":\"" + now + "\",\"done\":" + std::to_string(done) +
+           ",\"failed\":" + std::to_string(failed) + ",\"last\":\"" + last + "\",\"error\":\"" + error + "\"}";
 }
 
 // "" when queued, else the reason.
@@ -331,6 +349,35 @@ int main() {
         CHECK(system(cmd.c_str()) == 0, "erase");
         purplish_app_before_boot(ov.c_str(), ios6.c_str(), work.c_str());
         CHECK(jobs(work) == 1, "what was queued for the erased iOS is dropped");
+    });
+
+    run([&] {   // the status
+        const std::string st = g_dir + "/st", w = g_dir + "/stwork", l = g_dir + "/stlog";
+        expect_status(json(0, "", 0, 0, "", ""));
+        purplish_app_before_boot(st.c_str(), ios6.c_str(), w.c_str());
+        // Quote, backslash, tab, Latin, emoji, a byte that is not UTF-8, a cut-off character.
+        CHECK(install(ipa("slow.ipa", "A &quot;b&quot; \\ &#9; \xc3\xa9 \xf0\x9f\x98\x80", good)).empty(), "slow");
+        CHECK(install(ipa("fails.ipa", "Second", good)).empty(), "second");
+        expect_status(json(2, "", 0, 0, "", ""));
+        stand_in(st, l);
+        const std::string first = "A \\\"b\\\" \\\\ \\u0009 \\u00e9 \\ud83d\\ude00";
+        CHECK(wait_for([&] { return status() == json(1, first, 0, 0, "", ""); }, 20), "installing: " + status());
+        put(l + ".go", "1");
+        CHECK(wait_for([&] { return status() == json(0, "", 1, 1, "Second", "installd said no"); }, 30), "after: " + status());
+        CHECK(install(ipa("third.ipa", "Third", good)).empty(), "third");
+        CHECK(wait_for([&] { return status() == json(0, "", 2, 1, "Third", ""); }, 30), "a success clears the error: " + status());
+        // No display name: the file's name is shown, and its bytes need not be UTF-8.
+        CHECK(install(ipa("x\xff\xc3.ipa", "nameless", good, "", false)).empty(), "bad bytes");
+        CHECK(wait_for([&] { return status() == json(0, "", 3, 1, "x\\ufffd\\ufffd.ipa", ""); }, 30), "bad bytes: " + status());
+
+        const size_t len = purplish_app_install_status(nullptr, 0);
+        std::vector<char> b(len + 1, 'x');
+        CHECK(purplish_app_install_status(b.data(), len) == len && b[0] == 0, "one byte short: nothing");
+        CHECK(purplish_app_install_status(b.data(), len + 1) == len && strlen(b.data()) == len, "just fits");
+        // A reason cut to fit keeps whole characters.
+        char why[12];
+        const std::string enc = ipa("e.ipa", "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9", macho(kArm, 9, true));
+        CHECK(!purplish_app_install_ipa(enc.c_str(), why, sizeof why) && strlen(why) == 10, "cut reason: " + std::to_string(strlen(why)));
     });
 
     const std::string cmd = "rm -rf '" + g_dir + "'";
