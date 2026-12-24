@@ -216,9 +216,9 @@ public class ToolService extends Service {
     /** Asks for the service to start and run spec. Returns an error, or null. */
     private synchronized String begin(JSONObject spec) {
         if (busy() || legacy) return busyError();
+        JSONObject before = spec();
         put(spec, "active", true);
         save(spec);
-        statusFile().delete();
         stop = "";
         pending = true;
         try {
@@ -226,8 +226,11 @@ public class ToolService extends Service {
         } catch (RuntimeException e) {   // Android refuses a start from the background
             Log.w(TAG, "not started", e);
             pending = false;
+            if (before == null) new File(state(), "job.json").delete();
+            else save(before);
             return error("failed", "Open the app to carry on.", e.toString());
         }
+        statusFile().delete();   // the job writes its own; this thread still holds the lock the start waits for
         return null;
     }
 
