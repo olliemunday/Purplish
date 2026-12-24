@@ -17,9 +17,9 @@ if (ANDROID)
         add_compile_options("-ffile-prefix-map=${Boost_INCLUDE_DIR}=boost")
     endif()
     add_link_options(-Wl,-z,max-page-size=16384)
-    # User-space CPU seconds to Home went down 5% to 10% in three interleaved boots (API 36 emulator): dynarmic's
-    # compile path is many small functions in separate files.
-    option(IOS_USER_ANDROID_LTO "ThinLTO (Android only)" ON)
+    # Off: a small gain in boot CPU seen on the API 36 emulator was not confirmed when the run order was reversed
+    # (the noise there was larger than the effect). Measure on a quiet host or a phone before turning it on.
+    option(IOS_USER_ANDROID_LTO "ThinLTO (Android only)" OFF)
     if (IOS_USER_ANDROID_LTO)
         add_compile_options(-flto=thin)
         add_link_options(-flto=thin -Wl,--thinlto-jobs=4)
