@@ -83,15 +83,28 @@ def main():
     progs = os.path.join(inputs, "guest", "usr", "local", "bin")
     put([os.path.join(progs, f) for f in sorted(os.listdir(progs))], a.work + "/progs")
     rows = []
+    def connects(tries=5):
+        """The same plain connects as runner.plain_connects, from the device."""
+        r = t.sh("n=0; i=0; while [ $i -lt %d ]; do i=$((i+1)); toybox nc -w 5 -q 1 %s 80 </dev/null >/dev/null 2>&1 "
+                 "|| n=$((n+1)); done; echo failed=$n" % (tries, runner.NET_HOST), timeout=tries * 15)
+        m = re.search(r"failed=(\d+)", r)
+        return (int(m[1]) if m else tries), tries
+
     for name, argv, net, rules in runner.TESTS:
         if a.only and name not in a.only:
             continue
         d = os.path.join(a.out, "tests", name)
         os.makedirs(d, exist_ok=True)
-        rc = run(name, net, 30 if rules is None else 90, a.work + "/progs", argv)
-        t.pull("%s/log.%s" % (a.work, name), d + "/run1.log")
-        text = open(d + "/run1.log", errors="replace").read()
-        v = runner.verdict(rules, "hung" if rc == 124 else rc, text)
+
+        def run_once(n):
+            if n > 1:   # the failed try's log stays beside the one that counts
+                os.replace(d + "/run1.log", d + "/run1.log.try%d" % (n - 1))
+            rc = run(name, net, 30 if rules is None else 90, a.work + "/progs", argv)
+            t.pull("%s/log.%s" % (a.work, name), d + "/run1.log")
+            text = open(d + "/run1.log", errors="replace").read()
+            return rc, runner.verdict(rules, "hung" if rc == 124 else rc, text)
+
+        rc, v = runner.with_retries(name, run_once, connects)
         rows.append("%s\t1\t%d\t%s\t0.0\n" % (name, rc, v))
         print("%-22s rc=%-4d %s" % (name, rc, v), flush=True)
     with open(os.path.join(a.out, "tests", "results.tsv"), "w") as f:

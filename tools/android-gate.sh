@@ -153,6 +153,7 @@ guest_part() {
         --serial "$S" --work "$DEV/gate/work" --bin "$DEV/gate/ios-user" --firmware "$DEV/fw/$FW" \
         --baseline "$BASELINE" --out "$R/guest" >"$R/guest.log" 2>&1 ||
         fail "guest: $(grep -m3 '^PROBLEM\|Error' "$R/guest.log" | tr '\n' ' ' | cut -c1-200) ($R/guest.log)"
+    grep '^network:' "$R/guest.log"
     [ -s "$R/guest/tests/results.tsv" ] || { fail "guest: no results ($R/guest.log)"; return; }
     while IFS=$'\t' read -r name k code verdict rest; do
         case $verdict in

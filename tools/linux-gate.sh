@@ -118,6 +118,7 @@ guest_tests() {
     local s=$SECONDS
     SCRATCH=$W/ov python3 -B "$ROOT/tools/gate/runner.py" tests "$B/ios-user" "$W/out" --runs 1 > "$W/logs/guest.log" 2>&1 ||
         fail "guest: runner.py did not finish ($W/logs/guest.log)"
+    sed -n 's/^network:/  network:/p' "$W/logs/guest.log"
     python3 -B "$ROOT/tools/gate/compare.py" "$BASE/mac" "$W/out" > "$W/logs/compare-tests.log" 2>&1
     local line
     while IFS= read -r line; do fail "guest: ${line#PROBLEM: }"; done < <(grep '^PROBLEM: tests' "$W/logs/compare-tests.log")

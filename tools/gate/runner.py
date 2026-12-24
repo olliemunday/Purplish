@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,12 @@ BASELINE = os.environ.get("PURPLISH_BASELINE") or os.path.expanduser("~/Develope
 INPUTS = os.path.join(BASELINE, "inputs")
 FIRMWARE = os.environ.get("FIRMWARE", "/Volumes/Extreme Pro/Projects/Purplish/devices/n41ap-10B350/root")
 PROFILE = "ios6.1.4:n41ap"
+NET_HOST = "1.1.1.1"   # what the nettest program connects to
 CBENCH = {"compute-a32": "cpubench-a32", "compute-t32": "cpubench-t32", "compute-a64": "cpubench-a64"}
+
+# The nettest rows also need the answer of the server: without it the program still ends well, and only compare.py
+# would see it, too late for another try.
+HTTP_REPLY = r"reply: HTTP/1\.[01] \d{3}"
 
 # name, guest argv, net, regexes that must all match the output (None: no pass rule, record only)
 TESTS = [
@@ -37,16 +43,16 @@ TESTS = [
     ("xattrtest", ["xattrtest"], "off", [r"xattrtest: PASS"]),
     ("jbtest", ["jbtest"], "off", [r"jbtest: PASS \(0 failed\)"]),
     ("rootfstest", ["rootfstest"], "off", [r"rootfstest: PASS"]),
-    ("nettest", ["nettest"], "on", [r"RTM_GET", r"reachability\(1\.1\.1\.1\) ok"]),
-    ("nettest-netoff", ["nettest"], "off", [r"RTM_GET", r"reachability\(1\.1\.1\.1\) ok"]),
+    ("nettest", ["nettest"], "on", [r"RTM_GET", r"reachability\(1\.1\.1\.1\) ok", HTTP_REPLY]),
+    ("nettest-netoff", ["nettest"], "off", [r"RTM_GET", r"reachability\(1\.1\.1\.1\) ok", HTTP_REPLY]),
     ("kqdispatchtest", ["kqdispatchtest"], "off", [r"all 3 events delivered"]),
     ("kqproctest", ["kqproctest"], "off", [r"both exits delivered"]),
     ("dispatchtest", ["dispatchtest"], "off", [r"all 4 work items done"]),
     ("cfmachporttest", ["cfmachporttest"], "off", [r"all cycles done"]),
     ("nettest-launch2", ["launch2", "/usr/sbin/notifyd", "-d", "--", "/usr/local/bin/nettest"], "on",
-     [r"RTM_GET", r"reachability\(1\.1\.1\.1\) ok", r"client exited 0x0\b"]),
+     [r"RTM_GET", r"reachability\(1\.1\.1\.1\) ok", HTTP_REPLY, r"client exited 0x0\b"]),
     ("nettest-launch2-netoff", ["launch2", "/usr/sbin/notifyd", "-d", "--", "/usr/local/bin/nettest"], "off",
-     [r"RTM_GET", r"reachability\(1\.1\.1\.1\) ok", r"client exited 0x0\b"]),
+     [r"RTM_GET", r"reachability\(1\.1\.1\.1\) ok", HTTP_REPLY, r"client exited 0x0\b"]),
     ("notifytest-alone", ["notifytest"], "off", [r"notify_post = 0"]),
     ("notifytest-launch2", ["launch2", "/usr/sbin/notifyd", "-d", "--", "/usr/local/bin/notifytest"], "off",
      [r"notify_register_mach_port\([^)]*\) = 0 ", r"notify_post = 0", r"mach_msg receive = 0x0,",
@@ -166,6 +172,35 @@ def verdict(rules, rc, text):
     return "pass" if rc == 0 and all(re.search(r, text) for r in rules) else "fail"
 
 
+def plain_connects(tries=5):
+    """Plain TCP connects from this machine to the address nettest asks: (failed, tried)."""
+    failed = 0
+    for _ in range(tries):
+        try:
+            socket.create_connection((NET_HOST, 80), 5).close()
+        except OSError:
+            failed += 1
+    return failed, tries
+
+
+def with_retries(name, run_once, probe=plain_connects):
+    """run_once(try) -> (rc, verdict, ...). The nettest rows, and no other test, depend on a server on the internet: a
+    failed one is run again, at most twice more, and plain connects beside it say how the network did meanwhile."""
+    r = run_once(1)
+    if r[1] == "pass" or not name.startswith("nettest"):
+        return r
+    failed, tried = probe()
+    print("network: %s failed, plain connects failed %d of %d" % (name, failed, tried), flush=True)
+    for n in (2, 3):
+        r = run_once(n)
+        if r[1] == "pass":
+            print("network: passed on try %d, plain connects failed %d of %d (%s)" % (n, failed, tried, name),
+                  flush=True)
+            return r
+    print("network: failed 3 tries, plain connects failed %d of %d (%s)" % (failed, tried, name), flush=True)
+    return r
+
+
 def cmd_tests(a):
     progs = os.path.join(INPUTS, "guest/usr/local/bin")
     out = os.path.join(a.out, "tests")
@@ -178,14 +213,20 @@ def cmd_tests(a):
         d = os.path.join(out, name)
         os.makedirs(d, exist_ok=True)
         for k in range(1, a.runs + 1):
-            before = rootfs_state(firmware()[0])
             log = os.path.join(d, "run%d.log" % k)
-            rc, secs = run_guest(a.binary, log, scratch, progs, argv, net, 30 if rules is None else a.seconds)
-            text = open(log, errors="replace").read()
-            v = verdict(rules, rc, text)
-            if rootfs_state(firmware()[0]) != before:
-                v = "fail"
-                print("runner: ROOTFS CHANGED during " + name, file=sys.stderr)
+
+            def run_once(n):
+                if n > 1:   # the failed try's log stays beside the one that counts
+                    os.replace(log, "%s.try%d" % (log, n - 1))
+                before = rootfs_state(firmware()[0])
+                rc, secs = run_guest(a.binary, log, scratch, progs, argv, net, 30 if rules is None else a.seconds)
+                v = verdict(rules, rc, open(log, errors="replace").read())
+                if rootfs_state(firmware()[0]) != before:
+                    v = "fail"
+                    print("runner: ROOTFS CHANGED during " + name, file=sys.stderr)
+                return rc, v, secs
+
+            rc, v, secs = with_retries(name, run_once)
             if rc != "hung" and rc < 0:
                 rc = 128 - rc
             rows.append((name, k, rc, v, secs))
