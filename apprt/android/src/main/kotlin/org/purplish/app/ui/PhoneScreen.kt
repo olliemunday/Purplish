@@ -225,7 +225,7 @@ fun PhoneScreen(model: AppModel, id: String) {
             onList = { menu = false; model.home() })
 
         when (asking) {
-            "leave" -> Question("Leave the phone?", "iOS can keep running while you are in the list.",
+            "leave" -> Question("Leave iOS?", "It can keep running while you are in the list.",
                 onDismiss = { asking = "" }) {
                 Choice("Back to List, Keep Running") { asking = ""; model.home() }
                 Choice("Shut Down") { asking = ""; model.shutDown(false) }
@@ -386,7 +386,7 @@ private fun PhoneMenu(model: AppModel, page: PhonePage, close: () -> Unit, onIns
                       onShutDown: () -> Unit, onForce: () -> Unit, onList: () -> Unit) {
     Scrim(close, Alignment.BottomCenter) {
         Panel("Menu") {
-            SwitchLine("Silent", model.silent, { model.toggleSilent() }, "The side switch")
+            SwitchLine("Silent", model.silent, { model.toggleSilent() }, "The switch on the side")
             Divide()
             if (page is PhonePage.Live) {
                 Line("Install App", "From an IPA file", onClick = onInstall)

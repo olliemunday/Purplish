@@ -38,7 +38,7 @@ fun ListScreen(model: AppModel) {
     Page("Purplish", bottom = { MainButton("Add from IPSW File", pick) }) {
         if (catalog == null) {
             Note(if (model.listFailed) "The list of iOS versions cannot be read. Restart Purplish."
-                 else "Reading what is on this phone", Modifier.padding(horizontal = 8.dp))
+                 else "Reading the list", Modifier.padding(horizontal = 8.dp))
             return@Page
         }
         val job = model.job
@@ -49,20 +49,19 @@ fun ListScreen(model: AppModel) {
         // A job with no row of its own (the file is not recognised yet), or one that has something to say.
         if ((job.active && mine.none { it.id == job.device }) || job.state == Job.FAILED) JobBanner(model)
 
-        if (mine.isNotEmpty()) Section("On this phone") {
+        if (mine.isNotEmpty()) Section("Installed") {
             mine.forEachIndexed { i, ios ->
                 if (i > 0) Divide()
                 Installed(model, ios, running)
             }
         } else if (!job.active) {
-            Note("No iOS on this phone yet. Choose a version below to download it, or add an IPSW file you " +
-                "already have.", Modifier.padding(start = 8.dp, end = 8.dp, bottom = 24.dp))
+            Note("No iOS yet. Choose a version below to download it, or add an IPSW file you already have.", Modifier.padding(start = 8.dp, end = 8.dp, bottom = 24.dp))
         }
 
         val shown = mine.map { it.id }.toSet()
         val others = catalog.devices.filter { it.id !in shown }.groupBy { it.name }
         if (others.isNotEmpty()) {
-            Section("Add an iOS", "${size(catalog.freeBytes)} free on this phone") {
+            Section("Add an iOS", "${size(catalog.freeBytes)} free") {
                 var open by rememberSaveable { mutableStateOf("") }
                 others.entries.forEachIndexed { i, (name, versions) ->
                     if (i > 0) Divide()
@@ -84,7 +83,7 @@ fun ListScreen(model: AppModel) {
                     }
                 }
             }
-        } else Note("${size(catalog.freeBytes)} free on this phone", Modifier.padding(horizontal = 16.dp))
+        } else Note("${size(catalog.freeBytes)} free", Modifier.padding(horizontal = 16.dp))
     }
 }
 

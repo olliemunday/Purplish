@@ -50,7 +50,7 @@ fun AddScreen(model: AppModel, id: String) {
         }
         if (short) Note("Not enough space: it needs ${size(ios.needBytes)}, and ${size(catalog.freeBytes)} is free.",
             Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), MaterialTheme.colorScheme.error)
-        if (have) Section("Downloaded", "The IPSW file is on this phone. Building needs ${size(ios.needBytes)} free, " +
+        if (have) Section("Downloaded", "The IPSW file is already here. Building needs ${size(ios.needBytes)} free, " +
             "and ${size(catalog.freeBytes)} is free.") {
             Line("IPSW file", ios.file, end = { Note(size(ios.savedIpswBytes)) })
         } else {
@@ -117,7 +117,7 @@ fun FileScreen(model: AppModel, uri: Uri) {
         when {
             answer == null -> Column(Modifier.fillMaxWidth().padding(top = 32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) { CircularProgressIndicator() }
-            found?.ready == true -> Text("This iOS is already on this phone.", words,
+            found?.ready == true -> Text("This iOS is already installed.", words,
                 style = MaterialTheme.typography.bodyLarge)
             found != null -> {
                 Section(footer = "Keep the file until the progress screen says it is ready.") {

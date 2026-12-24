@@ -34,7 +34,7 @@ fun ManageScreen(model: AppModel, id: String) {
         }) {
         if (ios.state == Ios.BROKEN) Note("This copy is damaged and cannot start. Delete it, then add it again.",
             Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), MaterialTheme.colorScheme.error)
-        Section("Storage", "${size(catalog.freeBytes)} free on this phone") {
+        Section("Storage", "${size(catalog.freeBytes)} free") {
             if (ios.packageBytes > 0) {
                 Line("iOS", end = { Note(size(ios.packageBytes - ios.userBytes)) })
                 Divide()
