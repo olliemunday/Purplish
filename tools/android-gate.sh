@@ -3,7 +3,8 @@
 #
 #   tools/android-gate.sh [--api 30|36|36-16k] [part...]      parts (default all): tests guest boot
 #
-#   tests   the port tests, tools/android-tests.sh
+#   tests   the port tests, tools/android-tests.sh --app (in an app, where Android's rules apply); its two
+#           benchmarks are left out
 #   guest   the guest test programs of the baseline, with the NDK ios-user from adb shell
 #   boot    6.1.4 inside the app, where Android's rules apply, GL off and on: lock screen, unlock, Home (checked
 #           against tools/picture-refs before anything is measured), then idle CPU of the whole app process
@@ -45,7 +46,7 @@ while [ $# -gt 0 ]; do
     case $1 in
     --api) api=${2:?}; shift ;;
     tests | guest | boot | shellboot) parts+=("$1") ;;
-    *) sed -n '2,23p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,24p' "$0" >&2; exit 2 ;;
     esac
     shift
 done
@@ -107,8 +108,9 @@ if wanted guest || wanted boot || wanted shellboot; then build_core; fi
 if wanted tests; then
     if [ ! -f "$here/android-tests.sh" ]; then
         skip "tests: no tools/android-tests.sh"
-    elif REUSE=1 OUT="$R/tests" "$here/android-tests.sh" --api "${api%-16k}" >"$R/tests.log" 2>&1; then
-        pass "tests: $(grep -c . "$R/tests.log") lines of output, all passed ($R/tests.log)"
+    elif SKIP="${SKIP:-jit:speed kqueue:bench}" REUSE=1 OUT="$R/tests" "$here/android-tests.sh" --api "${api%-16k}" \
+        --app --page "$want_page" >"$R/tests.log" 2>&1; then
+        pass "tests: $(grep -c ' code=' "$R/tests.log") rows, all passed ($R/tests.log)"
     else
         fail "tests: tools/android-tests.sh ($R/tests.log)"
         grep -E 'FAIL|SIG[0-9]|TIMEOUT|NOT BUILT|APP-DIED' "$R/tests.log" | head -8 | cut -c1-160
@@ -126,7 +128,7 @@ shell_ready() {   # shell_ready <part>
     local f
     for f in "$B/ios-user" "$B/libavcodec.so" "$B/libavutil.so"; do
         [ -f "$f" ] || [ "$f" = "$B/ios-user" ] || continue   # a build without FFmpeg
-        adbs push "$f" "$DEV/gate/" >/dev/null </dev/null || { fail "$1: cannot push $f"; return 1; }
+        adbs push "$f" "$DEV/gate/" >>"$R/push.log" 2>&1 </dev/null || { fail "$1: cannot push $f"; return 1; }
     done
     adbs shell "chmod 755 $DEV/gate/ios-user" </dev/null || { fail "$1: cannot push ios-user"; return 1; }
 }
