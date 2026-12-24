@@ -39,6 +39,7 @@ import java.util.List;
  */
 public class MainActivity extends Activity {
     private static final int POLL_MS = 700;
+    private static final int EXIT_RECORD_MS = 15000;   // longest wait for Android to complete an exit record
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextView status;
@@ -50,6 +51,7 @@ public class MainActivity extends Activity {
     /** The :core process being watched (0: none yet), and since when one is expected (0: none). */
     private int pid;
     private long expectedSince;
+    private long goneSince;   // when the process was first seen to be gone
     private String said = "";
 
     private final ServiceConnection connection = new ServiceConnection() {
@@ -175,6 +177,7 @@ public class MainActivity extends Activity {
         closeClient();
         screen.show(null);
         expectedSince = System.currentTimeMillis();
+        goneSince = 0;
         say("starting");
         try {
             startForegroundService(new Intent(this, CoreService.class).putExtras(with));
@@ -222,6 +225,7 @@ public class MainActivity extends Activity {
     private void poll() {
         int running = corePid();
         if (running != 0) {
+            goneSince = 0;
             if (running != pid) {
                 pid = running;
                 if (expectedSince == 0) {
@@ -243,10 +247,12 @@ public class MainActivity extends Activity {
         ApplicationExitInfo info = exitOf(pid, expectedSince);
         // Android writes the record first and fills in the reason and status afterwards (seen: no reason on
         // Android 11, a native crash with signal 0 on Android 16).
-        if (info == null || incomplete(info) && System.currentTimeMillis() - info.getTimestamp() < 5000) {
+        if (goneSince == 0) goneSince = System.currentTimeMillis();
+        if (info == null || incomplete(info) && System.currentTimeMillis() - goneSince < EXIT_RECORD_MS) {
             if (pid != 0) say("core ended, waiting for the reason");
             return;
         }
+        goneSince = 0;
         long ran = info.getTimestamp() - expectedSince;
         pid = 0;
         expectedSince = 0;
@@ -308,9 +314,9 @@ public class MainActivity extends Activity {
             case ApplicationExitInfo.REASON_EXIT_SELF:
                 return "exit status " + s + (s == 126 ? " (the core library did not load)" : "");
             case ApplicationExitInfo.REASON_SIGNALED:
-                return "killed by signal " + s;
+                return s == 0 ? "killed by a signal" : "killed by signal " + s;
             case ApplicationExitInfo.REASON_CRASH_NATIVE:
-                return "native crash, signal " + s;
+                return s == 0 ? "native crash" : "native crash, signal " + s;
             case ApplicationExitInfo.REASON_CRASH:
                 return "Java exception";
             case ApplicationExitInfo.REASON_LOW_MEMORY:
