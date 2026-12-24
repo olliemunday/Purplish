@@ -14,15 +14,19 @@
 #     --build-only    no emulator
 #     --list          print the tests
 # Env: OUT (build and logs, default ~/Developer/ios-android-tests), PORT (emulator console port, default 5590),
+#      PURPLISH_ANDROID_DEPS (what tools/android-deps.sh built, default ~/Developer/ios-android-deps),
+#      HTTP_PUBLIC=1 (the http test also asks a public site, with the certificates the core has by default),
 #      REUSE=1 (use the emulator already on PORT, and leave it running), KEEPMASK=1 (app mode: keep the signal
 #      mask the app hands its children).
-# Needs the SDK, NDK and AVDs of /Volumes/Android/env.sh and Homebrew's cmake, ninja, boost and nlohmann-json.
+# The test "certs" sends one request to a public site and only runs when it is named.
+# Needs tools/android-deps.sh, the SDK, NDK and AVDs of /Volumes/Android/env.sh and Homebrew's cmake, ninja, boost and nlohmann-json.
 # The emulator runs headless and -read-only, so the images stay clean. Exit status 1 if any test failed.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 OUT=${OUT:-$HOME/Developer/ios-android-tests}
 PORT=${PORT:-5590}
+export PURPLISH_ANDROID_DEPS=${PURPLISH_ANDROID_DEPS:-$HOME/Developer/ios-android-deps}
 
 # label | limit (s) | environment | program and arguments (@T@: an empty folder on the device)
 TESTS='alias|120||alias_test @T@
@@ -58,7 +62,17 @@ thread|120||thread_test
 xattr|300||xattr_test @T@ 30 30 30000
 names|300||names_test @T@ 30 30
 names:hardlinks|300|IOSUSER_HARDLINKS=1|names_test @T@ 30 30
-guestfs|120||guestfs_test @T@'
+guestfs|120||guestfs_test @T@
+aac|300||aac_test @D@
+camera_host|300||camera_host_test @T@
+h264|600||h264_test @D@
+http|900||http_test
+apptapp|300||apptapp_test
+siri|300||siri_test
+seed|300||seed_test seed ios6.1.4:n41ap /nonexistent - @T@
+servers|600||servers_test
+services|600||services_test
+certs|120||certs_test https://example.com/ /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts'
 
 apis="30 36" app=0 asan=0 src=$repo work=/data/local/tmp/pt keep=0 buildonly=0 pick=() su=0 tmpfs=0
 while [ $# -gt 0 ]; do
@@ -93,6 +107,7 @@ wanted() {   # wanted <label>
     return 1
 }
 source_of() {
+    if [ "$1" = certs_test ]; then echo "$here/android-tests/certs_test.c"; return; fi
     # guestfs_test needs the ported kern/vfs.cpp, which arrives together with names_test.
     if [ "$1" = guestfs_test ]; then
         [ -f "$src/native/plat/tests/names_test.cpp" ] && echo "$src/native/tools/guestfs/guestfs_test.cpp"
@@ -101,8 +116,13 @@ source_of() {
 sel=() progs=" "
 while IFS='|' read -r label limit env cmd; do
     wanted "$label" || continue
+    [ "$label" != certs ] || [ ${#pick[@]} != 0 ] || continue
     p=${cmd%% *}
     [ -f "$(source_of "$p")" ] || { [ ${#pick[@]} = 0 ] || echo "no source for $label in $src"; continue; }
+    case $p in
+    apptapp_test | siri_test)   # Android has no /tmp
+        grep -q TMPDIR "$(source_of "$p")" || { echo "skipped $p: it makes its folder in /tmp, which Android lacks"; continue; } ;;
+    esac
     sel+=("$label|$limit|$env|$cmd")
     case $progs in *" $p "*) ;; *) progs="$progs$p " ;; esac
 done <<<"$TESTS"
@@ -110,11 +130,6 @@ done <<<"$TESTS"
 # Programs in the tree that are not run, and why.
 for f in "$src"/native/plat/tests/*.cpp; do
     case $(basename "$f" .cpp) in
-    aac_test | h264_test) echo "skipped $(basename "$f" .cpp): needs FFmpeg" ;;
-    http_test) echo "skipped http_test: needs libcurl" ;;
-    services_test) echo "skipped services_test: needs libcurl (net/net_util.cpp over plat/http)" ;;
-    servers_test) echo "skipped servers_test: needs SQLite, bzip2, libcurl" ;;
-    seed_test) echo "skipped seed_test: needs SQLite" ;;
     sdl_demo) echo "skipped sdl_demo: needs SDL" ;;
     esac
 done
@@ -127,10 +142,13 @@ mkdir -p "$B"
 flags=()
 [ $asan = 1 ] && flags=(-DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer -g"
     -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer -g" -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address)
+testdir=/data/local/tmp/pt   # holds data/ on the device
+[ $app = 0 ] || testdir=/data/data/org.purplish.tests/files
 cmake -S "$here/android-tests" -B "$B" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release \
-    -DPURPLISH_SRC="$src" -DPURPLISH_EXT="$repo/external-sources" \
+    -DPURPLISH_SRC="$src" -DPURPLISH_EXT="$repo/external-sources" -DPURPLISH_ANDROID_DEPS="$PURPLISH_ANDROID_DEPS" \
+    -DPURPLISH_TEST_DIR="$testdir" \
     -DBoost_INCLUDE_DIR="${BOOST_INCLUDE_DIR:-$(brew --prefix boost)/include}" -DCMAKE_POLICY_DEFAULT_CMP0167=OLD \
     -DNLOHMANN_DIR="$(brew --prefix nlohmann-json)/include/nlohmann" ${flags[@]+"${flags[@]}"} >"$B/configure.log" 2>&1 ||
     { tail -n 30 "$B/configure.log"; echo "cmake failed: $B/configure.log" >&2; exit 2; }
@@ -152,6 +170,7 @@ if [ $app = 1 ]; then
     rm -f "${A:?}/unsigned.apk" "${A:?}/aligned.apk" "${A:?}/tests.apk"
     mkdir -p "$A/apk/lib/arm64-v8a" "$A/classes" "$A/dex"
     for p in runner $progs; do [ -x "$B/$p" ] && strip_to "$B/$p" "$A/apk/lib/arm64-v8a/lib$p.so"; done
+    cp "$PURPLISH_ANDROID_DEPS"/lib/*.so "$A/apk/lib/arm64-v8a/"
     [ $asan = 1 ] && cp "$asanlib" "$A/apk/lib/arm64-v8a/"
     (
         set -e
@@ -209,6 +228,54 @@ start_emulator() {   # start_emulator <api>
         sleep 1
     done
     echo "booted $S (API $1, pid $EMU) in about $n s"
+}
+
+# ---- files the tests read
+DATA=/data/local/tmp/pt/data APPFILES=/data/data/org.purplish.tests/files
+[ $app = 0 ] || DATA=$APPFILES/data
+to_device() {   # to_device <file or folder/.> <name under $DATA>
+    local tmp=/data/local/tmp/pt/data
+    adbs shell "mkdir -p $tmp" </dev/null
+    adbs push "$1" "$tmp/$2" >/dev/null 2>&1 </dev/null
+    [ $app = 1 ] || return 0
+    local own="stat -c %u:%g ${APPFILES%/files}" ctx="stat -c %C ${APPFILES%/files}"
+    adbs shell "su 0 sh -c 'mkdir -p $DATA && cp -R $tmp/. $DATA/ && chown -R \$($own) $APPFILES && chcon -R \$($ctx) $APPFILES'" </dev/null
+}
+
+# http_test.cpp talks to servers that native/plat/tests/http_test_server.py runs here, on this Mac. The script starts
+# the "test program" it is given with their ports and its CA file: that is a wrapper which forwards the ports
+# (adb reverse, so that 127.0.0.1 and "localhost" stay true on the device) and runs http_test in the emulator.
+http_on_device() {   # http_on_device <http_test_server.py's arguments>
+    local args= p ports=()
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --http | --https) adbs reverse "tcp:$2" "tcp:$2" >/dev/null; ports+=("$2"); args="$args $1 $2"; shift ;;
+        --ca) to_device "$2" ca.pem; args="$args --ca $DATA/ca.pem"; shift ;;
+        --tmp) args="$args --tmp @T@"; shift ;;
+        *) args="$args $1" ;;
+        esac
+        shift
+    done
+    cmd="http_test$args"
+    if [ $app = 1 ]; then run_app; else run_shell; fi
+    for p in "${ports[@]}"; do adbs reverse --remove "tcp:$p" >/dev/null; done
+    echo "$res" >"$log.res"
+    [ "${res%% *}" = 0 ]
+}
+run_http() {   # like run_shell and run_app
+    local w="$B/http-device.sh" public=
+    {
+        echo '#!/bin/bash'
+        declare -p ADB S work su app DATA APPFILES limit env log id KEEPMASK 2>/dev/null
+        declare -f adbs to_device run_shell run_app http_on_device
+        echo 'http_on_device "$@"'
+    } >"$w"
+    chmod +x "$w"
+    [ "${HTTP_PUBLIC:-}" = 1 ] && public=--public
+    rm -f "${log:?}.res"
+    python3 -I "$src/native/plat/tests/http_test_server.py" "$w" $public >/dev/null 2>"$log.server"
+    res=$(cat "$log.res" 2>/dev/null)
+    [ -n "$res" ] || res="NO-RESULT 0 0"
 }
 
 # ---- run
@@ -271,6 +338,7 @@ for api in $apis; do
             strip_to "$B/$p" "$B/$p.stripped"
             adbs push "$B/$p.stripped" "/data/local/tmp/pt/bin/$p" >/dev/null 2>&1 </dev/null
         done
+        for p in "$PURPLISH_ANDROID_DEPS"/lib/*.so; do adbs push "$p" /data/local/tmp/pt/bin/ >/dev/null 2>&1 </dev/null; done
         [ $asan = 1 ] && adbs push "$asanlib" /data/local/tmp/pt/bin/ >/dev/null 2>&1 </dev/null
         adbs shell "chmod 755 /data/local/tmp/pt/bin/*" </dev/null
         if [ $tmpfs = 1 ]; then
@@ -281,6 +349,7 @@ for api in $apis; do
             '{m = $2; sub("/$", "", m); if (index(d, m "/") == 1 && length(m) >= n) {n = length(m); t = $3}} END {print t}')" |
             tee -a "$R/env.txt"
     fi
+    case " ${sel[*]} " in *@D@* | *apptapp_test* | *siri_test*) to_device "$src/native/plat/tests/data/." . ;; esac
     : >"$R/summary.txt"
     for t in "${sel[@]}"; do
         IFS='|' read -r label limit env cmd <<<"$t"
@@ -290,9 +359,13 @@ for api in $apis; do
         if [ ! -x "$B/$p" ]; then
             res="NOT-BUILT 0 0"
             grep -m3 -E 'error:' "$B/build.log" >"$log"
+        elif [ "$p" = http_test ]; then
+            run_http
         elif [ $app = 1 ]; then
+            cmd=${cmd//@D@/$DATA}
             run_app
         else
+            cmd=${cmd//@D@/$DATA}
             run_shell
         fi
         read -r code secs rss <<<"$res"
