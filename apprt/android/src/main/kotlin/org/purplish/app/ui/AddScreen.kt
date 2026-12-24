@@ -87,7 +87,7 @@ fun FileScreen(model: AppModel, uri: Uri) {
         answer == null -> "Reading the file"
         found != null -> "iOS ${found.version}"
         else -> when (problem?.code) {
-            "cannot-tell" -> "Not read yet"
+            "cannot-tell" -> "Needs a copy first"
             "not-ipsw" -> "Not an IPSW file"
             "unsupported" -> "Not supported"
             "damaged" -> "The file is damaged"
