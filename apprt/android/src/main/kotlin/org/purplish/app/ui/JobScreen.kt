@@ -131,7 +131,7 @@ fun JobScreen(model: AppModel) {
             if (job.message.isNotEmpty()) Text(job.message, words, style = MaterialTheme.typography.bodyLarge)
             if (job.state == Job.DONE && job.message.isEmpty())
                 Text("Start it now, or later from the list.", words, style = MaterialTheme.typography.bodyLarge)
-            if (job.detail.isNotEmpty()) SelectionContainer {
+            if (job.detail.isNotEmpty() && job.detail != job.message) SelectionContainer {
                 Note(job.detail, words.padding(top = 16.dp))
             }
         }
