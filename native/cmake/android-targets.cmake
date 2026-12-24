@@ -12,6 +12,7 @@ foreach(_p SOURCES INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_
     endif()
 endforeach()
 target_sources(ios-user PRIVATE ${_android}/main_program.cpp)
+target_sources(purplish_core PRIVATE ${_android}/tool_entry.cpp)   # purplish_tool_main
 set_target_properties(purplish_core PROPERTIES OUTPUT_NAME purplish CXX_VISIBILITY_PRESET hidden
     LINK_DEPENDS "${_android}/exports.map")
 # -z text: no text relocations, which Android refuses to load.
