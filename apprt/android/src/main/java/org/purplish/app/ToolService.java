@@ -345,6 +345,11 @@ public class ToolService extends Service {
     public void onDestroy() {
         getSystemService(ConnectivityManager.class).unregisterNetworkCallback(watching);
         super.onDestroy();
+        // Nothing runs and nobody is bound: the process goes too, with the tool it loaded. MainActivity takes a :tool
+        // process for a command that runs.
+        synchronized (this) {
+            if (!busy() && !legacy) Process.killProcess(Process.myPid());
+        }
     }
 
     @Override
