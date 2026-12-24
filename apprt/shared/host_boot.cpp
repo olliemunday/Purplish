@@ -133,20 +133,6 @@ std::string guest_dir(const fsutil::KeyValues& env) {
 #endif
 }
 
-void json_string(std::string& out, const std::string& s) {
-    out += '"';
-    for (const char c : s) {
-        if (c == '"' || c == '\\') (out += '\\') += c;
-        else if (c == '\n') out += "\\n";
-        else if ((unsigned char)c < 0x20) {
-            char u[8];
-            snprintf(u, sizeof u, "\\u%04x", c);
-            out += u;
-        } else out += c;
-    }
-    out += '"';
-}
-
 void json_list(std::string& out, const std::vector<std::string>& v) {
     out += '[';
     for (size_t i = 0; i < v.size(); i++) {

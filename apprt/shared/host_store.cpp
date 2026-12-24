@@ -215,7 +215,7 @@ Status status(const Host& h, const Device& d) {
     return s;
 }
 
-Erase erase_user_data(const Host& h, const Device& d, std::string* err) {
+Erase erase_user_data(const Host& h, const Device& d, std::string* err, bool queue) {
     const Layout l = layout(h, d);
     const Names n(h, d);
     // Nothing built and nothing half done: do not even create the lock file.
@@ -224,6 +224,10 @@ Erase erase_user_data(const Host& h, const Device& d, std::string* err) {
     if (lock.held() && !recover(h, d, lock, err)) return Erase::Refused;
     if (!exists(n.package)) return Erase::Nothing;
     if (!is_own_package(n.package, d, err)) return Erase::Refused;
+    if (!lock.held() && !queue) {
+        if (err) *err = lock.error();
+        return Erase::Refused;
+    }
     if (!lock.held()) return write_file(l.erase_flag, "", err) ? Erase::Queued : Erase::Refused;
     const std::string gone = l.overlay + ".gone";
     if (!remove_tree(gone, err)) return Erase::Refused;

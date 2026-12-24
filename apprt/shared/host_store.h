@@ -105,8 +105,9 @@ enum class Erase {
     Nothing,   // there was nothing to erase
     Refused,   // err says why
 };
-// Erase iPhone / Reset: the phone's overlay goes, the next start is a fresh install.
-Erase erase_user_data(const Host& h, const Device& d, std::string* err);
+// Erase iPhone / Reset: the phone's overlay goes, the next start is a fresh install. queue false: refused while the
+// device is in use, instead of leaving a flag for the next start.
+Erase erase_user_data(const Host& h, const Device& d, std::string* err, bool queue = true);
 // Erase Device: the whole package and an unfinished download (a complete IPSW kept on purpose stays). Settings stay.
 // Refused while it is in use.
 Erase erase_device(const Host& h, const Device& d, std::string* err);

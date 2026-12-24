@@ -295,6 +295,20 @@ uint64_t file_size(const std::string& path) {
     return stat(path.c_str(), &st) == 0 ? (uint64_t)st.st_size : 0;
 }
 
+void json_string(std::string& out, const std::string& s) {
+    out += '"';
+    for (const char c : s) {
+        if (c == '"' || c == '\\') (out += '\\') += c;
+        else if (c == '\n') out += "\\n";
+        else if ((unsigned char)c < 0x20) {
+            char u[8];
+            snprintf(u, sizeof u, "\\u%04x", c);
+            out += u;
+        } else out += c;
+    }
+    out += '"';
+}
+
 uint64_t free_bytes(const std::string& path) {
     std::string p = path;
     for (;;) {

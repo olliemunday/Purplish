@@ -1,6 +1,7 @@
 // File BlockDev + minimal zip reader (stored/deflate, zip64).
 #include "ipsw.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
@@ -32,7 +33,9 @@ void setErr(std::string* e, const std::string& m) { if (e) *e = m; }
 
 DevPtr open_file(const std::string& path, std::string* err) {
     auto d = std::make_shared<FileDev>();
-    d->fd = ::open(path.c_str(), O_RDONLY);
+    // fd://N is not reopened by name: a document provider's descriptor has none this process may open.
+    d->fd = path.compare(0, 5, "fd://") == 0 ? ::fcntl(atoi(path.c_str() + 5), F_DUPFD_CLOEXEC, 3)
+                                             : ::open(path.c_str(), O_RDONLY);
     if (d->fd < 0) { setErr(err, "cannot open " + path); return nullptr; }
     off_t e = ::lseek(d->fd, 0, SEEK_END);
     d->sz = e < 0 ? 0 : (uint64_t)e;
@@ -65,7 +68,7 @@ bool Zip::open(DevPtr dev, std::string* err) {
             count = u64(z + 32); cdsize = u64(z + 40); cdoff = u64(z + 48);
         }
     }
-    if (cdsize > sz) { setErr(err, "bad zip end record"); return false; }
+    if (cdsize > sz || cdsize > (64u << 20)) { setErr(err, "bad zip end record"); return false; }   // an IPSW's: some KB
     std::vector<uint8_t> cd(cdsize);
     if (!dev_->read(cdoff, cd.data(), cdsize)) { setErr(err, "cannot read central directory"); return false; }
     size_t p = 0;
@@ -73,6 +76,7 @@ bool Zip::open(DevPtr dev, std::string* err) {
         if (p + 46 > cd.size() || u32(&cd[p]) != 0x02014b50) { setErr(err, "bad central directory"); return false; }
         ZipEntry e;
         e.method = u16(&cd[p + 10]);
+        e.crc = u32(&cd[p + 16]);
         e.csize = u32(&cd[p + 20]); e.usize = u32(&cd[p + 24]);
         size_t nl = u16(&cd[p + 28]), xl = u16(&cd[p + 30]), cl = u16(&cd[p + 32]);
         e.local_off = u32(&cd[p + 42]);
@@ -120,6 +124,9 @@ bool Zip::extract(const ZipEntry& e, const std::string& dest, const std::functio
     if (e.method == 8) inflateInit2(&zs, -15);
     uint64_t rd = 0, wr = 0;
     bool ok = true;
+#ifndef __APPLE__   // a damaged IPSW is refused here rather than built into an iOS that fails later
+    uLong crc = crc32(0, nullptr, 0);
+#endif
     int zr = Z_OK;
     while (rd < e.csize && ok) {
         size_t n = (size_t)std::min<uint64_t>(CH, e.csize - rd);
@@ -128,6 +135,9 @@ bool Zip::extract(const ZipEntry& e, const std::string& dest, const std::functio
         if (e.method == 0) {
             if (fwrite(in.data(), 1, n, f) != n) { setErr(err, "write error (disk full?)"); ok = false; }
             wr += n;
+#ifndef __APPLE__
+            crc = crc32(crc, in.data(), (uInt)n);
+#endif
         } else {
             zs.next_in = in.data(); zs.avail_in = (uInt)n;
             do {
@@ -137,6 +147,9 @@ bool Zip::extract(const ZipEntry& e, const std::string& dest, const std::functio
                 size_t have = CH - zs.avail_out;
                 if (have && fwrite(out.data(), 1, have, f) != have) { setErr(err, "write error (disk full?)"); ok = false; break; }
                 wr += have;
+#ifndef __APPLE__
+                crc = crc32(crc, out.data(), (uInt)have);
+#endif
             } while (zs.avail_in && zr != Z_STREAM_END);
         }
         if (ok && wr > e.usize) { setErr(err, "size mismatch extracting " + e.name); ok = false; }   // never fill the disk
@@ -145,6 +158,9 @@ bool Zip::extract(const ZipEntry& e, const std::string& dest, const std::functio
     if (e.method == 8) inflateEnd(&zs);
     if (fclose(f) != 0 && ok) { setErr(err, "write error (disk full?)"); ok = false; }
     if (ok && wr != e.usize) { setErr(err, "size mismatch extracting " + e.name); ok = false; }
+#ifndef __APPLE__
+    if (ok && (uint32_t)crc != e.crc) { setErr(err, "checksum mismatch extracting " + e.name); ok = false; }
+#endif
     if (!ok) ::unlink(dest.c_str());
     return ok;
 }
@@ -158,7 +174,16 @@ bool Zip::read_all(const ZipEntry& e, std::vector<uint8_t>* out, std::string* er
 #endif
     std::vector<uint8_t> in(e.csize);
     if (!dev_->read(off, in.data(), in.size())) { setErr(err, "read error"); return false; }
-    if (e.method == 0) { *out = std::move(in); return true; }
+    auto whole = [&] {
+#ifndef __APPLE__
+        if ((uint32_t)crc32(crc32(0, nullptr, 0), out->data(), (uInt)out->size()) != e.crc) {
+            setErr(err, "checksum mismatch: " + e.name);
+            return false;
+        }
+#endif
+        return true;
+    };
+    if (e.method == 0) { *out = std::move(in); return whole(); }
     if (e.method != 8) { setErr(err, "unsupported zip method"); return false; }
     out->assign(e.usize, 0);
     z_stream zs; memset(&zs, 0, sizeof zs);
@@ -168,7 +193,7 @@ bool Zip::read_all(const ZipEntry& e, std::vector<uint8_t>* out, std::string* er
     int r = inflate(&zs, Z_FINISH);
     inflateEnd(&zs);
     if (r != Z_STREAM_END) { setErr(err, "inflate failed"); return false; }
-    return true;
+    return whole();
 }
 
 } // namespace ipsw

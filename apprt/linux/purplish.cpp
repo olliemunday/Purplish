@@ -1,5 +1,6 @@
 // purplish: build and start iOS devices from a terminal. All the logic is apprt/shared/host_*; this reads the command
 // line, prints, and replaces itself with ios-user, or prints what it would start (plan). See usage() below.
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "host_boot.h"
+#include "host_jobs.h"
 
 extern char** environ;
 
@@ -46,6 +48,12 @@ int usage() {
           "  safemode <device>                next start without Substrate tweaks\n"
           "  select <device>                  the device a bare 'boot' starts\n"
           "  set <device|all> KEY=VALUE       a setting (empty value: remove); e.g. PURPLISH_GL=off\n"
+          "  for an app (JSON to --out or stdout; see apprt/shared/host_jobs.h):\n"
+          "    catalog [--status FILE]          the list; FILE: the running job's state\n"
+          "    identify --ipsw FILE|fd://N      what an IPSW is for\n"
+          "    job [device] --ipsw FILE|fd://N [--size BYTES] | --download [--url URL] [--keep-download] [--wifi-only]\n"
+          "        --status FILE --control FILE one job from a file or a download to a built package\n"
+          "    erase-data <device> | delete <device> | delete-ipsw <device> | tidy\n"
           "A device is ios6.1.3, ios6.1.3:n41ap, ... (see list). The state folder is --state, else $PURPLISH_STATE,\n"
           "else ~/.local/share/purplish.\n",
           stderr);
@@ -61,6 +69,15 @@ bool write_plan(const std::string& out, const BootPlan& plan, const std::vector<
     if (fd >= 0 && close(fd) != 0) ok = false;
     if (!ok) fprintf(stderr, "purplish: %s: %s\n", out.c_str(), strerror(errno));
     return ok;
+}
+
+// A JSON text to --out, or to stdout.
+int reply(const std::string& out, const std::string& json) {
+    if (out.empty()) return printf("%s\n", json.c_str()) > 0 ? 0 : 1;
+    std::string err;
+    if (fsutil::write_file(out, json + "\n", &err)) return 0;
+    fprintf(stderr, "purplish: %s\n", err.c_str());
+    return 1;
 }
 
 int die(const std::string& what) {
@@ -142,6 +159,8 @@ int main(int argc, char** argv) {
     InstallOptions install_options;
     BootOptions boot_options;
     std::string source, out;
+    JobRequest job;
+    job.wifi_only = false;
     bool hold_lock = false;
     bool cancel = false, headless = !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY");
 
@@ -176,6 +195,12 @@ int main(int argc, char** argv) {
         else if (a == "--source") source = absolute(value());
         else if (a == "--cancel") cancel = true;
         else if (a == "--headless") headless = true;
+        else if (a == "--status") job.status_file = absolute(value());
+        else if (a == "--control") job.control_file = absolute(value());
+        else if (a == "--download") job.download = true;
+        else if (a == "--url") job.url = value();
+        else if (a == "--size") job.file_size = atoll(value().c_str());
+        else if (a == "--wifi-only") job.wifi_only = true;
         else if (a == "-h" || a == "--help") return usage();
         else if (a.size() > 1 && a[0] == '-') {
             fprintf(stderr, "purplish: unknown option %s\n", a.c_str());
@@ -201,6 +226,11 @@ int main(int argc, char** argv) {
         said.push_back(line);
     };
     install_options.progress = show_progress;
+    // Tests of the space checks: as if no more than this were free.
+    if (const fsutil::KeyValues all = settings(h, nullptr); const std::string* v = fsutil::find_value(all, "PURPLISH_FREE_LIMIT")) {
+        const uint64_t limit = strtoull(v->c_str(), nullptr, 10);
+        h.free_space = [limit](const std::string& path) { return std::min(limit, fsutil::free_bytes(path)); };
+    }
 
     const std::string cmd = args[0];
     const bool planning = cmd == "plan";
@@ -217,6 +247,33 @@ int main(int argc, char** argv) {
     if (cmd == "list") {
         for (const Device& d : devices()) print_status(h, d, selected);
         return 0;
+    }
+
+    // What an app asks: the answer is JSON, a refusal included.
+    if (cmd == "catalog") return reply(out, catalog_json(h, job.status_file));
+    if (cmd == "identify") return reply(out, identify_json(h, install_options.source));
+    if (cmd == "tidy") {
+        tidy(h);
+        return 0;
+    }
+    if (cmd == "job") {
+        job.device = args.size() > 1 ? args[1] : "";
+        job.file = install_options.source;
+        job.keep = install_options.keep_download;
+        if (job.status_file.empty() || (!job.download && job.file.empty()) || (job.download && job.device.empty())) return usage();
+        Failure why;
+        const std::string end = run_job(h, job, &why);
+        fprintf(stderr, "purplish: job %s\n", end.c_str());
+        return end == "done" ? 0 : end == "failed" ? 1 : 130;
+    }
+    if (cmd == "erase-data" || cmd == "delete" || cmd == "delete-ipsw") {
+        Device which;
+        Failure f;
+        if (args.size() < 2 || !find_device(args[1], &which))
+            f = {"unsupported", "Purplish does not know this iOS.", "unknown device"};
+        else f = cmd == "delete" ? delete_ios(h, which) : cmd == "erase-data" ? erase_data(h, which) : delete_ipsw(h, which);
+        if (!f.ok()) fprintf(stderr, "purplish: %s: %s\n", cmd.c_str(), f.detail.c_str());
+        return reply(out, failure_json(f));
     }
 
     Device d = selected;

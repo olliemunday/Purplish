@@ -30,6 +30,7 @@ struct BlockDev {
 };
 using DevPtr = std::shared_ptr<BlockDev>;
 
+// path, or "fd://N": the file behind a descriptor the caller holds (a picked document), read where it is with pread.
 DevPtr open_file(const std::string& path, std::string* err);
 
 // Remote file over HTTP(S) range requests (Apple platforms: NSURLSession). Reads are served from a
@@ -40,7 +41,7 @@ DevPtr open_http(const std::string& url, std::string* err);
 long http_fetch(const std::string& url, std::string* body, const char* user_agent = nullptr);
 
 // ---- zip ----
-struct ZipEntry { std::string name; uint16_t method = 0; uint64_t csize = 0, usize = 0, local_off = 0; };
+struct ZipEntry { std::string name; uint16_t method = 0; uint64_t csize = 0, usize = 0, local_off = 0; uint32_t crc = 0; };
 class Zip {
 public:
     bool open(const std::string& path, std::string* err);

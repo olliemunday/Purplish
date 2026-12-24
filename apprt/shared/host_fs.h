@@ -41,4 +41,7 @@ bool set_env_value(const std::string& path, const std::string& key, const std::s
 const std::string* find_value(const KeyValues& kv, const std::string& key);
 void put_value(KeyValues& kv, const std::string& key, const std::string& value);
 
+// s as a JSON string, quotes and all, at the end of out.
+void json_string(std::string& out, const std::string& s);
+
 }  // namespace purplish::fsutil
