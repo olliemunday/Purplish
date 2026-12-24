@@ -189,7 +189,7 @@ public class CoreService extends Service {
         rc = nativeStart(getApplicationInfo().nativeLibraryDir + "/libpurplish.so", argv.toArray(new String[0]));
         if (rc != 0) throw new IOException("nativeStart: errno " + rc);
         Bundle again = new Bundle(extras);
-        again.remove("install");   // a restarted iOS does not install it a second time
+        again.remove("more");   // for one boot: a restarted iOS does not install or script it again
         startedWith = again;
         started = true;
         watchNetwork();
@@ -202,7 +202,8 @@ public class CoreService extends Service {
      * The core's arguments. "args" gives them all. Else the package is the folder "package", else files/fw/&lt;fw>,
      * else what the tool built in files/state for the device of that name ("ios6.1.6-n81ap" is ios6.1.6:n81ap).
      * For the first and the last the shared host logic answers (BootPlan), with its overlay and environment, and
-     * "install" names an IPA to install once iOS runs. A "package" with no "fw" says itself which device it is for.
+     * "more" adds core arguments to it ("--install @files@/x.ipa") for this boot only. A "package" with no "fw" says
+     * itself which device it is for.
      * files/fw/&lt;fw> holds only a rootfs, pushed by tools/android-device.sh: the arguments are this class's own.
      */
     private List<String> arguments(Bundle extras, File files) throws Exception {
@@ -220,8 +221,8 @@ public class CoreService extends Service {
         if (extras.containsKey("gl")) setenv("PURPLISH_GL", extras.getString("gl"));
         // --on-reboot exit: the core's own restart is an execv of itself, which in an app is app_process.
         List<String> extra = new ArrayList<>(Arrays.asList("--on-reboot", "exit", "--api", "127.0.0.1:" + PORT));
-        String install = extras.getString("install", "").replace("@files@", files.getPath());
-        if (!install.isEmpty()) extra.addAll(Arrays.asList("--install", install));
+        for (String a : extras.getString("more", "").trim().split("\\s+"))
+            if (!a.isEmpty()) extra.add(a.replace("@files@", files.getPath()));
         BootPlan plan = BootPlan.of(this, pkg.isEmpty() || named ? profile(fw) : "", pkg, extra);
         plan.apply();
         return plan.argv;
