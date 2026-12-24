@@ -113,13 +113,17 @@ fun JobScreen(model: AppModel) {
             LinearProgressIndicator(progress = { job.fraction },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp),
                 gapSize = 0.dp, drawStopIndicator = {})
-            Text(when (job.state) {
+            val heading = when (job.state) {
                 Job.WAITING_WIFI -> "Waiting for Wi-Fi"
                 Job.WAITING_NETWORK -> "Waiting for a network"
                 Job.PAUSED -> "Paused"
                 else -> stageName(job.stage)
-            }, words.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.titleMedium)
-            val line = if (job.state == Job.RUNNING) amounts(job) else job.message
+            }
+            Text(heading, words.semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.titleMedium)
+            // The tool's sentence, unless it only says the heading again.
+            val line = if (job.state == Job.RUNNING) amounts(job)
+                       else job.message.takeIf { it.removeSuffix(".") != heading } ?: ""
             if (line.isNotEmpty()) Note(line, words)
             Spacer(Modifier.height(24.dp))
             Note("You can leave this screen or the app. It goes on, and a notification shows where it is.", words)

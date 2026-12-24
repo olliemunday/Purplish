@@ -48,7 +48,7 @@ fun AddScreen(model: AppModel, id: String) {
             Text(ios.why, Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodyLarge)
             return@Page
         }
-        if (short) Note("Not enough space: it needs ${size(ios.needBytes)}, and ${size(catalog.freeBytes)} is free.",
+        if (short) Note("Not enough free space: it needs ${size(ios.needBytes)}, and ${size(catalog.freeBytes)} is free.",
             Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), MaterialTheme.colorScheme.error)
         if (have) Section("Downloaded", "The IPSW file is already here. Building needs ${size(ios.needBytes)} free, " +
             "and ${size(catalog.freeBytes)} is free.") {
@@ -92,7 +92,7 @@ fun FileScreen(model: AppModel, uri: Uri) {
             "unsupported" -> "Not supported"
             "damaged" -> "The file is damaged"
             "busy" -> "One at a time"
-            "no-space" -> "Not enough space"
+            "no-space" -> "Not enough free space"
             "running" -> "That iOS is running"
             else -> "Could not read the file"
         }
