@@ -96,6 +96,8 @@ class RealCore(private val context: Context) : Core {
         closed = true
         main.removeCallbacks(rebind)
         core = null
+        surface = null
+        state.value = null   // the next user must not take this for how things are
         unbind()
     }
 
