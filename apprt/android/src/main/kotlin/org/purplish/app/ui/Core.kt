@@ -51,7 +51,12 @@ data class Status(
     /** how the last run ended, "" when none has */
     val exit: String = "",
     val exitAsked: Boolean = false,
+    val install: Install = Install(),
 ) {
+    /** The queue of apps being installed, counts of this run (purplish_app_install_status). */
+    data class Install(val waiting: Int = 0, val now: String = "", val done: Int = 0, val failed: Int = 0,
+                       val last: String = "", val error: String = "")
+
     companion object {
         const val WANTS_LOCATION = 1 shl 3
         const val WANTS_MICROPHONE = 1 shl 4
@@ -59,9 +64,12 @@ data class Status(
 
         fun of(json: String): Status {
             val o = json.asJson()
+            val i = o.optJSONObject("install")
+            val install = if (i == null) Install() else Install(i.optInt("waiting"), i.optString("now"),
+                i.optInt("done"), i.optInt("failed"), i.optString("last"), i.optString("error"))
             return Status(o.optString("phase", "ended"), o.optInt("width"), o.optInt("height"), o.optBoolean("lit"),
                 o.optInt("wanted"), o.optString("error"), o.optString("fw"), o.optBoolean("running"),
-                o.optInt("pid"), o.optString("exit"), o.optBoolean("exitAsked"))
+                o.optInt("pid"), o.optString("exit"), o.optBoolean("exitAsked"), install)
         }
     }
 }

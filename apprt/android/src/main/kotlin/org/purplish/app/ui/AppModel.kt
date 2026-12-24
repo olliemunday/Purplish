@@ -247,10 +247,15 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         between = null
     }
 
+    /** The last status of a connection: what a new one is compared with. */
+    private var last: Status? = null
+
     private fun heard(s: Status?) {
         val before = status
         status = s
         if (s == null) return
+        installs(last, s)
+        last = s
         if (s.running) {
             sawRun = true
             endBetween()
@@ -312,18 +317,31 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     /** The phone is up and nothing covers it: the volume keys are the guest's. */
     var keysToGuest = false
 
-    var installing by mutableStateOf("")
+    /** A line over the phone about an app that was just installed. */
+    var installed by mutableStateOf("")
         private set
+    private var installedTimer: Coroutine? = null
 
     fun install(uri: Uri) {
         viewModelScope.launch {
             val name = nameOf(uri)
             val why = core.installApp(uri, name)
             if (why != null) notice = Notice("Could not install $name", why)
-            else {
-                installing = name
+        }
+    }
+
+    /** What the queue of this run finished or gave up since it was last heard. */
+    private fun installs(before: Status?, now: Status) {
+        if (before == null || before.pid != now.pid) return
+        val was = before.install
+        val q = now.install
+        if (q.failed > was.failed) notice = Notice("Could not install ${q.last}", q.error)
+        else if (q.done > was.done) {
+            installed = q.last
+            installedTimer?.cancel()
+            installedTimer = viewModelScope.launch {
                 delay(4000)
-                installing = ""
+                installed = ""
             }
         }
     }

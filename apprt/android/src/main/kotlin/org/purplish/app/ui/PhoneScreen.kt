@@ -63,7 +63,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.paneTitle
@@ -204,10 +206,17 @@ fun PhoneScreen(model: AppModel, id: String) {
             }
         }
 
-        if (model.installing.isNotEmpty()) Surface(Modifier.align(Alignment.TopCenter)
-            .windowInsetsPadding(WindowInsets.displayCutout).padding(16.dp),
+        val queue = status?.takeIf { it.running }?.install
+        val line = when {
+            queue != null && queue.now.isNotEmpty() ->
+                "Installing ${queue.now}" + if (queue.waiting > 0) ", ${queue.waiting} more waiting" else ""
+            model.installed.isNotEmpty() -> "${model.installed} installed"
+            else -> ""
+        }
+        if (line.isNotEmpty()) Surface(Modifier.align(Alignment.TopCenter)
+            .windowInsetsPadding(WindowInsets.displayCutout).padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite },
             shape = RoundedCornerShape(12.dp), color = Key) {
-            Text("Installing ${model.installing}", Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            Text(line, Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 style = MaterialTheme.typography.bodyMedium)
         }
 
