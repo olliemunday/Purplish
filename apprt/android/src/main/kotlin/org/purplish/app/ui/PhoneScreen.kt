@@ -186,8 +186,10 @@ fun PhoneScreen(model: AppModel, id: String) {
 
             if (side) {
                 val room = maxHeight
-                Column(Modifier.offset { IntOffset(x + sw, 0) }.size(88.dp, room), Arrangement.SpaceEvenly,
-                    Alignment.CenterHorizontally) {
+                // Together in the middle, closer when the window is short.
+                val gap = ((room - 260.dp) / 4).coerceIn(4.dp, 24.dp)
+                Column(Modifier.offset { IntOffset(x + sw, 0) }.size(88.dp, room),
+                    Arrangement.spacedBy(gap, Alignment.CenterVertically), Alignment.CenterHorizontally) {
                     MenuKey { menu = true }
                     SleepKey(model)
                     HomeKey(model, if (room < 360.dp) 56.dp else 64.dp)
