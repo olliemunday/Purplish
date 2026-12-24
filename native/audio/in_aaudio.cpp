@@ -2,7 +2,7 @@
 // voice-recognition preset (no gain control or noise suppression to speak of).
 //
 // Without the RECORD_AUDIO permission the open fails. The app only asks for it once the guest records
-// (audio::app::mic_wanted), so the device stays, silent, and tries again each second: the recording that made the app
+// (purplish_app::set_wanted), so the device stays, silent, and tries again each second: the recording that made the app
 // ask gets sound as soon as the permission is granted. The same thread replaces a stream that is taken away, and
 // gives the guest silence at the same rate while the app is not in front, when the microphone is closed.
 #include <algorithm>
@@ -12,9 +12,13 @@
 #include <vector>
 
 #include "audio/aaudio_stream.h"
-#include "audio/app_audio.h"
 #include "audio/in_device.h"
 #include "plat/clock.h"
+
+// plat/android/app.cpp; weak, so that the test can do without the app.
+namespace purplish_app {
+__attribute__((weak)) void set_wanted(int bit, bool on);
+}
 
 namespace audio::in {
 namespace {
@@ -27,6 +31,10 @@ bool tracing() {
 }
 std::atomic<bool> g_complained{false};
 
+void tell_app() {
+    if (purplish_app::set_wanted) purplish_app::set_wanted(4, g_devices > 0);   // bit 4: the microphone
+}
+
 class AAudioMic;
 std::mutex g_mics_mu;
 std::vector<AAudioMic*> g_mics;   // the open ones, for aaudio_apply_active()
@@ -35,6 +43,7 @@ class AAudioMic final : public Device {
 public:
     AAudioMic(uint32_t rate, Sink sink, void* ctx) : rate_(rate), sink_(sink), ctx_(ctx) {
         g_devices++;
+        tell_app();
         {
             std::lock_guard<std::mutex> g(stream_mu_);
             if (!aaudio::g_suspended) open_stream();
@@ -56,6 +65,7 @@ public:
         watcher_.join();
         close_stream();
         g_devices--;
+        tell_app();
     }
 
     // The app left the front (close the microphone before returning) or is back (the watcher opens it).
@@ -237,7 +247,3 @@ std::unique_ptr<Device> open(uint32_t rate, Sink sink, void* ctx) {
 }
 
 }  // namespace audio::in
-
-namespace audio::app {
-bool mic_wanted() { return in::g_devices.load(std::memory_order_relaxed) > 0; }
-}  // namespace audio::app

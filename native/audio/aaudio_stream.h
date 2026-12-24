@@ -1,5 +1,5 @@
 // What audio/out_aaudio.cpp and audio/in_aaudio.cpp share: the callbacks' way to their device, waiting for a
-// stream to change state, and the app being out of the front (audio::app::set_active).
+// stream to change state, and the app being out of the front (purplish_audio_set_active).
 #pragma once
 #include <aaudio/AAudio.h>
 

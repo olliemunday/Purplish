@@ -454,8 +454,8 @@ std::unique_ptr<Device> open(uint32_t rate, Render render, void* ctx) {
 
 }  // namespace audio::out
 
-namespace audio::app {
-void set_active(bool active) {
+void purplish_audio_set_active(bool active) {
+    using namespace audio;
     static std::mutex mu;
     std::lock_guard<std::mutex> g(mu);
     if (aaudio::g_suspended.exchange(!active) == !active) return;
@@ -463,4 +463,3 @@ void set_active(bool active) {
     out::aaudio_apply_active();
     in::aaudio_apply_active();
 }
-}  // namespace audio::app

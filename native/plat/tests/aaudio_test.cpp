@@ -46,6 +46,13 @@ struct Lost {
 };
 std::vector<Lost> g_lost;
 bool g_no_stamp = false;
+std::atomic<bool> g_wanted_mic{false};
+}
+// app.cpp's, which is not linked here: in_aaudio.cpp says through it that the guest records.
+namespace purplish_app {
+void set_wanted(int bit, bool on) {
+    if (bit == 4) g_wanted_mic = on;
+}
 }
 extern "C" aaudio_result_t __real_AAudioStream_getTimestamp(AAudioStream*, clockid_t, int64_t*, int64_t*);
 extern "C" aaudio_result_t __wrap_AAudioStream_getTimestamp(AAudioStream* s, clockid_t c, int64_t* frame, int64_t* ns) {
@@ -399,12 +406,12 @@ void idle_mode() {
 void mic_mode(int seconds, uint32_t rate) {
     printf("mic: %d s at %u Hz, uid %d\n", seconds, rate, (int)getuid());
     std::vector<int16_t> ring(kRing * 2);
-    check(!audio::app::mic_wanted(), "not wanted before the start");
+    check(!g_wanted_mic, "not wanted before the start");
     const uint64_t t0 = plat::ticks();
     const double tpf = (double)plat::ns_to_ticks(1000000000) / rate;
     audio::host::capture_start(ring.data(), kRing, rate, t0, tpf);
     usleep(300000);
-    check(audio::app::mic_wanted(), "wanted while capturing");
+    check(g_wanted_mic, "wanted while capturing");
     const double c = cpu_seconds();
     sleep((unsigned)seconds);
     printf("  %.1f ms of CPU a second\n", (cpu_seconds() - c) * 1000 / seconds);
@@ -413,7 +420,7 @@ void mic_mode(int seconds, uint32_t rate) {
     printf("  %zu of %u samples in the ring are not zero\n", loud, kRing * 2);
     audio::host::capture_stop();   // logs frames, non-silent and resyncs
     usleep(500000);
-    check(!audio::app::mic_wanted(), "not wanted after the stop");
+    check(!g_wanted_mic, "not wanted after the stop");
 }
 
 // Frames a render or a sink got over `ms`, as a share of what the rate gives.
@@ -453,7 +460,7 @@ void front_mode() {
     printf("  in front: %llu frames recorded, %llu not zero\n", (unsigned long long)mic_first, (unsigned long long)loud_first);
 
     const uint64_t a = plat::monotonic_ns();
-    audio::app::set_active(false);
+    purplish_audio_set_active(false);
     printf("  set_active(false) took %.1f ms\n", (plat::monotonic_ns() - a) / 1e6);
     uint64_t callbacks = audio::out::aaudio_stats().callbacks, loud = m.loud;
     const double played = share(o.frames, 3000), recorded = share(m.frames, 3000);
@@ -463,7 +470,7 @@ void front_mode() {
     check(audio::out::aaudio_stats().callbacks == callbacks, "away: the stream is paused");
     check(m.loud == loud, "away: and they are silence");
 
-    audio::app::set_active(true);
+    purplish_audio_set_active(true);
     usleep(1000000);
     callbacks = audio::out::aaudio_stats().callbacks;
     const double after = share(o.frames, 2000);
@@ -476,7 +483,7 @@ void front_mode() {
 
     // Stopped and started while away: nothing is played until the app is back.
     check(d->stop(), "stopped");
-    audio::app::set_active(false);
+    purplish_audio_set_active(false);
     callbacks = audio::out::aaudio_stats().callbacks;
     check(d->start(), "started while away");
     const double away = share(o.frames, 1000);
@@ -487,11 +494,11 @@ void front_mode() {
     usleep(300000);
     check(o.frames == frames, "and nothing is taken then");
     check(d->start(), "started again while away");
-    audio::app::set_active(true);
+    purplish_audio_set_active(true);
     usleep(500000);
     check(audio::out::aaudio_stats().callbacks > callbacks, "back: it plays");
     // A stream and a microphone opened while away stay quiet.
-    audio::app::set_active(false);
+    purplish_audio_set_active(false);
     mic.reset();
     d.reset();
     loud = m.loud;
@@ -499,7 +506,7 @@ void front_mode() {
     const double quiet = share(m.frames, 1000);
     check(quiet > 0.9 && quiet < 1.1 && m.loud == loud, "a microphone opened while away gives silence");
     mic.reset();
-    audio::app::set_active(true);
+    purplish_audio_set_active(true);
     check(o.back == 0, "due times never went back, resyncs aside");
 }
 
