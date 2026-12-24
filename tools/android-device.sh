@@ -7,7 +7,7 @@
 #   tools/android-device.sh status
 #   tools/android-device.sh install <apk>                 adb install -r; never uninstalls
 #   tools/android-device.sh stub                          a tiny debuggable org.purplish.app, if none is installed
-#   tools/android-device.sh firmware <profile> <source dir> [--app] [--shell] [--verify] [--force]
+#   tools/android-device.sh firmware <profile> <source dir> [--app] [--shell] [--verify] [--force] [--no-guest-modes]
 #   tools/android-device.sh overlay <name> [--gl] [--app] [--shell]
 #                                                         a fresh 6.1.4 overlay that boots to Home without Setup
 #   tools/android-device.sh pull-log [dir]                logcat and the app's files/log
@@ -22,6 +22,8 @@
 # The copy is skipped when the device has the same firmware (type, mode, size, mtime, link target of every
 # entry, the contents of DeviceTree.bin and the manifest, and the number of entries on the device).
 # Owner read and write (and search, for folders) is added to every mode: rule 9 of section 3 of the port plan.
+# The source's mode goes into the guest attribute of those entries (kern/gattr.h, put there by overlay_import) and
+# the rootfs folder is marked, so that the guest still sees it. --no-guest-modes leaves both out.
 #
 # Env: PORT (console port, default 5620; every command but avd works on emulator-$PORT), AVD (another AVD name,
 # default purplish<30|36|36-16k>: one AVD can only run once), OUT (default ~/Developer/ios-android-t62),
@@ -243,7 +245,7 @@ EOF
 # ---- firmware
 # The Mac side: what goes into the archive, the archive itself, and the check of what the device has.
 read -r -d '' FWPY <<'PYEOF'
-import hashlib, json, os, stat, sys, tarfile
+import hashlib, json, os, stat, struct, sys, tarfile
 
 def die(msg):
     sys.exit("android-device: " + msg)
@@ -276,7 +278,7 @@ def scan(src, plan_path):
             if not safe(name):
                 die("manifest: unsafe path %r" % name)
             listed[name] = int(mode, 8)
-    records, seen, skipped, widened = [], set(), [], []
+    records, seen, skipped, widened, attrs = [], set(), [], [], []
 
     def add(arc, path, st, rel):
         kind = "d" if stat.S_ISDIR(st.st_mode) else "f" if stat.S_ISREG(st.st_mode) else "l"
@@ -289,6 +291,8 @@ def scan(src, plan_path):
             need = 0o700 if kind == "d" else 0o600
             if mode & need != need:
                 widened.append("%s %o->%o" % (rel, mode, mode | need))
+                if arc.startswith("rootfs/"):   # uid 0, gid 0, the source's mode: kern/gattr.h
+                    attrs.append("%s\t%s\n" % (rel, struct.pack("<III", 0, 0, mode).hex()))
             mode |= need
             if kind == "f":
                 size = st.st_size
@@ -319,10 +323,13 @@ def scan(src, plan_path):
     h = hashlib.sha256()
     h.update(json.dumps(records).encode())
     h.update((sha_file(dt) + sha_file(man)).encode())
+    h.update("".join(attrs).encode())
     missing = sorted(set(listed) - seen)
     with open(plan_path, "w") as f:
         json.dump({"records": records, "digest": h.hexdigest()}, f)
     total = sum(r[3] for r in records)
+    with open(plan_path + ".attrs", "w", errors="surrogateescape") as f:
+        f.write("".join(attrs))
     with open(plan_path + ".notes", "w") as f:
         for title, lst in (("in the manifest, not in the source", missing),
                            ("in the source, not in the manifest (not copied)", skipped),
@@ -433,9 +440,29 @@ find . -type l -print0 | xargs -0 -n 500 sh -c 'for f; do printf "L\t%s\t%s\n" "
 find . -type f -print0 | xargs -0 -n 200 sha256sum || exit 1
 EOF
 }
+# The attributes the copy must have: the mark on rootfs/, one attribute for each entry of the list.
+check_attrs() {   # check_attrs <base> <folder> <list>
+    local want have
+    want=$(wc -l <"$3" | tr -d ' ')
+    [ "$want" != 0 ] || return 0
+    local work
+    work=$(dirname "$1")   # <base>/.. holds .ov-tools
+    echo "mkdir -p \"$work/.ov-tools\"" | dev_sh
+    cut -f1 "$3" | adbs shell -T $AS sh -c "'cat > $work/.ov-tools/widened.lst'" || die "cannot copy the list"
+    have=$(dev_sh <<EOF
+cd "$1/$2/rootfs" || exit 1
+getfattr -d . 2>/dev/null | grep -c '^user.com.purplish.widened=' || true
+tr '\n' '\0' <"../../../.ov-tools/widened.lst" | xargs -0 getfattr -d 2>/dev/null | grep -c '^user.com.purplish.attr=' || true
+EOF
+)
+    have=$(echo "$have" | tr -d '\r' | tr '\n' ' ')
+    [ "${have% }" = "1 $want" ] || { echo "VERIFY FAIL: guest attributes: marks and entries '${have% }', want '1 $want'"; return 1; }
+    echo "verify ok: the mark and $want guest attributes"
+}
 put_firmware() {   # put_firmware <app|shell> <name> <src> <plan> <digest> <entries> <bytes> <verify> <force>
     local where=$1 name=$2 src=$3 plan=$4 digest=$5 entries=$6 bytes=$7 verify=$8 force=$9 base t0 t1 t2 free have
-    local expect="$OUT/fw/$name.$where.expect" actual="$OUT/fw/$name.$where.actual"
+    local expect="$OUT/fw/$name.$where.expect" actual="$OUT/fw/$name.$where.actual" list="$plan.attrs" work
+    [ "$GUEST_MODES" = 1 ] || list=/dev/null
     if [ "$where" = app ]; then
         have_pkg || cmd_stub || exit 1
         AS="run-as $PKG"
@@ -446,6 +473,7 @@ put_firmware() {   # put_firmware <app|shell> <name> <src> <plan> <digest> <entr
         [ "$(adbs shell id -u </dev/null | tr -d '\r')" = 2000 ] || AS="su 2000"
         base=$SHELL_BASE
     fi
+    work=$(dirname "$base")   # files, or /data/local/tmp/purplish: .ov-tools is <base>/../.ov-tools
     echo "mkdir -p \"$base\"" | dev_sh || die "cannot make $base on the device"
     have=$(echo "cat \"$base/.$name.stamp\" 2>/dev/null; [ -d \"$base/$name\" ] && find \"$base/$name\" -mindepth 1 | wc -l" |
         dev_sh | tr -d '\r' | tr '\n' ' ' | tr -s ' ')
@@ -454,7 +482,7 @@ put_firmware() {   # put_firmware <app|shell> <name> <src> <plan> <digest> <entr
         [ "$verify" = 1 ] || return 0
         fwpy archive "$src" "$plan" "$expect" /dev/null || exit 1
         device_listing "$base" "$name" "$actual" || die "cannot list the device's copy"
-        fwpy compare "$expect" "$actual" && return 0
+        fwpy compare "$expect" "$actual" && check_attrs "$base" "$name" "$list" && return 0
         echo "rm -f \"$base/.$name.stamp\"" | dev_sh   # not the firmware it claims to be
         exit 1
     fi
@@ -468,8 +496,14 @@ put_firmware() {   # put_firmware <app|shell> <name> <src> <plan> <digest> <entr
     fwpy archive "$src" "$plan" "$expect" - |
         adbs shell -T $AS sh -c "'umask 0; tar -x -p -f - -C $base/.$name.part'" || die "copy failed (archive or tar)"
     t1=$(date +%s)
+    if [ -s "$list" ]; then
+        build_import_tool
+        import_attrs "$work" "$base/.$name.part/rootfs" "$list" >/dev/null
+        echo "setfattr -n user.com.purplish.widened -v 1 \"$base/.$name.part/rootfs\"" | dev_sh || die "cannot mark the rootfs"
+    fi
     device_listing "$base" ".$name.part" "$actual" || die "cannot list the device's copy"
     fwpy compare "$expect" "$actual" || exit 1
+    check_attrs "$base" ".$name.part" "$list" || exit 1
     t2=$(date +%s)
     # The stamp is written last: a copy that was cut off is copied again.
     dev_sh <<EOF || die "cannot move the copy into place"
@@ -479,6 +513,7 @@ rm -rf "$name" && mv ".$name.part" "$name" && sync && echo "$digest" >".$name.st
 EOF
     echo "$where: copied in $((t1 - t0)) s, checked in $((t2 - t1)) s"
 }
+GUEST_MODES=1
 cmd_firmware() {
     local profile=${1:-} src=${2:-} app=0 shell=0 verify=0 force=0 name plan info digest entries bytes missing skipped widened
     [ -n "$profile" ] && [ -n "$src" ] || usage
@@ -489,6 +524,7 @@ cmd_firmware() {
         --shell) shell=1 ;;
         --verify) verify=1 ;;
         --force) force=1 ;;
+        --no-guest-modes) GUEST_MODES=0 ;;
         *) usage ;;
         esac
         shift
@@ -502,6 +538,7 @@ cmd_firmware() {
     plan="$OUT/fw/$name.plan"
     info=$(fwpy scan "$src" "$plan") || exit 1
     read -r digest entries bytes missing skipped widened <<<"$info"
+    [ "$GUEST_MODES" = 1 ] || digest="$digest-plain"
     echo "source: $entries entries, $((bytes / 1048576)) MB; in the manifest only: $missing; not copied: $skipped;" \
         "owner bits added: $widened (lists in $plan.notes)"
     [ $app = 0 ] || put_firmware app "$name" "$src" "$plan" "$digest" "$entries" "$bytes" $verify $force
@@ -560,21 +597,34 @@ cmd_overlay() {
     [ -d "$base" ] && [ -f "$attrs" ] || die "no overlay-base-n41ap614 and overlay-attrs.tsv in $in (OVERLAY_INPUTS)"
     [ -z "${PURPLISH_GLES:-}" ] || [ -f "$PURPLISH_GLES" ] || die "no $PURPLISH_GLES"
     need_device
-    tool=${OVERLAY_IMPORT:-$HOME/Developer/ios-android-device-tools/overlay_import}
+    build_import_tool
+    [ $app = 0 ] || put_overlay app "$name" $gl "$base" "$attrs"
+    [ $shell = 0 ] || put_overlay shell "$name" $gl "$base" "$attrs"
+}
+TOOL=
+build_import_tool() {   # sets TOOL: overlay_import for the device, stripped
+    local tool=${OVERLAY_IMPORT:-$HOME/Developer/ios-android-device-tools/overlay_import} nb
+    [ -z "$TOOL" ] || return 0
+    mkdir -p "$OUT"
     if [ -z "${OVERLAY_IMPORT:-}" ]; then
         "$SELF/android-core.sh" -n device-tools overlay_import >"$OUT/overlay_import.log" 2>&1 ||
             die "overlay_import did not build, see $OUT/overlay_import.log"
     fi
     [ -x "$tool" ] || die "no $tool"
-    mkdir -p "$OUT"
-    local stripped="$OUT/overlay_import.stripped" nb
     nb=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
-    "$nb/llvm-strip" "$tool" -o "$stripped" || die "cannot strip $tool"
-    [ $app = 0 ] || put_overlay app "$name" $gl "$base" "$attrs" "$stripped"
-    [ $shell = 0 ] || put_overlay shell "$name" $gl "$base" "$attrs" "$stripped"
+    TOOL="$OUT/overlay_import.stripped"
+    "$nb/llvm-strip" "$tool" -o "$TOOL" || die "cannot strip $tool"
 }
-put_overlay() {   # put_overlay <app|shell> <name> <gl> <base> <attrs> <overlay_import>
-    local where=$1 name=$2 gl=$3 base=$4 attrs=$5 tool=$6 root
+# <root>/.ov-tools on the device gets overlay_import and the list of guest owners and modes, and puts them on <dir>.
+import_attrs() {   # import_attrs <root> <dir> <list>
+    echo "mkdir -p \"$1/.ov-tools\"" | dev_sh || die "cannot make $1/.ov-tools"
+    adbs shell -T $AS sh -c "'cat > $1/.ov-tools/overlay_import && chmod 700 $1/.ov-tools/overlay_import'" <"$TOOL" ||
+        die "cannot copy overlay_import"
+    adbs shell -T $AS sh -c "'cat > $1/.ov-tools/attrs.tsv'" <"$3" || die "cannot copy the attributes"
+    echo "$1/.ov-tools/overlay_import $2 $1/.ov-tools/attrs.tsv && sync" | dev_sh || die "overlay_import failed on the device"
+}
+put_overlay() {   # put_overlay <app|shell> <name> <gl> <base> <attrs>
+    local where=$1 name=$2 gl=$3 base=$4 attrs=$5 root
     if [ "$where" = app ]; then
         have_pkg || cmd_stub || exit 1
         AS="run-as $PKG"
@@ -593,11 +643,7 @@ rm -rf "$root/ov/$name" && mkdir "$root/ov/$name"
 EOF
     python3 -I -c "$OVPY" "$base" "$gl" "${PURPLISH_GLES:-}" |
         adbs shell -T $AS sh -c "'umask 0; tar -x -p -f - -C $root/ov/$name'" || die "copying the overlay failed"
-    adbs shell -T $AS sh -c "'cat > $root/.ov-tools/overlay_import && chmod 700 $root/.ov-tools/overlay_import'" <"$tool" ||
-        die "cannot copy overlay_import"
-    adbs shell -T $AS sh -c "'cat > $root/.ov-tools/attrs.tsv'" <"$attrs" || die "cannot copy the attributes"
-    echo "$root/.ov-tools/overlay_import $root/ov/$name $root/.ov-tools/attrs.tsv && sync" | dev_sh ||
-        die "overlay_import failed on the device"
+    import_attrs "$root" "$root/ov/$name" "$attrs"
     echo "$where: fresh overlay in $root/ov/$name (GL files: $([ "$gl" = 1 ] && echo yes || echo no))"
 }
 
