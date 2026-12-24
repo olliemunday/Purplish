@@ -34,6 +34,7 @@ final class Sensors implements LocationListener, DisplayManager.DisplayListener 
     /** Bits of purplish_app_wanted. */
     private static final int MOTION = 1 | 2 | 4, LOCATION = 8, CAMERA = 32;
     private static final String TAG = "purplish";
+    private static final int INTERVAL_MS = 5000;
 
     private final Context context;
     private final Core core;
@@ -44,6 +45,7 @@ final class Sensors implements LocationListener, DisplayManager.DisplayListener 
     private float lastAccuracy;
     private long lastFixMs;
     private boolean saidNoPermission;
+    private long retryMs;   // no provider would take us: when to try again
 
     Sensors(Context context, Core core) {
         this.context = context;
@@ -63,7 +65,7 @@ final class Sensors implements LocationListener, DisplayManager.DisplayListener 
                 Log.i(TAG, "location: no permission, the guest has no fix");
             }
         }
-        if (want != listening) listen(want);
+        if (want != listening && (want == 0 || SystemClock.elapsedRealtime() >= retryMs)) listen(want);
     }
 
     private boolean granted(String permission) {
@@ -97,13 +99,18 @@ final class Sensors implements LocationListener, DisplayManager.DisplayListener 
                 if (!locations.getAllProviders().contains(provider)) continue;
                 Location last = locations.getLastKnownLocation(provider);
                 if (last != null && (known == null || last.getElapsedRealtimeNanos() > known.getElapsedRealtimeNanos())) known = last;
-                locations.requestLocationUpdates(provider, 1000, 0, this, Looper.getMainLooper());
+                // iOS 6 keeps its GPS open from boot (hid/gps.h), so this runs whenever the app is in front: a fix
+                // every few seconds, not every one.
+                locations.requestLocationUpdates(provider, INTERVAL_MS, 0, this, Looper.getMainLooper());
                 on++;
             } catch (SecurityException | IllegalArgumentException e) {
                 Log.w(TAG, "location: " + provider + ": " + e.getMessage());
             }
         }
-        if (on == 0) return;   // tried again at the next update
+        if (on == 0) {
+            retryMs = SystemClock.elapsedRealtime() + INTERVAL_MS;
+            return;
+        }
         listening = want;
         Log.i(TAG, "location: on, " + (want == 2 ? "precise" : "approximate"));
         // The last place the phone knew, if it is recent: the guest need not wait for the first new one.
