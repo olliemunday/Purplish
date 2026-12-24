@@ -432,7 +432,6 @@ std::string download_job(const Host& h, const JobRequest& r, Watch& watch, Repor
         *why = fail("unsupported", d.unbuildable);
         return "failed";
     }
-    report.progress("download", 0, d.ipsw_size, 0);
     const std::string package = h.state_dir + "/" + d.package;
     const std::string downloads = h.state_dir + "/downloads", dest = downloads + "/" + d.filename;
     if (status(h, d).state == PackageState::Ready && package_build(package) == d.build) return "";
@@ -463,6 +462,8 @@ std::string download_job(const Host& h, const JobRequest& r, Watch& watch, Repor
         *why = no_space(need, free);
         return "failed";
     }
+    // The bar starts at what is there, so that a job that is carried on does not show nothing first.
+    report.progress("download", have, d.ipsw_size, d.ipsw_size ? 0.75 * have / d.ipsw_size : 0);
     if (!whole) {
         if (is_file(dest)) unlink(dest.c_str());
         const std::string end = fetch(h, r, d, url, dest, watch, report, why);

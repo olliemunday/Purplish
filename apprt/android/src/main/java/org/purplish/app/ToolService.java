@@ -230,7 +230,10 @@ public class ToolService extends Service {
             else save(before);
             return error("failed", "Open the app to carry on.", e.toString());
         }
-        statusFile().delete();   // the job writes its own; this thread still holds the lock the start waits for
+        // The job writes its own; this thread still holds the lock the start waits for. A job that is carried on keeps
+        // the progress there was.
+        if (spec.optBoolean("again")) writeStatus("running", "", "", "");
+        else statusFile().delete();
         return null;
     }
 
@@ -256,6 +259,7 @@ public class ToolService extends Service {
             return;
         }
         Log.i(TAG, "carrying the job on");
+        put(spec, "again", true);
         begin(spec);
     }
 
@@ -683,6 +687,7 @@ public class ToolService extends Service {
                 if (spec.optString("kind").equals("file") && spec.isNull("uri"))
                     return error("interrupted", "Pick the file again.", "no uri was given");
                 put(spec, "died", 0);
+                put(spec, "again", true);
                 return begin(spec);
             }
         }
