@@ -5,8 +5,10 @@
 #   apprt/android/build.sh                              with the stand-in core (dummy/)
 #   apprt/android/build.sh --core <libpurplish.so>      with the real core (tools/android-core.sh)
 #
-# Env: OUT (default ~/Developer/ios-android-app). The APK is $OUT/purplish.apk, signed with a debug key
-# that this script makes in $OUT. Sources are laid out as Gradle expects them (src/main/...).
+# Env: OUT (default ~/Developer/ios-android-app). The APK is $OUT/purplish.apk. KEYSTORE (default
+# $ANDROID_USER_HOME/debug.keystore, the usual Android debug key, made if missing) signs it: the device
+# refuses an update signed with another key, and uninstalling the app deletes its firmware.
+# Sources are laid out as Gradle expects them (src/main/...).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 native=$(cd "$here/../../native" && pwd)
@@ -59,7 +61,12 @@ find "$here/src/main/java" -name '*.java' -print0 |
 (cd "$B/apk" && zip -q -0 -r "$B/unsigned.apk" lib)   # stored, so that either extractNativeLibs setting loads
 "$BT/zipalign" -f -P 16 4 "$B/unsigned.apk" "$B/aligned.apk"
 "$BT/zipalign" -c -P 16 4 "$B/aligned.apk"
-[ -f "$OUT/debug.keystore" ] || keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android \
-    -keypass android -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=purplish debug" >/dev/null 2>&1
-"$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android --out "$OUT/purplish.apk" "$B/aligned.apk"
+KEYSTORE=${KEYSTORE:-${ANDROID_USER_HOME:-$HOME/.android}/debug.keystore}
+if [ ! -f "$KEYSTORE" ]; then
+    mkdir -p "$(dirname "$KEYSTORE")"
+    keytool -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android -alias androiddebugkey \
+        -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+fi
+"$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias androiddebugkey --ks-pass pass:android \
+    --out "$OUT/purplish.apk" "$B/aligned.apk"
 echo "$OUT/purplish.apk ($(du -h "$OUT/purplish.apk" | cut -f1 | tr -d ' '), core: ${core:-dummy})"
