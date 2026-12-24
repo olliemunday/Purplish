@@ -1,4 +1,4 @@
-// The core as a library (libpurplish.so): the one function it exports.
+// The core as a library (libpurplish.so): the two functions it exports.
 //
 // Same arguments as the ios-user program, argv[0] included. Call it once per process, on a thread of its own with at
 // least an 8 MB stack. It returns only when it could not start; a guest shutdown ends the process.
