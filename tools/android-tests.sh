@@ -3,6 +3,8 @@
 #
 #   tools/android-tests.sh [options] [test...]        a test is a label (--list) or its part before ':'
 #     --api 30|36     image rulecheck<api> (default: both)
+#     --avd NAME      another AVD of the one --api names; with --page 16384, the run stops unless its pages are 16 KB
+#     --page BYTES
 #     --app           run inside an installed app (untrusted_app domain and filter) instead of as adb shell
 #     --asan          AddressSanitizer build, the NDK's runtime next to the programs. Use --api 30: on the API 36
 #                     image any ASan program dies of SIGILL when it starts a thread (NDK r29)
@@ -13,6 +15,7 @@
 #     --keep          leave the emulator running (the next call needs REUSE=1)
 #     --build-only    no emulator
 #     --list          print the tests
+#     SKIP="jit:speed kqueue:bench"   rows to leave out (these two are benchmarks: tools/bootlock.sh)
 # Env: OUT (build and logs, default ~/Developer/ios-android-tests), PORT (emulator console port, default 5590),
 #      PURPLISH_ANDROID_DEPS (what tools/android-deps.sh built, default ~/Developer/ios-android-deps),
 #      HTTP_PUBLIC=1 (the http test also asks a public site, with the certificates the core has by default),
@@ -67,17 +70,20 @@ aac|300||aac_test @D@
 camera_host|300||camera_host_test @T@
 h264|600||h264_test @D@
 http|900||http_test
+http:cafolder|300||ca_folder_test
 apptapp|300||apptapp_test
 siri|300||siri_test
 seed|300||seed_test seed ios6.1.4:n41ap /nonexistent - @T@
 servers|600||servers_test
-services|600||services_test
+services|600|PURPLISH_ZONEINFO=/apex/com.android.tzdata/etc/tz/tzdata|services_test
 certs|120||certs_test https://example.com/ /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts'
 
-apis="30 36" app=0 asan=0 src=$repo work=/data/local/tmp/pt keep=0 buildonly=0 pick=() su=0 tmpfs=0
+apis="30 36" app=0 asan=0 src=$repo work=/data/local/tmp/pt keep=0 buildonly=0 pick=() su=0 tmpfs=0 avd= page=
 while [ $# -gt 0 ]; do
     case $1 in
     --api) apis=${2:?}; shift ;;
+    --avd) avd=${2:?}; shift ;;
+    --page) page=${2:?}; shift ;;
     --app) app=1 ;;
     --asan) asan=1 ;;
     --src) src=$(cd "${2:?}" && pwd) || exit 2; shift ;;
@@ -87,7 +93,7 @@ while [ $# -gt 0 ]; do
     --tmpfs) su=1 tmpfs=1 work=/data/local/tmp/pt/tmpfs ;;
     --build-only) buildonly=1 ;;
     --list) echo "$TESTS"; exit 0 ;;
-    -*) sed -n '2,21p' "$0" >&2; exit 2 ;;
+    -*) sed -n '2,24p' "$0" >&2; exit 2 ;;
     *) pick+=("$1") ;;
     esac
     shift
@@ -108,6 +114,7 @@ wanted() {   # wanted <label>
 }
 source_of() {
     if [ "$1" = certs_test ]; then echo "$here/android-tests/certs_test.c"; return; fi
+    if [ "$1" = ca_folder_test ]; then echo "$here/android-tests/ca_folder_test.cpp"; return; fi
     # guestfs_test needs the ported kern/vfs.cpp, which arrives together with names_test.
     if [ "$1" = guestfs_test ]; then
         [ -f "$src/native/plat/tests/names_test.cpp" ] && echo "$src/native/tools/guestfs/guestfs_test.cpp"
@@ -116,6 +123,7 @@ source_of() {
 sel=() progs=" "
 while IFS='|' read -r label limit env cmd; do
     wanted "$label" || continue
+    case " ${SKIP:-} " in *" $label "*) continue ;; esac
     [ "$label" != certs ] || [ ${#pick[@]} != 0 ] || continue
     p=${cmd%% *}
     [ -f "$(source_of "$p")" ] || { [ ${#pick[@]} = 0 ] || echo "no source for $label in $src"; continue; }
@@ -217,7 +225,7 @@ start_emulator() {   # start_emulator <api>
         return
     fi
     mkdir -p "$OUT"
-    nohup "$ANDROID_HOME/emulator/emulator" -avd "rulecheck$1" -port "$PORT" -read-only -no-window -no-audio \
+    nohup "$ANDROID_HOME/emulator/emulator" -avd "${avd:-rulecheck$1}" -port "$PORT" -read-only -no-window -no-audio \
         -no-boot-anim -no-snapshot -no-metrics -memory 4096 -cores 4 -gpu swiftshader_indirect >"$OUT/emulator-$1.log" 2>&1 &
     EMU=$!
     local n=0
@@ -242,9 +250,9 @@ to_device() {   # to_device <file or folder/.> <name under $DATA>
     adbs shell "su 0 sh -c 'mkdir -p $DATA && cp -R $tmp/. $DATA/ && chown -R \$($own) $APPFILES && chcon -R \$($ctx) $APPFILES'" </dev/null
 }
 
-# http_test.cpp talks to servers that native/plat/tests/http_test_server.py runs here, on this Mac. The script starts
+# http_test.cpp (and ca_folder_test.cpp) talks to servers that native/plat/tests/http_test_server.py runs here, on this Mac. The script starts
 # the "test program" it is given with their ports and its CA file: that is a wrapper which forwards the ports
-# (adb reverse, so that 127.0.0.1 and "localhost" stay true on the device) and runs http_test in the emulator.
+# (adb reverse, so that 127.0.0.1 and "localhost" stay true on the device) and runs the program in the emulator.
 http_on_device() {   # http_on_device <http_test_server.py's arguments>
     local args= p ports=()
     while [ $# -gt 0 ]; do
@@ -256,7 +264,7 @@ http_on_device() {   # http_on_device <http_test_server.py's arguments>
         esac
         shift
     done
-    cmd="http_test$args"
+    cmd="$prog$args"
     if [ $app = 1 ]; then run_app; else run_shell; fi
     for p in "${ports[@]}"; do adbs reverse --remove "tcp:$p" >/dev/null; done
     echo "$res" >"$log.res"
@@ -266,7 +274,7 @@ run_http() {   # like run_shell and run_app
     local w="$B/http-device.sh" public=
     {
         echo '#!/bin/bash'
-        declare -p ADB S work su app DATA APPFILES limit env log id KEEPMASK 2>/dev/null
+        declare -p ADB S work su app DATA APPFILES limit env log id prog KEEPMASK 2>/dev/null
         declare -f adbs to_device run_shell run_app http_on_device
         echo 'http_on_device "$@"'
     } >"$w"
@@ -314,7 +322,10 @@ mode=shell
 [ $app = 1 ] && mode=app
 for api in $apis; do
     start_emulator "$api"
+    pagesize=$(adbs shell getconf PAGE_SIZE </dev/null | tr -d '\r')
+    [ -z "$page" ] || [ "$pagesize" = "$page" ] || { echo "$S has pages of $pagesize bytes, not $page" >&2; exit 2; }
     R="$OUT/results/api$api-$mode"
+    [ "$pagesize" = 4096 ] || R="$R-page$pagesize"
     [ $asan = 1 ] && R="$R-asan"
     [ "$src" = "$repo" ] || R="$R-$(basename "$src")"
     [ "$work" = /data/local/tmp/pt ] || R="$R-$(basename "$work")"
@@ -359,7 +370,8 @@ for api in $apis; do
         if [ ! -x "$B/$p" ]; then
             res="NOT-BUILT 0 0"
             grep -m3 -E 'error:' "$B/build.log" >"$log"
-        elif [ "$p" = http_test ]; then
+        elif [ "$p" = http_test ] || [ "$p" = ca_folder_test ]; then
+            prog=$p
             run_http
         elif [ $app = 1 ]; then
             cmd=${cmd//@D@/$DATA}

@@ -88,6 +88,17 @@ endif()
 set_source_files_properties("${N}/plat/tests/apptapp_test.cpp" "${N}/plat/tests/siri_test.cpp"
     PROPERTIES COMPILE_OPTIONS "-fmacro-prefix-map=${N}/plat/tests=${PURPLISH_TEST_DIR}")
 
+# siri_test decodes Speex when external-sources has it. Its types header and the flags of its files come from
+# native/CMakeLists.txt, which is not read here.
+set(_spx "${N}/../external-sources/speex/libspeex")
+if (EXISTS "${_spx}/speex.c")
+    file(WRITE "${CMAKE_BINARY_DIR}/speex/speex/speex_config_types.h"
+        "#ifndef __SPEEX_TYPES_H__\n#define __SPEEX_TYPES_H__\n#include <stdint.h>\ntypedef int16_t spx_int16_t;\n"
+        "typedef uint16_t spx_uint16_t;\ntypedef int32_t spx_int32_t;\ntypedef uint32_t spx_uint32_t;\n#endif\n")
+    file(GLOB _spx_c "${_spx}/*.c")
+    set_source_files_properties(${_spx_c} PROPERTIES COMPILE_DEFINITIONS "FLOATING_POINT;EXPORT=" COMPILE_OPTIONS "-w")
+endif()
+
 include("${N}/cmake/plat.cmake")
 
 # native/ipsw: ipsw_test, and ipsw2root for a whole firmware. The latter is a manual step (no firmware is in git):
@@ -132,5 +143,11 @@ endif()
 
 add_executable(certs_test EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/certs_test.c")
 target_link_libraries(certs_test PRIVATE PkgConfig::CURL purplish_mbedtls)
+
+# Android's folder of root certificates, through plat/http.cpp.
+if (EXISTS "${N}/plat/tests/http_test.cpp")
+    add_executable(ca_folder_test EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/ca_folder_test.cpp")
+    target_link_libraries(ca_folder_test PRIVATE purplish_plat)
+endif()
 
 add_executable(runner "${CMAKE_CURRENT_LIST_DIR}/runner.c")
