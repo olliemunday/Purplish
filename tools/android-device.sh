@@ -28,7 +28,8 @@
 # Env: PORT (console port, default 5620; every command but avd works on emulator-$PORT), AVD (another AVD name,
 # default purplish<30|36|36-16k>: one AVD can only run once. Any AVD that exists is taken; only names that start with
 # 'purplish' are created), OUT (default ~/Developer/ios-android-t62),
-# EMU_WAIT (s to wait while two emulators are up, default 900), WINDOW=1 (show the emulator's window),
+# EMU_MAX (emulators at once on this computer, default 2), EMU_WAIT (s to wait for a free slot, default 900),
+# WINDOW=1 (show the emulator's window),
 # SHELL_BASE (default /data/local/tmp/purplish/fw).
 #
 # Taking turns: with EMU_NEXT=<file> and TASK=<name>, start also waits while the file names another task (an empty
@@ -45,6 +46,7 @@ set -o pipefail
 PORT=${PORT:-5620}
 OUT=${OUT:-$HOME/Developer/ios-android-t62}
 EMU_WAIT=${EMU_WAIT:-900}
+EMU_MAX=${EMU_MAX:-2}
 SHELL_BASE=${SHELL_BASE:-/data/local/tmp/purplish/fw}
 PKG=org.purplish.app
 S="emulator-$PORT"
@@ -152,7 +154,7 @@ cmd_start() {
     local why said=
     while :; do
         why=
-        if [ "$(emulators_up)" -ge 2 ]; then why="two emulators are up"
+        if [ "$(emulators_up)" -ge "$EMU_MAX" ]; then why="$EMU_MAX emulators are up"
         elif ! my_turn; then why="the next slot is $(next_task)'s"
         fi
         [ -n "$why" ] || break
