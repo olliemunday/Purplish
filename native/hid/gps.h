@@ -32,6 +32,8 @@ bool has_fix();
 bool get_fix(Fix& out);   // false with no fix
 // Called once, on the first open of kDevice (host apps start CoreLocation here; host/location.mm).
 void set_host_start(void (*fn)());
+// True while the guest has kDevice open: the Android app runs the phone's location only then.
+bool in_use();
 // sys_open: kDevice -> a socket fed with NMEA. Returns true when handled.
 bool open_hook(kern::Kernel& k, const std::string& guest_path, int flags, kern::Ret& r);
 }  // namespace gps

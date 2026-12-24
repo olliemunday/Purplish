@@ -2,6 +2,7 @@
 #include "hid/gps.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -104,6 +105,17 @@ void clear_fix() { std::lock_guard<std::mutex> g(g_mu); g_have = false; }
 bool has_fix() { std::lock_guard<std::mutex> g(g_mu); return g_have; }
 bool get_fix(Fix& out) { std::lock_guard<std::mutex> g(g_mu); if (g_have) out = g_fix; return g_have; }
 void set_host_start(void (*fn)()) { g_host_start = fn; }
+bool in_use() {
+    std::lock_guard<std::mutex> g(g_mu);
+    for (size_t i = 0; i < g_socks.size();) {   // an end the guest closed: POLLHUP (the feeder only sees it with a fix)
+        pollfd p{g_socks[i], 0, 0};
+        if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            close(g_socks[i]);
+            g_socks.erase(g_socks.begin() + (long)i);
+        } else i++;
+    }
+    return !g_socks.empty();
+}
 namespace {
 [[maybe_unused]] const bool g_api = (api_fix = [](const Fix* f) { f ? set_fix(*f) : clear_fix(); }, true);
 }
