@@ -15,7 +15,11 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
 
 /** The app. Its screens are Compose; what runs and what is on the phone live in other processes. */
 class AppActivity : ComponentActivity() {
@@ -36,9 +40,14 @@ class AppActivity : ComponentActivity() {
             window.isNavigationBarContrastEnforced = false   // the app's own background is behind the buttons
             onDispose {}
         }
-        val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
-        LaunchedEffect(model.ask) {
-            if (model.ask.isNotEmpty()) {
+        // One request at a time: what turns up while the person is being asked waits for the answer.
+        var asking by rememberSaveable { mutableStateOf(false) }
+        val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            asking = false
+        }
+        LaunchedEffect(model.ask, asking) {
+            if (!asking && model.ask.isNotEmpty()) {
+                asking = true
                 permissions.launch(model.ask.toTypedArray())
                 model.asked()
             }
