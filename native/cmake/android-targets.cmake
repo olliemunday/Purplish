@@ -18,3 +18,7 @@ set_target_properties(purplish_core PROPERTIES OUTPUT_NAME purplish CXX_VISIBILI
 # -z text: no text relocations, which Android refuses to load.
 target_link_options(purplish_core PRIVATE "-Wl,--version-script=${_android}/exports.map" -Wl,-z,text -Wl,--no-undefined
     -Wl,-Bsymbolic)
+# What plat/android/app.h's owners use: the window and the choreographer, sound, camera. All are in the NDK at API 30.
+foreach(_t ios-user purplish_core)
+    target_link_libraries(${_t} PRIVATE android nativewindow aaudio camera2ndk mediandk log)
+endforeach()

@@ -5,7 +5,12 @@ import android.os.ParcelFileDescriptor;
 import android.view.Surface;
 import org.purplish.app.ICoreListener;
 
-/** The UI's side of the core, which runs in the :core process (CoreService). See native/plat/android/app.h. */
+/**
+ * The UI's side of the core, which runs in the :core process (CoreService). See native/plat/android/app.h.
+ * One process runs one iOS once: a guest restart, a shutdown and a crash all end it, and this binder with it. The UI
+ * then binds again and sends listen, setSurface and setActive again. CoreService keeps "exit" in a file, so the next
+ * process can still say how the last run ended, and it starts the iOS again by itself after a guest restart.
+ */
 interface ICore {
     /** Boots an iOS: options as MainActivity's extras (fw or package, gl, ...). Refused while one runs. */
     boolean start(in Bundle options);

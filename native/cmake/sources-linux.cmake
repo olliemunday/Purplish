@@ -10,6 +10,12 @@ set(SRC_DISPLAY host/display_headless.cpp)                                # T16 
 set(SRC_PERF host/perf_stub.cpp)
 set(SRC_CAMERA_HOST media/camera_host.cpp)                                # T44
 set(SRC_AUDIO_HOST audio/host_out.cpp audio/out_sdl.cpp audio/host_in.cpp audio/in_sdl.cpp)   # T16, T44 (AAC: plat/linux, T15)
+if (ANDROID)   # what the app needs (plat/android/app.h); one owner each, so nobody edits CMake
+    list(APPEND SRC_DISPLAY host/display_android.cpp host/sensors_android.cpp plat/android/app.cpp
+        plat/android/app_install.cpp)                                     # T70, T75, T70, T76
+    set(SRC_CAMERA_HOST media/camera_android.cpp)                         # T75
+    set(SRC_AUDIO_HOST audio/host_out.cpp audio/out_aaudio.cpp audio/host_in.cpp audio/in_aaudio.cpp)   # T71
+endif()
 set(SRC_OPTIONAL_GLOBS "kern/bsd_name[s].cpp")   # T05
 
 # The platform library: what plat/*.h declares. Also what plat/tests programs link.

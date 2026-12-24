@@ -61,7 +61,12 @@ for f in "$L"/*.so; do   # 16 KB page devices load segments aligned to 16 KB onl
         END { exit bad }' >&2
 done
 
-find "$here/src/main/java" -name '*.java' -print0 |
+mkdir -p "$B/aidl"
+(cd "$here/src/main/aidl" && find org -name '*.aidl') | while IFS= read -r f; do   # one at a time: a second name is its output
+    "$BT/aidl" -I"$here/src/main/aidl" -p"$ANDROID_HOME/platforms/android-36/framework.aidl" -o"$B/aidl" \
+        "$here/src/main/aidl/$f"
+done
+find "$here/src/main/java" "$B/aidl" -name '*.java' -print0 |
     xargs -0 javac -Xlint:all -Xlint:-options --release 11 -classpath "$JAR" -d "$B/classes"
 (cd "$B/classes" && find . -name '*.class' -print0 | xargs -0 "$BT/d8" --min-api 30 --lib "$JAR" --output "$B/dex")
 GUEST=${PURPLISH_GUEST_PREBUILT:-$HOME/Developer/ios-linux-guest-prebuilt}/guest

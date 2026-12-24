@@ -29,7 +29,7 @@ PURPLISH_APP void purplish_app_battery(int percent, bool charging, bool external
 PURPLISH_APP void purplish_app_location(double lat, double lon, double accuracy, double alt, double speed, double course);
 PURPLISH_APP void purplish_app_location_clear(void);
 // Which sensors the guest reads now: bit 0 accelerometer, 1 gyro, 2 compass, 3 location, 4 microphone, 5 camera.
-// The app turns the phone's own on only for these.
+// The app turns the phone's own on, and asks for its permission, only for these.
 PURPLISH_APP uint32_t purplish_app_wanted(void);
 
 // false: the app is not in front. No GL call runs once this returns (gles_host_set_app_active), and nothing is drawn.
@@ -40,6 +40,9 @@ PURPLISH_APP void purplish_app_trim_memory(int level);   // ComponentCallbacks2'
 // "frames":123,"presented":120,"wanted":1,"error":""}. Returns its length, or what it needs if n is too small.
 PURPLISH_APP size_t purplish_app_status(char* buf, size_t n);
 
+// Called once by the :core process on its start thread, after the boot's overlay is known and before
+// purplish_core_main: starts the server that hands apps to the guest and points this overlay's settings at it.
+PURPLISH_APP void purplish_app_before_boot(const char* overlay, const char* package, const char* work_dir);
 // Queues an IPA for the running guest and takes the file away from path. false: refused, with the reason in why.
 PURPLISH_APP bool purplish_app_install_ipa(const char* path, char* why, size_t n);
 // 1: asked. force: the host ends the guest without its own shutdown.

@@ -1,4 +1,19 @@
 {
   global: purplish_core_main; purplish_core_network_changed; purplish_tool_main;
+    # app.h
+    purplish_app_set_window;
+    purplish_app_touches;
+    purplish_app_button;
+    purplish_app_motion;
+    purplish_app_battery;
+    purplish_app_location;
+    purplish_app_location_clear;
+    purplish_app_wanted;
+    purplish_app_set_active;
+    purplish_app_trim_memory;
+    purplish_app_status;
+    purplish_app_before_boot;
+    purplish_app_install_ipa;
+    purplish_app_shut_down;
   local: *;
 };
