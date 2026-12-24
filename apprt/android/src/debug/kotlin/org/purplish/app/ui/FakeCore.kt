@@ -31,6 +31,7 @@ class FakeCore(private val scenario: String, private val tool: FakeTool) : Core 
     private var pid = 100
     private val fingers = LinkedHashMap<Long, Pair<Int, Int>>()
     private var lastKey = ""
+    private var wanted = 0
     private val panel: Pair<Int, Int>
         get() = when (id.substringAfter(':', "n41ap")) {
             "p105ap" -> 768 to 1024
@@ -52,7 +53,7 @@ class FakeCore(private val scenario: String, private val tool: FakeTool) : Core 
     }
 
     private fun running(phase: String, lit: Boolean, install: Status.Install = Status.Install()) =
-        Status(phase, panel.first, panel.second, lit, if (scenario == "wants") 0x38 else 0, "", id.replace(':', '-'),
+        Status(phase, panel.first, panel.second, lit, wanted, "", id.replace(':', '-'),
             true, pid, install = install)
 
     override suspend fun start(fw: String): Boolean {
@@ -77,6 +78,8 @@ class FakeCore(private val scenario: String, private val tool: FakeTool) : Core 
                 "crash" -> { delay(1500); died("exit status 6", false) }
                 "restart" -> { delay(1500); died("exit status 3", false); delay(6000); start(id) }
                 "lost" -> { delay(1500); state.value = null; delay(6000); state.value = running("running", true); draw() }
+                // Late, so that the question about notifications is still open.
+                "wants" -> { delay(6000); wanted = 0x38; state.value = running("running", true) }
                 "install" -> {
                     delay(6000)
                     state.value = running("running", true, Status.Install(done = 1, failed = 1, last = "Doodle Jump",
