@@ -88,7 +88,7 @@ running() {   # running <name> <core arguments>: a fresh app with a running core
 home() { sh_ input keyevent KEYCODE_HOME; }
 kill_ui() { sh_ run-as $PKG kill "$(uipid)"; }
 # The centre of the first node of `uiautomator dump` whose attributes match; the node's bounds into $bounds.
-node() {   # node <extended regex>
+uinode() {   # uinode <extended regex>
     local n=0 line
     while [ $n -lt 5 ]; do
         sh_ uiautomator dump /sdcard/purplish-ui.xml >/dev/null 2>&1
@@ -261,7 +261,7 @@ part_ui() {
     logged "  and is drawn into" "dummy: first frame in the window"
     logged "  the app is in front" "dummy: active 1"
     expect "the listener hears of the phase" "activity: status phase=running lit=true 640x1136"
-    node 'class="android.view.SurfaceView"' || fail "no SurfaceView on the screen"
+    uinode 'class="android.view.SurfaceView"' || fail "no SurfaceView on the screen"
     set -- $bounds
     w=$(($3 - $1)) h=$(($4 - $2))
     [ $((w * 1136 / h)) -ge 636 ] && [ $((w * 1136 / h)) -le 644 ] && pass "  in the guest's shape: ${w}x$h" ||
@@ -272,7 +272,7 @@ part_ui() {
     has "  the status echoes it" "$(status)" '"touch":"2 (31[89]|32[012]),'
     sh_ input swipe $((cx - 100)) $cy $((cx + 100)) $cy 300
     logged "  a swipe moves" "dummy: app touch 0 1 "
-    node 'text="(HOME|Home)"' && sh_ input tap $cx $cy
+    uinode 'text="(HOME|Home)"' && sh_ input tap $cx $cy
     logged "the Home button" "dummy: app button 0 0"
     ask button:1
     logged "the power button" "dummy: app button 1 0"
@@ -356,7 +356,7 @@ part_screen() {
     sh_ settings put system user_rotation 1
     logged "turned to landscape: the window is handed over again" "dummy: window [0-9]" $((f + 1))
     sleep 1
-    node 'class="android.view.SurfaceView"'
+    uinode 'class="android.view.SurfaceView"'
     set -- $bounds
     w=$(($3 - $1)) h=$(($4 - $2))
     [ $((w * 1136 / h)) -ge 630 ] && [ $((w * 1136 / h)) -le 650 ] && pass "  still in the guest's shape: ${w}x$h" ||
@@ -445,8 +445,8 @@ part_shutdown() {
     mark
     sh_ cmd statusbar expand-notifications
     sleep 1
-    if node 'text="(Shut Down|SHUT DOWN)"' || { node 'text="Purplish"' && sh_ input swipe $cx $cy $cx $((cy + 500)) 200 &&
-            node 'text="(Shut Down|SHUT DOWN)"'; }; then
+    if uinode 'text="(Shut Down|SHUT DOWN)"' || { uinode 'text="Purplish"' && sh_ input swipe $cx $cy $cx $((cy + 500)) 200 &&
+            uinode 'text="(Shut Down|SHUT DOWN)"'; }; then
         sh_ input tap $cx $cy
         expect "Shut Down in the notification" "core: the last run: exit status 0, as asked" 40
     else
@@ -621,9 +621,10 @@ part_secrets() {
 # The real core once: build.sh --core's APK installed, ios6.1.4-n41ap in files/fw and a fresh overlay
 # (tools/android-device.sh firmware, overlay --gl). Takes a frame over the API (Node 22+). Run it under tools/bootlock.sh.
 part_real() {
+    # By its exit status: check.mjs ends with process.exit, which loses what it wrote to a pipe.
     frame() {   # frame <check.mjs options>
-        node "$(dirname "$0")/check.mjs" "ws://127.0.0.1:7740/?token=$(sh_ run-as $PKG cat files/api.token)" "$@" 2>&1 |
-            tail -1
+        command node "$(dirname "$0")/check.mjs" "ws://127.0.0.1:7740/?token=$(sh_ run-as $PKG cat files/api.token)" "$@" \
+            >/dev/null 2>&1
     }
     fresh
     adbs forward tcp:7740 tcp:7341 >/dev/null
@@ -631,14 +632,14 @@ part_real() {
     expect "the real core starts" "activity: running, pid [0-9]+" 40 || return
     pid=$(corepid)
     sleep 5
-    frame --lit 150 | grep -q '^ok' && pass "  and its screen lights up" || fail "  no lit frame"
+    frame --lit 150 && pass "  and its screen lights up" || fail "  no lit frame (check.mjs by hand says why)"
     logged "  before_boot set the installer up" "ipa-server. listening" 1 30
     home
     sleep 10
     start
     sleep 3
     [ "$(corepid)" = "$pid" ] && pass "  to the background and back: the same iOS" || fail "  core pid '$(corepid)', was $pid"
-    frame --home | grep -q '^ok' && pass "  which still draws" || fail "  no frame after the return"
+    frame --home && pass "  which still draws" || fail "  no frame after the return"
     mark
     start --ez stop true
     expect "  stop through the binder" "stopped: " 40
