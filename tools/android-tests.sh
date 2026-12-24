@@ -253,11 +253,20 @@ to_device() {   # to_device <file or folder/.> <name under $DATA>
 # http_test.cpp (and ca_folder_test.cpp) talks to servers that native/plat/tests/http_test_server.py runs here, on this Mac. The script starts
 # the "test program" it is given with their ports and its CA file: that is a wrapper which forwards the ports
 # (adb reverse, so that 127.0.0.1 and "localhost" stay true on the device) and runs the program in the emulator.
+# The Mac's port number can be taken on the device: then another one is used there, and the program is given that.
 http_on_device() {   # http_on_device <http_test_server.py's arguments>
-    local args= p ports=()
+    local args= p got try ports=()
     while [ $# -gt 0 ]; do
         case $1 in
-        --http | --https) adbs reverse "tcp:$2" "tcp:$2" >/dev/null; ports+=("$2"); args="$args $1 $2"; shift ;;
+        --http | --https)
+            # Not tcp:0 (the device picks): after two of those this adb's server forgets the first, and it ends
+            # itself ("disallowed connect") when the device connects to it.
+            got=
+            for try in "$2" $((20000 + RANDOM % 12000)) $((20000 + RANDOM % 12000)) $((20000 + RANDOM % 12000)); do
+                if adbs reverse --no-rebind "tcp:$try" "tcp:$2" >/dev/null; then got=$try; break; fi
+            done
+            [ -n "$got" ] || { echo "no device port for tcp:$2" >&2; echo "1 0 0" >"$log.res"; return 1; }
+            ports+=("$got"); args="$args $1 $got"; shift ;;
         --ca) to_device "$2" ca.pem; args="$args --ca $DATA/ca.pem"; shift ;;
         --tmp) args="$args --tmp @T@"; shift ;;
         *) args="$args $1" ;;
