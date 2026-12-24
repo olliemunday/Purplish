@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.IBinder;
+import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -97,6 +98,26 @@ public class ToolService extends Service {
 
     @Override
     public IBinder onBind(Intent intent) {
-        return null;
+        return tool;
     }
+
+    /** ITool.aidl. A stand-in until the jobs are behind it. */
+    private final ITool.Stub tool = new ITool.Stub() {
+        private static final String NOT_YET =
+                "{\"code\":\"failed\",\"message\":\"This is not built yet.\",\"detail\":\"stand-in\"}";
+
+        @Override public String list() { return "{\"freeBytes\":0,\"wifiOnly\":true,\"devices\":[]}"; }
+        @Override public String job() { return "{\"state\":\"none\"}"; }
+        @Override public String identify(ParcelFileDescriptor ipsw) { return NOT_YET; }
+        @Override public String startFile(ParcelFileDescriptor ipsw, String uri, long size) { return NOT_YET; }
+        @Override public String startDownload(String device, String url, boolean keepIpsw) { return NOT_YET; }
+        @Override public void setWifiOnly(boolean wifiOnly) { }
+        @Override public void cancel() { }
+        @Override public String resume() { return NOT_YET; }
+        @Override public void dismiss() { }
+        @Override public String eraseUserData(String device) { return NOT_YET; }
+        @Override public String deleteIos(String device) { return NOT_YET; }
+        @Override public String deleteIpsw(String device) { return NOT_YET; }
+        @Override public void listen(IToolListener listener) { }
+    };
 }
