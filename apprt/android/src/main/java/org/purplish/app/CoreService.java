@@ -187,7 +187,21 @@ public class CoreService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        sensors = new Sensors(this, new Sensors.Core() {
+            public void location(double lat, double lon, double accuracy, double alt, double speed, double course) {
+                nativeLocation(lat, lon, accuracy, alt, speed, course);
+            }
+            public void locationClear() { nativeLocationClear(); }
+            public void rotation(int quarterTurns) { }   // until app.h has purplish_app_rotation: upright phones need none
+        });
         resolvePrevious();
+    }
+
+    private Sensors sensors;
+
+    /** What the guest uses of the phone's location (and, for the screen's turn, sensors); nothing while not in front. */
+    private void followSensors(int wanted) {
+        main.post(() -> sensors.update(active ? wanted : 0));
     }
 
     @Override
@@ -207,6 +221,7 @@ public class CoreService extends Service {
 
     @Override
     public void onDestroy() {
+        sensors.update(0);
         if (network != null) getSystemService(ConnectivityManager.class).unregisterNetworkCallback(network);
         network = null;
         if (battery != null) unregisterReceiver(battery);
@@ -519,6 +534,7 @@ public class CoreService extends Service {
         // does that too, so only after a while.
         main.removeCallbacks(backgroundTrim);
         if (!a && launched) main.postDelayed(backgroundTrim, BACKGROUND_TRIM_MS);
+        if (!a) followSensors(0);
         if (a) {
             if (refused) main.post(this::foreground);
             pushStatus();
@@ -585,6 +601,7 @@ public class CoreService extends Service {
         }
         if (to == null) return;
         JSONObject s = status();
+        followSensors(s.optInt("wanted"));
         String key = s.optString("phase") + s.optInt("width") + "x" + s.optInt("height") + s.optBoolean("lit")
                 + s.optInt("wanted") + s.optString("install") + s.optBoolean("restarting") + s.optBoolean("running") + s.optBoolean("started") + s.optString("exit") + s.optString("fw");
         boolean send;

@@ -14,6 +14,16 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- a download or a build goes on with the screen off -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- The guest's camera and location (asked for by the UI when the guest first uses them). Only used while the app
+         is in front, so no foreground service type for them. Optional hardware: the guest does without. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+    <uses-feature android:name="android.hardware.location.network" android:required="false" />
 
     <!-- allowNativeHeapPointerTagging: the core keeps flag bits of its own in pointers.
          extractNativeLibs: the libraries are real files in the app's library folder. -->
