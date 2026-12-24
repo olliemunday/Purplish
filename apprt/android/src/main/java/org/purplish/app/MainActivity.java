@@ -56,7 +56,7 @@ public class MainActivity extends Activity implements FrameView.Core {
     private TextView status, toolView;
     private long toolSince;   // when a job of the package tool was started (0: none is watched)
     private FrameView screen;
-    private boolean bound, visible, view = true;
+    private boolean bound, visible, lost, view = true;
     private ICore core;
     private Bundle toStart;   // a start that waits for the binder
     private String toDo;      // a "do" that waits for it
@@ -75,19 +75,25 @@ public class MainActivity extends Activity implements FrameView.Core {
         @Override
         public void onServiceConnected(ComponentName name, IBinder service) {
             core = ICore.Stub.asInterface(service);
+            lost = false;
             connected();
         }
 
         @Override
         public void onServiceDisconnected(ComponentName name) {
-            core = null;   // Android makes the service anew, and calls onServiceConnected again
+            // Android makes the service anew by itself, but puts it off more and more (30 minutes seen) when its
+            // process has died a few times. A new bind from an app in front does it at once.
+            core = null;
+            lost = true;
+            // The Surface still counts the dead process as the one drawing into it, and refuses the next one
+            // ("already connected"): drop it, and connected() has a new one made.
+            screen.setVisibility(View.GONE);
+            if (visible) rebind();
         }
 
         @Override
         public void onBindingDied(ComponentName name) {
             onServiceDisconnected(name);
-            unbind();
-            bind();
         }
     };
 
@@ -180,7 +186,8 @@ public class MainActivity extends Activity implements FrameView.Core {
     protected void onStart() {
         super.onStart();
         visible = true;
-        bind();
+        if (lost) rebind();
+        else bind();
         setActive(true);
         main.post(polling);
     }
@@ -210,11 +217,17 @@ public class MainActivity extends Activity implements FrameView.Core {
         core = null;
     }
 
+    private void rebind() {
+        unbind();
+        bind();
+    }
+
     private void connected() {
         try {
             core.listen(listener);
             Surface s = screen.getHolder().getSurface();
             if (view && s.isValid()) core.setSurface(s);
+            screen.setVisibility(view ? View.VISIBLE : View.INVISIBLE);   // surfaceChanged follows a new one
             core.setActive(visible);
             Bundle options = toStart;
             toStart = null;
@@ -271,7 +284,7 @@ public class MainActivity extends Activity implements FrameView.Core {
         toStop = false;
         if (core == null) {
             toStart = options;
-            bind();
+            rebind();
             return;
         }
         try {
@@ -293,7 +306,7 @@ public class MainActivity extends Activity implements FrameView.Core {
     private void stop() {
         if (core == null) {
             toStop = true;
-            bind();
+            rebind();
             return;
         }
         toStop = false;

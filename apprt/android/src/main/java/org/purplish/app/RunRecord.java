@@ -27,6 +27,8 @@ final class RunRecord {
     private static final long MIN_RUN_MS = 10_000;   // a guest that restarts sooner than this is not started again
     private static final long RECORD_WAIT_MS = 15_000;   // longest wait for Android to complete an exit record
 
+    private static boolean askedToStop;
+
     private RunRecord() {}
 
     /** How the last run ended ("" when none did), whether it was asked to, and whether to start it again. */
@@ -36,10 +38,10 @@ final class RunRecord {
         Bundle restart;   // the options to boot again with, after a guest restart; else null
     }
 
-    static void running(Context c, Bundle options) {
+    static synchronized void running(Context c, Bundle options) {
         try {
             write(c, "run.json", new JSONObject().put("pid", Process.myPid()).put("since", System.currentTimeMillis())
-                    .put("options", toJson(options)));
+                    .put("asked", askedToStop).put("options", toJson(options)));
         } catch (JSONException | IOException e) {
             Log.e(CoreService.TAG, "core: cannot write the run record", e);
         }
@@ -47,6 +49,7 @@ final class RunRecord {
 
     /** Somebody asked this run to stop: it is not started again, whatever status it ends with. */
     static synchronized void stopping(Context c) {
+        askedToStop = true;   // also when the launch has not written its record yet
         note(c, "asked", Boolean.TRUE);
     }
 
@@ -64,10 +67,12 @@ final class RunRecord {
         }
     }
 
-    /** The record of a run whose process is gone and has not been looked up yet, else null. */
+    /**
+     * The record of a run that has not been looked up yet, else null. Only before this process has started a run of its
+     * own: what is there then is an earlier process's.
+     */
     static JSONObject unresolved(Context c) {
-        JSONObject run = read(c, "run.json");
-        return run == null || run.optInt("pid") == Process.myPid() ? null : run;
+        return read(c, "run.json");
     }
 
     /** What an earlier process found out. */

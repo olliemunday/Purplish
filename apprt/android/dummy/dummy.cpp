@@ -332,7 +332,7 @@ extern "C" __attribute__((visibility("default"))) int purplish_tool_main(int arg
     if (rest.size() != 2 || rest[0] != "plan" || rest[1] == "none:x") return refuse("unknown device or command");
     const int fd = take();
     if (fd < 0) return refuse(rest[1] + " is in use");
-    std::string args = "\"ios-user\",\"--root\",\"/nowhere/rootfs\",\"--overlay\",\"/nowhere/overlay\",\"--profile\"," +
+    std::string args = "\"ios-user\",\"--headless\",\"--root\",\"/nowhere/rootfs\",\"--overlay\",\"/nowhere/overlay\",\"--profile\"," +
                        quoted(rest[1]);
     for (const std::string& a : extra) args += "," + quoted(a);
     const char* gl = getenv("PURPLISH_GL");

@@ -128,7 +128,8 @@ public class CoreService extends Service {
     private final Object ui = new Object();
     private ICoreListener listener;
     private IBinder.DeathRecipient listenerDeath;
-    private volatile boolean active;
+    private static final Object activeLock = new Object();
+    private static volatile boolean active;   // of the process, as the core is
     private Handler statusThread;
     private String sentKey = "";
 
@@ -224,6 +225,7 @@ public class CoreService extends Service {
             return START_NOT_STICKY;
         }
         if (ACTION_START.equals(action)) {
+            claim();   // start() has, unless this process is not the one it was asked in
             foreground();
             Bundle options = intent.getBundleExtra("options");
             boot(options == null ? new Bundle() : options);
@@ -392,7 +394,9 @@ public class CoreService extends Service {
         new File(files, "ov").mkdirs();
         File work = new File(files, "work");
         work.mkdirs();
-        nativeSetActive(active);
+        synchronized (activeLock) {
+            nativeSetActive(active);
+        }
         boolean known = overlay != null && root != null;
         launched = true;
         rc = nativeStart(getApplicationInfo().nativeLibraryDir + "/libpurplish.so", argv.toArray(new String[0]),
@@ -486,12 +490,12 @@ public class CoreService extends Service {
     };
 
     private void setActive(boolean a) {
-        synchronized (ui) {
+        synchronized (activeLock) {
             if (active == a) return;
             active = a;
+            Log.i(TAG, "core: the app is " + (a ? "in front" : "in the background"));
+            nativeSetActive(a);
         }
-        Log.i(TAG, "core: the app is " + (a ? "in front" : "in the background"));
-        nativeSetActive(a);
         // The iPhone app frees what it can when it goes to the background. Here another activity (a file picker)
         // does that too, so only after a while.
         main.removeCallbacks(backgroundTrim);
@@ -637,10 +641,10 @@ public class CoreService extends Service {
 
     private boolean shutDown(boolean force) {
         if (!isClaimed()) return false;
-        RunRecord.stopping(this);
         int asked = launched ? nativeShutDown(force) : 0;
         Log.i(TAG, "core: shut down" + (force ? ", forced" : "") + (asked == 1 ? "" : ": the core cannot be asked"));
         if (asked != 1 && !force) return false;
+        RunRecord.stopping(this);
         try {
             startService(new Intent(this, CoreService.class).setAction(ACTION_ENDING));
         } catch (IllegalStateException e) {   // in the background: the new process finds the run was asked to stop
