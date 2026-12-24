@@ -123,6 +123,19 @@ guest_tests() {
     echo "  $(cut -f1 "$W/out/tests/results.tsv" 2>/dev/null | wc -l) programs, $((SECONDS - s)) s"
 }
 
+# The saved screens against tools/picture-refs, on the check that tools/android-gate.sh uses too.
+pictures() {
+    local gl screen out
+    for gl in off on; do
+        for screen in home lock; do
+            out=$(python3 "$ROOT/tools/picture_check.py" "$screen" "$W/out/boot/gl-$gl/png/$screen.png" \
+                "$ROOT/tools/picture-refs/ios6.1.4-n41ap-$screen-gl-$gl.txt" 2>&1) ||
+                fail "boot: GL $gl $screen.png is not the expected picture ($out)"
+            echo "  GL $gl $out"
+        done
+    done
+}
+
 boots() {
     echo "== boots"
     local base=$W/overlay-base gl s
@@ -136,12 +149,8 @@ boots() {
             fail "boot: GL $gl did not reach Home ($W/logs/boot-$gl.log)"
         echo "  GL $gl: $((SECONDS - s)) s"
     done
-    # compare.py also looks for test results; hand it the boot folders alone.
-    mkdir -p "$W/bootcmp" && ln -sfn "$W/out/boot" "$W/bootcmp/boot"
-    python3 "$BASE/compare.py" "$BASE/mac" "$W/bootcmp" > "$W/logs/compare-boot.log" 2>&1
-    local line
-    while IFS= read -r line; do fail "${line#PROBLEM: }"; done < <(grep '^PROBLEM: boot' "$W/logs/compare-boot.log")
-    grep -q '^compare: ' "$W/logs/compare-boot.log" || fail "boot: compare.py failed ($W/logs/compare-boot.log)"
+    pictures
+
 }
 
 folders() {
