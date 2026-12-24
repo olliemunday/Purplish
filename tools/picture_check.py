@@ -9,7 +9,7 @@
 REFERENCE is a PNG or a reference file (tools/picture-refs): the mean R, G and B of each of 32x57 cells.
 A picture passes if the mean difference over the cells is at most 3 and at most 1.2 % of them differ by more than 30
 in some channel. What changes by itself is left out: on Home the status bar (clock, battery) and the date on the
-Calendar icon; on the lock screen the status bar, the clock and the date.
+Calendar icon; on the lock screen the status bar, the clock, the date and the moving shine on "slide to unlock".
 """
 import os
 import struct
@@ -19,7 +19,7 @@ import zlib
 GW, GH = 32, 57
 MAX_MEAN, MAX_CHANGED = 3.0, 1.2
 # (first column, last column, first row, last row), in cells
-MASKS = {"home": [(0, 31, 0, 2), (10, 13, 4, 8)], "lock": [(0, 31, 0, 12)]}
+MASKS = {"home": [(0, 31, 0, 2), (10, 13, 4, 8)], "lock": [(0, 31, 0, 12), (9, 23, 51, 52)]}
 
 
 def read_png(path):
