@@ -136,7 +136,10 @@ private:
             AAudioStream* s = nullptr;
             r = AAudioStreamBuilder_openStream(b, &s);
             AAudioStreamBuilder_delete(b);
-            if (r != AAUDIO_OK) continue;
+            if (r != AAUDIO_OK) {
+                delete link;   // there is no stream to call back about
+                continue;
+            }
             if (AAudioStream_getFormat(s) != AAUDIO_FORMAT_PCM_I16 || AAudioStream_getChannelCount(s) != 2 ||
                 AAudioStream_getSampleRate(s) != (int32_t)rate_) {
                 what = "format";
