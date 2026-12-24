@@ -116,6 +116,8 @@ public class CoreService extends Service {
     private static boolean claimed;           // a start was accepted; guarded by CoreService.class
     private static volatile boolean launched; // the library is being loaded or runs
     private static volatile boolean started;  // its thread was made
+    // The last run ended in a guest restart and the boot that follows has not begun.
+    private static volatile boolean restarting;
     private static volatile String runningFw = "";
     private static volatile int port;
     private static volatile RunRecord.End ended;   // the last run before this process's
@@ -236,7 +238,7 @@ public class CoreService extends Service {
             new Thread(() -> {
                 RunRecord.End end = awaitPrevious();
                 main.post(() -> {
-                    if (end != null && end.restart != null && claim()) {
+                    if (end != null && end.restart != null && restarting && claim()) {
                         Log.i(TAG, "core: iOS restarted, booting it again");
                         foreground();
                         boot(end.restart);
@@ -294,6 +296,7 @@ public class CoreService extends Service {
             unclaim();
             return false;
         }
+        restarting = false;   // a boot the client asked for is not the restart
         pushStatus();
         return true;
     }
@@ -583,7 +586,7 @@ public class CoreService extends Service {
         if (to == null) return;
         JSONObject s = status();
         String key = s.optString("phase") + s.optInt("width") + "x" + s.optInt("height") + s.optBoolean("lit")
-                + s.optInt("wanted") + s.optString("install") + s.optBoolean("running") + s.optBoolean("started") + s.optString("exit") + s.optString("fw");
+                + s.optInt("wanted") + s.optString("install") + s.optBoolean("restarting") + s.optBoolean("running") + s.optBoolean("started") + s.optString("exit") + s.optString("fw");
         boolean send;
         synchronized (ui) {
             send = to == listener && !key.equals(sentKey);
@@ -609,13 +612,23 @@ public class CoreService extends Service {
                     .put("phase", isClaimed() ? "starting" : "ended").put("width", 0).put("height", 0)
                     .put("lit", false).put("frames", 0).put("presented", 0).put("wanted", 0).put("error", "");
             RunRecord.End end = ended;
-            if (install != null) s.put("install", new JSONObject(install));
-            return s.put("fw", runningFw).put("running", isClaimed()).put("started", started).put("pid", Process.myPid()).put("api", port)
+            if (install != null) s.put("install", appNames(new JSONObject(install)));
+            return s.put("restarting", restarting && !started).put("fw", runningFw).put("running", isClaimed()).put("started", started).put("pid", Process.myPid()).put("api", port)
                     .put("exit", end == null ? "" : end.text).put("exitAsked", end != null && end.asked)
                     .put("log", lastLogLine());
         } catch (JSONException e) {
             throw new IllegalStateException("the core's status is not JSON", e);
         }
+    }
+
+    // The core names an app by the file installApp() made for it.
+    private static JSONObject appNames(JSONObject install) throws JSONException {
+        for (String key : new String[] {"now", "last"}) {
+            String name = install.optString(key);
+            if (name.regionMatches(true, name.length() - 4, ".ipa", 0, 4))
+                install.put(key, name.substring(0, name.length() - 4));
+        }
+        return install;
     }
 
     private static String utf8(byte[] b) {
@@ -668,7 +681,12 @@ public class CoreService extends Service {
     // ---- ending ----
 
     private boolean shutDown(boolean force) {
-        if (!isClaimed()) return false;
+        if (!isClaimed()) {
+            if (!restarting) return false;
+            restarting = false;   // the boot after the restart has not been made yet: leave it unmade
+            pushStatus();
+            return true;
+        }
         RunRecord.stopping(this);   // first: the core can be gone before this returns
         int asked = launched ? nativeShutDown(force) : 0;
         Log.i(TAG, "core: shut down" + (force ? ", forced" : "") + (asked == 1 ? "" : ": the core cannot be asked"));
@@ -716,6 +734,7 @@ public class CoreService extends Service {
         Context app = getApplicationContext();
         new Thread(() -> {
             ended = RunRecord.resolve(app, run);
+            restarting = ended.restart != null && !isClaimed();
             Log.i(TAG, "core: the last run: " + (ended.text.startsWith("cannot start") ? "cannot start" : ended.text)
                     + (ended.asked ? ", as asked" : ""));
             resolved.countDown();

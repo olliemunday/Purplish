@@ -17,6 +17,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.Surface;
@@ -242,8 +243,11 @@ public class MainActivity extends Activity implements FrameView.Core {
     @Override
     public void surface(Surface s) {
         if (core == null || s != null && !view) return;
+        long from = SystemClock.uptimeMillis();
         try {
-            core.setSurface(s);
+            core.setSurface(s);   // returns when the core has let go of the old one
+            Log.i(CoreService.TAG, "activity: surface " + (s == null ? "taken away" : "given") + " in "
+                    + (SystemClock.uptimeMillis() - from) + " ms");
         } catch (RemoteException ignored) {
         }
     }
@@ -378,6 +382,7 @@ public class MainActivity extends Activity implements FrameView.Core {
             say(exit.isEmpty() ? "not running" : "not running; last run: " + exit);
         String state = !running ? "phase=" + phase : "phase=" + phase + " lit=" + s.optBoolean("lit") + " "
                 + s.optInt("width") + "x" + s.optInt("height") + " wanted=" + s.optInt("wanted");
+        if (s.optBoolean("restarting")) state += " restarting";
         if (!state.equals(sawState)) {
             sawState = state;
             Log.i(CoreService.TAG, "activity: status " + state);

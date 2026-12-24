@@ -212,6 +212,8 @@ part_restart() {
         fail "  core pid '$(corepid)', was $pid"
     expect "  and the screen follows it" "activity: running, pid $(corepid)"
     logged "  the screen has its window again" "dummy: first frame in the window"
+    expect "  the status said restarting in between" "activity: status phase=.* restarting"
+    has "  and not once booted" "$(status)" '"restarting":false'
 
     fresh
     run "$API --exit 3 --after 3"
@@ -219,6 +221,7 @@ part_restart() {
     sleep 4
     [ "$(corelog | grep -c 'IOSUSER_RESTARTED=1')" = 0 ] && pass "  too soon: not booted again" ||
         fail "  booted again after 3 s"
+    has "  nor said to be restarting" "$(status)" '"restarting":false'
 
     # "more" is for one boot: the restart leaves it out.
     fresh
@@ -401,7 +404,7 @@ part_host() {
     mark
     ask 'install:@files@/refuse🎮.ipa'
     expect "  and in a reason" "activity: install: the dummy refuses refuse🎮.ipa"
-    has "  and in the status" "$(status)" '"install":\{"waiting":0,"now":"","done":2,"failed":2,"last":"Café🎮.ipa"'
+    has "  and in the status" "$(status)" '"install":\{"waiting":0,"now":"","done":2,"failed":2,"last":"Café🎮"'
     [ -z "$(sh_ run-as $PKG ls cache/ipa)" ] && pass "  no copy is left" || fail "  copies left in cache/ipa"
 }
 
