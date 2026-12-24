@@ -104,15 +104,22 @@ public class ToolService extends Service {
     }
 
     private static void writeText(File f, String text) {
+        // On a full disk the job's reserve (host_jobs) is given up: a cancel still has to be written.
+        if (!tryWrite(f, text) && new File(f.getParentFile(), "job.reserve").delete()) tryWrite(f, text);
+    }
+
+    private static boolean tryWrite(File f, String text) {
         AtomicFile a = new AtomicFile(f);
         FileOutputStream o = null;
         try {
             o = a.startWrite();
             o.write(text.getBytes(StandardCharsets.UTF_8));
             a.finishWrite(o);
+            return true;
         } catch (IOException e) {
             Log.e(TAG, "cannot write " + f, e);
             if (o != null) a.failWrite(o);
+            return false;
         }
     }
 

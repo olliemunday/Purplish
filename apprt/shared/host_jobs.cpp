@@ -27,6 +27,9 @@ namespace plist = plat::plist;
 
 constexpr const char* kPickedCopy = "/downloads/picked.ipsw.tmp";
 constexpr uint64_t kCopyReserve = 100ull << 20;   // left free while a picked file is copied
+// A file of this size beside the job's state, given up when the job ends: on a full disk the state that says so, and
+// what its owner writes then, still fit.
+constexpr const char* kReserve = "/job.reserve";
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 void nap(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
@@ -663,10 +666,17 @@ std::string run_job(const Host& h, const JobRequest& r, Failure* why) {
     Watch watch(r.control_file);
     Report report(r);
     *why = Failure();
+    const std::string reserve = h.state_dir + kReserve;
+    if (FILE* f = fopen(reserve.c_str(), "wb")) {
+        const std::vector<char> zeros(256 << 10, 0);
+        fwrite(zeros.data(), 1, zeros.size(), f);
+        fclose(f);
+    }
     std::string end = stopped(watch.poll_now());
     if (end.empty()) end = r.download ? download_job(h, r, watch, report, why) : file_job(h, r, watch, report, why);
     if (end.empty()) end = "done";
     if (end == "failed") h.say("job failed (" + why->code + "): " + why->detail);
+    unlink(reserve.c_str());
     report.state(end, end == "failed" ? *why
                       : end == "cancelled" ? fail("cancelled", "Cancelled.")
                       : end == "paused" ? fail("interrupted", "Paused.")
@@ -758,6 +768,7 @@ Failure delete_ipsw(const Host& h, const Device& d) {
 }
 
 void tidy(const Host& h) {
+    unlink((h.state_dir + kReserve).c_str());
     unlink((h.state_dir + kPickedCopy).c_str());
     for (const Device& d : devices()) {
         if (!exists(h.state_dir + "/" + d.package + ".work")) continue;
