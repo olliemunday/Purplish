@@ -31,10 +31,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.TimeZone;
 
 /**
@@ -56,10 +55,13 @@ public class CoreService extends Service {
     private static final int NOTIFICATION = 1;
     private static final int LOGS_KEPT = 5;
 
-    private static native int nativeStart(String lib, String[] argv, String log, String dir);
+    private static native int nativeLog(String log, String dir);
+
+    static native int nativePlan(String lib, String[] argv);
+
+    private static native int nativeStart(String lib, String[] argv);
 
     /** flock() on the package's lock file, held until this process ends. 0, or an errno value. */
-    private static native int nativeLock(String path);
 
     /** purplish_core_network_changed(): new DNS servers, comma separated, or null to keep them. */
     private static native void nativeNetworkChanged(String dns);
@@ -175,6 +177,8 @@ public class CoreService extends Service {
         writeToken(files, token);
 
         System.loadLibrary("corelaunch");
+        int rc = nativeLog(log.getPath(), files.getPath());
+        if (rc != 0) throw new IOException(log + ": errno " + rc);
         List<String> argv = arguments(extras, files);
         int at = argv.indexOf("--api");
         if (at >= 0 && at + 1 < argv.size()) {
@@ -182,10 +186,11 @@ public class CoreService extends Service {
             port = Integer.parseInt(v.substring(v.lastIndexOf(':') + 1));
         }
         new File(files, "ov").mkdirs();
-        int rc = nativeStart(getApplicationInfo().nativeLibraryDir + "/libpurplish.so", argv.toArray(new String[0]),
-                log.getPath(), files.getPath());
+        rc = nativeStart(getApplicationInfo().nativeLibraryDir + "/libpurplish.so", argv.toArray(new String[0]));
         if (rc != 0) throw new IOException("nativeStart: errno " + rc);
-        startedWith = new Bundle(extras);
+        Bundle again = new Bundle(extras);
+        again.remove("install");   // a restarted iOS does not install it a second time
+        startedWith = again;
         started = true;
         watchNetwork();
         Log.i(TAG, "core: started in pid " + Process.myPid() + ", log " + log);
@@ -196,10 +201,12 @@ public class CoreService extends Service {
     /**
      * The core's arguments. "args" gives them all. Else the package is the folder "package", else files/fw/&lt;fw>,
      * else what the tool built in files/state for the device of that name ("ios6.1.6-n81ap" is ios6.1.6:n81ap).
-     * For the first and the last the shared host logic answers (BootPlan), with its overlay and environment.
+     * For the first and the last the shared host logic answers (BootPlan), with its overlay and environment, and
+     * "install" names an IPA to install once iOS runs. A "package" with no "fw" says itself which device it is for.
      * files/fw/&lt;fw> holds only a rootfs, pushed by tools/android-device.sh: the arguments are this class's own.
      */
     private List<String> arguments(Bundle extras, File files) throws Exception {
+        boolean named = extras.containsKey("fw");
         String args = extras.getString("args", "").trim(), fw = extras.getString("fw", "ios6.1.4-n41ap");
         String pkg = extras.getString("package", "").replace("@files@", files.getPath());
         if (args.isEmpty() && pkg.isEmpty() && new File(files, "fw/" + fw).isDirectory())
@@ -210,18 +217,13 @@ public class CoreService extends Service {
             for (String a : args.split("\\s+")) argv.add(a.replace("@files@", files.getPath()));
             return argv;
         }
-        Map<String, String> own = new HashMap<>();
-        for (String k : extras.keySet())
-            if (k.startsWith("env.PURPLISH_") || k.startsWith("env.IOSUSER_"))
-                own.put(k.substring(4), extras.getString(k, ""));
-        if (extras.containsKey("gl")) own.put("PURPLISH_GL", extras.getString("gl"));
+        if (extras.containsKey("gl")) setenv("PURPLISH_GL", extras.getString("gl"));
         // --on-reboot exit: the core's own restart is an execv of itself, which in an app is app_process.
-        BootPlan plan = BootPlan.of(this, profile(fw), pkg, own, "--on-reboot", "exit", "--api", "127.0.0.1:" + PORT);
+        List<String> extra = new ArrayList<>(Arrays.asList("--on-reboot", "exit", "--api", "127.0.0.1:" + PORT));
+        String install = extras.getString("install", "").replace("@files@", files.getPath());
+        if (!install.isEmpty()) extra.addAll(Arrays.asList("--install", install));
+        BootPlan plan = BootPlan.of(this, pkg.isEmpty() || named ? profile(fw) : "", pkg, extra);
         plan.apply();
-        if (!plan.lock.isEmpty()) {
-            int err = nativeLock(plan.lock);
-            if (err != 0) throw new IOException(plan.lock + ": errno " + err + " (a build or an erase is running?)");
-        }
         return plan.argv;
     }
 

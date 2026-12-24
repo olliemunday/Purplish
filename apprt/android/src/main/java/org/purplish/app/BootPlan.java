@@ -5,83 +5,74 @@ import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 
 /**
- * What `purplish boot` answers for a package: it makes the overlay, and libbootplan.so (cpp/bootplan.c) hands back
- * the arguments and the environment it would have started the core with.
+ * What the shared host logic says to start: `purplish plan`, run in this process. It never builds or downloads
+ * (--no-build), and this process keeps the device's lock from before the package is read until it ends.
  */
 final class BootPlan {
     final List<String> argv = new ArrayList<>();
-    final Map<String, String> env = new HashMap<>();
-    String lock = "";
+    private final Map<String, String> env = new HashMap<>();   // a null value: must not be set
 
     /**
-     * device: "ios6.1.6:n81ap". pkg: a package folder of one's own (rootfs, DeviceTree.bin, overlay-base), or ""
-     * for the one the tool built in files/state. own: environment the shared logic has to see (PURPLISH_GL ...).
-     * extra: core arguments after the plan's, so they win.
+     * device "": the package says which. pkg "": what the tool built in files/state. extra: core arguments after the
+     * plan's, so they win. The app's environment is already this process's.
      */
-    static BootPlan of(Context c, String device, String pkg, Map<String, String> own, String... extra)
-            throws IOException, InterruptedException {
-        File files = c.getFilesDir(), out = new File(c.getCacheDir(), "bootplan");
-        File log = new File(c.getCacheDir(), "bootplan.log");
+    static BootPlan of(Context c, String device, String pkg, List<String> extra) throws IOException, JSONException {
+        File files = c.getFilesDir(), out = new File(c.getCacheDir(), "plan.json");
         out.delete();
         final long t0 = System.currentTimeMillis();
-        String libs = c.getApplicationInfo().nativeLibraryDir;
-        List<String> run = new ArrayList<>(List.of(libs + "/libbootplan.so", "plan", libs + "/libpurplish.so",
-                "--state", new File(files, "state").getPath(), "--headless",
-                // A package that is not there is an error. This keeps `boot` from downloading one instead.
-                "--ipsw", "/dev/null/none"));
+        List<String> run = new ArrayList<>(Arrays.asList("purplish", "--state", new File(files, "state").getPath(),
+                "--no-build", "--headless", "--hold-lock", "--out", out.getPath()));
         File guest = new File(files, "guest");
-        if (guest.isDirectory()) run.addAll(List.of("--resources", guest.getPath()));
-        if (!pkg.isEmpty()) run.addAll(List.of("--package", pkg));
-        run.addAll(List.of("boot", device, "--"));
-        run.addAll(List.of(extra));
+        if (guest.isDirectory()) run.addAll(Arrays.asList("--resources", guest.getPath()));
+        if (!pkg.isEmpty()) run.addAll(Arrays.asList("--package", pkg));
+        run.add("plan");
+        if (!device.isEmpty()) run.add(device);
+        run.add("--");
+        run.addAll(extra);
 
-        ProcessBuilder pb = new ProcessBuilder(run).redirectErrorStream(true).redirectOutput(log);
-        Map<String, String> given = new HashMap<>(own);
-        given.put("HOME", files.getPath());
-        given.put("TMPDIR", c.getCacheDir().getPath());
-        given.put("BOOTPLAN_OUT", out.getPath());
-        pb.environment().clear();
-        pb.environment().putAll(given);
-        Process p = pb.start();
-        if (!p.waitFor(300, TimeUnit.SECONDS)) {
-            p.destroy();
-            throw new IOException("purplish boot did not end");
+        int rc = CoreService.nativePlan(c.getApplicationInfo().nativeLibraryDir + "/libpurplish.so",
+                run.toArray(new String[0]));
+        String said;
+        try (InputStream in = new FileInputStream(out)) {
+            said = new String(Guest.readAll(in), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IOException("purplish plan: exit " + rc + " and no answer (see core.log)", e);
+        } finally {
+            out.delete();   // it holds the API token
         }
-        String said = new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8).trim();
-        for (String line : said.split("\n"))
-            if (!line.isEmpty()) Log.i(CoreService.TAG, "core: " + line);
-        if (p.exitValue() != 0 || !out.isFile())
-            throw new IOException("purplish boot " + device + ": " + said.substring(said.lastIndexOf('\n') + 1));
+        JSONObject json = new JSONObject(said);
+        JSONArray lines = json.getJSONArray("log");
+        for (int i = 0; i < lines.length(); i++) Log.i(CoreService.TAG, "core: " + lines.getString(i));
+        if (rc != 0 || !json.getBoolean("ok"))
+            throw new IOException("purplish plan " + device + ": " + json.getString("error"));
 
-        Log.i(CoreService.TAG, "core: purplish boot " + device + " took " + (System.currentTimeMillis() - t0) + " ms");
         BootPlan plan = new BootPlan();
-        boolean whole = false;
-        for (String r : new String(Files.readAllBytes(out.toPath()), StandardCharsets.UTF_8).split("\0")) {
-            if (r.isEmpty()) continue;
-            String v = r.substring(1);
-            int eq = v.indexOf('=');
-            if (r.charAt(0) == 'A') plan.argv.add(v);
-            else if (r.charAt(0) == 'L') plan.lock = v;
-            else if (r.charAt(0) == '.') whole = true;
-            else if (eq > 0 && !List.of("HOME", "TMPDIR", "BOOTPLAN_OUT").contains(v.substring(0, eq)))
-                plan.env.put(v.substring(0, eq), v.substring(eq + 1));
+        JSONArray argv = json.getJSONArray("argv");
+        for (int i = 0; i < argv.length(); i++) plan.argv.add(argv.getString(i));
+        JSONObject env = json.getJSONObject("env");
+        for (Iterator<String> names = env.keys(); names.hasNext(); ) {
+            String name = names.next();
+            plan.env.put(name, env.isNull(name) ? null : env.getString(name));
         }
-        if (!whole || plan.argv.isEmpty()) throw new IOException("purplish boot " + device + ": no plan");
-        // What the shared logic unset: of what it was given, what did not come back.
-        String all = "\0" + new String(Files.readAllBytes(out.toPath()), StandardCharsets.UTF_8);
-        for (String name : own.keySet())
-            if (!all.contains("\0E" + name + "=")) plan.env.put(name, null);
+        Log.i(CoreService.TAG, "core: purplish plan " + json.getString("device") + " took "
+                + (System.currentTimeMillis() - t0) + " ms");
         return plan;
     }
 

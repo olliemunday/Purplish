@@ -199,6 +199,36 @@ lockis free "and free once the core ended"
 start "--ez start true --es fw none-x"
 logged "plan that fails" "core: cannot start: .*unknown device"
 
+# The plan holds the lock from before the package is read, so a second starter is told, never both.
+planned="--ez start true --es fw dummy9.9-x1ap"
+fresh
+start "--esa tool hold,8"
+expect "a job holds the lock" "activity: tool: starting hold 8"
+sleep 1
+mark
+start "$planned"
+logged "a start under a held lock is refused" "core: cannot start: .*dummy9.9:x1ap is in use"
+[ -z "$(corepid)" ] && echo "ok     and no core is left" || { echo "FAIL a core is running"; fails=$((fails + 1)); }
+expect "  the job ends" "activity: tool: exit 0 " 30
+fresh
+start "$planned"
+expect "plan boot again" "activity: running, pid [0-9]+"
+mark
+start "--esa tool hold,1"
+expect "a job while iOS runs is refused" "activity: tool: exit 1 "
+# Both at once: exactly one of them gets it.
+for round in 1 2 3; do
+    fresh
+    adbs shell "am start -n $PKG/.MainActivity --esa tool hold,6 >/dev/null; am start -n $PKG/.MainActivity $planned >/dev/null" </dev/null
+    sleep 4
+    refused=0
+    corelog | grep -q 'cannot start: .*is in use' && refused=$((refused + 1))
+    adbs shell run-as $PKG cat files/log/tool.log.res </dev/null 2>/dev/null | grep -q '^1 ' && refused=$((refused + 1))
+    [ $refused = 1 ] && echo "ok   a race, round $round: one of the two is refused" ||
+        { echo "FAIL race round $round: $refused refused"; fails=$((fails + 1)); }
+    sleep 4
+done
+
 n=$(adbs shell run-as $PKG ls files/log </dev/null | grep -c '^core')
 [ "$n" = 5 ] && echo "ok   5 logs kept" || { echo "FAIL logs kept: $n"; fails=$((fails + 1)); }
 fresh

@@ -1,6 +1,7 @@
-// libcorelaunch.so: starts libpurplish.so's purplish_core_main() on a thread of its own, inside the :core
-// process (CoreService.java). The environment is already set when this runs; the core library is loaded
-// here, on the new thread, because it reads variables in static constructors.
+// libcorelaunch.so: what CoreService.java needs of libpurplish.so inside the :core process. It runs the package
+// tool once for the boot's plan (purplish_tool_main), then the core (purplish_core_main), each on a thread of its
+// own. The app's environment is set before either; the plan's is added before the core starts. The library is loaded
+// for the plan already, so the few IOSUSER_* switches the core reads in static constructors do not see the plan's.
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -8,10 +9,10 @@
 #include <jni.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <unistd.h>
 
 #define TAG "purplish"
@@ -84,26 +85,37 @@ static char *dup_jstring(JNIEnv *env, jstring s) {
     return d;
 }
 
-// Returns 0, or an errno value when nothing was started. Once per process.
-JNIEXPORT jint JNICALL Java_org_purplish_app_CoreService_nativeStart(JNIEnv *env, __attribute__((unused)) jclass cls, jstring jlib,
-                                                                     jobjectArray jargv, jstring jlog,
-                                                                     jstring jdir) {
-    static int started;
-    if (started) return EALREADY;
-
-    static struct start s;
-    s.lib = dup_jstring(env, jlib);
-    s.argc = (*env)->GetArrayLength(env, jargv);
-    s.argv = calloc((size_t)s.argc + 1, sizeof *s.argv);
-    char *log = dup_jstring(env, jlog), *dir = dup_jstring(env, jdir);
-    if (!s.lib || !s.argv || !log || !dir) return ENOMEM;
-    for (int i = 0; i < s.argc; i++) {
+// lib, argc and argv from Java; argv ends with NULL. 0, or ENOMEM.
+static int dup_start(JNIEnv *env, jstring jlib, jobjectArray jargv, struct start *s) {
+    s->lib = dup_jstring(env, jlib);
+    s->argc = (*env)->GetArrayLength(env, jargv);
+    s->argv = calloc((size_t)s->argc + 1, sizeof *s->argv);
+    if (!s->lib || !s->argv) return ENOMEM;
+    for (int i = 0; i < s->argc; i++) {
         jstring a = (*env)->GetObjectArrayElement(env, jargv, i);
-        s.argv[i] = dup_jstring(env, a);
+        s->argv[i] = dup_jstring(env, a);
         (*env)->DeleteLocalRef(env, a);
-        if (!s.argv[i]) return ENOMEM;
+        if (!s->argv[i]) return ENOMEM;
     }
+    return 0;
+}
 
+// The core's thread and the plan's: 8 MB of stack. Returns 0 or an errno value.
+static int start_thread(pthread_t *t, void *(*run)(void *), void *arg, int detached) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, CORE_STACK);
+    pthread_attr_setdetachstate(&attr, detached ? PTHREAD_CREATE_DETACHED : PTHREAD_CREATE_JOINABLE);
+    const int rc = pthread_create(t, &attr, run, arg);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+// The app's working folder and log, before the plan and the core. Returns 0 or an errno value.
+JNIEXPORT jint JNICALL Java_org_purplish_app_CoreService_nativeLog(JNIEnv *env, __attribute__((unused)) jclass cls,
+                                                                   jstring jlog, jstring jdir) {
+    char *log = dup_jstring(env, jlog), *dir = dup_jstring(env, jdir);
+    if (!log || !dir) return ENOMEM;
     signal(SIGPIPE, SIG_IGN);
     if (chdir(dir)) return errno;   // an app starts in "/", which it cannot write
     const int fd = open(log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
@@ -115,36 +127,52 @@ JNIEXPORT jint JNICALL Java_org_purplish_app_CoreService_nativeStart(JNIEnv *env
     setvbuf(stderr, NULL, _IONBF, 0);
     free(log);
     free(dir);
-
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, CORE_STACK);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t t;
-    const int rc = pthread_create(&t, &attr, core_thread, &s);
-    pthread_attr_destroy(&attr);
-    if (!rc) started = 1;
-    return rc;
+    return 0;
 }
 
-// The shared host logic takes this lock around everything that writes a package: while iOS runs from it, a build
-// or an erase is refused. The descriptor stays open until the process ends.
-JNIEXPORT jint JNICALL Java_org_purplish_app_CoreService_nativeLock(JNIEnv *env, __attribute__((unused)) jclass cls,
-                                                                    jstring jpath) {
-    char *path = dup_jstring(env, jpath);
-    if (!path) return ENOMEM;
-    const int fd = open(path, O_RDWR | O_CLOEXEC);
-    free(path);
-    if (fd < 0) return errno;
-    for (int i = 0; flock(fd, LOCK_EX | LOCK_NB); i++) {   // status() holds it for an instant
-        if (errno != EWOULDBLOCK || i == 10) {
-            const int err = errno;
-            close(fd);
-            return err;
-        }
-        usleep(20000);
+typedef int (*tool_main_fn)(int argc, char **argv);   // native/plat/android/tool_entry.cpp
+
+static void *tool_thread(void *p) {
+    struct start *s = p;
+    void *h = dlopen(s->lib, RTLD_NOW | RTLD_LOCAL);
+    tool_main_fn tool = h ? (tool_main_fn)dlsym(h, "purplish_tool_main") : NULL;
+    if (!tool) {
+        const char *e = dlerror();
+        fprintf(stderr, "launcher: purplish_tool_main: %s\n", e ? e : "not there");
+        return (void *)(intptr_t)(h ? EXIT_NO_ENTRY : EXIT_NO_LIBRARY);
     }
-    return 0;
+    const int rc = tool(s->argc, s->argv);
+    fflush(NULL);
+    return (void *)(intptr_t)rc;
+}
+
+// Runs the package tool (`purplish ... plan`) in this process and returns its exit code: with --hold-lock, the
+// device's lock is this process's from before the package is read until the process ends.
+JNIEXPORT jint JNICALL Java_org_purplish_app_CoreService_nativePlan(JNIEnv *env, __attribute__((unused)) jclass cls,
+                                                                    jstring jlib, jobjectArray jargv) {
+    struct start s;
+    if (dup_start(env, jlib, jargv, &s)) return ENOMEM;
+    pthread_t t;
+    void *rc = (void *)(intptr_t)EXIT_NO_LIBRARY;
+    if (!start_thread(&t, tool_thread, &s, 0)) pthread_join(t, &rc);
+    for (int i = 0; i < s.argc; i++) free(s.argv[i]);
+    free(s.argv);
+    free(s.lib);
+    return (jint)(intptr_t)rc;
+}
+
+// Returns 0, or an errno value when nothing was started. Once per process, after nativeLog.
+JNIEXPORT jint JNICALL Java_org_purplish_app_CoreService_nativeStart(JNIEnv *env, __attribute__((unused)) jclass cls, jstring jlib,
+                                                                     jobjectArray jargv) {
+    static int started;
+    if (started) return EALREADY;
+
+    static struct start s;
+    if (dup_start(env, jlib, jargv, &s)) return ENOMEM;
+    pthread_t t;
+    const int rc = start_thread(&t, core_thread, &s, 1);
+    if (!rc) started = 1;
+    return rc;
 }
 
 JNIEXPORT void JNICALL Java_org_purplish_app_CoreService_nativeNetworkChanged(JNIEnv *env,

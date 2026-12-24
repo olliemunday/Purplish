@@ -112,11 +112,14 @@ extern "C" __attribute__((visibility("default"))) void purplish_core_network_cha
 }
 
 // The package tool, as far as the services need it:
-//   purplish [options] fake <seconds> <exit status>     a job for ToolService
-//   purplish --ios-user P ... boot <device> -- <args>    a plan for BootPlan: exec P as `purplish boot` does, holding
-//                                                        the lock <state>/dummy.lock. Device "none:x" is unknown.
+//   purplish [options] fake <seconds> <exit status>   a job for ToolService
+//   purplish [options] hold <seconds>                 a job that has the device's lock, as a build or an erase does
+//   purplish [options] --out F [--hold-lock] plan <device> -- <args>
+//                                                     the answer for BootPlan, as `purplish plan` gives it. The lock is
+//                                                     <state>/dummy.lock. Device "none:x" is unknown.
 extern "C" __attribute__((visibility("default"))) int purplish_tool_main(int argc, char** argv) {
-    std::string ios_user, state = ".";
+    std::string state = ".", out;
+    bool hold_lock = false;
     std::vector<std::string> rest, extra;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -124,10 +127,11 @@ extern "C" __attribute__((visibility("default"))) int purplish_tool_main(int arg
             extra.assign(argv + i + 1, argv + argc);
             break;
         }
-        if (a == "--headless") continue;
-        if (a.rfind("--", 0) == 0 && i + 1 < argc) {
-            if (a == "--ios-user") ios_user = argv[i + 1];
+        if (a == "--headless" || a == "--no-build") continue;
+        if (a == "--hold-lock") hold_lock = true;
+        else if (a.rfind("--", 0) == 0 && i + 1 < argc) {
             if (a == "--state") state = argv[i + 1];
+            if (a == "--out") out = argv[i + 1];
             i++;
         } else rest.push_back(a);
     }
@@ -137,26 +141,55 @@ extern "C" __attribute__((visibility("default"))) int purplish_tool_main(int arg
         fprintf(stderr, "purplish: 100%% done\n");
         return atoi(rest[2].c_str());
     }
-    if (rest.size() != 2 || rest[0] != "boot" || rest[1] == "none:x") {
-        fprintf(stderr, "purplish: unknown device or command\n");
-        return 1;
-    }
     mkdir(state.c_str(), 0700);
-    const int fd = open((state + "/dummy.lock").c_str(), O_RDWR | O_CREAT, 0644);
-    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB)) {
-        fprintf(stderr, "purplish: %s is in use\n", rest[1].c_str());
+    auto take = [&]() {
+        const int fd = open((state + "/dummy.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB)) {
+            close(fd);
+            return -1;
+        }
+        return fd;
+    };
+    // Plain names only, so nothing here needs JSON escaping but what a test gives it.
+    auto quoted = [](const std::string& s) {
+        std::string q = "\"";
+        for (char c : s) {
+            if (c == '"' || c == '\\') q += '\\';
+            q += c;
+        }
+        return q + "\"";
+    };
+    auto answer = [&](const std::string& json) {
+        FILE* f = out.empty() ? stdout : fopen(out.c_str(), "we");
+        if (!f) return;
+        fprintf(f, "%s\n", json.c_str());
+        if (f != stdout) fclose(f);
+        else fflush(f);
+    };
+    auto refuse = [&](const std::string& why) {
+        fprintf(stderr, "purplish: %s\n", why.c_str());
+        if (rest.size() && rest[0] == "plan") answer("{\"ok\":false,\"error\":" + quoted(why) + ",\"log\":[]}");
         return 1;
+    };
+    if (rest.size() == 2 && rest[0] == "hold") {
+        const int fd = take();
+        if (fd < 0) return refuse("in use");
+        fprintf(stderr, "purplish: holding the lock for %s s\n", rest[1].c_str());
+        usleep((useconds_t)(atof(rest[1].c_str()) * 1e6));
+        close(fd);
+        return 0;
     }
-    setenv("PURPLISH_DUMMY_PLAN", rest[1].c_str(), 1);
-    std::vector<std::string> plan = {"ios-user", "--root", "/nowhere", "--profile", rest[1]};
-    plan.insert(plan.end(), extra.begin(), extra.end());
-    plan.push_back("/sbin/launchd");
-    std::vector<char*> av;
-    for (auto& s : plan) av.push_back(s.data());
-    av.push_back(nullptr);
-    execv(ios_user.c_str(), av.data());
-    perror("purplish: cannot start");
-    return 1;
+    if (rest.size() != 2 || rest[0] != "plan" || rest[1] == "none:x") return refuse("unknown device or command");
+    const int fd = take();
+    if (fd < 0) return refuse(rest[1] + " is in use");
+    std::string args = "\"ios-user\",\"--root\",\"/nowhere\",\"--profile\"," + quoted(rest[1]);
+    for (const std::string& a : extra) args += "," + quoted(a);
+    const char* gl = getenv("PURPLISH_GL");
+    answer("{\"ok\":true,\"error\":\"\",\"device\":" + quoted(rest[1]) + ",\"argv\":[" + args + ",\"/sbin/launchd\"]," +
+           "\"env\":{\"PURPLISH_DUMMY_PLAN\":" + quoted(rest[1]) + (gl ? ",\"PURPLISH_GL\":" + quoted(gl) : std::string()) +
+           "},\"log\":[\"dummy plan\"]}");
+    if (!hold_lock) close(fd);
+    return 0;
 }
 
 extern "C" __attribute__((visibility("default"))) int purplish_core_main(int argc, char** argv) {
