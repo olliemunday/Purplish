@@ -28,6 +28,8 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.io.RandomAccessFile;
+import java.util.Arrays;
 
 /**
  * Starts the core service, says whether it runs and how it ended, and shows the last frame.
@@ -42,7 +44,8 @@ public class MainActivity extends Activity {
     private static final int EXIT_RECORD_MS = 15000;   // longest wait for Android to complete an exit record
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private TextView status;
+    private TextView status, toolView;
+    private long toolSince;   // when a job of the package tool was started (0: none is watched)
     private FrameView screen;
     private FrameClient client;
     private boolean bound, visible, view = true, stopping;
@@ -104,6 +107,12 @@ public class MainActivity extends Activity {
             }, 100);
         });
         all.addView(buttons);
+        toolView = new TextView(this);
+        toolView.setTypeface(Typeface.MONOSPACE);
+        toolView.setTextSize(11);
+        toolView.setPadding(16, 0, 16, 0);
+        toolView.setVisibility(View.GONE);
+        all.addView(toolView);
         screen = new FrameView(this);
         all.addView(screen, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(all);
@@ -133,6 +142,8 @@ public class MainActivity extends Activity {
         // Opened again from the recent apps list, Android hands over the old intent: don't boot again.
         if (e == null || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         view = e.getBoolean("view", true);
+        String[] tool = e.getStringArray("tool");
+        if (tool != null) startTool(tool);
         if (e.getBoolean("stop")) stop();
         else if (e.getBoolean("start") || e.containsKey("args")) start(e);
     }
@@ -205,12 +216,69 @@ public class MainActivity extends Activity {
         }, client == null ? 0 : 3000);
     }
 
+    /** Extra "tool": the command line of the package tool (ToolService), for example build,ios6.1.6:n81ap,... */
+    private void startTool(String[] args) {
+        if (pidOf(":tool") != 0) {
+            showTool("tool: a job is running already");
+            return;
+        }
+        new File(getFilesDir(), "log/tool.log").delete();
+        new File(getFilesDir(), "log/tool.log.res").delete();
+        toolSince = System.currentTimeMillis();
+        Log.i(CoreService.TAG, "activity: tool: starting " + String.join(" ", args));
+        showTool("tool: starting");
+        startForegroundService(new Intent(this, ToolService.class).putExtra("args", args));
+    }
+
+    /** The running job's last lines, and its end: tool.log.res holds "status seconds peak-MB". */
+    private void pollTool() {
+        int running = pidOf(":tool");
+        if (toolSince == 0 && running == 0) return;
+        if (toolSince == 0) toolSince = 1;   // started before this activity
+        File res = new File(getFilesDir(), "log/tool.log.res");
+        String[] r = tail(res, 1).trim().split(" ");
+        if (r.length == 3) {
+            toolSince = 0;
+            String end = "tool: exit " + r[0] + " after " + r[1] + " s, peak " + r[2] + " MB";
+            Log.i(CoreService.TAG, "activity: " + end);
+            showTool(end);
+        } else if (running != 0) {
+            showTool("tool: running, pid " + running);
+        } else if (System.currentTimeMillis() - toolSince > 10000) {
+            toolSince = 0;
+            Log.i(CoreService.TAG, "activity: tool: ended without a result");
+            showTool("tool: ended without a result");
+        }
+    }
+
+    private void showTool(String head) {
+        String log = tail(new File(getFilesDir(), "log/tool.log"), 6);
+        toolView.setText(log.isEmpty() ? head : head + "\n" + log);
+        toolView.setVisibility(View.VISIBLE);
+    }
+
+    private static String tail(File f, int lines) {
+        try (RandomAccessFile in = new RandomAccessFile(f, "r")) {
+            byte[] b = new byte[(int) Math.min(in.length(), 4096)];
+            in.seek(in.length() - b.length);
+            in.readFully(b);
+            String[] all = new String(b, StandardCharsets.UTF_8).split("\n");
+            return String.join("\n", Arrays.asList(all).subList(Math.max(0, all.length - lines), all.length));
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
     private int corePid() {
+        return pidOf(":core");
+    }
+
+    private int pidOf(String process) {
         List<ActivityManager.RunningAppProcessInfo> all =
                 getSystemService(ActivityManager.class).getRunningAppProcesses();
         if (all != null)
             for (ActivityManager.RunningAppProcessInfo p : all)
-                if (p.processName.equals(getPackageName() + ":core")) return p.pid;
+                if (p.processName.equals(getPackageName() + process)) return p.pid;
         return 0;
     }
 
@@ -223,6 +291,7 @@ public class MainActivity extends Activity {
     }
 
     private void poll() {
+        pollTool();
         int running = corePid();
         if (running != 0) {
             goneSince = 0;

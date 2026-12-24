@@ -22,20 +22,19 @@ import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TimeZone;
 
 /**
@@ -59,10 +58,14 @@ public class CoreService extends Service {
 
     private static native int nativeStart(String lib, String[] argv, String log, String dir);
 
+    /** flock() on the package's lock file, held until this process ends. 0, or an errno value. */
+    private static native int nativeLock(String path);
+
     /** purplish_core_network_changed(): new DNS servers, comma separated, or null to keep them. */
     private static native void nativeNetworkChanged(String dns);
 
     private volatile boolean started;
+    private boolean starting;   // main thread only
     private volatile int port;
     private volatile String token = "";
     /** What this run was started with, for an activity that was recreated and has to restart it. */
@@ -102,16 +105,22 @@ public class CoreService extends Service {
             stopForeground(Service.STOP_FOREGROUND_REMOVE);
             stopSelf();
             Process.killProcess(Process.myPid());
-        } else if (started) {
+        } else if (started || starting) {
             Log.i(TAG, "core: already running in pid " + Process.myPid() + ", start ignored");
         } else {
-            try {
-                launch(intent.getExtras() == null ? new Bundle() : intent.getExtras());
-            } catch (Throwable e) {
-                Log.e(TAG, "core: cannot start", e);
-                note("core: cannot start: " + e);   // the activity shows the end of the log
-                Process.killProcess(Process.myPid());
-            }
+            starting = true;
+            Bundle with = intent.getExtras() == null ? new Bundle() : intent.getExtras();
+            // Not on the main thread: a package's first start copies its overlay, and Android gives a service
+            // some seconds there.
+            new Thread(() -> {
+                try {
+                    launch(with);
+                } catch (Throwable e) {
+                    Log.e(TAG, "core: cannot start", e);
+                    note("core: cannot start: " + e);   // the activity shows the end of the log
+                    Process.killProcess(Process.myPid());
+                }
+            }, "purplish-launch").start();
         }
         return START_NOT_STICKY;
     }
@@ -153,9 +162,9 @@ public class CoreService extends Service {
         setenv("PURPLISH_REGION", Locale.getDefault().getCountry());
         String zones = zoneData();
         if (zones != null) setenv("PURPLISH_ZONEINFO", zones);
-        String roots = rootCertificates();
+        String roots = Guest.rootCertificates();
         if (roots != null) setenv("PURPLISH_CA_PATH", roots);
-        File guest = unpackGuest(files);
+        File guest = Guest.unpack(this);
         if (guest != null) setenv("PURPLISH_GUEST_DIR", guest.getPath());
         setenv("PURPLISH_RAM_LIMIT_MB", Long.toString(ramLimitMb()));
         // The API listens on 127.0.0.1, which every app on the device can reach: a new secret for every start.
@@ -165,18 +174,14 @@ public class CoreService extends Service {
         token = System.getenv("PURPLISH_API_TOKEN");
         writeToken(files, token);
 
-        List<String> argv = new ArrayList<>();
-        argv.add("ios-user");
-        String args = extras.getString("args", "").trim();
-        if (args.isEmpty()) args = defaultArgs(extras.getString("fw", "ios6.1.4-n41ap"), extras.getString("gl", "off"));
-        for (String a : args.split("\\s+")) argv.add(a.replace("@files@", files.getPath()));
+        System.loadLibrary("corelaunch");
+        List<String> argv = arguments(extras, files);
         int at = argv.indexOf("--api");
         if (at >= 0 && at + 1 < argv.size()) {
             String v = argv.get(at + 1);
             port = Integer.parseInt(v.substring(v.lastIndexOf(':') + 1));
         }
         new File(files, "ov").mkdirs();
-        System.loadLibrary("corelaunch");
         int rc = nativeStart(getApplicationInfo().nativeLibraryDir + "/libpurplish.so", argv.toArray(new String[0]),
                 log.getPath(), files.getPath());
         if (rc != 0) throw new IOException("nativeStart: errno " + rc);
@@ -188,13 +193,48 @@ public class CoreService extends Service {
         if (javacheck > 0) javaCheck(javacheck);
     }
 
+    /**
+     * The core's arguments. "args" gives them all. Else the package is the folder "package", else files/fw/&lt;fw>,
+     * else what the tool built in files/state for the device of that name ("ios6.1.6-n81ap" is ios6.1.6:n81ap).
+     * For the first and the last the shared host logic answers (BootPlan), with its overlay and environment.
+     * files/fw/&lt;fw> holds only a rootfs, pushed by tools/android-device.sh: the arguments are this class's own.
+     */
+    private List<String> arguments(Bundle extras, File files) throws Exception {
+        String args = extras.getString("args", "").trim(), fw = extras.getString("fw", "ios6.1.4-n41ap");
+        String pkg = extras.getString("package", "").replace("@files@", files.getPath());
+        if (args.isEmpty() && pkg.isEmpty() && new File(files, "fw/" + fw).isDirectory())
+            args = defaultArgs(fw, extras.getString("gl", "off"));
+        List<String> argv = new ArrayList<>();
+        if (!args.isEmpty()) {
+            argv.add("ios-user");
+            for (String a : args.split("\\s+")) argv.add(a.replace("@files@", files.getPath()));
+            return argv;
+        }
+        Map<String, String> own = new HashMap<>();
+        for (String k : extras.keySet())
+            if (k.startsWith("env.PURPLISH_") || k.startsWith("env.IOSUSER_"))
+                own.put(k.substring(4), extras.getString(k, ""));
+        if (extras.containsKey("gl")) own.put("PURPLISH_GL", extras.getString("gl"));
+        // --on-reboot exit: the core's own restart is an execv of itself, which in an app is app_process.
+        BootPlan plan = BootPlan.of(this, profile(fw), pkg, own, "--on-reboot", "exit", "--api", "127.0.0.1:" + PORT);
+        plan.apply();
+        if (!plan.lock.isEmpty()) {
+            int err = nativeLock(plan.lock);
+            if (err != 0) throw new IOException(plan.lock + ": errno " + err + " (a build or an erase is running?)");
+        }
+        return plan.argv;
+    }
+
+    private static String profile(String fw) {
+        int cut = fw.lastIndexOf('-');
+        return cut < 0 ? fw : fw.substring(0, cut) + ":" + fw.substring(cut + 1);
+    }
+
     static String defaultArgs(String fw, String gl) {
         String dir = "@files@/fw/" + fw;
-        int cut = fw.lastIndexOf('-');
-        String profile = cut < 0 ? fw : fw.substring(0, cut) + ":" + fw.substring(cut + 1);
         // --on-reboot exit: the core's own restart is an execv of itself, which in an app is app_process.
         return "--root " + dir + "/rootfs --overlay @files@/ov/" + fw + " --devicetree " + dir + "/DeviceTree.bin"
-                + " --profile " + profile + " --headless --gl " + gl + " --on-reboot exit"
+                + " --profile " + profile(fw) + " --headless --gl " + gl + " --on-reboot exit"
                 + " --api 127.0.0.1:" + PORT + " /sbin/launchd";
     }
 
@@ -254,60 +294,9 @@ public class CoreService extends Service {
     }
 
     /**
-     * The guest helpers of the APK (assets/guest) as files, unpacked again only when the APK brought other ones.
-     * Null when this APK has none.
-     */
-    private File unpackGuest(File files) throws IOException {
-        String stamp;
-        try (InputStream in = getAssets().open("guest.stamp")) {
-            stamp = new String(readAll(in), StandardCharsets.UTF_8);
-        } catch (FileNotFoundException e) {
-            return null;
-        }
-        File dir = new File(files, "guest"), mark = new File(dir, ".stamp");
-        if (mark.isFile() && stamp.equals(new String(Files.readAllBytes(mark.toPath()), StandardCharsets.UTF_8)))
-            return dir;
-        dir.mkdirs();
-        mark.delete();
-        File[] old = dir.listFiles();
-        if (old != null)
-            for (File f : old) f.delete();
-        for (String name : getAssets().list("guest"))
-            try (InputStream in = getAssets().open("guest/" + name)) {
-                Files.copy(in, new File(dir, name).toPath());
-            }
-        Files.write(mark.toPath(), stamp.getBytes(StandardCharsets.UTF_8));   // last: a half unpacked folder has none
-        Log.i(TAG, "core: guest helpers unpacked to " + dir);
-        return dir;
-    }
-
-    private static byte[] readAll(InputStream in) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] b = new byte[4096];
-        for (int n; (n = in.read(b)) > 0; ) out.write(b, 0, n);
-        return out.toByteArray();
-    }
-
-    /**
      * Android sets no limit on an app's native memory: lmkd kills when the device runs short. The core treats
      * this many as its budget (it also never counts on more than MemAvailable): half of the device's memory.
      */
-    /**
-     * The folder of the system's root certificates, for the core's own HTTPS requests (curl there has none
-     * built in): the Conscrypt module's (API 34 and later), else the system partition's. Null when neither is
-     * there. Certificates the user installed are not included.
-     */
-    private static String rootCertificates() {
-        for (String dir : new String[] {"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"}) {
-            String[] all = new File(dir).list();
-            if (all == null || all.length == 0) continue;
-            Log.i(TAG, "core: " + all.length + " root certificates in " + dir);
-            return dir;
-        }
-        Log.w(TAG, "core: no folder of root certificates can be read");
-        return null;
-    }
-
     private long ramLimitMb() {
         ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
         getSystemService(ActivityManager.class).getMemoryInfo(m);

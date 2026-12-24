@@ -35,6 +35,9 @@ so=(-shared -fPIC -O2 -g0 -Wall -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,AL
 
 "$CC" "${so[@]}" -Wextra -fvisibility=hidden -s "$here/src/main/cpp/launcher.c" -o "$L/libcorelaunch.so" -llog -ldl
 "$CC" "${so[@]}" -Wextra -fvisibility=hidden -D_GNU_SOURCE -s "$here/src/main/cpp/toollaunch.c" -o "$L/libtoollaunch.so" -llog -ldl
+# A program, named like a library so that the installer unpacks it where an app may run it (BootPlan.java).
+"$CC" -fPIE -pie -O2 -Wall -Wextra -D_GNU_SOURCE -Wl,-z,max-page-size=16384 -s "$here/src/main/cpp/bootplan.c" \
+    -o "$L/libbootplan.so" -ldl
 if [ -n "$core" ]; then
     "$NDK/bin/llvm-strip" --strip-unneeded -o "$L/libpurplish.so" "$core"
     # The FFmpeg libraries are shared (LGPL). tools/android-core.sh copies them next to the core; the ones the
@@ -69,6 +72,7 @@ mkdir -p "$B/assets"
 if [ -d "$GUEST" ]; then
     mkdir -p "$B/assets/guest"
     cp "$GUEST"/* "$B/assets/guest/"
+    cp "$native"/tools/ios6/GSCapabilities*.plist "$B/assets/guest/"   # the package tool needs them for iOS 5 and 6
     (cd "$B/assets/guest" && shasum -a 256 -- *) >"$B/assets/guest.stamp"   # the app unpacks again when this differs
 else
     echo "no guest helpers at $GUEST: the APK has none (tools/prebuild-guest.sh makes them)" >&2

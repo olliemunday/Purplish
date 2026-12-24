@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #define TAG "purplish"
@@ -124,6 +125,26 @@ JNIEXPORT jint JNICALL Java_org_purplish_app_CoreService_nativeStart(JNIEnv *env
     pthread_attr_destroy(&attr);
     if (!rc) started = 1;
     return rc;
+}
+
+// The shared host logic takes this lock around everything that writes a package: while iOS runs from it, a build
+// or an erase is refused. The descriptor stays open until the process ends.
+JNIEXPORT jint JNICALL Java_org_purplish_app_CoreService_nativeLock(JNIEnv *env, __attribute__((unused)) jclass cls,
+                                                                    jstring jpath) {
+    char *path = dup_jstring(env, jpath);
+    if (!path) return ENOMEM;
+    const int fd = open(path, O_RDWR | O_CLOEXEC);
+    free(path);
+    if (fd < 0) return errno;
+    for (int i = 0; flock(fd, LOCK_EX | LOCK_NB); i++) {   // status() holds it for an instant
+        if (errno != EWOULDBLOCK || i == 10) {
+            const int err = errno;
+            close(fd);
+            return err;
+        }
+        usleep(20000);
+    }
+    return 0;
 }
 
 JNIEXPORT void JNICALL Java_org_purplish_app_CoreService_nativeNetworkChanged(JNIEnv *env,
