@@ -38,6 +38,7 @@ def parse_args():
     ap.add_argument("--gl", choices=["on", "off"], required=True)
     ap.add_argument("--name", default="boot")
     ap.add_argument("--env", action="append", default=[], metavar="K=V", help="passed to boot.sh")
+    ap.add_argument("--idle", type=float, default=30, help="seconds of each idle window; 0: none (profiling)")
     ap.add_argument("--late", action="store_true", help="a second idle window a minute after the first")
     ap.add_argument("--tour", action="store_true", help="open Settings and Calendar")
     ap.add_argument("--lock-timeout", type=float, default=420)
@@ -248,11 +249,12 @@ class Boot:
             home = self.unlock()
             print("Home", flush=True)
             subprocess.run(["cp", os.path.join(self.local, home[1]), os.path.join(a.out, "home.png")], check=True)
-            self.tick(10)
-            self.idle("first", 30)
-            if a.late:
+            if a.idle:
+                self.tick(10)
+                self.idle("first", a.idle)
+            if a.idle and a.late:
                 self.tick(25)
-                self.idle("late", 30)
+                self.idle("late", a.idle)
             if a.tour:
                 f = self.latest()
                 if not f or self.diff(f[2], home[2]) >= 3:
