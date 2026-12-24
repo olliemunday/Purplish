@@ -27,6 +27,7 @@ IDLE_MAX=${IDLE_MAX:-30}
 export PORT OUT
 S="emulator-$PORT"
 PROFILE=ios6.1.4:n41ap
+BUILD="gate-$(basename "$repo")"   # a build folder per worktree: CMake refuses one configured from other sources
 FW=ios6.1.4-n41ap
 PKG=org.purplish.app
 API_LOCAL=$((PORT + 1800))
@@ -114,9 +115,9 @@ build_core() {
     [ -f "$here/android-core.sh" ] || { skip "build: no tools/android-core.sh yet"; return 1; }
     local args=${CORE_ARGS-$(default_core_args)}
     # shellcheck disable=SC2086
-    "$here/android-core.sh" -n gate $args ios-user libpurplish.so >"$R/build.log" 2>&1 ||
+    "$here/android-core.sh" -n "$BUILD" $args ios-user libpurplish.so >"$R/build.log" 2>&1 ||
         { fail "build: tools/android-core.sh ($R/build.log)"; return 1; }
-    B="$HOME/Developer/ios-android-gate"
+    B="$HOME/Developer/ios-android-$BUILD"
     CORE="$B/libpurplish.so"
     [ -x "$B/ios-user" ] && [ -f "$CORE" ] || { fail "build: ios-user or libpurplish.so missing in $B"; return 1; }
     pass "build: ios-user and libpurplish.so"

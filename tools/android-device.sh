@@ -441,23 +441,15 @@ find . -type f -print0 | xargs -0 -n 200 sha256sum || exit 1
 EOF
 }
 # The attributes the copy must have: the mark on rootfs/, one attribute for each entry of the list.
-check_attrs() {   # check_attrs <base> <folder> <list>
-    local want have
-    want=$(wc -l <"$3" | tr -d ' ')
-    [ "$want" != 0 ] || return 0
+check_attrs() {   # check_attrs <base> <folder> <list>: the mark and every listed guest attribute, read on the device
+    [ -s "$3" ] || return 0
     local work
     work=$(dirname "$1")   # <base>/.. holds .ov-tools
-    echo "mkdir -p \"$work/.ov-tools\"" | dev_sh
-    cut -f1 "$3" | adbs shell -T $AS sh -c "'cat > $work/.ov-tools/widened.lst'" || die "cannot copy the list"
-    have=$(dev_sh <<EOF
-cd "$1/$2/rootfs" || exit 1
-getfattr -d . 2>/dev/null | grep -c '^user.com.purplish.widened=' || true
-tr '\n' '\0' <"../../../.ov-tools/widened.lst" | xargs -0 getfattr -d 2>/dev/null | grep -c '^user.com.purplish.attr=' || true
-EOF
-)
-    have=$(echo "$have" | tr -d '\r' | tr '\n' ' ')
-    [ "${have% }" = "1 $want" ] || { echo "VERIFY FAIL: guest attributes: marks and entries '${have% }', want '1 $want'"; return 1; }
-    echo "verify ok: the mark and $want guest attributes"
+    build_import_tool
+    push_attrs "$work" "$3"
+    echo "$work/.ov-tools/overlay_import --check \"$1/$2/rootfs\" $work/.ov-tools/attrs.tsv" | dev_sh ||
+        { echo "VERIFY FAIL: guest attributes"; return 1; }
+    echo "verify ok: guest attributes and the mark"
 }
 put_firmware() {   # put_firmware <app|shell> <name> <src> <plan> <digest> <entries> <bytes> <verify> <force>
     local where=$1 name=$2 src=$3 plan=$4 digest=$5 entries=$6 bytes=$7 verify=$8 force=$9 base t0 t1 t2 free have
@@ -498,8 +490,7 @@ put_firmware() {   # put_firmware <app|shell> <name> <src> <plan> <digest> <entr
     t1=$(date +%s)
     if [ -s "$list" ]; then
         build_import_tool
-        import_attrs "$work" "$base/.$name.part/rootfs" "$list" >/dev/null
-        echo "setfattr -n user.com.purplish.widened -v 1 \"$base/.$name.part/rootfs\"" | dev_sh || die "cannot mark the rootfs"
+        import_attrs "$work" "$base/.$name.part/rootfs" "$list" --mark >/dev/null
     fi
     device_listing "$base" ".$name.part" "$actual" || die "cannot list the device's copy"
     fwpy compare "$expect" "$actual" || exit 1
@@ -603,11 +594,13 @@ cmd_overlay() {
 }
 TOOL=
 build_import_tool() {   # sets TOOL: overlay_import for the device, stripped
-    local tool=${OVERLAY_IMPORT:-$HOME/Developer/ios-android-device-tools/overlay_import} nb
+    # A build folder per worktree: CMake refuses a folder that was configured from other sources.
+    local name; name="device-tools-$(basename "$(dirname "$SELF")")"
+    local tool=${OVERLAY_IMPORT:-$HOME/Developer/ios-android-$name/overlay_import} nb
     [ -z "$TOOL" ] || return 0
     mkdir -p "$OUT"
     if [ -z "${OVERLAY_IMPORT:-}" ]; then
-        "$SELF/android-core.sh" -n device-tools overlay_import >"$OUT/overlay_import.log" 2>&1 ||
+        "$SELF/android-core.sh" -n "$name" overlay_import >"$OUT/overlay_import.log" 2>&1 ||
             die "overlay_import did not build, see $OUT/overlay_import.log"
     fi
     [ -x "$tool" ] || die "no $tool"
@@ -615,13 +608,16 @@ build_import_tool() {   # sets TOOL: overlay_import for the device, stripped
     TOOL="$OUT/overlay_import.stripped"
     "$nb/llvm-strip" "$tool" -o "$TOOL" || die "cannot strip $tool"
 }
-# <root>/.ov-tools on the device gets overlay_import and the list of guest owners and modes, and puts them on <dir>.
-import_attrs() {   # import_attrs <root> <dir> <list>
+# <root>/.ov-tools on the device gets overlay_import and the list of guest owners and modes.
+push_attrs() {   # push_attrs <root> <list>
     echo "mkdir -p \"$1/.ov-tools\"" | dev_sh || die "cannot make $1/.ov-tools"
     adbs shell -T $AS sh -c "'cat > $1/.ov-tools/overlay_import && chmod 700 $1/.ov-tools/overlay_import'" <"$TOOL" ||
         die "cannot copy overlay_import"
-    adbs shell -T $AS sh -c "'cat > $1/.ov-tools/attrs.tsv'" <"$3" || die "cannot copy the attributes"
-    echo "$1/.ov-tools/overlay_import $2 $1/.ov-tools/attrs.tsv && sync" | dev_sh || die "overlay_import failed on the device"
+    adbs shell -T $AS sh -c "'cat > $1/.ov-tools/attrs.tsv'" <"$2" || die "cannot copy the attributes"
+}
+import_attrs() {   # import_attrs <root> <dir> <list> [--mark]: puts them on <dir>
+    push_attrs "$1" "$3"
+    echo "$1/.ov-tools/overlay_import ${4:-} $2 $1/.ov-tools/attrs.tsv && sync" | dev_sh || die "overlay_import failed on the device"
 }
 put_overlay() {   # put_overlay <app|shell> <name> <gl> <base> <attrs>
     local where=$1 name=$2 gl=$3 base=$4 attrs=$5 root

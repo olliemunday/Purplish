@@ -40,17 +40,24 @@ static void decompose_names(const std::filesystem::path& dir, int& renamed, int&
 #endif
 
 int main(int argc, char** argv) {
-    if (argc != 3) { puts("usage: overlay_import OVERLAY overlay-attrs.tsv"); return 2; }
-    const std::string overlay = argv[1];
-    std::ifstream tsv(argv[2]);
-    if (!tsv) { fprintf(stderr, "cannot read %s\n", argv[2]); return 2; }
+    // Off Apple, for a rootfs copied from a Mac: --mark restores and then marks the folder (kern/gattr.h), so that
+    // the core reads the attributes; --check changes nothing and needs the mark and every listed attribute.
+    bool mark = false, check = false;
+#ifndef __APPLE__
+    mark = argc == 4 && !strcmp(argv[1], "--mark");
+    check = argc == 4 && !strcmp(argv[1], "--check");
+#endif
+    if (argc != 3 && !mark && !check) { puts("usage: overlay_import [--mark|--check] OVERLAY overlay-attrs.tsv"); return 2; }
+    const std::string overlay = argv[argc - 2];
+    std::ifstream tsv(argv[argc - 1]);
+    if (!tsv) { fprintf(stderr, "cannot read %s\n", argv[argc - 1]); return 2; }
 #ifndef __APPLE__
     plat::xattr_sidecar_open((overlay + "/.ios-user-xattr").c_str());
 #endif
     int done = 0, missing = 0, bad = 0, line_no = 0;
 #ifndef __APPLE__
     int renamed = 0;
-    decompose_names(overlay, renamed, bad);
+    if (!check) decompose_names(overlay, renamed, bad);
     if (renamed) printf("%d names decomposed\n", renamed);
 #endif
     std::string line;
@@ -76,6 +83,12 @@ int main(int argc, char** argv) {
         struct stat st;
         if (lstat(path.c_str(), &st) != 0) { missing++; continue; }
         const bool dir = S_ISDIR(st.st_mode);
+        kern::GAttr back;
+        if (check) {
+            if (kern::attr_read(path, -1, back) && back.uid == a.uid && back.gid == a.gid && back.mode == a.mode) done++;
+            else { fprintf(stderr, "%s: attribute missing or wrong\n", rel.c_str()); bad++; }
+            continue;
+        }
         // The host file stays readable and writable by its owner; the guest's mode is in the record.
         if (!S_ISLNK(st.st_mode) && chmod(path.c_str(), kern::host_mode(a.mode, dir)) != 0) {
             fprintf(stderr, "%s: %s\n", rel.c_str(), strerror(errno));
@@ -83,7 +96,6 @@ int main(int argc, char** argv) {
             continue;
         }
         kern::attr_store(path, -1, a, dir, true);
-        kern::GAttr back;
         if (kern::attr_needed(a, dir) && !(kern::attr_read(path, -1, back) && back.uid == a.uid && back.gid == a.gid && back.mode == a.mode)) {
             fprintf(stderr, "%s: not stored\n", rel.c_str());
             bad++;
@@ -91,6 +103,18 @@ int main(int argc, char** argv) {
         }
         done++;
     }
+#ifndef __APPLE__
+    if (mark && !bad && plat::xattr_set({overlay.c_str()}, kern::kWidenedXattr, "1", 1) != 0) {
+        fprintf(stderr, "%s: cannot mark: %s\n", overlay.c_str(), strerror(errno));
+        bad++;
+    }
+    if (check) {
+        char c = 0;
+        const bool marked = plat::xattr_get({overlay.c_str()}, kern::kWidenedXattr, &c, 1) == 1;
+        printf("%d attributes as listed, %d wrong, %d files missing, mark %s\n", done, bad, missing, marked ? "there" : "missing");
+        return bad || missing || !marked ? 1 : 0;
+    }
+#endif
     printf("%d restored, %d not in the overlay, %d failed\n", done, missing, bad);
     return bad ? 1 : 0;
 }
