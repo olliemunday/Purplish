@@ -26,16 +26,26 @@ def capture(boot, path):
 
 
 def cut(shot, box, out, width=640, height=1136):
-    """The part `box` of a screenshot as a width x height picture (nearest pixel)."""
+    """The part `box` of a screenshot as a width x height picture (bilinear)."""
     w, h, ch, rows = picture_check.read_png(shot)
     x0, y0, x1, y1 = max(box[0], 0), max(box[1], 0), min(box[2], w), min(box[3], h)
-    cols = [(x0 + (2 * x + 1) * (x1 - x0) // (2 * width)) * ch for x in range(width)]
+
+    def along(i, n, lo, hi):   # where pixel i of n lies in [lo, hi): two neighbours and the second one's weight /256
+        p = max((i + 0.5) * (hi - lo) / n - 0.5, 0.0)
+        a = min(int(p), hi - lo - 1)
+        return lo + a, lo + min(a + 1, hi - lo - 1), int((p - a) * 256)
+
+    cols = [along(x, width, x0, x1) for x in range(width)]
     cut_rows = []
     for y in range(height):
-        row = rows[y0 + (2 * y + 1) * (y1 - y0) // (2 * height)]
-        line = bytearray(width * 3)
-        for i, c in enumerate(cols):
-            line[3 * i:3 * i + 3] = row[c:c + 3]
+        ya, yb, fy = along(y, height, y0, y1)
+        top, bottom, line = rows[ya], rows[yb], bytearray(width * 3)
+        for x, (a, b, f) in enumerate(cols):
+            a, b = a * ch, b * ch
+            for c in range(3):
+                u = top[a + c] * (256 - f) + top[b + c] * f
+                v = bottom[a + c] * (256 - f) + bottom[b + c] * f
+                line[3 * x + c] = (u * (256 - fy) + v * fy + 32768) >> 16
         cut_rows.append(line)
     picture_check.write_png(out, width, height, 3, cut_rows)
 
