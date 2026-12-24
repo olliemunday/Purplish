@@ -4,8 +4,10 @@ plugins {
     alias(libs.plugins.compose)
 }
 
-// Outputs stay out of the repository: tools/android-app.sh says where.
-providers.environmentVariable("PURPLISH_APP_OUT").orNull?.let { layout.buildDirectory = file("$it/gradle") }
+// Outputs stay out of the repository: tools/android-app.sh says where, and has put the native parts there.
+val out = providers.environmentVariable("PURPLISH_APP_OUT").orNull
+    ?: throw GradleException("Build with tools/android-app.sh: it sets PURPLISH_APP_OUT and stages the libraries.")
+layout.buildDirectory = file("$out/gradle")
 
 android {
     namespace = "org.purplish.app"
@@ -19,6 +21,13 @@ android {
         versionName = "0.1"
     }
     lint { checkReleaseBuilds = false }   // lint is a download of its own
+    sourceSets.getByName("main") {   // staged by apprt/android/build.sh
+        jniLibs.srcDir("$out/native/build/apk/lib")
+        assets.srcDir("$out/native/build/assets")
+    }
+    signingConfigs.getByName("debug") {
+        providers.environmentVariable("KEYSTORE").orNull?.let { storeFile = file(it) }
+    }
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -27,7 +36,13 @@ android {
         }
     }
     buildFeatures { compose = true; aidl = true }
-    packaging { jniLibs { useLegacyPackaging = true } }   // libcorelaunch.so opens its neighbours by path
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true   // libcorelaunch.so opens its neighbours by path
+            keepDebugSymbols += "**/*.so"   // build.sh has stripped what should be
+            excludes += listOf("lib/armeabi-v7a/**", "lib/x86/**", "lib/x86_64/**")   // AndroidX has a library for each
+        }
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }
 

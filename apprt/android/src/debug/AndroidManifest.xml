@@ -1,5 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Gradle wants packaging.jniLibs.useLegacyPackaging instead; build.sh, which has no Gradle, needs the attribute. -->
+<!-- The app's own screens, only in Gradle builds: build.sh has no resources and no Kotlin. These lines belong to
+     src/main/AndroidManifest.xml once build.sh can take them. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
-    <application tools:remove="android:extractNativeLibs" />
+    <!-- Asked at run time, only when the guest uses them (the status' "wanted"). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+
+    <!-- extractNativeLibs: Gradle wants packaging.jniLibs.useLegacyPackaging instead. -->
+    <application android:icon="@mipmap/ic_launcher" tools:remove="android:extractNativeLibs">
+        <activity
+            android:name=".ui.AppActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Purplish"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- The test screen: still exported, no longer the app's icon. -->
+        <activity android:name=".MainActivity">
+            <intent-filter tools:node="removeAll" />
+        </activity>
+    </application>
 </manifest>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only what shows before Compose draws: the window's own colour (Theme.kt has the app's). -->
+<resources>
+    <string name="app_name">Purplish</string>
+    <color name="window">#F6F6F7</color>
+    <style name="Theme.Purplish" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window</item>
+    </style>
+</resources>

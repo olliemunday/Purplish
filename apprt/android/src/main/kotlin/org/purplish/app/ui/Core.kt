@@ -1,0 +1,67 @@
+package org.purplish.app.ui
+
+import android.net.Uri
+import android.view.Surface
+import kotlinx.coroutines.flow.StateFlow
+
+/** What the UI asks of ICore (the running iOS in the :core process). */
+interface Core {
+    /** null while there is no connection: before the first one, and between a process that died and the next. */
+    val status: StateFlow<Status?>
+    fun connect()
+    fun close()
+    /** fw: the tool's id of the iOS. false: refused (one runs already, or Android would not start the service). */
+    suspend fun start(fw: String): Boolean
+    /** null takes it away; the old one is no longer drawn into when this returns. Kept for the next connection. */
+    fun setSurface(surface: Surface?)
+    /** The changed fingers of one event: two numbers in xy for each id, in guest pixels. 0 down, 1 move, 2 up. */
+    fun touches(ids: LongArray, phases: IntArray, xy: IntArray)
+    fun button(button: Int, down: Boolean)
+    fun setActive(active: Boolean)
+    /** null: queued. Else why not. */
+    suspend fun installApp(uri: Uri, name: String): String?
+    suspend fun shutDown(force: Boolean): Boolean
+
+    companion object {
+        const val HOME = 0
+        const val POWER = 1
+        const val VOLUME_UP = 2
+        const val VOLUME_DOWN = 3
+        /** down = ring */
+        const val RINGER = 4
+
+        const val BEGAN = 0
+        const val MOVED = 1
+        const val ENDED = 2
+    }
+}
+
+/** ICore.status(): app.h's status and what CoreService adds to it. */
+data class Status(
+    /** starting, booting, running or ended */
+    val phase: String = "ended",
+    val width: Int = 0, val height: Int = 0, val lit: Boolean = false,
+    /** bits: 0 accelerometer, 1 gyro, 2 compass, 3 location, 4 microphone, 5 camera */
+    val wanted: Int = 0,
+    val error: String = "",
+    /** the iOS this process runs, as start() was given it */
+    val fw: String = "",
+    val running: Boolean = false,
+    val pid: Int = 0,
+    /** how the last run ended, "" when none has */
+    val exit: String = "",
+    val exitAsked: Boolean = false,
+) {
+    companion object {
+        const val WANTS_LOCATION = 1 shl 3
+        const val WANTS_MICROPHONE = 1 shl 4
+        const val WANTS_CAMERA = 1 shl 5
+
+        fun of(json: String): Status {
+            val o = json.asJson()
+            return Status(o.optString("phase", "ended"), o.optInt("width"), o.optInt("height"), o.optBoolean("lit"),
+                o.optInt("wanted"), o.optString("error"), o.optString("fw"), o.optBoolean("running"),
+                o.optInt("pid"), o.optString("exit"), o.optBoolean("exitAsked"))
+        }
+    }
+}

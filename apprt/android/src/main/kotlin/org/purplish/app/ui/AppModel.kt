@@ -1,0 +1,424 @@
+package org.purplish.app.ui
+
+import android.Manifest
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job as Coroutine
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/** What the phone screen shows. */
+sealed interface PhonePage {
+    /** iOS is coming up: nothing to see yet. */
+    data class Waiting(val text: String) : PhonePage
+    data object Live : PhonePage
+    data class Ended(val title: String, val text: String) : PhonePage
+}
+
+/**
+ * The app's state. What is on the phone and what runs is the services' to say, and is read again on every connect;
+ * only where the person is (the route stack) and what this process saw of the current run is kept here and in saved
+ * state.
+ */
+class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidViewModel(app) {
+    private val backends = createBackends(app, saved)
+    val core = backends.core
+    val tool = backends.tool
+    private val prefs = app.getSharedPreferences("ui", Context.MODE_PRIVATE)
+
+    // ---- where the person is: "list", "add:<id>", "file:<uri>", "job", "manage:<id>", "phone:<id>"
+
+    var stack by mutableStateOf<List<String>>(saved.get<ArrayList<String>>(STACK) ?: listOf("list"))
+        private set
+    val route: String get() = stack.last()
+
+    private fun go(to: List<String>) {
+        stack = to
+        saved[STACK] = ArrayList(to)
+    }
+
+    fun push(route: String) = go(stack + route)
+    fun replace(route: String) = go(stack.dropLast(1) + route)
+    fun pop() {
+        if (stack.size > 1) go(stack.dropLast(1))
+    }
+    fun home() = go(listOf("list"))
+
+    // ---- the tool: the list and the one job
+
+    var catalog by mutableStateOf<Catalog?>(null)
+        private set
+    var listFailed by mutableStateOf(false)
+        private set
+    var job by mutableStateOf(Job())
+        private set
+    /** A message for the person, shown until closed. */
+    var notice by mutableStateOf<Notice?>(null)
+
+    data class Notice(val title: String, val text: String)
+
+    var welcomed by mutableStateOf(prefs.getBoolean("welcomed", false) || backends.skipWelcome)
+        private set
+
+    fun welcome() {
+        prefs.edit().putBoolean("welcomed", true).apply()
+        welcomed = true
+    }
+
+    var keepIpsw by mutableStateOf(prefs.getBoolean("keepIpsw", false))
+        private set
+
+    fun keep(on: Boolean) {
+        prefs.edit().putBoolean("keepIpsw", on).apply()
+        keepIpsw = on
+    }
+
+    fun refresh() {
+        viewModelScope.launch {
+            val c = tool.list()
+            listFailed = c == null
+            if (c != null) catalog = c
+        }
+    }
+
+    fun setWifiOnly(on: Boolean) = act {
+        tool.setWifiOnly(on)
+        null
+    }
+
+    /** A call on the tool: its error is shown, and the list is read again. */
+    private fun act(then: () -> Unit = {}, call: suspend () -> Problem?) {
+        viewModelScope.launch {
+            val p = call()
+            if (p == null) then() else notice = Notice("That did not work", p.message)
+            refresh()
+        }
+    }
+
+    private var starting = false
+
+    /** Downloads (or carries on) and builds; the progress screen follows. */
+    fun download(id: String) {
+        if (starting) return   // a second tap while the first is on its way
+        starting = true
+        act(then = { if (route == "add:$id") replace("job") else push("job") }) {
+            tool.startDownload(id, keepIpsw).also { starting = false }
+        }
+    }
+
+    fun buildFile(uri: Uri) {
+        if (starting) return
+        starting = true
+        act(then = { replace("job") }) { tool.startFile(uri).also { starting = false } }
+    }
+
+    /** A file from the system picker: keep the right to read it, so that the job outlives the app's screens. */
+    fun picked(uri: Uri) {
+        try {
+            getApplication<Application>().contentResolver.takePersistableUriPermission(uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (ignored: SecurityException) {   // not every provider gives a lasting right
+        }
+        val to = "file:$uri"
+        if (route.startsWith("file:") || route.startsWith("add:")) replace(to) else push(to)
+    }
+
+    fun cancelJob() = act { tool.cancel(); null }
+    fun resumeJob() = act { tool.resume() }
+    fun dismissJob() = act(then = { if (route == "job") pop() }) { tool.dismiss(); null }
+    fun eraseUserData(id: String) = act { tool.eraseUserData(id) }
+    fun deleteIos(id: String) = act(then = { if (route == "manage:$id") pop() }) { tool.deleteIos(id) }
+    fun deleteIpsw(id: String) = act { tool.deleteIpsw(id) }
+
+    // ---- the core: the one iOS that runs
+
+    var status by mutableStateOf<Status?>(null)
+        private set
+    /** Between a tap on Start and the service's answer. */
+    private var booting by mutableStateOf(false)
+    /** This screen has seen its run running, so that "not running" means it ended. */
+    private var sawRun: Boolean
+        get() = saved[SAW_RUN] ?: false
+        set(v) { saved[SAW_RUN] = v }
+    /** The process whose screen has been lit: the boot picture does not come back when the guest sleeps. */
+    private var litPid by mutableStateOf(saved[LIT] ?: 0)
+    /** The service is between two processes of one run (a guest restart), or has not yet said how a run ended. */
+    private var between by mutableStateOf<String?>(null)
+    private var betweenTimer: Coroutine? = null
+    var shuttingDown by mutableStateOf(false)
+        private set
+    private var startFailed by mutableStateOf(false)
+    /** Start was asked for another iOS than the one that runs. */
+    var conflict by mutableStateOf<String?>(null)
+    var silent by mutableStateOf(prefs.getBoolean("silent", false))
+        private set
+    private var ringerSent = 0
+
+    /** The tool's id of the running iOS, "" when none runs. */
+    val runningId: String get() = status?.takeIf { it.running }?.fw?.let(::idOf) ?: ""
+
+    fun boot(id: String) {
+        val running = runningId
+        if (running.isNotEmpty() && running != id) {
+            conflict = id
+            return
+        }
+        push("phone:$id")
+        if (running == id) return
+        start(id)
+    }
+
+    fun startAgain() {
+        val id = route.substringAfter("phone:", "")
+        if (id.isNotEmpty()) start(id)
+    }
+
+    private fun start(id: String) {
+        if (booting) return
+        booting = true
+        startFailed = false
+        shuttingDown = false
+        sawRun = false
+        litPid = 0
+        saved[LIT] = 0
+        endBetween()
+        askNotifications()
+        viewModelScope.launch {
+            val ok = core.start(id)
+            core.status.value?.let { heard(it) }
+            booting = false
+            if (!ok && status?.running != true) startFailed = true
+        }
+    }
+
+    val phonePage: PhonePage
+        get() {
+            val s = status
+            val version = catalog?.find(route.substringAfter("phone:", ""))?.version
+            val starting = if (version == null) "Starting iOS" else "Starting iOS $version"
+            return when {
+                booting -> PhonePage.Waiting(starting)
+                startFailed -> PhonePage.Ended("iOS did not start", "Try again. If it keeps failing, restart this app.")
+                s == null -> PhonePage.Waiting(if (sawRun) "Reconnecting" else starting)
+                s.running && s.phase == "ended" -> PhonePage.Waiting("Shutting down")
+                s.running && shuttingDown -> PhonePage.Waiting("Shutting down")
+                s.running && (s.phase == "running" || litPid == s.pid) -> PhonePage.Live
+                s.running -> PhonePage.Waiting(starting)
+                between != null -> PhonePage.Waiting(between!!)
+                else -> ended(s.exit)
+            }
+        }
+
+    private fun ended(exit: String): PhonePage.Ended = when {
+        exit.startsWith("cannot start") ->
+            PhonePage.Ended("iOS could not start", exit.removePrefix("cannot start:").trim())
+        exit == "exit status 0" -> PhonePage.Ended("iOS shut down", "")
+        exit == "the system needed its memory" -> PhonePage.Ended("Android closed iOS",
+            "It needed the memory. Closing other apps helps.")
+        exit == "stopped from the system's settings" -> PhonePage.Ended("iOS was stopped", "Stopped from Android's settings.")
+        exit.isEmpty() -> PhonePage.Ended("iOS stopped", "")
+        else -> PhonePage.Ended("iOS stopped unexpectedly", exit.replaceFirstChar { it.uppercase() })
+    }
+
+    private fun startBetween(text: String, millis: Long) {
+        if (between == text) return
+        endBetween()
+        between = text
+        betweenTimer = viewModelScope.launch {
+            delay(millis)
+            between = null
+            sawRun = false
+        }
+    }
+
+    private fun endBetween() {
+        betweenTimer?.cancel()
+        between = null
+    }
+
+    private fun heard(s: Status?) {
+        val before = status
+        status = s
+        if (s == null) return
+        if (s.running) {
+            sawRun = true
+            endBetween()
+            if (s.phase == "running" && litPid != s.pid) {
+                litPid = s.pid
+                saved[LIT] = s.pid
+            }
+            // The side switch is the person's, not the guest's: a new run is told where it is.
+            if (s.phase == "running" && ringerSent != s.pid) {
+                ringerSent = s.pid
+                if (silent) core.button(Core.RINGER, false)
+            }
+        } else {
+            shuttingDown = false
+            if (route.startsWith("phone:")) {
+                when {
+                    s.exitAsked && sawRun -> { sawRun = false; endBetween(); pop() }
+                    booting -> {}
+                    // --on-reboot exit's status: the service starts the iOS again by itself.
+                    sawRun && s.exit == "exit status 3" -> startBetween("Restarting iOS", 30_000)
+                    sawRun && s.exit.isEmpty() -> startBetween("Reconnecting", 20_000)
+                    !sawRun && !startFailed && s.exit.isEmpty() -> pop()   // restored after everything was gone
+                    else -> endBetween()
+                }
+            }
+        }
+        if (before?.running != s.running) refresh()
+    }
+
+    fun shutDown(force: Boolean) {
+        shuttingDown = true
+        viewModelScope.launch {
+            if (!core.shutDown(force)) {
+                shuttingDown = false
+                notice = Notice("Could not shut down", "iOS did not take the request. Try Force Shut Down.")
+            }
+        }
+    }
+
+    // ---- buttons
+
+    private val held = mutableSetOf<Int>()
+
+    fun press(button: Int, down: Boolean) {
+        if (down) held.add(button) else if (!held.remove(button)) return
+        core.button(button, down)
+    }
+
+    fun releaseButtons() {
+        held.toList().forEach { press(it, false) }
+    }
+
+    fun toggleSilent() {
+        silent = !silent
+        prefs.edit().putBoolean("silent", silent).apply()
+        core.button(Core.RINGER, !silent)
+    }
+
+    /** The phone is up and nothing covers it: the volume keys are the guest's. */
+    var keysToGuest = false
+
+    var installing by mutableStateOf("")
+        private set
+
+    fun install(uri: Uri) {
+        viewModelScope.launch {
+            val name = nameOf(uri)
+            val why = core.installApp(uri, name)
+            if (why != null) notice = Notice("Could not install $name", why)
+            else {
+                installing = name
+                delay(4000)
+                installing = ""
+            }
+        }
+    }
+
+    private fun nameOf(uri: Uri): String {
+        try {
+            getApplication<Application>().contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null,
+                null)?.use { c -> if (c.moveToFirst()) c.getString(0)?.let { return it } }
+        } catch (ignored: RuntimeException) {   // a provider's own trouble
+        }
+        return "the app"
+    }
+
+    // ---- permissions
+
+    /** Permissions to ask for now; the activity takes them. */
+    var ask by mutableStateOf<List<String>>(emptyList())
+        private set
+    private val asked = mutableSetOf<String>()
+
+    fun asked() {
+        ask = emptyList()
+    }
+
+    private fun want(vararg permissions: String) {
+        val app = getApplication<Application>()
+        val missing = permissions.filter {
+            asked.add(it) && app.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) ask = ask + missing
+    }
+
+    /** At the first boot, never again, and the boot does not wait for the answer. */
+    private fun askNotifications() {
+        if (Build.VERSION.SDK_INT < 33 || prefs.getBoolean("notificationsAsked", false)) return
+        prefs.edit().putBoolean("notificationsAsked", true).apply()
+        want(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun wanted(bits: Int) {
+        if (bits and Status.WANTS_MICROPHONE != 0) want(Manifest.permission.RECORD_AUDIO)
+        if (bits and Status.WANTS_CAMERA != 0) want(Manifest.permission.CAMERA)
+        if (bits and Status.WANTS_LOCATION != 0)
+            want(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+    }
+
+    private var seenCore = false
+
+    init {
+        viewModelScope.launch {
+            core.status.collect {
+                heard(it)
+                if (it?.running == true) wanted(it.wanted)
+                // A start of the app (from the notification, say) while iOS runs: straight to the phone.
+                if (it != null && !seenCore) {
+                    seenCore = true
+                    if (it.running && stack == listOf("list") && saved.get<ArrayList<String>>(STACK) == null)
+                        push("phone:${idOf(it.fw)}")
+                }
+            }
+        }
+        viewModelScope.launch {
+            var last = ""
+            tool.job.collect {
+                job = it
+                val key = "${it.state} ${it.stage} ${it.device}"
+                if (key != last) refresh()   // the list's states follow the job's
+                last = key
+            }
+        }
+        core.connect()
+        tool.connect()
+        refresh()
+        backends.open.forEach { push(it) }
+        if (backends.autoBoot.isNotEmpty()) start(backends.autoBoot)
+    }
+
+    override fun onCleared() {
+        core.close()
+        tool.close()
+    }
+
+    private companion object {
+        const val STACK = "stack"
+        const val SAW_RUN = "sawRun"
+        const val LIT = "lit"
+    }
+}
+
+/** CoreService's "fw" (ios6.1.4-n41ap) as the tool's id (ios6.1.4:n41ap). */
+fun idOf(fw: String): String {
+    val cut = fw.lastIndexOf('-')
+    return if (cut < 0) fw else fw.substring(0, cut) + ":" + fw.substring(cut + 1)
+}
+
+/** The two services behind the app, or stand-ins (src/debug). open: routes to show at the start (stand-ins only). */
+class Backends(val core: Core, val tool: Tool, val open: List<String> = emptyList(), val autoBoot: String = "",
+               val skipWelcome: Boolean = false)
