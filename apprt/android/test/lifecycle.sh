@@ -253,6 +253,56 @@ done
 
 n=$(adbs shell run-as $PKG ls files/log </dev/null | grep -c '^core')
 [ "$n" = 5 ] && echo "ok   5 logs kept" || { echo "FAIL logs kept: $n"; fails=$((fails + 1)); }
+
+# A start from an extra reaches the core whatever became of the notification question (API 33 and later).
+perm=android.permission.POST_NOTIFICATIONS
+asked() { adbs shell dumpsys activity activities </dev/null | grep -m1 ResumedActivity | grep -q permissioncontroller; }
+unasked() {   # the permission taken back and never answered, the app stopped, no question left over
+    local n=0
+    while asked && [ $n -lt 5 ]; do
+        adbs shell input keyevent KEYCODE_BACK </dev/null
+        sleep 1
+        n=$((n + 1))
+    done
+    adbs shell pm revoke $PKG $perm </dev/null
+    adbs shell pm clear-permission-flags $PKG $perm user-set user-fixed </dev/null
+    fresh
+}
+question() {   # question <name>: open the app and wait until it has asked
+    local n=0
+    unasked
+    start
+    until asked; do
+        n=$((n + 1))
+        [ $n -gt 20 ] && { echo "FAIL $1: the question did not show"; fails=$((fails + 1)); return 1; }
+        sleep 0.5
+    done
+    sleep 1
+    mark
+}
+reaches() {   # reaches <name>: a start with extras, and the core it must bring
+    run "$API"
+    expect "$1" "activity: running, pid [0-9]+"
+}
+if [ "$(adbs shell getprop ro.build.version.sdk </dev/null | tr -d '\r')" -ge 33 ]; then
+    question "question open" && reaches "a start while the question is open"
+    if question "question left"; then
+        adbs shell am force-stop $PKG </dev/null
+        sleep 1
+        asked || echo "note the question did not outlive the force-stop"
+        mark
+        reaches "a start after a stop with the question open"
+    fi
+    unasked
+    adbs shell pm set-permission-flags $PKG $perm user-set user-fixed </dev/null
+    mark
+    reaches "a start after the question was refused"
+    adbs shell am force-stop $PKG </dev/null
+    adbs shell pm clear-permission-flags $PKG $perm user-set user-fixed </dev/null
+    adbs shell pm grant $PKG $perm </dev/null   # as `adb install -g` left it
+else
+    echo "skip the notification question: before API 33"
+fi
 fresh
 echo "$fails failed"
 [ $fails = 0 ]

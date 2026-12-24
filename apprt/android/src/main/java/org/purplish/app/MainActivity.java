@@ -116,10 +116,11 @@ public class MainActivity extends Activity {
         screen = new FrameView(this);
         all.addView(screen, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(all);
+        if (saved == null) handle(getIntent());
+        // Asked after the start: nothing waits for the answer, and a refusal only hides the notification.
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 0);
-        if (saved == null) handle(getIntent());
     }
 
     private void button(LinearLayout row, String text, View.OnClickListener on) {
