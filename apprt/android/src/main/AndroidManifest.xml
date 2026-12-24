@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Built without Gradle by ../../build.sh, which passes the min and target SDK and, for now, makes the
+     build debuggable (aapt2 debug-mode). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.purplish.app"
+    android:versionCode="1"
+    android:versionName="0.1">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- allowNativeHeapPointerTagging: the core keeps flag bits of its own in pointers.
+         extractNativeLibs: the libraries are real files in the app's library folder. -->
+    <application
+        android:label="Purplish"
+        android:allowBackup="false"
+        android:allowNativeHeapPointerTagging="false"
+        android:extractNativeLibs="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".CoreService"
+            android:process=":core"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs an emulated phone that the user started; it keeps running while they look away." />
+        </service>
+    </application>
+</manifest>

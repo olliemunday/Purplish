@@ -1,0 +1,65 @@
+#!/bin/bash
+# Builds the Android app (org.purplish.app) with the SDK's own tools, without Gradle.
+#
+#   source /Volumes/Android/env.sh
+#   apprt/android/build.sh                              with the stand-in core (dummy/)
+#   apprt/android/build.sh --core <libpurplish.so>      with the real core (tools/android-core.sh)
+#
+# Env: OUT (default ~/Developer/ios-android-app). The APK is $OUT/purplish.apk, signed with a debug key
+# that this script makes in $OUT. Sources are laid out as Gradle expects them (src/main/...).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+native=$(cd "$here/../../native" && pwd)
+OUT=${OUT:-$HOME/Developer/ios-android-app}
+core=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --core) core=${2:?--core needs a path}; shift 2 ;;
+        *) echo "usage: build.sh [--core <libpurplish.so>]" >&2; exit 2 ;;
+    esac
+done
+: "${ANDROID_HOME:?source the Android env.sh first}" "${ANDROID_NDK_HOME:?}" "${JAVA_HOME:?}"
+BT="$ANDROID_HOME/build-tools/36.1.0" JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+NDK="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64"
+CC="$NDK/bin/aarch64-linux-android30-clang" CXX="$NDK/bin/aarch64-linux-android30-clang++"
+PATH="$JAVA_HOME/bin:$PATH"
+[ -z "$core" ] || [ -f "$core" ] || { echo "no such file: $core" >&2; exit 2; }
+
+B="$OUT/build" L="$OUT/build/apk/lib/arm64-v8a"
+rm -rf "${B:?}"
+mkdir -p "$L" "$B/classes" "$B/dex" "$B/obj"
+so=(-shared -fPIC -O2 -g0 -Wall -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL -Wl,--no-undefined)
+
+"$CC" "${so[@]}" -Wextra -fvisibility=hidden -s "$here/src/main/cpp/launcher.c" -o "$L/libcorelaunch.so" -llog -ldl
+if [ -n "$core" ]; then
+    "$NDK/bin/llvm-strip" --strip-unneeded -o "$L/libpurplish.so" "$core"
+else
+    "$CC" -c -fPIC -O2 -Wall -fvisibility=hidden "$here/dummy/probe.c" -o "$B/obj/probe.o"
+    "$CXX" "${so[@]}" -std=c++20 -fvisibility=hidden -static-libstdc++ -s -I"$native" -I"$native/plat/linux/compat" \
+        "$here/dummy/dummy.cpp" "$native/host/api.cpp" "$native/plat/linux/kqueue.cpp" "$B/obj/probe.o" \
+        -o "$L/libpurplish.so" -llog
+fi
+if "$NDK/bin/llvm-readelf" -d "$L/libpurplish.so" | grep -q 'libc++_shared\.so'; then
+    cp "$NDK/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$L/"
+fi
+"$NDK/bin/llvm-nm" -D --defined-only "$L/libpurplish.so" | grep -q ' T purplish_core_main$' ||
+    { echo "libpurplish.so does not export purplish_core_main" >&2; exit 1; }
+for f in "$L"/*.so; do   # 16 KB page devices load segments aligned to 16 KB only
+    "$NDK/bin/llvm-readelf" -lW "$f" | awk -v f="${f##*/}" '
+        $1 == "LOAD" && $NF != "0x4000" && $NF != "0x10000" { print f ": LOAD segment aligned " $NF; bad = 1 }
+        END { exit bad }' >&2
+done
+
+find "$here/src/main/java" -name '*.java' -print0 |
+    xargs -0 javac -Xlint:all -Xlint:-options --release 11 -classpath "$JAR" -d "$B/classes"
+(cd "$B/classes" && find . -name '*.class' -print0 | xargs -0 "$BT/d8" --min-api 30 --lib "$JAR" --output "$B/dex")
+"$BT/aapt2" link -o "$B/unsigned.apk" --manifest "$here/src/main/AndroidManifest.xml" -I "$JAR" \
+    --min-sdk-version 30 --target-sdk-version 36 --debug-mode
+(cd "$B/dex" && zip -q "$B/unsigned.apk" classes*.dex)
+(cd "$B/apk" && zip -q -0 -r "$B/unsigned.apk" lib)   # stored, so that either extractNativeLibs setting loads
+"$BT/zipalign" -f -P 16 4 "$B/unsigned.apk" "$B/aligned.apk"
+"$BT/zipalign" -c -P 16 4 "$B/aligned.apk"
+[ -f "$OUT/debug.keystore" ] || keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android \
+    -keypass android -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=purplish debug" >/dev/null 2>&1
+"$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android --out "$OUT/purplish.apk" "$B/aligned.apk"
+echo "$OUT/purplish.apk ($(du -h "$OUT/purplish.apk" | cut -f1 | tr -d ' '), core: ${core:-dummy})"
