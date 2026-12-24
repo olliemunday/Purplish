@@ -1,4 +1,4 @@
 {
-  global: purplish_core_main;
+  global: purplish_core_main; purplish_core_network_changed;
   local: *;
 };

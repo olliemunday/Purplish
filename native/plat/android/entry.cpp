@@ -1,9 +1,15 @@
 #include "plat/android/entry.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <vector>
 
+#include "net/net.h"
 #include "net/net_util.h"
+#include "plat/hostinfo.h"
+#include "plat/meminfo.h"
 
 int ios_user_main(int argc, char** argv);   // main.cpp (built with main=ios_user_main)
 
@@ -17,5 +23,27 @@ extern "C" int purplish_core_main(int argc, char** argv) {
     else fprintf(stderr, "[android] PURPLISH_ZONEINFO not set: no time zone rules for the online stand-ins\n");
     if (!set("PURPLISH_TZ") && !set("TZ")) fprintf(stderr, "[android] PURPLISH_TZ not set: the time zone is unknown\n");
     if (!set("PURPLISH_DNS")) fprintf(stderr, "[android] PURPLISH_DNS not set: no DNS servers\n");
+    if (set("PURPLISH_RAM_LIMIT_MB")) {
+        char* end = nullptr;
+        const unsigned long long mb = strtoull(getenv("PURPLISH_RAM_LIMIT_MB"), &end, 10);
+        if (mb && !*end) {
+            plat::set_ram_limit((uint64_t)mb << 20);
+            fprintf(stderr, "[android] host memory limit %llu MB\n", mb);
+        } else {
+            fprintf(stderr, "[android] PURPLISH_RAM_LIMIT_MB is not a number of megabytes\n");
+        }
+    }
     return ios_user_main(argc, argv);
+}
+
+extern "C" void purplish_core_network_changed(const char* dns) {
+    std::vector<std::string> servers;
+    for (const char* p = dns ? dns : ""; *p;) {
+        const char* q = p;
+        while (*q && *q != ',' && *q != ' ') q++;
+        if (q > p) servers.emplace_back(p, q);
+        p = *q ? q + 1 : q;
+    }
+    if (!servers.empty()) plat::set_dns_servers(servers);
+    net::network_changed();
 }

@@ -9,6 +9,7 @@
 //   PURPLISH_TZ         IANA time zone of the host, e.g. Europe/London
 //   PURPLISH_ZONEINFO   a folder of TZif files, or Android's one-file tzdata
 //   PURPLISH_DNS        DNS servers, comma separated
+//   PURPLISH_RAM_LIMIT_MB  host memory the whole process may use; the guest's memory management keeps clear of it
 // Output goes to stdout and stderr, which an app has to redirect itself.
 #pragma once
 
@@ -17,6 +18,9 @@ extern "C" {
 #endif
 
 __attribute__((visibility("default"))) int purplish_core_main(int argc, char** argv);
+// The host's network changed. `dns`: its DNS servers now, comma separated; NULL (or nothing usable in it) keeps the
+// ones known. Any thread, also while purplish_core_main runs or before it (instead of setenv, which is not safe then).
+__attribute__((visibility("default"))) void purplish_core_network_changed(const char* dns);
 
 #ifdef __cplusplus
 }
