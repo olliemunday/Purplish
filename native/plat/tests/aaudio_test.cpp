@@ -7,6 +7,7 @@
 //   aaudio_test server [seconds]       plays while someone restarts the audio server
 //   aaudio_test idle                   plays, stops the guest's side, reports the CPU used once paused
 //   aaudio_test mic [seconds] [rate]   records through host_in (without permission: silence, no crash)
+// "nostamp" after any of them: AAudioStream_getTimestamp always fails, as on a route without timestamps.
 // Run without arguments: ring (10 s), timing (10 s), cycle.
 #include <cstdio>
 
@@ -43,6 +44,11 @@ struct Lost {
     void* user;
 };
 std::vector<Lost> g_lost;
+bool g_no_stamp = false;
+}
+extern "C" aaudio_result_t __real_AAudioStream_getTimestamp(AAudioStream*, clockid_t, int64_t*, int64_t*);
+extern "C" aaudio_result_t __wrap_AAudioStream_getTimestamp(AAudioStream* s, clockid_t c, int64_t* frame, int64_t* ns) {
+    return g_no_stamp ? AAUDIO_ERROR_INVALID_STATE : __real_AAudioStream_getTimestamp(s, c, frame, ns);
 }
 extern "C" void __real_AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder*, AAudioStream_errorCallback, void*);
 extern "C" void __wrap_AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder* b, AAudioStream_errorCallback call, void* user) {
@@ -67,10 +73,10 @@ double cpu_seconds() {
 }
 void print_stats(const char* what) {
     const audio::out::AAudioStats s = audio::out::aaudio_stats();
-    printf("  %s: %llu callbacks, %llu frames, %llu underruns, %llu late, %llu opened, %llu lost, %llu clock restarts, lead %.1f..%.1f ms%s\n", what,
+    printf("  %s: %llu callbacks, %llu frames, %llu underruns, %llu late, %llu opened, %llu lost, %llu clock restarts, %llu unstamped, lead %.1f..%.1f ms%s\n", what,
            (unsigned long long)s.callbacks, (unsigned long long)s.frames, (unsigned long long)s.underruns,
            (unsigned long long)s.late, (unsigned long long)s.opens, (unsigned long long)s.lost,
-           (unsigned long long)s.restarts, s.lead_min_ns / 1e6,
+           (unsigned long long)s.restarts, (unsigned long long)s.unstamped, s.lead_min_ns / 1e6,
            s.lead_max_ns / 1e6, s.low_latency ? ", low latency" : "");
 }
 
@@ -414,6 +420,7 @@ void mic_mode(int seconds, uint32_t rate) {
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     setenv("IOSUSER_AUDIO_TRACE", "1", 1);
+    if (argc > 1 && !strcmp(argv[argc - 1], "nostamp")) g_no_stamp = true, argc--;
     const std::string mode = argc > 1 ? argv[1] : "";
     auto num = [&](int i, int or_else) { return argc > i && atoi(argv[i]) > 0 ? atoi(argv[i]) : or_else; };
     if (mode == "ring") ring_mode(argc > 2 ? argv[2] : ".", num(3, 60));

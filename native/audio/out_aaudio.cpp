@@ -35,7 +35,7 @@ constexpr int64_t kWindowNs = kSecondNs;    // the offset is set again from the 
 constexpr int64_t kReachFrames = 1536, kSlackFrames = 384;
 
 struct Counts {
-    std::atomic<uint64_t> callbacks{0}, frames{0}, underruns{0}, late{0}, opens{0}, lost{0}, restarts{0};
+    std::atomic<uint64_t> callbacks{0}, frames{0}, underruns{0}, late{0}, opens{0}, lost{0}, restarts{0}, unstamped{0};
     std::atomic<int64_t> lead_min{0}, lead_max{0};
     std::atomic<bool> low_latency{false};
 } g_counts;
@@ -105,9 +105,10 @@ public:
         }
         if (was && tracing()) {
             const AAudioStats s = aaudio_stats();
-            fprintf(stderr, "[audio] host: aaudio paused: %llu callbacks, %llu frames, %llu underruns, %llu late, %llu clock restarts, lead %.1f to %.1f ms\n",
+            fprintf(stderr, "[audio] host: aaudio paused: %llu callbacks, %llu frames, %llu underruns, %llu late, %llu clock restarts, %llu without a timestamp, lead %.1f to %.1f ms; %llu frames in the %.1f s since the start\n",
                     (unsigned long long)s.callbacks, (unsigned long long)s.frames, (unsigned long long)s.underruns,
-                    (unsigned long long)s.late, (unsigned long long)s.restarts, s.lead_min_ns / 1e6, s.lead_max_ns / 1e6);
+                    (unsigned long long)s.late, (unsigned long long)s.restarts, (unsigned long long)s.unstamped, s.lead_min_ns / 1e6, s.lead_max_ns / 1e6,
+                    (unsigned long long)(s.frames - frames_at_start_), (monotonic() - start_ns_) / 1e9);
         }
         return true;
     }
@@ -191,6 +192,7 @@ private:
         first_lead_ = true;
         g_counts.lead_min = 0;
         g_counts.lead_max = 0;
+        frames_at_start_ = g_counts.frames;
         gate_.live = true;
         const aaudio_result_t r = AAudioStream_requestStart(stream_);
         if (r == AAUDIO_OK) return true;
@@ -232,33 +234,40 @@ private:
         largest_ = std::max(largest_, n);
         const int64_t target = std::min<int64_t>(kMaxLeadFrames, kReachFrames - largest_) * kSecondNs / rate_;
         const int64_t written = AAudioStream_getFramesWritten(s);   // the stream position of out[0]
-        int64_t position = 0, at = 0, seen;
-        if (AAudioStream_getTimestamp(s, CLOCK_MONOTONIC, &position, &at) == AAUDIO_OK && at >= start_ns_) {
-            // Frame `position` played at `at`, so out[0] plays `lead` from now.
-            const int64_t lead = at + (written - position) * kSecondNs / rate_ - now;
-            if (!paced_) {
-                // Start on the safe side: as if the lead may yet grow by a whole buffer (a new stream's often
-                // does). The first window brings it up.
-                excess_ = excess(lead + (int64_t)buffer * kSecondNs / rate_, target);
-                most_ = lead;
-                window_end_ = now + kWindowNs;
-                paced_ = true;
+        // Frame `position` plays (or played) at `at`, so out[0] plays `lead` from now.
+        int64_t position = 0, at = 0;
+        const bool stamped = AAudioStream_getTimestamp(s, CLOCK_MONOTONIC, &position, &at) == AAUDIO_OK && at >= start_ns_;
+        if (!stamped) {
+            if (!paced_ && now - start_ns_ < kNoStampNs) {
+                // Not playing yet. Asking for frames now would put the clock ahead by all that fills the buffer.
+                memset(out, 0, (size_t)n * 4);
+                return;
             }
-            most_ = std::max(most_, lead);
-            if (lead - excess_ > target) excess_ = lead - target;
-            if (now >= window_end_) {   // the latency fell, or the device's crystal is fast
-                excess_ = excess(most_, target);
-                most_ = INT64_MIN;
-                window_end_ = now + kWindowNs;
-            }
-            seen = now + lead - excess_;
-        } else if (!paced_ && now - start_ns_ < kNoStampNs) {
-            // Not playing yet. Asking for frames now would put the clock ahead by all that fills the buffer.
-            memset(out, 0, (size_t)n * 4);
-            return;
-        } else {
-            seen = now + target;
+            // No timestamp: what the device has not taken yet plays first. That leaves out what is behind the
+            // buffer, so it is later than a timestamp says.
+            position = AAudioStream_getFramesRead(s);
+            at = now;
+            g_counts.unstamped++;
         }
+        const int64_t lead = at + (written - position) * kSecondNs / rate_ - now;
+        if (!paced_ || stamped != stamped_) {
+            // At a start, on the safe side: as if the lead may yet grow by a whole buffer (a new stream's often
+            // does), and the first window brings it up. The two sources of a lead differ by the device's latency,
+            // so the offset is set again when one takes over from the other.
+            excess_ = excess(lead + (paced_ ? 0 : (int64_t)buffer * kSecondNs / rate_), target);
+            most_ = lead;
+            window_end_ = now + kWindowNs;
+            paced_ = true;
+            stamped_ = stamped;
+        }
+        most_ = std::max(most_, lead);
+        if (lead - excess_ > target) excess_ = lead - target;
+        if (now >= window_end_) {   // the latency fell, or the device's crystal is fast
+            excess_ = excess(most_, target);
+            most_ = INT64_MIN;
+            window_end_ = now + kWindowNs;
+        }
+        const int64_t seen = now + lead - excess_;
 
         const int64_t limit = now + (kReachFrames + kSlackFrames - n) * kSecondNs / rate_;   // for out[0]
         for (uint32_t done = 0; done < (uint32_t)n;) {
@@ -349,8 +358,9 @@ private:
     Clock clock_;
     uint64_t frame_ = 0;   // Timing::frame, over every stream and clock
     int32_t largest_ = 0;   // the largest callback since the start
-    bool paced_ = false, first_lead_ = true;
+    bool paced_ = false, stamped_ = false, first_lead_ = true;
     int64_t start_ns_ = 0, last_ns_ = 0, excess_ = 0, most_ = 0, window_end_ = 0;
+    uint64_t frames_at_start_ = 0;
     int32_t underruns_seen_ = 0;
 };
 
@@ -359,7 +369,7 @@ private:
 AAudioStats aaudio_stats() {
     const Counts& c = g_counts;
     return {c.callbacks.load(), c.frames.load(), c.underruns.load(), c.late.load(), c.opens.load(), c.lost.load(),
-            c.restarts.load(), c.lead_min.load(), c.lead_max.load(), c.low_latency.load()};
+            c.restarts.load(), c.unstamped.load(), c.lead_min.load(), c.lead_max.load(), c.low_latency.load()};
 }
 
 std::unique_ptr<Device> open(uint32_t rate, Render render, void* ctx) {
