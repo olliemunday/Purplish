@@ -13,7 +13,10 @@
 #include <unistd.h>
 #include <zlib.h>
 #ifndef __APPLE__
+#include <cstdlib>
 #include <sys/statvfs.h>
+
+#include "kern/gattr.h"
 #endif
 
 namespace ipsw {
@@ -23,6 +26,24 @@ uint16_t be16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
 uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
 uint64_t be64(const uint8_t* p) { return ((uint64_t)be32(p) << 32) | be32(p + 4); }
 void setErr(std::string* e, const std::string& m) { if (e) *e = m; }
+
+#ifndef __APPLE__
+// Rule 9 of the port plan: the owner can read and write every host file (and search every folder), and the image's
+// mode goes into the guest's attribute (kern/gattr.h) where the host mode can no longer say it. attr_store writes
+// nothing when the two agree, so only those entries carry one.
+mode_t host_mode_keeping(const std::string& path, int fd, mode_t mode, bool dir) {
+    kern::attr_store(path, fd, {0, 0, (uint32_t)mode}, dir, false);
+    return kern::host_mode((uint32_t)mode, dir);
+}
+// Android refuses link() to apps, so a hard link becomes a copy there. Linux does the same unless
+// IOSUSER_HARDLINKS=1, as the core does (kern/vfs.cpp): one tree on both.
+bool use_host_links() {
+    const char* e = getenv("IOSUSER_HARDLINKS");
+    return e && *e && *e != '0';
+}
+#else
+bool use_host_links() { return true; }
+#endif
 
 struct Ext { uint32_t start, count; };
 struct Fork { uint64_t logical = 0; uint32_t blocks = 0; std::vector<Ext> ext; };
@@ -403,7 +424,7 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         if (!plain_name(f.name) || !used.insert({f.parent, f.name}).second) { st->errors++; setErr(err, "bad or duplicate name: " + it.rel); continue; }
         if (f.hlnk) {
             auto fp = firstPath.find(f.special);
-            if (fp != firstPath.end()) {
+            if (fp != firstPath.end() && use_host_links()) {
                 if (::link(fp->second.c_str(), full.c_str()) == 0) { st->hardlinks++; manifest(it.rel, f); continue; }
             }
         }
@@ -439,7 +460,11 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
             off += take; done += take;
             if (cb && !cb(std::min(done, totalBytes), totalBytes)) { cancelled = true; good = false; setErr(err, "cancelled"); break; }
         }
+#ifdef __APPLE__
         ::fchmod(fd, (mode_t)(f.mode & 07777));
+#else
+        ::fchmod(fd, host_mode_keeping(full, fd, (mode_t)(f.mode & 07777), false));
+#endif
         ::close(fd);
         if (!good) { st->errors++; if (cancelled) break; continue; }
         st->files++; if (!(s.ownerFlags & 0x20)) st->bytes += s.data.logical;
@@ -457,8 +482,13 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         if (!wrote) { st->errors++; setErr(err, "cannot write " + manifest_path); }
     }
     // Exact modes, deepest first (e.g. 0555 on /dev and the dyld cache dir, like the real volume). Owner r-x is kept so
-    // the tree can still be walked and removed (package.mm remove_tree adds write back).
+    // the tree can still be walked and removed (package.mm remove_tree adds write back). Off Apple: rwx, above.
+#ifdef __APPLE__
     for (auto it = dirfix.rbegin(); it != dirfix.rend(); ++it) ::chmod(it->path.c_str(), it->mode | 0500);
+#else
+    for (auto it = dirfix.rbegin(); it != dirfix.rend(); ++it)
+        ::chmod(it->path.c_str(), host_mode_keeping(it->path, -1, it->mode, true));
+#endif
     (void)used_blocks;
     if (cancelled) return false;
     if (st->errors) { if (err && err->empty()) *err = "some files failed"; return false; }
