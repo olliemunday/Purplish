@@ -17,6 +17,13 @@ if (ANDROID)
         add_compile_options("-ffile-prefix-map=${Boost_INCLUDE_DIR}=boost")
     endif()
     add_link_options(-Wl,-z,max-page-size=16384)
+    # User-space CPU seconds to Home went down 5% to 10% in three interleaved boots (API 36 emulator): dynarmic's
+    # compile path is many small functions in separate files.
+    option(IOS_USER_ANDROID_LTO "ThinLTO (Android only)" ON)
+    if (IOS_USER_ANDROID_LTO)
+        add_compile_options(-flto=thin)
+        add_link_options(-flto=thin -Wl,--thinlto-jobs=4)
+    endif()
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
