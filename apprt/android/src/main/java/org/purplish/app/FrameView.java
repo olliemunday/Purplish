@@ -39,6 +39,12 @@ final class FrameView extends SurfaceView implements SurfaceHolder.Callback {
         setMeasuredDimension(w, h);
     }
 
+    // Before Android 12 a SurfaceView is only an "android.view.View" to uiautomator, which the tests look it up by.
+    @Override
+    public CharSequence getAccessibilityClassName() {
+        return SurfaceView.class.getName();
+    }
+
     @Override
     public void surfaceCreated(SurfaceHolder holder) {}   // surfaceChanged follows
 

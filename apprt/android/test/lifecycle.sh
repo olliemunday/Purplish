@@ -86,7 +86,9 @@ running() {   # running <name> <core arguments>: a fresh app with a running core
     expect "$1" "activity: running, pid [0-9]+"
 }
 home() { sh_ input keyevent KEYCODE_HOME; }
-kill_ui() { sh_ run-as $PKG kill "$(uipid)"; }
+# Android 11 lets run-as send no signal: the emulator's su does it there.
+signal() { sh_ "run-as $PKG kill $* 2>/dev/null || su 0 kill $*"; }
+kill_ui() { signal "$(uipid)"; }
 # The centre of the first node of `uiautomator dump` whose attributes match; the node's bounds into $bounds.
 uinode() {   # uinode <extended regex>
     local n=0 line
@@ -180,7 +182,7 @@ part_kill() {
     # killer does, but Android records it as a signal, not as a lack of memory.
     running "start" "$API"
     mark
-    sh_ run-as $PKG kill -9 "$(corepid)"
+    signal -9 "$(corepid)"
     expect "killed with the app in front" "core ended: killed by signal 9" 30
     mark
     run "$API --heartbeat 5"
@@ -189,7 +191,7 @@ part_kill() {
     home
     sleep 2
     mark
-    sh_ run-as $PKG kill -9 "$pid"
+    signal -9 "$pid"
     expect "killed with the app away" "core: the last run: killed by signal 9" 40
     sleep 3
     [ "$(corelog | grep -c 'dummy: pid')" = 1 ] && pass "  no iOS is booted again" || fail "  the core ran again"
