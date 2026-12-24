@@ -229,6 +229,28 @@ for round in 1 2 3; do
     sleep 4
 done
 
+# "more" is for one boot: the restart leaves it out, whether the activity lived or was made anew.
+for how in "alive" "made anew"; do
+    fresh
+    start "$planned --es more '--exit 3 --after 25'"
+    expect "boot with more arguments, activity $how" "activity: running, pid [0-9]+"
+    logged "  which the core gets" "argv\\[[0-9]+\\] = --exit"
+    pid=$(corepid)
+    if [ "$how" != alive ]; then
+        adbs shell input keyevent KEYCODE_HOME </dev/null
+        sleep 1
+        adbs shell run-as $PKG kill "$(adbs shell pidof $PKG </dev/null | tr -d '\r')" </dev/null
+        sleep 1
+        mark
+        start
+        expect "  a new activity finds the core" "activity: running, pid $pid"
+    fi
+    expect "  restarted on exit 3" "core ended: exit status 3" 40
+    logged "  marked as a restart" "dummy: IOSUSER_RESTARTED=1"
+    corelog | grep -qE "argv\\[[0-9]+\\] = --exit" &&
+        { echo "FAIL   the restarted core got them again"; fails=$((fails + 1)); } || echo "ok     without them"
+done
+
 n=$(adbs shell run-as $PKG ls files/log </dev/null | grep -c '^core')
 [ "$n" = 5 ] && echo "ok   5 logs kept" || { echo "FAIL logs kept: $n"; fails=$((fails + 1)); }
 fresh

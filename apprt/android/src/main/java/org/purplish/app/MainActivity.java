@@ -335,6 +335,7 @@ public class MainActivity extends Activity {
                 && visible && ran > 10_000) {
             Bundle again = new Bundle(extras);
             again.putString("env.IOSUSER_RESTARTED", "1");   // as the core's own restart: no --script again
+            again.remove("more");   // for one boot (CoreService)
             start(again);
         }
     }
