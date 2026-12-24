@@ -35,7 +35,11 @@ fun rememberPicker(onPicked: (android.net.Uri) -> Unit): () -> Unit {
 fun ListScreen(model: AppModel) {
     val pick = rememberPicker(model::picked)
     val catalog = model.catalog
-    Page("Purplish", bottom = { MainButton("Add from IPSW File", pick) }) {
+    // Once there is something to start, adding is the second thing this screen is for.
+    val first = catalog == null || catalog.devices.none { it.onPhone }
+    Page("Purplish", bottom = {
+        if (first) MainButton("Add from IPSW File", pick) else OtherButton("Add from IPSW File", pick)
+    }) {
         if (catalog == null) {
             Note(if (model.listFailed) "The list of iOS versions cannot be read. Restart Purplish."
                  else "Reading the list", Modifier.padding(horizontal = 8.dp))

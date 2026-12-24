@@ -222,7 +222,8 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
 
     private fun ended(exit: String): PhonePage.Ended = when {
         exit.startsWith("cannot start") ->
-            PhonePage.Ended("iOS could not start", exit.removePrefix("cannot start:").trim())
+            PhonePage.Ended("iOS could not start",
+                exit.removePrefix("cannot start:").trim().replaceFirstChar { it.uppercase() })
         exit == "exit status 0" -> PhonePage.Ended("iOS shut down", "")
         exit == "the system needed its memory" -> PhonePage.Ended("Android closed iOS",
             "It needed the memory. Closing other apps helps.")
@@ -416,7 +417,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         tool.connect()
         refresh()
         backends.open.forEach { push(it) }
-        if (backends.autoBoot.isNotEmpty()) start(backends.autoBoot)
+        if (backends.autoBoot.isNotEmpty()) boot(backends.autoBoot)
     }
 
     override fun onCleared() {

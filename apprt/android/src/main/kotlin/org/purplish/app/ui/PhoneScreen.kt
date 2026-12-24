@@ -9,6 +9,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -151,7 +152,8 @@ fun PhoneScreen(model: AppModel, id: String) {
     surface.guestWidth = gw
     surface.guestHeight = gh
 
-    Box(Modifier.fillMaxSize().background(Around)) {
+    // A Surface, so that text here is light without saying so each time.
+    Surface(Modifier.fillMaxSize(), color = Around, contentColor = MaterialTheme.colorScheme.onSurface) { Box {
         // What is under the menu or a question is not there for TalkBack.
         BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout)
             .then(if (covered) Modifier.clearAndSetSemantics {} else Modifier)) {
@@ -240,7 +242,7 @@ fun PhoneScreen(model: AppModel, id: String) {
         model.notice?.let { n ->
             Question(n.title, n.text, onDismiss = { model.notice = null }) { Choice("OK") { model.notice = null } }
         }
-    }
+    } }
 }
 
 /** Over the screen while there is none to see: starting, stopping, stopped. */
@@ -367,7 +369,8 @@ private fun Rocker(model: AppModel, upright: Boolean) {
 private fun Scrim(onDismiss: () -> Unit, at: Alignment, content: @Composable () -> Unit) {
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().background(Color(0x99000000))
-            .clickable(remember { MutableInteractionSource() }, null, onClickLabel = "Close", onClick = onDismiss))
+            .semantics { contentDescription = "Close" }
+            .clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss))
         Box(Modifier.align(at).windowInsetsPadding(WindowInsets.displayCutout).padding(16.dp)) { content() }
     }
 }
@@ -375,7 +378,7 @@ private fun Scrim(onDismiss: () -> Unit, at: Alignment, content: @Composable () 
 @Composable
 private fun Panel(title: String, content: @Composable () -> Unit) {
     Surface(Modifier.widthIn(max = 400.dp).fillMaxWidth().semantics { paneTitle = title }
-        .clickable(remember { MutableInteractionSource() }, null) {},   // a tap inside is not one outside
+        .pointerInput(Unit) { detectTapGestures {} },   // a tap inside is not one outside
         shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Column(Modifier.verticalScroll(rememberScrollState())) { content() }
     }

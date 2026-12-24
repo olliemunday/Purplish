@@ -1,6 +1,7 @@
 package org.purplish.app.ui
 
 import android.text.format.Formatter
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -77,7 +78,7 @@ fun Page(title: String, onBack: (() -> Unit)? = null, subtitle: String = "", bot
                         IconButton(onBack, Modifier.padding(top = 8.dp).offset(x = (-4).dp)) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
                         }
-                    } else Spacer(Modifier.height(40.dp))
+                    } else Spacer(Modifier.height(24.dp))
                     Text(title, Modifier.padding(start = 8.dp, top = 8.dp, end = 8.dp).semantics { heading() },
                         style = MaterialTheme.typography.headlineMedium)
                     if (subtitle.isNotEmpty()) Text(subtitle, Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -165,6 +166,8 @@ fun MainButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier,
 @Composable
 fun OtherButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     OutlinedButton(onClick, modifier.fillMaxWidth().heightIn(min = 52.dp),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
         contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp)) {
         Text(text, textAlign = TextAlign.Center)
     }

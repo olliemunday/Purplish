@@ -57,10 +57,10 @@ fun AddScreen(model: AppModel, id: String) {
             Section("Download from Apple",
                 "Apple's file comes straight from Apple's server, ${server(ios.url)}. Downloading and building need " +
                     "${size(ios.needBytes)} free; ${size(catalog.freeBytes)} is free.") {
-                Line("Download size",
-                    if (ios.partialBytes > 0) "${size(ios.partialBytes)} is already here" else "",
-                    end = { Note(bytes) })
-                Divide()
+                if (ios.partialBytes > 0) {
+                    Line("Already downloaded", end = { Note("${size(ios.partialBytes)} of $bytes") })
+                    Divide()
+                }
                 SwitchLine("Only on Wi-Fi", catalog.wifiOnly, { model.setWifiOnly(it); model.refresh() })
                 Divide()
                 SwitchLine("Keep the IPSW file", model.keepIpsw, model::keep,

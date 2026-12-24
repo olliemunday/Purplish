@@ -33,6 +33,7 @@ class AppActivity : ComponentActivity() {
         DisposableEffect(dark) {
             val bars = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark }
             enableEdgeToEdge(bars, bars)
+            window.isNavigationBarContrastEnforced = false   // the app's own background is behind the buttons
             onDispose {}
         }
         val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
