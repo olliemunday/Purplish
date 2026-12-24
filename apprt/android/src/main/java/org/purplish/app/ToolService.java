@@ -188,8 +188,20 @@ public class ToolService extends Service {
         return getApplicationInfo().nativeLibraryDir + "/libpurplish.so";
     }
 
+    // Both under ToolService.class, and of the process: a later instance of the service can share it.
+    private static int asking;        // commands running on binder threads (an erase takes a while)
+    private static boolean unwanted;  // the service is destroyed and was not made again
+
+    /** Nothing uses the process: it ends, with the tool it loaded, and never in the middle of an erase or delete. */
+    private static synchronized void endUnwantedProcess() {
+        if (unwanted && asking == 0) Process.killProcess(Process.myPid());
+    }
+
     /** One command that answers with a JSON text. */
     private String ask(String... what) {
+        synchronized (ToolService.class) {
+            asking++;
+        }
         File out;
         synchronized (this) {
             out = new File(getCacheDir(), "answer-" + Process.myPid() + "-" + calls++);
@@ -207,6 +219,10 @@ public class ToolService extends Service {
             return error("failed", "Something went wrong.", e.toString());
         } finally {
             out.delete();
+            synchronized (ToolService.class) {
+                asking--;
+                endUnwantedProcess();
+            }
         }
     }
 
@@ -335,6 +351,9 @@ public class ToolService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        synchronized (ToolService.class) {
+            unwanted = false;
+        }
         ConnectivityManager cm = getSystemService(ConnectivityManager.class);
         network = cm.getActiveNetwork();
         net = netOf(cm.getNetworkCapabilities(network));
@@ -359,7 +378,11 @@ public class ToolService extends Service {
         // Nothing runs and nobody is bound: the process goes too, with the tool it loaded. MainActivity takes a :tool
         // process for a command that runs.
         synchronized (this) {
-            if (!busy() && !legacy) Process.killProcess(Process.myPid());
+            if (busy() || legacy) return;
+        }
+        synchronized (ToolService.class) {
+            unwanted = true;
+            endUnwantedProcess();
         }
     }
 
