@@ -190,7 +190,9 @@ void damaged(int rounds) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    char tmp[] = "/tmp/apptapp_test.XXXXXX";
+    const char* base = getenv("TMPDIR");   // Android has no /tmp
+    std::string name = std::string(base && *base ? base : "/tmp") + "/apptapp_test.XXXXXX";
+    char* tmp = name.data();
     if (!mkdtemp(tmp)) { perror("mkdtemp"); return 1; }
     g_dir = tmp;
     setenv("PURPLISH_APPTAPP_DIR", tmp, 1);

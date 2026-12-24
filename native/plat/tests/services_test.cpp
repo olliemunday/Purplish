@@ -542,18 +542,46 @@ void sample_checks() {
     expect("server alive", one(cases[6]), "<results/></query>");
 }
 
-// zone_at against the C library's reading of the same files, every zone, 2024 to 2045 (past the files' tables).
-void zone_checks() {
-    std::vector<std::string> names;
-    for (auto& line : split(slurp("/usr/share/zoneinfo/zone1970.tab"), '\n')) {
-        auto f = split(line, '\t');
-        if (f.size() >= 3 && f[0][0] != '#') names.push_back(f[2]);
+// Every zone of Android's one-file tzdata with its TZif data; none if the path is not such a file. A 12-byte name and
+// version, then where the index and the data begin; an index entry is a 40-byte name, offset, length, one unused word.
+std::map<std::string, std::string> bundle_zones(const std::string& path) {
+    std::map<std::string, std::string> zones;
+    const std::string d = slurp(path);
+    auto be32 = [&](size_t at) {
+        uint32_t v = 0;
+        for (int i = 0; i < 4; i++) v = v << 8 | (uint8_t)d[at + i];
+        return (size_t)v;
+    };
+    if (d.size() < 24 || d.compare(0, 6, "tzdata") != 0) return zones;
+    const size_t data = be32(16);
+    for (size_t at = be32(12); at + 52 <= data && data <= d.size(); at += 52) {
+        const size_t from = data + be32(at + 40), length = be32(at + 44);
+        if (from <= d.size() && length <= d.size() - from)
+            zones[std::string(d.c_str() + at, strnlen(d.c_str() + at, 40))] = d.substr(from, length);
     }
+    return zones;
+}
+
+// zone_at against the C library's reading of the same files, every zone, 2024 to 2045 (past the files' tables). The
+// core reads PURPLISH_ZONEINFO where the host has no /usr/share/zoneinfo; on Android that is the file the C library
+// reads too.
+void zone_checks() {
+    const char* given = getenv("PURPLISH_ZONEINFO");
+    const std::string source = given && *given ? given : "/usr/share/zoneinfo";
+    net::util::set_zone_source(source);
+    std::map<std::string, std::string> bundle = bundle_zones(source);
+    std::vector<std::string> names;
+    for (auto& z : bundle) names.push_back(z.first);
+    if (bundle.empty())
+        for (auto& line : split(slurp(source + "/zone1970.tab"), '\n')) {
+            auto f = split(line, '\t');
+            if (f.size() >= 3 && f[0][0] != '#') names.push_back(f[2]);
+        }
     const char* was = getenv("TZ");
     const std::string saved = was ? was : "";
     size_t wrong = 0, checked = 0;
     for (auto& name : names) {
-        setenv("TZ", (":" + name).c_str(), 1);
+        setenv("TZ", name.c_str(), 1);   // no ":" before it: Android's C library does not know that form
         tzset();
         for (time_t t = 1704067200; t < 2366841600; t += 86400 * 3 + 3600 * 5) {
             struct tm tm = {};
@@ -574,7 +602,8 @@ void zone_checks() {
     for (const char* bad : {"", "/etc/passwd", "../x", "No/Such_Zone", "iso3166.tab", "Asia/Tokyo;"})
         if (net::util::zone_at(bad, kClock, z)) g_failures++, printf("FAIL zone name accepted: %s\n", bad);
     // Android keeps all zones in one file.
-    const std::string tokyo = slurp("/usr/share/zoneinfo/Asia/Tokyo"), path = "services_test.tzdata";
+    const std::string tokyo = bundle.empty() ? slurp(source + "/Asia/Tokyo") : bundle["Asia/Tokyo"],
+                      path = "services_test.tzdata";
     auto be32 = [](uint32_t v) { return std::string{(char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v}; };
     std::string name = "Asia/Tokyo";
     name.resize(40, '\0');
@@ -583,7 +612,7 @@ void zone_checks() {
     net::util::set_zone_source(path);
     if (!net::util::zone_at("Asia/Tokyo", kClock, z) || z.offset != 32400 || z.abbr != "JST") g_failures++, puts("FAIL zone bundle");
     if (net::util::zone_at("Asia/Seoul", kClock, z)) g_failures++, puts("FAIL zone missing from the bundle");
-    net::util::set_zone_source("/usr/share/zoneinfo");
+    net::util::set_zone_source(source);
     unlink(path.c_str());
 }
 

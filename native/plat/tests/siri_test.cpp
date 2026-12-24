@@ -762,7 +762,9 @@ void damaged(int rounds) {
 
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
-    char tmp[] = "/tmp/siri_test.XXXXXX";
+    const char* base = getenv("TMPDIR");   // Android has no /tmp
+    std::string name = std::string(base && *base ? base : "/tmp") + "/siri_test.XXXXXX";
+    char* tmp = name.data();
     if (!mkdtemp(tmp)) { perror("mkdtemp"); return 1; }
     setenv("SIRI_TEST_DIR", tmp, 1);
     setenv("TZ", "Europe/London", 1);
