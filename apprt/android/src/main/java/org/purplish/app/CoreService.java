@@ -1,5 +1,6 @@
 package org.purplish.app;
 
+import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -21,9 +22,13 @@ import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -54,9 +59,15 @@ public class CoreService extends Service {
 
     private static native int nativeStart(String lib, String[] argv, String log, String dir);
 
+    /** purplish_core_network_changed(): new DNS servers, comma separated, or null to keep them. */
+    private static native void nativeNetworkChanged(String dns);
+
     private volatile boolean started;
     private volatile int port;
     private volatile String token = "";
+    /** What this run was started with, for an activity that was recreated and has to restart it. */
+    private volatile Bundle startedWith = new Bundle();
+    private ConnectivityManager.NetworkCallback network;
 
     private final Binder binder = new Binder() {
         @Override
@@ -66,6 +77,7 @@ public class CoreService extends Service {
             reply.writeInt(Process.myPid());
             reply.writeInt(port);
             reply.writeString(token);
+            reply.writeBundle(startedWith);
             return true;
         }
     };
@@ -73,6 +85,13 @@ public class CoreService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return binder;
+    }
+
+    @Override
+    public void onDestroy() {
+        if (network != null) getSystemService(ConnectivityManager.class).unregisterNetworkCallback(network);
+        network = null;
+        super.onDestroy();
     }
 
     @Override
@@ -132,6 +151,11 @@ public class CoreService extends Service {
         setenv("PURPLISH_DNS", String.join(",", dnsServers()));
         setenv("PURPLISH_TZ", TimeZone.getDefault().getID());
         setenv("PURPLISH_REGION", Locale.getDefault().getCountry());
+        String zones = zoneData();
+        if (zones != null) setenv("PURPLISH_ZONEINFO", zones);
+        File guest = unpackGuest(files);
+        if (guest != null) setenv("PURPLISH_GUEST_DIR", guest.getPath());
+        setenv("PURPLISH_RAM_LIMIT_MB", Long.toString(ramLimitMb()));
         token = token(files);
         setenv("PURPLISH_API_TOKEN", token);
         for (String k : extras.keySet())
@@ -153,7 +177,9 @@ public class CoreService extends Service {
         int rc = nativeStart(getApplicationInfo().nativeLibraryDir + "/libpurplish.so", argv.toArray(new String[0]),
                 log.getPath(), files.getPath());
         if (rc != 0) throw new IOException("nativeStart: errno " + rc);
+        startedWith = new Bundle(extras);
         started = true;
+        watchNetwork();
         Log.i(TAG, "core: started in pid " + Process.myPid() + ", log " + log);
         int javacheck = extras.getInt("javacheck", 0);
         if (javacheck > 0) javaCheck(javacheck);
@@ -175,10 +201,13 @@ public class CoreService extends Service {
 
     /** The servers of the default network; Android has no /etc/resolv.conf to read them from. */
     private List<String> dnsServers() {
-        List<String> out = new ArrayList<>();
         ConnectivityManager cm = getSystemService(ConnectivityManager.class);
         Network net = cm.getActiveNetwork();
-        LinkProperties lp = net == null ? null : cm.getLinkProperties(net);
+        return dnsOf(net == null ? null : cm.getLinkProperties(net));
+    }
+
+    private static List<String> dnsOf(LinkProperties lp) {
+        List<String> out = new ArrayList<>();
         if (lp != null)
             for (InetAddress a : lp.getDnsServers()) {
                 String s = a.getHostAddress();
@@ -186,6 +215,86 @@ public class CoreService extends Service {
                 out.add(scope < 0 ? s : s.substring(0, scope));
             }
         return out;
+    }
+
+    private void watchNetwork() {
+        network = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onLinkPropertiesChanged(Network n, LinkProperties lp) {
+                List<String> dns = dnsOf(lp);
+                Log.i(TAG, "core: network, DNS " + dns);
+                nativeNetworkChanged(dns.isEmpty() ? null : String.join(",", dns));
+            }
+
+            @Override
+            public void onLost(Network n) {
+                nativeNetworkChanged(null);
+            }
+        };
+        getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(network);
+    }
+
+    /** Android's time zone rules in one file, wherever this version of it lets an app read them. */
+    private static String zoneData() {
+        String use = null;
+        for (String p : new String[] {"/apex/com.android.tzdata/etc/tz/tzdata", "/system/usr/share/zoneinfo/tzdata"}) {
+            boolean ok;
+            try (FileInputStream in = new FileInputStream(p)) {
+                ok = in.read() >= 0;
+            } catch (IOException e) {
+                ok = false;
+            }
+            Log.i(TAG, "core: zone data " + p + (ok ? " readable" : " not readable"));
+            if (ok && use == null) use = p;
+        }
+        return use;
+    }
+
+    /**
+     * The guest helpers of the APK (assets/guest) as files, unpacked again only when the APK brought other ones.
+     * Null when this APK has none.
+     */
+    private File unpackGuest(File files) throws IOException {
+        String stamp;
+        try (InputStream in = getAssets().open("guest.stamp")) {
+            stamp = new String(readAll(in), StandardCharsets.UTF_8);
+        } catch (FileNotFoundException e) {
+            return null;
+        }
+        File dir = new File(files, "guest"), mark = new File(dir, ".stamp");
+        if (mark.isFile() && stamp.equals(new String(Files.readAllBytes(mark.toPath()), StandardCharsets.UTF_8)))
+            return dir;
+        dir.mkdirs();
+        mark.delete();
+        File[] old = dir.listFiles();
+        if (old != null)
+            for (File f : old) f.delete();
+        for (String name : getAssets().list("guest"))
+            try (InputStream in = getAssets().open("guest/" + name)) {
+                Files.copy(in, new File(dir, name).toPath());
+            }
+        Files.write(mark.toPath(), stamp.getBytes(StandardCharsets.UTF_8));   // last: a half unpacked folder has none
+        Log.i(TAG, "core: guest helpers unpacked to " + dir);
+        return dir;
+    }
+
+    private static byte[] readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] b = new byte[4096];
+        for (int n; (n = in.read(b)) > 0; ) out.write(b, 0, n);
+        return out.toByteArray();
+    }
+
+    /**
+     * Android sets no limit on an app's native memory: lmkd kills when the device runs short. The core treats
+     * this many as its budget (it also never counts on more than MemAvailable): half of the device's memory.
+     */
+    private long ramLimitMb() {
+        ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+        getSystemService(ActivityManager.class).getMemoryInfo(m);
+        Log.i(TAG, "core: memory total " + (m.totalMem >> 20) + " MB, available " + (m.availMem >> 20)
+                + " MB, low below " + (m.threshold >> 20) + " MB");
+        return m.totalMem >> 21;
     }
 
     /** The API token of this installation, in a private file so that a test can read it with run-as. */

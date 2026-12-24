@@ -5,7 +5,8 @@
 #   apprt/android/build.sh                              with the stand-in core (dummy/)
 #   apprt/android/build.sh --core <libpurplish.so>      with the real core (tools/android-core.sh)
 #
-# Env: OUT (default ~/Developer/ios-android-app). The APK is $OUT/purplish.apk. KEYSTORE (default
+# Env: PURPLISH_GUEST_PREBUILT (default ~/Developer/ios-linux-guest-prebuilt, from tools/prebuild-guest.sh;
+# its guest/ folder goes into the APK as assets, for installing apps in the guest), OUT (default ~/Developer/ios-android-app). The APK is $OUT/purplish.apk. KEYSTORE (default
 # $ANDROID_USER_HOME/debug.keystore, the usual Android debug key, made if missing) signs it: the device
 # refuses an update signed with another key, and uninstalling the app deletes its firmware.
 # Sources are laid out as Gradle expects them (src/main/...).
@@ -55,7 +56,16 @@ done
 find "$here/src/main/java" -name '*.java' -print0 |
     xargs -0 javac -Xlint:all -Xlint:-options --release 11 -classpath "$JAR" -d "$B/classes"
 (cd "$B/classes" && find . -name '*.class' -print0 | xargs -0 "$BT/d8" --min-api 30 --lib "$JAR" --output "$B/dex")
-"$BT/aapt2" link -o "$B/unsigned.apk" --manifest "$here/src/main/AndroidManifest.xml" -I "$JAR" \
+GUEST=${PURPLISH_GUEST_PREBUILT:-$HOME/Developer/ios-linux-guest-prebuilt}/guest
+mkdir -p "$B/assets"
+if [ -d "$GUEST" ]; then
+    mkdir -p "$B/assets/guest"
+    cp "$GUEST"/* "$B/assets/guest/"
+    (cd "$B/assets/guest" && shasum -a 256 -- *) >"$B/assets/guest.stamp"   # the app unpacks again when this differs
+else
+    echo "no guest helpers at $GUEST: the APK has none (tools/prebuild-guest.sh makes them)" >&2
+fi
+"$BT/aapt2" link -o "$B/unsigned.apk" --manifest "$here/src/main/AndroidManifest.xml" -I "$JAR" -A "$B/assets" \
     --min-sdk-version 30 --target-sdk-version 36 --debug-mode
 (cd "$B/dex" && zip -q "$B/unsigned.apk" classes*.dex)
 (cd "$B/apk" && zip -q -0 -r "$B/unsigned.apk" lib)   # stored, so that either extractNativeLibs setting loads

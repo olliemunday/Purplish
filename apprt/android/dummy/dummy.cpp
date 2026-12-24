@@ -105,10 +105,15 @@ std::string first_line(const char* path) {
 
 }  // namespace
 
+extern "C" __attribute__((visibility("default"))) void purplish_core_network_changed(const char* dns) {
+    printf("dummy: network changed, DNS %s\n", dns ? dns : "(kept)");
+}
+
 extern "C" __attribute__((visibility("default"))) int purplish_core_main(int argc, char** argv) {
     printf("dummy: pid %d, %d arguments\n", (int)getpid(), argc);
     for (int i = 0; i < argc; i++) printf("dummy: argv[%d] = %s\n", i, argv[i]);
-    for (const char* n : {"HOME", "TMPDIR", "PURPLISH_DNS", "PURPLISH_TZ", "PURPLISH_REGION", "IOSUSER_TEST"}) {
+    for (const char* n : {"HOME", "TMPDIR", "PURPLISH_DNS", "PURPLISH_TZ", "PURPLISH_REGION", "PURPLISH_ZONEINFO",
+                          "PURPLISH_GUEST_DIR", "PURPLISH_RAM_LIMIT_MB", "IOSUSER_TEST"}) {
         const char* v = getenv(n);
         printf("dummy: %s=%s\n", n, v ? v : "(unset)");
     }

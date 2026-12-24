@@ -21,6 +21,14 @@
 
 typedef int (*core_main_fn)(int argc, char **argv);   // native/plat/android/entry.h
 
+typedef void (*network_changed_fn)(const char *dns);
+
+// The library's purplish_core_network_changed, once it is loaded; a change reported before then waits here.
+static pthread_mutex_t g_net_lock = PTHREAD_MUTEX_INITIALIZER;
+static network_changed_fn g_net;
+static char *g_net_dns;
+static int g_net_waiting;
+
 struct start {
     char *lib;
     int argc;
@@ -55,6 +63,10 @@ static void *core_thread(void *p) {
         fprintf(stderr, "launcher: no purplish_core_main in %s\n", s->lib);
         _exit(EXIT_NO_ENTRY);
     }
+    pthread_mutex_lock(&g_net_lock);
+    g_net = (network_changed_fn)dlsym(h, "purplish_core_network_changed");   // the dummy may lack it
+    if (g_net && g_net_waiting) g_net(g_net_dns);
+    pthread_mutex_unlock(&g_net_lock);
     const int rc = core(s->argc, s->argv);
     fprintf(stderr, "launcher: purplish_core_main returned %d\n", rc);
     __android_log_print(ANDROID_LOG_INFO, TAG, "purplish_core_main returned %d", rc);
@@ -112,4 +124,16 @@ JNIEXPORT jint JNICALL Java_org_purplish_app_CoreService_nativeStart(JNIEnv *env
     pthread_attr_destroy(&attr);
     if (!rc) started = 1;
     return rc;
+}
+
+JNIEXPORT void JNICALL Java_org_purplish_app_CoreService_nativeNetworkChanged(JNIEnv *env,
+                                                                              __attribute__((unused)) jclass cls,
+                                                                              jstring jdns) {
+    char *dns = jdns ? dup_jstring(env, jdns) : NULL;
+    pthread_mutex_lock(&g_net_lock);
+    if (g_net) g_net(dns);
+    free(g_net_dns);
+    g_net_dns = dns;
+    g_net_waiting = 1;
+    pthread_mutex_unlock(&g_net_lock);
 }

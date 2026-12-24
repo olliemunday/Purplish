@@ -257,8 +257,11 @@ public class MainActivity extends Activity {
         say((stopping ? "stopped: " : "core ended: ") + describe(info) + tail());
         // Exit status 3 is --on-reboot exit: iOS restarted. A new process boots it again.
         if (!stopping && info.getReason() == ApplicationExitInfo.REASON_EXIT_SELF && info.getStatus() == 3
-                && visible && ran > 10_000)
-            start(extras);
+                && visible && ran > 10_000) {
+            Bundle again = new Bundle(extras);
+            again.putString("env.IOSUSER_RESTARTED", "1");   // as the core's own restart: no --script again
+            start(again);
+        }
     }
 
     private void connect() {
@@ -269,6 +272,12 @@ public class MainActivity extends Activity {
             if (!b.transact(CoreService.INFO, data, reply, 0) || reply.readInt() == 0) return;
             int of = reply.readInt(), port = reply.readInt();
             String token = reply.readString();
+            // An activity made anew has not got what the core was started with, and needs it to restart it.
+            Bundle with = reply.readBundle(getClassLoader());
+            if (with != null) {
+                extras = with;
+                view = with.getBoolean("view", true);
+            }
             say("running, pid " + of + (port > 0 ? ", API on 127.0.0.1:" + port : ", no API"));
             if (port > 0) {
                 client = new FrameClient(port, token, screen::show);
