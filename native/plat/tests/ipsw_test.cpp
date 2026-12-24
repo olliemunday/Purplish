@@ -6,6 +6,7 @@
 #include "ipsw/ipsw.h"
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -589,6 +590,34 @@ static void damaged() {
 }
 
 // Anything allocated because a file says so has to fit in this: a claimed size then shows up as a failure.
+// A write that fails: the extraction fails and names the file, not what was written after it.
+static void failed_write() {
+    const std::string img = g_dir + "/fsize.img", out = g_dir + "/fsize";
+    save(img, hfs(good()));
+    std::string err;
+    ipsw::DevPtr dev = ipsw::open_file(img, &err);
+    CHECK(dev != nullptr);
+    if (!dev) return;
+    struct rlimit was {}, small {};
+    CHECK(::getrlimit(RLIMIT_FSIZE, &was) == 0);
+    small = was;
+    small.rlim_cur = 4096;
+    void (*old)(int) = signal(SIGXFSZ, SIG_IGN);
+    CHECK(::setrlimit(RLIMIT_FSIZE, &small) == 0);
+    ipsw::ExtractStats st;
+    const bool ok = ipsw::hfs_extract(dev, 0, out, g_dir + "/fsize.tsv", &st, nullptr, &err);
+    CHECK(::setrlimit(RLIMIT_FSIZE, &was) == 0);
+    signal(SIGXFSZ, old);
+    printf("a write that fails: %s\n", err.c_str());
+    CHECK(!ok && st.errors > 0);
+    CHECK(err.find(strerror(EFBIG)) != std::string::npos && err.find("fsize.tsv") == std::string::npos);
+    // damaged_images() looks for strays in this folder.
+    std::error_code ec;
+    fs::remove(img, ec);
+    fs::remove(g_dir + "/fsize.tsv", ec);
+    fs::remove_all(out, ec);
+}
+
 static void limit_memory() {
     long pages = 0;
     if (FILE* f = fopen("/proc/self/statm", "r")) { if (fscanf(f, "%ld", &pages) != 1) pages = 0; fclose(f); }
@@ -796,6 +825,7 @@ int main(int argc, char** argv) {
     if (::mkdir(g_dir.c_str(), 0755) != 0) { perror(argv[1]); return 2; }
     overrides();
     valid();
+    failed_write();
 #ifndef __APPLE__
     limit_memory();
     damaged_images();

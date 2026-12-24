@@ -27,6 +27,18 @@ uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | (p[1] << 16) |
 uint64_t be64(const uint8_t* p) { return ((uint64_t)be32(p) << 32) | be32(p + 4); }
 void setErr(std::string* e, const std::string& m) { if (e) *e = m; }
 
+// write() until all is out. Returns the errno of what stopped it (a full disk may first write less), or 0.
+int write_all(int fd, const uint8_t* p, size_t n) {
+    while (n) {
+        const ssize_t done = ::write(fd, p, n);
+        if (done < 0 && errno == EINTR) continue;
+        if (done <= 0) return done < 0 ? errno : ENOSPC;
+        p += done;
+        n -= (size_t)done;
+    }
+    return 0;
+}
+
 #ifndef __APPLE__
 // Rule 9 of the port plan: the owner can read and write every host file (and search every folder), and the image's
 // mode goes into the guest's attribute (kern/gattr.h) where the host mode can no longer say it. attr_store writes
@@ -150,7 +162,7 @@ bool decmpfs_write(Vol& v, Fork& rsrc, const std::vector<uint8_t>& hdr, int fd, 
     uint32_t type = hdr[4] | (hdr[5] << 8) | (hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
     uint64_t usize = 0; for (int i = 7; i >= 0; --i) usize = (usize << 8) | hdr[8 + i];
     const uint64_t start = *written;
-    auto out = [&](const uint8_t* p, size_t n) { if (n > usize - (*written - start)) { *why = "decmpfs data longer than the file"; return false; } if (::write(fd, p, n) != (ssize_t)n) { *why = "write error (disk full?)"; return false; } *written += n; return true; };
+    auto out = [&](const uint8_t* p, size_t n) { if (n > usize - (*written - start)) { *why = "decmpfs data longer than the file"; return false; } if (const int e = write_all(fd, p, n)) { *why = std::string("write: ") + strerror(e); return false; } *written += n; return true; };
     auto block = [&](const uint8_t* p, size_t n, size_t want, std::vector<uint8_t>& tmp) {
         if (n && p[0] == 0xFF) return out(p + 1, n - 1);
         tmp.resize(want);
@@ -453,7 +465,7 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
             std::string why = "no decmpfs attribute";
             uint64_t w = 0;
             if (di == decmp.end() || !complete(s.rsrc, s.id, 0xFF) || !decmpfs_write(v, s.rsrc, di->second, fd, &w, &why)) {
-                good = false; setErr(err, it.rel + ": " + why); st->compressed_skipped++;
+                good = false; if (!st->errors) setErr(err, it.rel + ": " + why); st->compressed_skipped++;
             } else { done += w; st->compressed++; if (cb && !cb(std::min(done, totalBytes), totalBytes)) { cancelled = true; good = false; setErr(err, "cancelled"); } }
             s.data.logical = 0;   // skip the plain-data loop
             if (good) st->bytes += w;
@@ -461,7 +473,7 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         while (off < s.data.logical) {
             size_t take = (size_t)std::min<uint64_t>(buf.size(), s.data.logical - off);
             if (!v.read_fork(s.data, off, buf.data(), take)) { good = false; setErr(err, "read error in " + it.rel); break; }
-            if (::write(fd, buf.data(), take) != (ssize_t)take) { good = false; setErr(err, "write error (disk full?)"); break; }
+            if (const int e = write_all(fd, buf.data(), take)) { good = false; if (!st->errors) setErr(err, "cannot write " + it.rel + ": " + strerror(e)); break; }
             off += take; done += take;
             if (cb && !cb(std::min(done, totalBytes), totalBytes)) { cancelled = true; good = false; setErr(err, "cancelled"); break; }
         }
@@ -485,7 +497,8 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
             if (wrote) wrote = fprintf(man, "%s\t%o\t%u\t%u\n", l.first->c_str(), l.second->mode, l.second->uid, l.second->gid) > 0;
         int why = wrote ? 0 : errno;   // a full disk shows at a write or only at the close
         if (man && fclose(man) != 0 && wrote) { why = errno; wrote = false; }
-        if (!wrote) { st->errors++; setErr(err, "cannot write " + manifest_path + ": " + strerror(why)); }
+        // Not over an earlier error: on a full disk the files fail first and say which one did.
+        if (!wrote) { if (!st->errors) setErr(err, "cannot write " + manifest_path + ": " + strerror(why)); st->errors++; }
     }
     // Exact modes, deepest first (e.g. 0555 on /dev and the dyld cache dir, like the real volume). Owner r-x is kept so
     // the tree can still be walked and removed (package.mm remove_tree adds write back). Off Apple: rwx, above.
