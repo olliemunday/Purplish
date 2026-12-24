@@ -414,9 +414,7 @@ std::string build(const Host& h, const JobRequest& r, const Device& d, const std
     if (!asked.empty()) return asked;
     if (res.code == InstallResult::Busy) *why = fail("running", "Shut this iOS down first.", res.error);
     else if (res.code == InstallResult::NoSpace) {
-        const uint64_t need = space_needed(d.ipsw_size), free = h.free_bytes(h.state_dir);
-        // install()'s own check says it in a sentence; a disk that filled during the build does not.
-        *why = says_full(res.error) || free >= need ? no_space(need, free) : fail("no-space", res.error);
+        *why = no_space(space_needed(d.ipsw_size), h.free_bytes(h.state_dir));
         why->detail = res.error;
     } else if (says_damaged(res.error)) *why = damaged(res.error);
     else *why = fail("failed", "The iOS could not be built from this IPSW.", res.error);
