@@ -10,12 +10,16 @@ import org.purplish.app.ICoreListener;
  * One process runs one iOS once: a guest restart, a shutdown and a crash all end it, and this binder with it. The UI
  * then binds again and sends listen, setSurface and setActive again. CoreService keeps "exit" in a file, so the next
  * process can still say how the last run ended, and it starts the iOS again by itself after a guest restart.
+ * After onServiceDisconnected: unbind first (Android waits up to half an hour before it restarts a service that
+ * crashed), and make a new Surface, because the old one still counts as connected to the dead process. One client for
+ * the whole UI process: setActive and setSurface do not say who calls.
  */
 interface ICore {
     /** Boots an iOS: options as MainActivity's extras (fw or package, gl, ...). Refused while one runs. */
     boolean start(in Bundle options);
     /** One JSON object: app.h's status plus "fw", "exit" (how the last run ended), "log" (the last line)
-     *  and "install" (purplish_app_install_status). */
+     *  and "install" (purplish_app_install_status); also "running", "started", "pid" and "exitAsked". "phase" is
+     *  "ended" when nothing runs. */
     String status();
     void listen(ICoreListener listener);
 

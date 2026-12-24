@@ -16,6 +16,7 @@ struct ANativeWindow;
 
 // The window the guest's screen is drawn into, scaled to fill it (the app keeps the shape right); NULL: none.
 // The core holds its own reference. When this returns, the core no longer draws into the window it had before.
+// The same surface may come again as another ANativeWindow: the old EGLSurface goes before the new one is made.
 PURPLISH_APP void purplish_app_set_window(struct ANativeWindow* window);
 
 typedef struct { uint64_t id; int32_t phase, x, y; } PurplishTouch;   // 0 began, 1 moved, 2 ended; guest pixels
@@ -33,6 +34,7 @@ PURPLISH_APP void purplish_app_location_clear(void);
 PURPLISH_APP uint32_t purplish_app_wanted(void);
 
 // false: the app is not in front. No GL call runs once this returns (gles_host_set_app_active), and nothing is drawn.
+// Sound out and the microphone pause too, as on the iPhone.
 PURPLISH_APP void purplish_app_set_active(bool active);
 PURPLISH_APP void purplish_app_trim_memory(int level);   // ComponentCallbacks2's level
 
