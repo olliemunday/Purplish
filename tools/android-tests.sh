@@ -16,7 +16,7 @@
 # Env: OUT (build and logs, default ~/Developer/ios-android-tests), PORT (emulator console port, default 5590),
 #      PURPLISH_ANDROID_DEPS (what tools/android-deps.sh built, default ~/Developer/ios-android-deps),
 #      HTTP_PUBLIC=1 (the http test also asks a public site, with the certificates the core has by default),
-#      REUSE=1 (use the emulator already on PORT, and leave it running), KEEPMASK=1 (app mode: keep the signal
+#      DEVICE_ENV ("A=1 B=2": set on the device for every test), REUSE=1 (use the emulator already on PORT, and leave it running), KEEPMASK=1 (app mode: keep the signal
 #      mask the app hands its children).
 # The test "certs" sends one request to a public site and only runs when it is named.
 # Needs tools/android-deps.sh, the SDK, NDK and AVDs of /Volumes/Android/env.sh and Homebrew's cmake, ninja, boost and nlohmann-json.
@@ -123,7 +123,7 @@ while IFS='|' read -r label limit env cmd; do
     apptapp_test | siri_test)   # Android has no /tmp
         grep -q TMPDIR "$(source_of "$p")" || { echo "skipped $p: it makes its folder in /tmp, which Android lacks"; continue; } ;;
     esac
-    sel+=("$label|$limit|$env|$cmd")
+    sel+=("$label|$limit|$env${DEVICE_ENV:+${env:+ }$DEVICE_ENV}|$cmd")
     case $progs in *" $p "*) ;; *) progs="$progs$p " ;; esac
 done <<<"$TESTS"
 [ ${#sel[@]} -gt 0 ] || { echo "no tests selected" >&2; exit 2; }
