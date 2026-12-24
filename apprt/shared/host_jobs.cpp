@@ -292,7 +292,7 @@ std::string copy_stream(const Host& h, const JobRequest& r, int fd, const std::s
                                           : fail("failed", "The file could not be copied into the app.", strerror(errno));
         end = "failed";
     }
-    if (end.empty() && hint && got != hint) {
+    if (end.empty() && got < hint) {   // a longer one than said is left to the zip's own checks
         *why = damaged("the file ended after " + std::to_string(got) + " of " + std::to_string(hint) + " bytes");
         end = "failed";
     }
