@@ -14,7 +14,8 @@ import org.purplish.app.ICoreListener;
 interface ICore {
     /** Boots an iOS: options as MainActivity's extras (fw or package, gl, ...). Refused while one runs. */
     boolean start(in Bundle options);
-    /** One JSON object: app.h's status plus "fw", "exit" (how the last run ended) and "log" (the last line). */
+    /** One JSON object: app.h's status plus "fw", "exit" (how the last run ended), "log" (the last line)
+     *  and "install" (purplish_app_install_status). */
     String status();
     void listen(ICoreListener listener);
 

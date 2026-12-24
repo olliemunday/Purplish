@@ -302,3 +302,7 @@ bool purplish_app_install_ipa(const char* path, char* why, size_t n) {
     s.wake.notify_all();
     return true;
 }
+
+size_t purplish_app_install_status(char* buf, size_t n) {
+    return (size_t)snprintf(buf, n, "{\"waiting\":0,\"now\":\"\",\"done\":0,\"failed\":0,\"last\":\"\",\"error\":\"\"}");
+}

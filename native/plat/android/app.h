@@ -45,6 +45,9 @@ PURPLISH_APP size_t purplish_app_status(char* buf, size_t n);
 PURPLISH_APP void purplish_app_before_boot(const char* overlay, const char* package, const char* work_dir);
 // Queues an IPA for the running guest and takes the file away from path. false: refused, with the reason in why.
 PURPLISH_APP bool purplish_app_install_ipa(const char* path, char* why, size_t n);
+// How the queue stands, one JSON object: {"waiting":1,"now":"Name of the app","done":3,"failed":1,"last":"Name",
+// "error":"why the last one failed, or empty"}. Counts are of this run. Returns as purplish_app_status does.
+PURPLISH_APP size_t purplish_app_install_status(char* buf, size_t n);
 // 1: asked. force: the host ends the guest without its own shutdown.
 PURPLISH_APP int purplish_app_shut_down(bool force);
 
