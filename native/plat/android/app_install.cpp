@@ -232,6 +232,7 @@ void purplish_app_before_boot(const char* overlay, const char* package, const ch
         if (erased) logf("%s: this iOS was erased; a queued app is dropped", n.c_str());
         if (erased || n[0] == '.') remove_job(queue + "/" + n);
     }
+    mkdir((queue + "/.tmp").c_str(), 0700);   // emptied above: what a run that ended in a check left behind
     // seed() has made the folder and checked that no part of it is a link.
     if (const int fd = open(marker.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600); fd >= 0) close(fd);
     s.overlay = boot.overlay;
@@ -275,7 +276,7 @@ bool purplish_app_install_ipa(const char* path, char* why, size_t n) {
     if (!ipa_read_info(src, nullptr, nullptr, nullptr, nullptr))
         return refuse("This file is not an app: it has no readable Payload/*.app/Info.plist.");
     std::string reason = ipa_check_min_os(src, os_version);
-    if (reason.empty()) reason = ipa_check_binary(src, cpu, queue);
+    if (reason.empty()) reason = ipa_check_binary(src, cpu, queue + "/.tmp");
     if (!reason.empty()) return refuse(reason);
 
     // The guest and its status lines carry this name.

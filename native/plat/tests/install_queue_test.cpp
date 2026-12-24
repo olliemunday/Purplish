@@ -273,6 +273,13 @@ int main() {
         CHECK(install(ipa("odd.ipa", "odd", odd)).empty(), "odd program");
         CHECK(install(ipa("script.ipa", "script", "#!/bin/sh\n")).empty(), "a program that is no Mach-O");
     });
+    run([&] {   // a run that ended while a program was being looked at
+        const std::string cmd = "d=$(ls -d '" + work + "'/ipa-queue/*/) && echo x >\"$d.tmp/program.left\"";
+        CHECK(system(cmd.c_str()) == 0, "plant a leftover");
+        const int before = jobs(work);
+        purplish_app_before_boot(ov.c_str(), ios6.c_str(), work.c_str());
+        CHECK(jobs(work) == before - 1, "the leftover is removed");
+    });
     run([&] {   // the other processor
         purplish_app_before_boot((ov + "s").c_str(), ios6s.c_str(), work.c_str());
         CHECK(install(ipa("v7s.ipa", "v7s", macho(kArm, 11, false))).empty(), "armv7s on armv7s");
