@@ -40,7 +40,7 @@ final class Guest {
             if (!tmp.renameTo(out)) throw new IOException("cannot write " + out);
         }
         Files.write(mark.toPath(), stamp.getBytes(StandardCharsets.UTF_8));
-        Log.i(CoreService.TAG, "guest files unpacked to " + dir);
+        Log.i(CoreService.TAG, "guest files unpacked");
         return dir;
     }
 
@@ -51,7 +51,7 @@ final class Guest {
         return out.toByteArray();
     }
 
-    private static void copy(InputStream in, OutputStream out) throws IOException {
+    static void copy(InputStream in, OutputStream out) throws IOException {
         byte[] b = new byte[65536];
         for (int n; (n = in.read(b)) > 0; ) out.write(b, 0, n);
     }

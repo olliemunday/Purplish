@@ -6,26 +6,41 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ServiceInfo;
+import android.graphics.drawable.Icon;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
-import android.os.Binder;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
-import android.os.Parcel;
+import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.Process;
+import android.os.RemoteException;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
+import android.view.Surface;
+
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -35,57 +50,141 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Runs the emulator core in its own process (":core"). The process belongs to one run of the core: when
- * the core ends, the process ends, and the next start makes a new one.
+ * Runs the emulator core in its own process (":core"), and is the UI's way to it (ICore.aidl). The process belongs to
+ * one run of the core: when the core ends, the process ends, and the next start makes a new one. It is a started
+ * foreground service while an iOS runs, so it goes on without the UI; Android starts it again after its process dies
+ * (START_STICKY), which is when a guest restart is carried out and the end of the last run looked up (RunRecord).
  *
- * Intent extras (debuggable builds only):
- *   args           the core's arguments after argv[0], split on white space; "@files@" is files/
+ * Options of start() (MainActivity passes its intent extras):
  *   fw             firmware folder name under files/fw and files/ov (default "ios6.1.4-n41ap")
- *   gl             "on" or "off" (default "off"), for the default arguments
+ *   package        a package folder instead ("@files@" is files/)
+ *   gl             "on" or "off"
+ * and, in debuggable builds only:
+ *   api            boolean: serve the test API on 127.0.0.1:7341; also headless then
+ *   headless       boolean: --headless or not, when "api" should not decide it
+ *   args           the core's arguments after argv[0], split on white space; "@files@" is files/
+ *   more           more arguments for this boot only
  *   env.NAME       environment variable NAME, set after the app's own, so it wins
  *   javacheck      seconds after the start to make the Java runtime take faults (see javaCheck)
  */
 public class CoreService extends Service {
     static final String TAG = "purplish";
-    static final String ACTION_STOP = "org.purplish.app.STOP";
-    static final int INFO = IBinder.FIRST_CALL_TRANSACTION;
+    private static final String ACTION_START = "org.purplish.app.START";
+    private static final String ACTION_SHUT_DOWN = "org.purplish.app.SHUT_DOWN";   // the notification's button
+    private static final String ACTION_ENDING = "org.purplish.app.ENDING";   // only to stop being sticky
     static final int PORT = 7341;
     private static final int NOTIFICATION = 1;
     private static final int LOGS_KEPT = 5;
+    private static final long SHUT_DOWN_MS = 20_000;   // the guest's time to shut down before it is forced
+    private static final long FORCED_MS = 5_000;       // and the host's, before the process is killed
+    private static final long BACKGROUND_TRIM_MS = 30_000;
+
+    static {
+        System.loadLibrary("corelaunch");   // small; libpurplish.so is loaded by the launch, after the environment
+    }
 
     private static native int nativeLog(String log, String dir);
 
     static native int nativePlan(String lib, String[] argv);
 
-    private static native int nativeStart(String lib, String[] argv);
-
-    /** flock() on the package's lock file, held until this process ends. 0, or an errno value. */
+    private static native int nativeStart(String lib, String[] argv, String overlay, String pkg, String work);
 
     /** purplish_core_network_changed(): new DNS servers, comma separated, or null to keep them. */
     private static native void nativeNetworkChanged(String dns);
 
-    private volatile boolean started;
-    private boolean starting;   // main thread only
-    private volatile int port;
-    private volatile String token = "";
-    /** What this run was started with, for an activity that was recreated and has to restart it. */
-    private volatile Bundle startedWith = new Bundle();
-    private ConnectivityManager.NetworkCallback network;
+    // plat/android/app.h. The ones for the sensors are for Sensors.java.
+    private static native void nativeSetSurface(Surface surface);
+    private static native void nativeTouches(long[] ids, int[] phases, int[] xy);
+    private static native void nativeButton(int button, boolean down);
+    private static native void nativeSetActive(boolean active);
+    private static native void nativeTrimMemory(int level);
+    private static native void nativeBattery(int percent, boolean charging, boolean external);
+    private static native String nativeStatus();
+    private static native String nativeInstallIpa(String path);
+    private static native int nativeShutDown(boolean force);
+    static native int nativeWanted();
+    static native void nativeMotion(float[] accel, float[] gyro, float[] mag);
+    static native void nativeLocation(double lat, double lon, double accuracy, double alt, double speed, double course);
+    static native void nativeLocationClear();
 
-    private final Binder binder = new Binder() {
+    // One per process, like the run: the service object itself can be destroyed and made again while there is none.
+    private static boolean claimed;           // a start was accepted; guarded by CoreService.class
+    private static volatile boolean launched; // the library is being loaded or runs
+    private static volatile boolean started;  // its thread was made
+    private static volatile String runningFw = "";
+    private static volatile int port;
+    private static volatile RunRecord.End ended;   // the last run before this process's
+    private static CountDownLatch resolved;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private ConnectivityManager.NetworkCallback network;
+    private BroadcastReceiver battery;
+
+    // The UI's listener, and whether it is in front. Guarded by ui.
+    private final Object ui = new Object();
+    private ICoreListener listener;
+    private IBinder.DeathRecipient listenerDeath;
+    private volatile boolean active;
+    private Handler statusThread;
+    private String sentKey = "";
+
+    private final ICore.Stub binder = new ICore.Stub() {
         @Override
-        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
-            if (code != INFO) return false;
-            reply.writeInt(started ? 1 : 0);
-            reply.writeInt(Process.myPid());
-            reply.writeInt(port);
-            reply.writeString(token);
-            reply.writeBundle(startedWith);
-            return true;
+        public boolean start(Bundle options) {
+            return CoreService.this.start(options == null ? new Bundle() : options);
+        }
+
+        @Override
+        public String status() {
+            return CoreService.this.status().toString();
+        }
+
+        @Override
+        public void listen(ICoreListener l) {
+            setListener(l);
+        }
+
+        @Override
+        public void setSurface(Surface surface) {
+            nativeSetSurface(surface);
+            if (surface != null) surface.release();   // this process's handle; the core holds its own
+        }
+
+        @Override
+        public void touches(long[] ids, int[] phases, int[] xy) {
+            nativeTouches(ids, phases, xy);
+        }
+
+        @Override
+        public void button(int button, boolean down) {
+            nativeButton(button, down);
+        }
+
+        @Override
+        public void setActive(boolean a) {
+            CoreService.this.setActive(a);
+        }
+
+        @Override
+        public String installApp(ParcelFileDescriptor ipa, String name) {
+            return CoreService.this.installApp(ipa, name);
+        }
+
+        @Override
+        public boolean shutDown(boolean force) {
+            return CoreService.this.shutDown(force);
         }
     };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        resolvePrevious();
+    }
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -93,68 +192,173 @@ public class CoreService extends Service {
     }
 
     @Override
+    public boolean onUnbind(Intent intent) {
+        synchronized (ui) {   // no client is left
+            forgetListener();
+        }
+        detach();
+        return false;
+    }
+
+    @Override
     public void onDestroy() {
         if (network != null) getSystemService(ConnectivityManager.class).unregisterNetworkCallback(network);
         network = null;
+        if (battery != null) unregisterReceiver(battery);
+        battery = null;
+        synchronized (ui) {
+            if (statusThread != null) statusThread.getLooper().quit();
+            statusThread = null;
+        }
         super.onDestroy();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        foreground();
-        if (intent == null || ACTION_STOP.equals(intent.getAction())) {
-            Log.i(TAG, "core: stop asked, ending pid " + Process.myPid());
-            stopForeground(Service.STOP_FOREGROUND_REMOVE);
-            stopSelf();
-            Process.killProcess(Process.myPid());
-        } else if (started || starting) {
-            Log.i(TAG, "core: already running in pid " + Process.myPid() + ", start ignored");
-        } else {
-            starting = true;
-            Bundle with = intent.getExtras() == null ? new Bundle() : intent.getExtras();
-            // Not on the main thread: a package's first start copies its overlay, and Android gives a service
-            // some seconds there.
-            new Thread(() -> {
-                try {
-                    launch(with);
-                } catch (Throwable e) {
-                    Log.e(TAG, "core: cannot start", e);
-                    note("core: cannot start: " + e);   // the activity shows the end of the log
-                    Process.killProcess(Process.myPid());
-                }
-            }, "purplish-launch").start();
+        String action = intent == null ? null : intent.getAction();
+        if (ACTION_ENDING.equals(action)) return START_NOT_STICKY;
+        if (ACTION_SHUT_DOWN.equals(action)) {
+            Log.i(TAG, "core: shut down asked from the notification");
+            if (!shutDown(false)) shutDown(true);
+            if (!isClaimed()) stopSelf(startId);
+            return START_NOT_STICKY;
         }
-        return START_NOT_STICKY;
+        if (ACTION_START.equals(action)) {
+            foreground();
+            Bundle options = intent.getBundleExtra("options");
+            boot(options == null ? new Bundle() : options);
+        } else if (intent == null) {
+            // Android made this process anew after the last one died: a guest restart, or a crash or a kill.
+            new Thread(() -> {
+                RunRecord.End end = awaitPrevious();
+                main.post(() -> {
+                    if (end != null && end.restart != null && claim()) {
+                        Log.i(TAG, "core: iOS restarted, booting it again");
+                        foreground();
+                        boot(end.restart);
+                    } else if (!isClaimed()) {
+                        stopForeground(Service.STOP_FOREGROUND_REMOVE);
+                        stopSelf(startId);
+                    }
+                });
+            }, "purplish-restart").start();
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (launched) Log.i(TAG, "core: trim memory " + level);
+        nativeTrimMemory(level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        Log.i(TAG, "core: low memory");
+        nativeTrimMemory(TRIM_MEMORY_COMPLETE);
+    }
+
+    // ---- starting ----
+
+    private static synchronized boolean claim() {
+        if (claimed) return false;
+        claimed = true;
+        return true;
+    }
+
+    private static synchronized boolean isClaimed() {
+        return claimed;
+    }
+
+    private static synchronized void unclaim() {
+        claimed = false;
+    }
+
+    private boolean start(Bundle options) {
+        awaitPrevious();   // its record is replaced by this run's
+        if (!claim()) {
+            Log.i(TAG, "core: already running in pid " + Process.myPid() + ", start ignored");
+            return false;
+        }
+        try {
+            startForegroundService(new Intent(this, CoreService.class).setAction(ACTION_START)
+                    .putExtra("options", options));
+        } catch (RuntimeException e) {   // Android refuses it to an app in the background
+            Log.e(TAG, "core: cannot start the service: " + e.getClass().getSimpleName());
+            unclaim();
+            return false;
+        }
+        pushStatus();
+        return true;
+    }
+
+    private boolean booted;   // main thread only
+
+    private void boot(Bundle options) {
+        if (booted || launched) return;
+        booted = true;
+        // Not on the main thread: a package's first start copies its overlay, and Android gives a service
+        // some seconds there.
+        new Thread(() -> {
+            try {
+                launch(options);
+            } catch (Throwable e) {
+                Log.e(TAG, "core: cannot start (see core.log)");   // the message can name the user's files
+                note(this, "core: cannot start: " + e);
+                RunRecord.failed(this, String.valueOf(e.getMessage()));
+                end();
+            }
+        }, "purplish-launch").start();
     }
 
     private void foreground() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("core", "Emulator", NotificationManager.IMPORTANCE_LOW));
-        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
-                PendingIntent.FLAG_IMMUTABLE);
+        Icon icon = Icon.createWithResource(this, android.R.drawable.ic_media_play);
+        PendingIntent open = PendingIntent.getActivity(this, 0,
+                getPackageManager().getLaunchIntentForPackage(getPackageName()), PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent shutDown = PendingIntent.getService(this, 1,
+                new Intent(this, CoreService.class).setAction(ACTION_SHUT_DOWN), PendingIntent.FLAG_IMMUTABLE);
         Notification n = new Notification.Builder(this, "core")
-                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setSmallIcon(icon)
                 .setContentTitle("Purplish")
                 .setContentText("iOS is running")
                 .setContentIntent(open)
+                .addAction(new Notification.Action.Builder(icon, "Open", open).build())
+                .addAction(new Notification.Action.Builder(icon, "Shut Down", shutDown).build())
                 .setOngoing(true)
                 .build();
         // "specialUse": an emulator that keeps running is none of the other types, and dataSync stops
         // after 6 hours in 24 on Android 15. Below API 34 the type is not needed and not known.
-        if (Build.VERSION.SDK_INT >= 34)
-            startForeground(NOTIFICATION, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        else
-            startForeground(NOTIFICATION, n);
+        try {
+            if (Build.VERSION.SDK_INT >= 34)
+                startForeground(NOTIFICATION, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            else
+                startForeground(NOTIFICATION, n);
+        } catch (IllegalStateException e) {   // ForegroundServiceStartNotAllowedException (API 31)
+            Log.w(TAG, "core: Android refuses the foreground now: " + e.getClass().getSimpleName());
+        }
     }
 
-    private void launch(Bundle extras) throws Exception {
-        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0) extras = new Bundle();
+    private void launch(Bundle options) throws Exception {
+        boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        if (!debuggable) {
+            Bundle allowed = new Bundle();
+            for (String name : new String[] {"fw", "package", "gl"})
+                if (options.getString(name) != null) allowed.putString(name, options.getString(name));
+            options = allowed;
+        }
+        RunRecord.running(this, options);
         File files = getFilesDir();
         File logs = new File(files, "log");
         logs.mkdirs();
         for (int i = LOGS_KEPT - 1; i > 0; i--)
             new File(logs, i == 1 ? "core.log" : "core." + (i - 1) + ".log").renameTo(new File(logs, "core." + i + ".log"));
         File log = new File(logs, "core.log");
+        File[] left = new File(getCacheDir(), "ipa").listFiles();   // installs an ended run did not take
+        if (left != null) for (File f : left) f.delete();
 
         // All of the environment before the libraries: the core reads some variables in static constructors.
         setenv("HOME", files.getPath());
@@ -170,32 +374,41 @@ public class CoreService extends Service {
         if (guest != null) setenv("PURPLISH_GUEST_DIR", guest.getPath());
         setenv("PURPLISH_RAM_LIMIT_MB", Long.toString(ramLimitMb()));
         // The API listens on 127.0.0.1, which every app on the device can reach: a new secret for every start.
-        setenv("PURPLISH_API_TOKEN", newToken());
-        for (String k : extras.keySet())
-            if (k.startsWith("env.")) setenv(k.substring(4), extras.getString(k, ""));
-        token = System.getenv("PURPLISH_API_TOKEN");
-        writeToken(files, token);
+        String token = newToken();
+        setenv("PURPLISH_API_TOKEN", token);
+        for (String k : options.keySet())
+            if (k.startsWith("env.")) setenv(k.substring(4), options.getString(k, ""));
 
-        System.loadLibrary("corelaunch");
         int rc = nativeLog(log.getPath(), files.getPath());
-        if (rc != 0) throw new IOException(log + ": errno " + rc);
-        List<String> argv = arguments(extras, files);
-        int at = argv.indexOf("--api");
-        if (at >= 0 && at + 1 < argv.size()) {
-            String v = argv.get(at + 1);
-            port = Integer.parseInt(v.substring(v.lastIndexOf(':') + 1));
-        }
+        if (rc != 0) throw new IOException("core.log: errno " + rc);
+        List<String> argv = arguments(options, files);
+        String api = after(argv, "--api");
+        if (api != null) port = Integer.parseInt(api.substring(api.lastIndexOf(':') + 1));
+        if (port > 0) writeToken(files, System.getenv("PURPLISH_API_TOKEN"));
+        else new File(files, "api.token").delete();
+        String root = after(argv, "--root"), overlay = after(argv, "--overlay"), profile = after(argv, "--profile");
+        String fw = options.getString("fw", "");
+        runningFw = !fw.isEmpty() ? fw : profile != null ? profile.replace(':', '-') : "";
         new File(files, "ov").mkdirs();
-        rc = nativeStart(getApplicationInfo().nativeLibraryDir + "/libpurplish.so", argv.toArray(new String[0]));
+        File work = new File(files, "work");
+        work.mkdirs();
+        nativeSetActive(active);
+        boolean known = overlay != null && root != null;
+        launched = true;
+        rc = nativeStart(getApplicationInfo().nativeLibraryDir + "/libpurplish.so", argv.toArray(new String[0]),
+                known ? overlay : null, known ? new File(root).getParent() : null, known ? work.getPath() : null);
         if (rc != 0) throw new IOException("nativeStart: errno " + rc);
-        Bundle again = new Bundle(extras);
-        again.remove("more");   // for one boot: a restarted iOS does not install or script it again
-        startedWith = again;
         started = true;
-        watchNetwork();
-        Log.i(TAG, "core: started in pid " + Process.myPid() + ", log " + log);
-        int javacheck = extras.getInt("javacheck", 0);
+        main.post(this::watch);
+        Log.i(TAG, "core: started in pid " + Process.myPid() + (port > 0 ? ", with the API" : ""));
+        pushStatus();
+        int javacheck = options.getInt("javacheck", 0);
         if (javacheck > 0) javaCheck(javacheck);
+    }
+
+    private static String after(List<String> argv, String name) {
+        int at = argv.indexOf(name);
+        return at >= 0 && at + 1 < argv.size() ? argv.get(at + 1) : null;
     }
 
     /**
@@ -206,24 +419,26 @@ public class CoreService extends Service {
      * itself which device it is for.
      * files/fw/&lt;fw> holds only a rootfs, pushed by tools/android-device.sh: the arguments are this class's own.
      */
-    private List<String> arguments(Bundle extras, File files) throws Exception {
-        boolean named = extras.containsKey("fw");
-        String args = extras.getString("args", "").trim(), fw = extras.getString("fw", "ios6.1.4-n41ap");
-        String pkg = extras.getString("package", "").replace("@files@", files.getPath());
+    private List<String> arguments(Bundle options, File files) throws Exception {
+        boolean named = options.containsKey("fw");
+        String args = options.getString("args", "").trim(), fw = options.getString("fw", "ios6.1.4-n41ap");
+        String pkg = options.getString("package", "").replace("@files@", files.getPath());
+        boolean api = options.getBoolean("api"), headless = options.getBoolean("headless", api);
         if (args.isEmpty() && pkg.isEmpty() && new File(files, "fw/" + fw).isDirectory())
-            args = defaultArgs(fw, extras.getString("gl", "off"));
+            args = defaultArgs(fw, options.getString("gl", "off"), api, headless);
         List<String> argv = new ArrayList<>();
         if (!args.isEmpty()) {
             argv.add("ios-user");
             for (String a : args.split("\\s+")) argv.add(a.replace("@files@", files.getPath()));
             return argv;
         }
-        if (extras.containsKey("gl")) setenv("PURPLISH_GL", extras.getString("gl"));
+        if (options.containsKey("gl")) setenv("PURPLISH_GL", options.getString("gl"));
         // --on-reboot exit: the core's own restart is an execv of itself, which in an app is app_process.
-        List<String> extra = new ArrayList<>(Arrays.asList("--on-reboot", "exit", "--api", "127.0.0.1:" + PORT));
-        for (String a : extras.getString("more", "").trim().split("\\s+"))
+        List<String> extra = new ArrayList<>(Arrays.asList("--on-reboot", "exit"));
+        if (api) extra.addAll(Arrays.asList("--api", "127.0.0.1:" + PORT));
+        for (String a : options.getString("more", "").trim().split("\\s+"))
             if (!a.isEmpty()) extra.add(a.replace("@files@", files.getPath()));
-        BootPlan plan = BootPlan.of(this, pkg.isEmpty() || named ? profile(fw) : "", pkg, extra);
+        BootPlan plan = BootPlan.of(this, pkg.isEmpty() || named ? profile(fw) : "", pkg, headless, extra);
         plan.apply();
         return plan.argv;
     }
@@ -233,17 +448,256 @@ public class CoreService extends Service {
         return cut < 0 ? fw : fw.substring(0, cut) + ":" + fw.substring(cut + 1);
     }
 
-    static String defaultArgs(String fw, String gl) {
+    static String defaultArgs(String fw, String gl, boolean api, boolean headless) {
         String dir = "@files@/fw/" + fw;
         // --on-reboot exit: the core's own restart is an execv of itself, which in an app is app_process.
         return "--root " + dir + "/rootfs --overlay @files@/ov/" + fw + " --devicetree " + dir + "/DeviceTree.bin"
-                + " --profile " + profile(fw) + " --headless --gl " + gl + " --on-reboot exit"
-                + " --api 127.0.0.1:" + PORT + " /sbin/launchd";
+                + " --profile " + profile(fw) + (headless ? " --headless" : "") + " --gl " + gl + " --on-reboot exit"
+                + (api ? " --api 127.0.0.1:" + PORT : "") + " /sbin/launchd";
     }
 
     private void setenv(String name, String value) throws ErrnoException {
         Os.setenv(name, value, true);
     }
+
+    // ---- while it runs ----
+
+    /** The host's state the guest follows: main thread. */
+    private void watch() {
+        watchNetwork();
+        battery = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent i) {
+                int level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                int status = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                if (level >= 0 && scale > 0)
+                    nativeBattery(level * 100 / scale, status == BatteryManager.BATTERY_STATUS_CHARGING
+                            || status == BatteryManager.BATTERY_STATUS_FULL,
+                            i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0);
+            }
+        };
+        registerReceiver(battery, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));   // sticky: one comes at once
+    }
+
+    private final Runnable backgroundTrim = () -> {
+        Log.i(TAG, "core: in the background for " + BACKGROUND_TRIM_MS / 1000 + " s, trim memory");
+        nativeTrimMemory(TRIM_MEMORY_UI_HIDDEN);
+    };
+
+    private void setActive(boolean a) {
+        synchronized (ui) {
+            if (active == a) return;
+            active = a;
+        }
+        Log.i(TAG, "core: the app is " + (a ? "in front" : "in the background"));
+        nativeSetActive(a);
+        // The iPhone app frees what it can when it goes to the background. Here another activity (a file picker)
+        // does that too, so only after a while.
+        main.removeCallbacks(backgroundTrim);
+        if (!a && launched) main.postDelayed(backgroundTrim, BACKGROUND_TRIM_MS);
+        if (a) pushStatus();
+    }
+
+    /** The UI is gone: nothing is drawn any more. */
+    private void detach() {
+        nativeSetSurface(null);
+        setActive(false);
+    }
+
+    private void forgetListener() {   // ui held
+        if (listener != null) listener.asBinder().unlinkToDeath(listenerDeath, 0);
+        listener = null;
+        listenerDeath = null;
+    }
+
+    private void setListener(ICoreListener l) {
+        synchronized (ui) {
+            forgetListener();
+            if (l == null) return;
+            IBinder b = l.asBinder();
+            listenerDeath = () -> {
+                synchronized (ui) {
+                    if (listener == null || listener.asBinder() != b) return;   // a newer UI has taken its place
+                    listener = null;
+                    listenerDeath = null;
+                }
+                Log.i(TAG, "core: the UI's process is gone");
+                detach();
+            };
+            try {
+                b.linkToDeath(listenerDeath, 0);
+            } catch (RemoteException e) {
+                return;
+            }
+            listener = l;
+            sentKey = "";
+            if (statusThread == null) {
+                HandlerThread t = new HandlerThread("purplish-status");
+                t.start();
+                statusThread = new Handler(t.getLooper());
+            }
+        }
+        pushStatus();
+    }
+
+    private final Runnable statusPoll = this::sendStatus;
+
+    private void pushStatus() {
+        synchronized (ui) {
+            if (statusThread == null) return;
+            statusThread.removeCallbacks(statusPoll);
+            statusThread.post(statusPoll);
+        }
+    }
+
+    /** Sends the status when what the contract names has changed; looks again in a while. */
+    private void sendStatus() {
+        ICoreListener to;
+        synchronized (ui) {
+            to = listener;
+        }
+        if (to == null) return;
+        JSONObject s = status();
+        String key = s.optString("phase") + s.optInt("width") + "x" + s.optInt("height") + s.optBoolean("lit")
+                + s.optInt("wanted") + s.optBoolean("running") + s.optBoolean("started") + s.optString("exit") + s.optString("fw");
+        boolean send;
+        synchronized (ui) {
+            send = to == listener && !key.equals(sentKey);
+            if (send) sentKey = key;
+        }
+        if (send)
+            try {
+                to.changed(s.toString());
+            } catch (RemoteException ignored) {   // its death notice follows
+            }
+        synchronized (ui) {
+            if (statusThread == null) return;
+            statusThread.removeCallbacks(statusPoll);
+            statusThread.postDelayed(statusPoll, active ? 250 : 1000);
+        }
+    }
+
+    private JSONObject status() {
+        try {
+            String core = launched ? nativeStatus() : null;
+            JSONObject s = core != null ? new JSONObject(core) : new JSONObject()
+                    .put("phase", isClaimed() ? "starting" : "ended").put("width", 0).put("height", 0)
+                    .put("lit", false).put("frames", 0).put("presented", 0).put("wanted", 0).put("error", "");
+            RunRecord.End end = ended;
+            return s.put("fw", runningFw).put("running", isClaimed()).put("started", started).put("pid", Process.myPid()).put("api", port)
+                    .put("exit", end == null ? "" : end.text).put("exitAsked", end != null && end.asked)
+                    .put("log", lastLogLine());
+        } catch (JSONException e) {
+            throw new IllegalStateException("the core's status is not JSON", e);
+        }
+    }
+
+    private String lastLogLine() {
+        try (RandomAccessFile r = new RandomAccessFile(new File(getFilesDir(), "log/core.log"), "r")) {
+            byte[] b = new byte[(int) Math.min(r.length(), 1000)];
+            r.seek(r.length() - b.length);
+            r.readFully(b);
+            String[] lines = new String(b, StandardCharsets.UTF_8).split("\n");
+            return lines.length == 0 ? "" : lines[lines.length - 1];
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    // ---- installing ----
+
+    private String installApp(ParcelFileDescriptor ipa, String name) {
+        try (ParcelFileDescriptor fd = ipa) {
+            if (!launched) return "iOS is not running";
+            if (fd == null) return "no file";
+            String safe = name == null ? "" : name.substring(name.lastIndexOf('/') + 1)
+                    .replaceAll("[^A-Za-z0-9._ -]", "_");
+            if (safe.length() > 100) safe = safe.substring(safe.length() - 100);
+            File dir = new File(getCacheDir(), "ipa");
+            dir.mkdirs();
+            File copy = new File(dir, System.nanoTime() + "-" + (safe.isEmpty() ? "app.ipa" : safe));
+            try (InputStream in = new FileInputStream(fd.getFileDescriptor());
+                    OutputStream out = new FileOutputStream(copy)) {
+                Guest.copy(in, out);
+            } catch (IOException e) {
+                copy.delete();
+                return "cannot copy the file";
+            }
+            String why = nativeInstallIpa(copy.getPath());
+            if (why != null) copy.delete();
+            Log.i(TAG, "core: install " + (why == null ? "queued" : "refused"));
+            return why;
+        } catch (IOException e) {   // closing
+            return "cannot read the file";
+        }
+    }
+
+    // ---- ending ----
+
+    private boolean shutDown(boolean force) {
+        if (!isClaimed()) return false;
+        RunRecord.stopping(this);
+        int asked = launched ? nativeShutDown(force) : 0;
+        Log.i(TAG, "core: shut down" + (force ? ", forced" : "") + (asked == 1 ? "" : ": the core cannot be asked"));
+        if (asked != 1 && !force) return false;
+        try {
+            startService(new Intent(this, CoreService.class).setAction(ACTION_ENDING));
+        } catch (IllegalStateException e) {   // in the background: the new process finds the run was asked to stop
+            Log.i(TAG, "core: stays sticky");
+        }
+        if (asked != 1) {
+            main.postDelayed(this::end, 100);   // after the binder's answer
+            return true;
+        }
+        if (!force)
+            main.postDelayed(() -> {
+                Log.w(TAG, "core: the guest has not shut down, forcing it");
+                nativeShutDown(true);
+            }, SHUT_DOWN_MS);
+        main.postDelayed(this::end, force ? FORCED_MS : SHUT_DOWN_MS + FORCED_MS);
+        return true;
+    }
+
+    /** Ends this process, and with it whatever of the core runs. */
+    private void end() {
+        Log.i(TAG, "core: ending pid " + Process.myPid());
+        stopForeground(Service.STOP_FOREGROUND_REMOVE);
+        stopSelf();
+        Process.killProcess(Process.myPid());
+    }
+
+    private void resolvePrevious() {
+        synchronized (CoreService.class) {
+            if (resolved != null) return;
+            resolved = new CountDownLatch(1);
+        }
+        JSONObject run = RunRecord.unresolved(this);
+        if (run == null) {
+            ended = RunRecord.last(this);
+            resolved.countDown();
+            return;
+        }
+        Context app = getApplicationContext();
+        new Thread(() -> {
+            ended = RunRecord.resolve(app, run);
+            Log.i(TAG, "core: the last run: " + (ended.text.startsWith("cannot start") ? "cannot start" : ended.text)
+                    + (ended.asked ? ", as asked" : ""));
+            resolved.countDown();
+            pushStatus();
+        }, "purplish-exit").start();
+    }
+
+    private RunRecord.End awaitPrevious() {
+        try {
+            resolved.await(20, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return ended;
+    }
+
+    // ---- the host ----
 
     /** The servers of the default network; Android has no /etc/resolv.conf to read them from. */
     private List<String> dnsServers() {
@@ -268,7 +722,7 @@ public class CoreService extends Service {
             @Override
             public void onLinkPropertiesChanged(Network n, LinkProperties lp) {
                 List<String> dns = dnsOf(lp);
-                Log.i(TAG, "core: network, DNS " + dns);
+                Log.i(TAG, "core: network, " + dns.size() + " DNS servers");
                 nativeNetworkChanged(dns.isEmpty() ? null : String.join(",", dns));
             }
 
@@ -360,16 +814,18 @@ public class CoreService extends Service {
             String s = "javacheck: NullPointerException " + npe + "/200000, StackOverflowError " + soe
                     + "/50 (depth " + depth + ")";
             Log.i(TAG, s);
-            note(s);
+            note(this, s);
         }, "javacheck");
         t.start();
     }
 
-    private void note(String line) {
-        try (FileOutputStream log = new FileOutputStream(new File(getFilesDir(), "log/core.log"), true)) {
+    /** A line for core.log from Java, where the file may not be the process's output yet. */
+    static void note(Context c, String line) {
+        new File(c.getFilesDir(), "log").mkdirs();
+        try (FileOutputStream log = new FileOutputStream(new File(c.getFilesDir(), "log/core.log"), true)) {
             log.write((line + "\n").getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
-            Log.e(TAG, "log", e);
+            Log.e(TAG, "cannot write core.log");
         }
     }
 }

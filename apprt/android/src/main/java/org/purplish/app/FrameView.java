@@ -1,62 +1,76 @@
 package org.purplish.app;
 
 import android.content.Context;
-import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.Paint;
-import android.graphics.RectF;
 import android.view.MotionEvent;
-import android.view.View;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
-
-/** The last frame from the API, scaled to fit, and one-finger to multi-finger touch back to the guest. */
-final class FrameView extends View {
-    private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
-    private final RectF at = new RectF();
-    private Bitmap frame;
-    FrameClient client;
-
-    FrameView(Context c) {
-        super(c);
+/**
+ * The Surface the core draws the guest's screen into, kept in the guest's shape, and its touches in guest pixels.
+ * The core scales to fill the Surface (app.h), so the view has to have the right shape itself.
+ */
+final class FrameView extends SurfaceView implements SurfaceHolder.Callback {
+    interface Core {
+        void surface(android.view.Surface s);   // null: take it away, and do not return before the core has
+        void touches(long[] ids, int[] phases, int[] xy);
     }
 
-    void show(Bitmap b) {
-        frame = b;
-        invalidate();
+    private final Core core;
+    private int guestWidth = 640, guestHeight = 1136;
+
+    FrameView(Context c, Core core) {
+        super(c);
+        this.core = core;
+        getHolder().addCallback(this);
+    }
+
+    void guest(int width, int height) {
+        if (width <= 0 || height <= 0 || width == guestWidth && height == guestHeight) return;
+        guestWidth = width;
+        guestHeight = height;
+        requestLayout();
     }
 
     @Override
-    protected void onDraw(Canvas c) {
-        if (frame == null) return;
-        float s = Math.min((float) getWidth() / frame.getWidth(), (float) getHeight() / frame.getHeight());
-        float w = frame.getWidth() * s, h = frame.getHeight() * s;
-        at.set((getWidth() - w) / 2, (getHeight() - h) / 2, (getWidth() + w) / 2, (getHeight() + h) / 2);
-        c.drawBitmap(frame, null, at, paint);
+    protected void onMeasure(int widthSpec, int heightSpec) {
+        int w = MeasureSpec.getSize(widthSpec), h = MeasureSpec.getSize(heightSpec);
+        if ((long) w * guestHeight > (long) h * guestWidth) w = (int) ((long) h * guestWidth / guestHeight);
+        else h = (int) ((long) w * guestHeight / guestWidth);
+        setMeasuredDimension(w, h);
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {}   // surfaceChanged follows
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        core.surface(holder.getSurface());
+    }
+
+    /** Android destroys the Surface when this returns. */
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        core.surface(null);
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-        if (frame == null || client == null || at.isEmpty()) return false;
+        if (getWidth() == 0 || getHeight() == 0) return false;
         int action = e.getActionMasked(), changed = e.getActionIndex();
         boolean all = action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_CANCEL;
-        try {
-            JSONArray list = new JSONArray();
-            for (int i = 0; i < e.getPointerCount(); i++) {
-                if (!all && i != changed) continue;
-                String phase = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN ? "began"
-                        : action == MotionEvent.ACTION_MOVE ? "moved" : "ended";
-                int x = (int) ((e.getX(i) - at.left) * frame.getWidth() / at.width());
-                int y = (int) ((e.getY(i) - at.top) * frame.getHeight() / at.height());
-                list.put(new JSONObject().put("id", e.getPointerId(i)).put("phase", phase)
-                        .put("x", Math.max(0, Math.min(x, frame.getWidth() - 1)))
-                        .put("y", Math.max(0, Math.min(y, frame.getHeight() - 1))));
-            }
-            client.send(new JSONObject().put("op", "touch").put("touches", list).toString());
-        } catch (org.json.JSONException x) {
-            throw new IllegalStateException(x);
+        int phase = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN ? 0
+                : action == MotionEvent.ACTION_MOVE ? 1 : 2;
+        int n = all ? e.getPointerCount() : 1;
+        long[] ids = new long[n];
+        int[] phases = new int[n], xy = new int[2 * n];
+        for (int k = 0; k < n; k++) {
+            int i = all ? k : changed;
+            ids[k] = e.getPointerId(i);
+            phases[k] = phase;
+            xy[2 * k] = Math.max(0, Math.min((int) (e.getX(i) * guestWidth / getWidth()), guestWidth - 1));
+            xy[2 * k + 1] = Math.max(0, Math.min((int) (e.getY(i) * guestHeight / getHeight()), guestHeight - 1));
         }
+        core.touches(ids, phases, xy);
         return true;
     }
 }

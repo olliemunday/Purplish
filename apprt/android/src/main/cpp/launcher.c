@@ -2,18 +2,24 @@
 // tool once for the boot's plan (purplish_tool_main), then the core (purplish_core_main), each on a thread of its
 // own. The app's environment is set before either; the plan's is added before the core starts. The library is loaded
 // for the plan already, so the few IOSUSER_* switches the core reads in static constructors do not see the plan's.
+// The rest is JNI for the functions of plat/android/app.h. The library comes late, so what the UI says before it
+// (window, active, battery, location) is kept here and handed over before purplish_core_main.
 #include <android/log.h>
+#include <android/native_window_jni.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#include "plat/android/app.h"
 
 #define TAG "purplish"
 #define CORE_STACK (8u << 20)
@@ -35,7 +41,60 @@ struct start {
     char *lib;
     int argc;
     char **argv;
+    char *overlay, *package, *work;   // for purplish_app_before_boot; NULL: this boot has no overlay
 };
+
+// ---- app.h ----
+
+#define APP_FUNCTIONS(X) \
+    X(set_window) X(touches) X(button) X(motion) X(battery) X(location) X(location_clear) X(wanted) X(set_active) \
+    X(trim_memory) X(status) X(before_boot) X(install_ipa) X(shut_down)
+#define DECLARE(name) __typeof__(&purplish_app_##name) name;
+static struct { APP_FUNCTIONS(DECLARE) } g_app;   // written once, before g_loaded
+#undef DECLARE
+static atomic_bool g_loaded;
+
+static pthread_mutex_t g_app_lock = PTHREAD_MUTEX_INITIALIZER;   // the kept values, until g_loaded
+static struct {
+    ANativeWindow *window;
+    int active;   // -1: not said
+    int has_battery, percent, charging, external;
+    int location;   // 0: not said, 1: a place, 2: cleared
+    double place[6];
+} g_kept = {.active = -1};
+
+// The app.h functions, or NULL while the library is not loaded: then the lock is held, for the caller to keep the
+// value and unlock.
+static int loaded_or_lock(void) {
+    if (atomic_load(&g_loaded)) return 1;
+    pthread_mutex_lock(&g_app_lock);
+    if (!atomic_load(&g_loaded)) return 0;
+    pthread_mutex_unlock(&g_app_lock);
+    return 1;
+}
+
+static void load_app(void *h) {
+    int missing = 0;
+#define RESOLVE(name) \
+    g_app.name = (__typeof__(g_app.name))dlsym(h, "purplish_app_" #name); \
+    if (!g_app.name) missing++, fprintf(stderr, "launcher: no purplish_app_" #name "\n");
+    APP_FUNCTIONS(RESOLVE)
+#undef RESOLVE
+    if (missing) return;   // not a core for this app: the UI's calls stay here
+    pthread_mutex_lock(&g_app_lock);
+    if (g_kept.active >= 0) g_app.set_active(g_kept.active);
+    if (g_kept.window) {
+        g_app.set_window(g_kept.window);
+        ANativeWindow_release(g_kept.window);   // the core has its own reference
+        g_kept.window = NULL;
+    }
+    if (g_kept.has_battery) g_app.battery(g_kept.percent, g_kept.charging, g_kept.external);
+    const double *p = g_kept.place;
+    if (g_kept.location == 1) g_app.location(p[0], p[1], p[2], p[3], p[4], p[5]);
+    if (g_kept.location == 2) g_app.location_clear();
+    atomic_store(&g_loaded, 1);
+    pthread_mutex_unlock(&g_app_lock);
+}
 
 static void *core_thread(void *p) {
     struct start *s = p;
@@ -57,7 +116,7 @@ static void *core_thread(void *p) {
     if (!h) {
         const char *e = dlerror();
         fprintf(stderr, "launcher: dlopen: %s\n", e);
-        __android_log_print(ANDROID_LOG_ERROR, TAG, "dlopen: %s", e);
+        __android_log_print(ANDROID_LOG_ERROR, TAG, "the core library did not load (see core.log)");
         _exit(EXIT_NO_LIBRARY);
     }
     core_main_fn core = (core_main_fn)dlsym(h, "purplish_core_main");
@@ -69,6 +128,8 @@ static void *core_thread(void *p) {
     g_net = (network_changed_fn)dlsym(h, "purplish_core_network_changed");   // the dummy may lack it
     if (g_net && g_net_waiting) g_net(g_net_dns);
     pthread_mutex_unlock(&g_net_lock);
+    load_app(h);
+    if (s->overlay && atomic_load(&g_loaded)) g_app.before_boot(s->overlay, s->package, s->work);
     const int rc = core(s->argc, s->argv);
     fprintf(stderr, "launcher: purplish_core_main returned %d\n", rc);
     __android_log_print(ANDROID_LOG_INFO, TAG, "purplish_core_main returned %d", rc);
@@ -163,12 +224,19 @@ JNIEXPORT jint JNICALL Java_org_purplish_app_CoreService_nativePlan(JNIEnv *env,
 
 // Returns 0, or an errno value when nothing was started. Once per process, after nativeLog.
 JNIEXPORT jint JNICALL Java_org_purplish_app_CoreService_nativeStart(JNIEnv *env, __attribute__((unused)) jclass cls, jstring jlib,
-                                                                     jobjectArray jargv) {
+                                                                     jobjectArray jargv, jstring joverlay,
+                                                                     jstring jpackage, jstring jwork) {
     static int started;
     if (started) return EALREADY;
 
     static struct start s;
     if (dup_start(env, jlib, jargv, &s)) return ENOMEM;
+    if (joverlay) {
+        s.overlay = dup_jstring(env, joverlay);
+        s.package = dup_jstring(env, jpackage);
+        s.work = dup_jstring(env, jwork);
+        if (!s.overlay || !s.package || !s.work) return ENOMEM;
+    }
     pthread_t t;
     const int rc = start_thread(&t, core_thread, &s, 1);
     if (!rc) started = 1;
@@ -185,4 +253,150 @@ JNIEXPORT void JNICALL Java_org_purplish_app_CoreService_nativeNetworkChanged(JN
     g_net_dns = dns;
     g_net_waiting = 1;
     pthread_mutex_unlock(&g_net_lock);
+}
+
+// ---- the functions of app.h, for CoreService (ICore) and Sensors.java ----
+
+#define JNI(ret, name, ...) \
+    JNIEXPORT ret JNICALL Java_org_purplish_app_CoreService_##name(JNIEnv *env, __attribute__((unused)) jclass cls, \
+                                                                  ##__VA_ARGS__)
+
+// null takes the window away. With the library loaded, the core is done with the old one when this returns.
+JNI(void, nativeSetSurface, jobject surface) {
+    ANativeWindow *w = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
+    if (loaded_or_lock()) {
+        g_app.set_window(w);
+        if (w) ANativeWindow_release(w);
+    } else {
+        if (g_kept.window) ANativeWindow_release(g_kept.window);
+        g_kept.window = w;   // keeps fromSurface's reference
+        pthread_mutex_unlock(&g_app_lock);
+    }
+}
+
+JNI(void, nativeTouches, jlongArray jids, jintArray jphases, jintArray jxy) {
+    if (!atomic_load(&g_loaded) || !jids || !jphases || !jxy) return;
+    PurplishTouch t[16];
+    jlong ids[16];
+    jint phases[16], xy[32];
+    const jsize n = (*env)->GetArrayLength(env, jids);
+    if (n < 1 || n > 16 || (*env)->GetArrayLength(env, jphases) != n || (*env)->GetArrayLength(env, jxy) != 2 * n)
+        return;
+    (*env)->GetLongArrayRegion(env, jids, 0, n, ids);
+    (*env)->GetIntArrayRegion(env, jphases, 0, n, phases);
+    (*env)->GetIntArrayRegion(env, jxy, 0, 2 * n, xy);
+    for (int i = 0; i < n; i++)
+        t[i] = (PurplishTouch){.id = (uint64_t)ids[i], .phase = phases[i], .x = xy[2 * i], .y = xy[2 * i + 1]};
+    g_app.touches(t, n);
+}
+
+JNI(void, nativeButton, jint button, jboolean down) {
+    (void)env;
+    if (atomic_load(&g_loaded)) g_app.button(button, down);
+}
+
+JNI(void, nativeSetActive, jboolean active) {
+    (void)env;
+    if (loaded_or_lock()) {
+        g_app.set_active(active);
+    } else {
+        g_kept.active = active;
+        pthread_mutex_unlock(&g_app_lock);
+    }
+}
+
+JNI(void, nativeTrimMemory, jint level) {
+    (void)env;
+    if (atomic_load(&g_loaded)) g_app.trim_memory(level);
+}
+
+JNI(void, nativeBattery, jint percent, jboolean charging, jboolean external) {
+    (void)env;
+    if (loaded_or_lock()) {
+        g_app.battery(percent, charging, external);
+    } else {
+        g_kept.has_battery = 1;
+        g_kept.percent = percent;
+        g_kept.charging = charging;
+        g_kept.external = external;
+        pthread_mutex_unlock(&g_app_lock);
+    }
+}
+
+// app.h's status JSON, or null while the library is not loaded.
+JNI(jstring, nativeStatus) {
+    if (!atomic_load(&g_loaded)) return NULL;
+    char small[1024], *big = NULL, *at = small;
+    size_t cap = sizeof small, n = g_app.status(small, sizeof small);
+    for (int i = 0; i < 3 && n >= cap; i++) {
+        cap = n + 256;
+        char *more = realloc(big, cap);
+        if (!more) break;
+        at = big = more;
+        n = g_app.status(big, cap);
+    }
+    jstring out = n < cap ? (*env)->NewStringUTF(env, at) : NULL;
+    free(big);
+    return out;
+}
+
+// null: queued. Else why not.
+JNI(jstring, nativeInstallIpa, jstring jpath) {
+    char why[256] = "iOS is still starting";
+    if (atomic_load(&g_loaded)) {
+        char *path = dup_jstring(env, jpath);
+        if (path && g_app.install_ipa(path, why, sizeof why)) {
+            free(path);
+            return NULL;
+        }
+        free(path);
+        for (char *c = why; *c; c++)
+            if ((unsigned char)*c >= 0x80) *c = '?';   // NewStringUTF takes modified UTF-8 only
+    }
+    return (*env)->NewStringUTF(env, why);
+}
+
+JNI(jint, nativeShutDown, jboolean force) {
+    (void)env;
+    return atomic_load(&g_loaded) ? g_app.shut_down(force) : 0;
+}
+
+// For Sensors.java. A null array: that sensor has no new value.
+JNI(jint, nativeWanted) {
+    (void)env;
+    return atomic_load(&g_loaded) ? (jint)g_app.wanted() : 0;
+}
+
+static const float *three(JNIEnv *env, jfloatArray a, float *out) {
+    if (!a || (*env)->GetArrayLength(env, a) != 3) return NULL;
+    (*env)->GetFloatArrayRegion(env, a, 0, 3, out);
+    return out;
+}
+
+JNI(void, nativeMotion, jfloatArray accel, jfloatArray gyro, jfloatArray mag) {
+    if (!atomic_load(&g_loaded)) return;
+    float a[3], g[3], m[3];
+    g_app.motion(three(env, accel, a), three(env, gyro, g), three(env, mag, m));
+}
+
+JNI(void, nativeLocation, jdouble lat, jdouble lon, jdouble accuracy, jdouble alt, jdouble speed, jdouble course) {
+    (void)env;
+    if (loaded_or_lock()) {
+        g_app.location(lat, lon, accuracy, alt, speed, course);
+    } else {
+        const double p[6] = {lat, lon, accuracy, alt, speed, course};
+        memcpy(g_kept.place, p, sizeof p);
+        g_kept.location = 1;
+        pthread_mutex_unlock(&g_app_lock);
+    }
+}
+
+JNI(void, nativeLocationClear) {
+    (void)env;
+    if (loaded_or_lock()) {
+        g_app.location_clear();
+    } else {
+        g_kept.location = 2;
+        pthread_mutex_unlock(&g_app_lock);
+    }
 }

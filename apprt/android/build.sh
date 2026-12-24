@@ -33,7 +33,8 @@ rm -rf "${B:?}"
 mkdir -p "$L" "$B/classes" "$B/dex" "$B/obj"
 so=(-shared -fPIC -O2 -g0 -Wall -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL -Wl,--no-undefined)
 
-"$CC" "${so[@]}" -Wextra -fvisibility=hidden -s "$here/src/main/cpp/launcher.c" -o "$L/libcorelaunch.so" -llog -ldl
+"$CC" "${so[@]}" -Wextra -fvisibility=hidden -s -I"$native" "$here/src/main/cpp/launcher.c" -o "$L/libcorelaunch.so" \
+    -llog -ldl -landroid
 "$CC" "${so[@]}" -Wextra -fvisibility=hidden -D_GNU_SOURCE -s "$here/src/main/cpp/toollaunch.c" -o "$L/libtoollaunch.so" -llog -ldl
 if [ -n "$core" ]; then
     "$NDK/bin/llvm-strip" --strip-unneeded -o "$L/libpurplish.so" "$core"
@@ -48,7 +49,7 @@ else
     "$CC" -c -fPIC -O2 -Wall -fvisibility=hidden "$here/dummy/probe.c" -o "$B/obj/probe.o"
     "$CXX" "${so[@]}" -std=c++20 -fvisibility=hidden -static-libstdc++ -s -I"$native" -I"$native/plat/linux/compat" \
         "$here/dummy/dummy.cpp" "$native/host/api.cpp" "$native/plat/linux/kqueue.cpp" "$B/obj/probe.o" \
-        -o "$L/libpurplish.so" -llog
+        -o "$L/libpurplish.so" -llog -landroid
 fi
 if "$NDK/bin/llvm-readelf" -d "$L/libpurplish.so" | grep -q 'libc++_shared\.so'; then
     cp "$NDK/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$L/"

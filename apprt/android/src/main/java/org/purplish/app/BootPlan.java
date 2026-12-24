@@ -33,12 +33,14 @@ final class BootPlan {
      * device "": the package says which. pkg "": what the tool built in files/state. extra: core arguments after the
      * plan's, so they win. The app's environment is already this process's.
      */
-    static BootPlan of(Context c, String device, String pkg, List<String> extra) throws IOException, JSONException {
+    static BootPlan of(Context c, String device, String pkg, boolean headless, List<String> extra)
+            throws IOException, JSONException {
         File files = c.getFilesDir(), out = new File(c.getCacheDir(), "plan.json");
         out.delete();
         final long t0 = System.currentTimeMillis();
         List<String> run = new ArrayList<>(Arrays.asList("purplish", "--state", new File(files, "state").getPath(),
-                "--no-build", "--headless", "--hold-lock", "--out", out.getPath()));
+                "--no-build", "--hold-lock", "--out", out.getPath()));
+        if (headless) run.add("--headless");
         File guest = new File(files, "guest");
         if (guest.isDirectory()) run.addAll(Arrays.asList("--resources", guest.getPath()));
         if (!pkg.isEmpty()) run.addAll(Arrays.asList("--package", pkg));
@@ -59,13 +61,16 @@ final class BootPlan {
         }
         JSONObject json = new JSONObject(said);
         JSONArray lines = json.getJSONArray("log");
-        for (int i = 0; i < lines.length(); i++) Log.i(CoreService.TAG, "core: " + lines.getString(i));
+        // To core.log (this process's standard output), not logcat: they name files.
+        for (int i = 0; i < lines.length(); i++) CoreService.note(c, "purplish: " + lines.getString(i));
         if (rc != 0 || !json.getBoolean("ok"))
             throw new IOException("purplish plan " + device + ": " + json.getString("error"));
 
         BootPlan plan = new BootPlan();
         JSONArray argv = json.getJSONArray("argv");
         for (int i = 0; i < argv.length(); i++) plan.argv.add(argv.getString(i));
+        // Where there is no DISPLAY variable, as here, the tool adds --headless by itself.
+        if (!headless) plan.argv.remove("--headless");
         JSONObject env = json.getJSONObject("env");
         for (Iterator<String> names = env.keys(); names.hasNext(); ) {
             String name = names.next();
