@@ -309,7 +309,8 @@ bool load(const std::string& path) {
     g_map_len = (size_t)st.st_size;
     g_idx = reinterpret_cast<const Idx*>(g_map + h->index_off);
     g_n_idx = h->n_index;
-    madvise(const_cast<Idx*>(g_idx), g_n_idx * sizeof(Idx), MADV_WILLNEED);
+    const uintptr_t skew = (uintptr_t)g_idx % (uintptr_t)getpagesize();   // Linux refuses an unaligned start
+    madvise((uint8_t*)const_cast<Idx*>(g_idx) - skew, g_n_idx * sizeof(Idx) + skew, MADV_WILLNEED);
     fprintf(stderr, "[pcache] %s: %llu blocks, %.1f MB\n", path.c_str(), (unsigned long long)g_n_idx, g_map_len / 1048576.0);
     return true;
 }
