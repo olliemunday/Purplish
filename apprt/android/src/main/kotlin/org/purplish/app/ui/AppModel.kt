@@ -112,6 +112,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     fun download(id: String) {
         if (starting) return   // a second tap while the first is on its way
         starting = true
+        askNotifications()   // the job's progress is a notification
         act(then = { if (route == "add:$id") replace("job") else push("job") }) {
             tool.startDownload(id, keepIpsw).also { starting = false }
         }
@@ -120,6 +121,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     fun buildFile(uri: Uri) {
         if (starting) return
         starting = true
+        askNotifications()
         act(then = { replace("job") }) { tool.startFile(uri).also { starting = false } }
     }
 

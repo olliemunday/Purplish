@@ -63,11 +63,12 @@ fun ListScreen(model: AppModel) {
         }
 
         val shown = mine.map { it.id }.toSet()
-        val others = catalog.devices.filter { it.id !in shown }.groupBy { it.name }
+        val others = catalog.devices.filter { it.id !in shown }.sortedWith(byVersion).groupBy { it.name }
+            .toList().sortedBy { (name, _) -> catalog.devices.indexOfFirst { it.name == name } }
         if (others.isNotEmpty()) {
             Section("Add an iOS", "${size(catalog.freeBytes)} free") {
                 var open by rememberSaveable { mutableStateOf("") }
-                others.entries.forEachIndexed { i, (name, versions) ->
+                others.forEachIndexed { i, (name, versions) ->
                     if (i > 0) Divide()
                     val expanded = open == name
                     Line(name, "iOS " + versions.joinToString { it.version },
@@ -133,4 +134,12 @@ private fun JobBanner(model: AppModel) {
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp), gapSize = 0.dp, drawStopIndicator = {})
             }) else null)
     }
+}
+
+/** 6.1.3 before 6.1.4 before 10.3.3: the tool lists them in the order they were brought up. */
+private val byVersion = Comparator<Ios> { a, b ->
+    val x = a.version.split('.').map { it.toIntOrNull() ?: 0 }
+    val y = b.version.split('.').map { it.toIntOrNull() ?: 0 }
+    (0 until maxOf(x.size, y.size)).map { x.getOrElse(it) { 0 }.compareTo(y.getOrElse(it) { 0 }) }
+        .firstOrNull { it != 0 } ?: 0
 }
