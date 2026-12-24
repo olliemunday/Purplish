@@ -2,8 +2,10 @@
 // GLES texture and draws it with EGL, only when a frame came or the window changed, and turns AChoreographer's
 // callbacks into the guest's vsync (purplish_host_vsync, as the iPhone app's display link does). With no window, or
 // while the app is not active, it sleeps: the guest keeps its own timing (gfx/clcd.cpp's watchdog).
-// PURPLISH_SCREEN_LOG=<s>: a line every s seconds or later with frames, draws, ticks and the thread's CPU time.
-// PURPLISH_SCREEN_LOSE=<n>: a test: after every n-th draw the EGL context is dropped, as if it had been lost.
+// PURPLISH_SCREEN_LOG=<s> (or setprop debug.purplish.screen_log): a line every s seconds or later, while there is
+// a window, with frames, draws, ticks and the thread's CPU time.
+// PURPLISH_SCREEN_LOSE=<n> (or debug.purplish.screen_lose): a test: after every n-th draw the EGL context is
+// dropped, as if it had been lost.
 // Pixels are 0xXXRRGGBB words (B,G,R,x in memory): uploaded as RGBA, swapped in the shader.
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -11,6 +13,7 @@
 #include <android/looper.h>
 #include <android/native_window.h>
 #include <pthread.h>
+#include <sys/system_properties.h>
 #include <time.h>
 
 #include <atomic>
@@ -40,12 +43,19 @@ int64_t mono_ns() {
         .count();
 }
 
+// A test setting: the environment's, else a system property (which adb can set for an app).
+double setting(const char* env, const char* property) {
+    char value[PROP_VALUE_MAX] = {};
+    if (const char* e = getenv(env)) return atof(e);
+    return __system_property_get(property, value) > 0 ? atof(value) : 0;
+}
+
 class Screen final : public Display, public purplish_app::Renderer {
 public:
     Screen(int w, int h, DisplayCallbacks cb) : w_(w), h_(h) {
         for (auto& f : frames_) f.assign((size_t)w * h, 0);
-        if (const char* e = getenv("PURPLISH_SCREEN_LOG")) log_ns_ = (int64_t)(atof(e) * 1e9);
-        if (const char* e = getenv("PURPLISH_SCREEN_LOSE")) lose_every_ = strtoull(e, nullptr, 10);
+        log_ns_ = (int64_t)(setting("PURPLISH_SCREEN_LOG", "debug.purplish.screen_log") * 1e9);
+        lose_every_ = (uint64_t)setting("PURPLISH_SCREEN_LOSE", "debug.purplish.screen_lose");
         thread_ = std::thread([this] { loop(); });
         {
             std::unique_lock<std::mutex> lk(mu_);
@@ -344,7 +354,10 @@ private:
         }
         retries_ = 0;
         const uint64_t n = ++shown_;
-        if (n == 1) fprintf(stderr, "[screen] drawing %dx%d into a %dx%d window\n", tex_w_, tex_h_, w, h);
+        if (w != drawn_w_ || h != drawn_h_) {   // the first draw, and a change of size
+            fprintf(stderr, "[screen] drawing %dx%d into a %dx%d window\n", tex_w_, tex_h_, w, h);
+            drawn_w_ = w, drawn_h_ = h;
+        }
         if (lose_every_ && n % lose_every_ == 0) {
             fprintf(stderr, "[screen] test: dropping the EGL context after draw %llu\n", (unsigned long long)n);
             drop_egl();
@@ -389,7 +402,7 @@ private:
     EGLContext context_ = EGL_NO_CONTEXT;
     EGLSurface surface_ = EGL_NO_SURFACE;
     GLuint program_ = 0, tex_ = 0;
-    int tex_w_ = 0, tex_h_ = 0, retries_ = 0;
+    int tex_w_ = 0, tex_h_ = 0, drawn_w_ = 0, drawn_h_ = 0, retries_ = 0;
     unsigned errors_ = 0;
     uint64_t uploaded_ = 0, uploads_ = 0, callbacks_ = 0, ticks_ = 0, lose_every_ = 0;
     int64_t log_ns_ = 0, logged_ = 0;
