@@ -16,7 +16,12 @@ start() {   # start <am extras...>
 run() {   # run <core arguments>
     start "--ez start true --es args '$1'"
 }
-said() { adbs logcat -d -s purplish:I </dev/null | sed -n 's/.*purplish: //p'; }
+# A mark, not `logcat -c`: on Android 11 cleared lines can come back.
+mark() { adbs shell log -t purplish LIFECYCLE-MARK </dev/null; }
+said() {
+    adbs logcat -d -s purplish:I </dev/null | sed -n 's/.*purplish: //p' |
+        awk '/LIFECYCLE-MARK/ { out = ""; next } { out = out $0 "\n" } END { printf "%s", out }'
+}
 corepid() { adbs shell ps -A -o PID,NAME </dev/null | awk -v n="$PKG:core" '$2 == n {print $1}'; }
 expect() {   # expect <name> <extended regex> [seconds]
     local n=0
@@ -34,25 +39,26 @@ expect() {   # expect <name> <extended regex> [seconds]
 }
 fresh() {
     adbs shell am force-stop $PKG </dev/null
-    adbs logcat -c </dev/null
+    mark
 }
 
 fresh
 run "$API"
 expect "start" "activity: running, pid [0-9]+"
 first=$(corepid)
-adbs logcat -c </dev/null
+mark
 run "$API"
 expect "start while running" "running already, pid $first"
 
-adbs logcat -c </dev/null
+mark
 start --ez stop true
 expect "stop through the API" "stopped: exit status 0"
 
-adbs logcat -c </dev/null
+mark
 run "$API"
-expect "start again" "activity: running, pid [0-9]+"
-[ "$(corepid)" != "$first" ] && echo "ok   a new process: $(corepid), was $first" || { echo "FAIL same pid"; fails=$((fails + 1)); }
+expect "start again" "activity: running, pid [0-9]+" && sleep 1
+[ -n "$(corepid)" ] && [ "$(corepid)" != "$first" ] && echo "ok   a new process: $(corepid), was $first" ||
+    { echo "FAIL core pid '$(corepid)', was $first"; fails=$((fails + 1)); }
 
 fresh
 start "--ez start true --ez view false --es args '$API'"
@@ -74,10 +80,10 @@ done
 fresh
 run "$API --segv --after 2"
 expect "crash 1 of 2" "core ended: native crash"
-adbs logcat -c </dev/null
+mark
 run "$API --segv --after 2"
 expect "crash 2 of 2" "core ended: native crash"
-adbs logcat -c </dev/null
+mark
 run "$API"
 expect "start after two quick crashes" "activity: running, pid [0-9]+"
 
@@ -102,7 +108,7 @@ expect "start" "activity: running"
 pid=$(corepid)
 adbs shell input keyevent KEYCODE_BACK </dev/null
 sleep 2
-adbs logcat -c </dev/null
+mark
 start
 expect "reopened activity finds the core" "activity: running, pid $pid"
 

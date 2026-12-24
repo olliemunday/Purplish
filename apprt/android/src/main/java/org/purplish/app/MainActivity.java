@@ -240,7 +240,9 @@ public class MainActivity extends Activity {
         }
         // Gone. The system writes its record a little later than the process disappears.
         ApplicationExitInfo info = exitOf(pid, expectedSince);
-        if (info == null) {
+        // Android 11 writes the record first and fills in the reason and status afterwards.
+        if (info == null || info.getReason() == ApplicationExitInfo.REASON_UNKNOWN
+                && System.currentTimeMillis() - info.getTimestamp() < 5000) {
             if (pid != 0) say("core ended, waiting for the reason");
             return;
         }

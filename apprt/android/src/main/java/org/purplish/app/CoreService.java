@@ -22,7 +22,7 @@ import android.system.Os;
 import android.util.Log;
 
 import java.io.File;
-import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
@@ -236,10 +236,9 @@ public class CoreService extends Service {
             String s = "javacheck: NullPointerException " + npe + "/200000, StackOverflowError " + soe
                     + "/50 (depth " + depth + ")";
             Log.i(TAG, s);
-            try {
-                byte[] line = (s + "\n").getBytes(StandardCharsets.UTF_8);
-                Os.write(FileDescriptor.out, line, 0, line.length);
-            } catch (Exception e) {
+            try (FileOutputStream log = new FileOutputStream(new File(getFilesDir(), "log/core.log"), true)) {
+                log.write((s + "\n").getBytes(StandardCharsets.UTF_8));
+            } catch (IOException e) {
                 Log.e(TAG, "javacheck: log", e);
             }
         }, "javacheck");

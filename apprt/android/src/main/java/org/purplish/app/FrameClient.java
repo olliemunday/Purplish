@@ -98,6 +98,8 @@ final class FrameClient {
                 } catch (InterruptedException x) {
                     return;
                 }
+            } catch (InterruptedException e) {   // close()
+                return;
             } catch (Exception e) {
                 Log.e(CoreService.TAG, "frames", e);
                 return;
