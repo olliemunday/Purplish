@@ -180,7 +180,9 @@ expect "tool job that fails" "activity: tool: exit 7 "
 # A package in files/state: the core gets what the shared logic planned (BootPlan, here the dummy's).
 lockis() {   # lockis <held|free> <name>
     local is
-    is=$(adbs shell "run-as $PKG sh -c 'exec 9<files/state/dummy.lock && if flock -n 9; then echo free; else echo held; fi'" </dev/null | tr -d '\r')
+    # flock's descriptor is opened on the command: Android's shell does not hand on one opened with exec. A flock that
+    # complains is neither answer.
+    is=$(adbs shell "run-as $PKG sh -c 'e=\$(flock -n 9 9<files/state/dummy.lock 2>&1); r=\$?; if [ \$r = 0 ]; then echo free; elif [ -z \"\$e\" ]; then echo held; else echo \"\$e\"; fi'" </dev/null | tr -d '\r')
     [ "$is" = "$1" ] && echo "ok     $2" || { echo "FAIL $2: the lock is '$is'"; fails=$((fails + 1)); }
 }
 fresh
