@@ -36,6 +36,13 @@ so=(-shared -fPIC -O2 -g0 -Wall -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,AL
 "$CC" "${so[@]}" -Wextra -fvisibility=hidden -s "$here/src/main/cpp/launcher.c" -o "$L/libcorelaunch.so" -llog -ldl
 if [ -n "$core" ]; then
     "$NDK/bin/llvm-strip" --strip-unneeded -o "$L/libpurplish.so" "$core"
+    # The FFmpeg libraries are shared (LGPL). tools/android-core.sh copies them next to the core; the ones the
+    # core needs go beside it in the APK, where its $ORIGIN runpath looks.
+    for lib in $("$NDK/bin/llvm-readelf" -d "$core" | sed -n 's/.*(NEEDED).*\[\(libav[a-z]*\.so\)\].*/\1/p'); do
+        dep="$(dirname "$core")/$lib"
+        [ -f "$dep" ] || { echo "the core needs $lib, and there is no $dep (tools/android-core.sh copies it)" >&2; exit 1; }
+        "$NDK/bin/llvm-strip" --strip-unneeded -o "$L/$lib" "$dep"
+    done
 else
     "$CC" -c -fPIC -O2 -Wall -fvisibility=hidden "$here/dummy/probe.c" -o "$B/obj/probe.o"
     "$CXX" "${so[@]}" -std=c++20 -fvisibility=hidden -static-libstdc++ -s -I"$native" -I"$native/plat/linux/compat" \

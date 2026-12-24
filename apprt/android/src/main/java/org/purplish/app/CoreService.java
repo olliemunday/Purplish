@@ -153,6 +153,8 @@ public class CoreService extends Service {
         setenv("PURPLISH_REGION", Locale.getDefault().getCountry());
         String zones = zoneData();
         if (zones != null) setenv("PURPLISH_ZONEINFO", zones);
+        String roots = rootCertificates();
+        if (roots != null) setenv("PURPLISH_CA_PATH", roots);
         File guest = unpackGuest(files);
         if (guest != null) setenv("PURPLISH_GUEST_DIR", guest.getPath());
         setenv("PURPLISH_RAM_LIMIT_MB", Long.toString(ramLimitMb()));
@@ -290,6 +292,22 @@ public class CoreService extends Service {
      * Android sets no limit on an app's native memory: lmkd kills when the device runs short. The core treats
      * this many as its budget (it also never counts on more than MemAvailable): half of the device's memory.
      */
+    /**
+     * The folder of the system's root certificates, for the core's own HTTPS requests (curl there has none
+     * built in): the Conscrypt module's (API 34 and later), else the system partition's. Null when neither is
+     * there. Certificates the user installed are not included.
+     */
+    private static String rootCertificates() {
+        for (String dir : new String[] {"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"}) {
+            String[] all = new File(dir).list();
+            if (all == null || all.length == 0) continue;
+            Log.i(TAG, "core: " + all.length + " root certificates in " + dir);
+            return dir;
+        }
+        Log.w(TAG, "core: no folder of root certificates can be read");
+        return null;
+    }
+
     private long ramLimitMb() {
         ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
         getSystemService(ActivityManager.class).getMemoryInfo(m);
