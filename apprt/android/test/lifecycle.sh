@@ -277,6 +277,18 @@ part_ui() {
     logged "  and is drawn into again" "dummy: first frame" $((n + 1))
     has "  in front, with a window" "$(status)" '"active":true,"window":"[0-9]+x[0-9]+"'
 
+    # Swiped away from the recent apps.
+    task=$(sh_ am stack list | sed -n "s/.*taskId=\([0-9]*\): $PKG\/.*/\1/p" | head -1)
+    home
+    sleep 1
+    sh_ am stack remove "$task" >/dev/null
+    sleep 2
+    [ -n "$task" ] && [ "$(corepid)" = "$pid" ] && sh_ dumpsys activity services $PKG/.CoreService | grep -q 'isForeground=true' &&
+        pass "the task is removed from Recents, iOS runs on" || fail "task '$task' removed: core pid '$(corepid)', was $pid"
+    mark
+    start
+    expect "  a new one finds it" "activity: running, pid $pid"
+
     # Killed while in front: no onStop, no surfaceDestroyed. The death of its listener has to say it.
     n=$(count 'dummy: active 0')
     mark
