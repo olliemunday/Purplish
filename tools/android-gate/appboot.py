@@ -96,11 +96,16 @@ class AppBoot(bootdrive.Boot):
         self.bridge.stdin.flush()
 
     # --- the app
+    def top(self):
+        return self.shell("dumpsys activity activities | grep -m1 ResumedActivity").strip()[-120:]
+
     def start(self):
         a = self.a
         self.shell("am force-stop %s; input keyevent KEYCODE_WAKEUP; svc power stayon true" % PKG)
-        self.app("rm -f files/api.token")
-        self.shell("am start -n %s/.MainActivity --ez start true --es fw %s --es gl %s" % (PKG, a.fw, a.gl))
+        self.app("rm -f files/api.token files/log/core.log")
+        # -f: a new task. From API 33 the app asks to post notifications, and that dialog outlives a
+        # force-stop in the old task, where a plain start would only bring it forward.
+        self.shell("am start -f 0x10008000 -n %s/.MainActivity --ez start true --es fw %s --es gl %s" % (PKG, a.fw, a.gl))
         token = ""
         for _ in range(60):
             time.sleep(1)
@@ -110,7 +115,9 @@ class AppBoot(bootdrive.Boot):
                 self.pid = int(p[0])
                 break
         if not self.pid:
-            raise RuntimeError("the app did not start its core")
+            raise RuntimeError("the app did not start its core (on top: %s)" % self.top())
+        if "permissioncontroller" in self.top():
+            self.shell("input keyevent KEYCODE_BACK")   # closes the question; grants nothing
         subprocess.run(self.adb + ["forward", "tcp:%d" % a.api_port, "tcp:7341"], check=True, capture_output=True)
         if not self.measure():
             raise RuntimeError("cannot read the core's CPU time")
