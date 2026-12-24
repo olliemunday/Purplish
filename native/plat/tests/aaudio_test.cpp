@@ -3,7 +3,8 @@
 //   aaudio_test ring <dir> [seconds]   a counting signal through host_out: every frame read once, in order
 //   aaudio_test timing [seconds]       the due times out::Render gets: rising, at the rate, not too far ahead
 //   aaudio_test cycle                  stop and start: no render after stop, sound soon after start
-//   aaudio_test lost [seconds]         plays while someone restarts the audio server
+//   aaudio_test lost                   AAudio's "stream is gone" callback, playing, paused and recording
+//   aaudio_test server [seconds]       plays while someone restarts the audio server
 //   aaudio_test idle                   plays, stops the guest's side, reports the CPU used once paused
 //   aaudio_test mic [seconds] [rate]   records through host_in (without permission: silence, no crash)
 // Run without arguments: ring (10 s), timing (10 s), cycle.
@@ -15,6 +16,7 @@ int main() {
     return 0;
 }
 #else
+#include <aaudio/AAudio.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -28,9 +30,25 @@ int main() {
 
 #include "audio/host_out.h"
 #include "audio/in_aaudio.h"
+#include "audio/in_device.h"
 #include "audio/out_aaudio.h"
 #include "audio/out_device.h"
 #include "plat/clock.h"
+
+// The error callback each stream was built with (aaudio_test.cmake wraps the builder's setter), so that "lost" can
+// say a stream is gone the way AAudio does. An emulator with one speaker has no route change of its own.
+namespace {
+struct Lost {
+    AAudioStream_errorCallback call;
+    void* user;
+};
+std::vector<Lost> g_lost;
+}
+extern "C" void __real_AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder*, AAudioStream_errorCallback, void*);
+extern "C" void __wrap_AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder* b, AAudioStream_errorCallback call, void* user) {
+    g_lost.push_back({call, user});
+    __real_AAudioStreamBuilder_setErrorCallback(b, call, user);
+}
 
 namespace {
 
@@ -273,8 +291,65 @@ void cycle_mode() {
     d.reset();
 }
 
-void lost_mode(int seconds) {
-    printf("lost: %d s of playing; restart the audio server now (pid %d)\n", seconds, (int)getpid());
+// As AAudio does it: on a thread of its own, about the stream opened last.
+void lose() {
+    const Lost l = g_lost.back();
+    std::thread([l] { l.call(nullptr, l.user, AAUDIO_ERROR_DISCONNECTED); }).join();
+}
+bool renders(Recorder& r) {
+    const uint64_t was = r.calls;
+    usleep(400000);
+    return r.calls > was + 3;
+}
+
+void lost_mode() {
+    printf("lost: the stream is taken away\n");
+    {
+        Recorder r;
+        r.chunks.resize(100);
+        auto d = audio::out::open(kRate, &Recorder::render, &r);
+        if (!d || !d->start()) return check(false, "a device opened and started");
+        const uint64_t opens = audio::out::aaudio_stats().opens;
+        check(renders(r), "playing");
+        for (int i = 0; i < 3; i++) {
+            lose();
+            usleep(500000);
+            check(renders(r), "lost while playing: another stream plays");
+        }
+        audio::out::AAudioStats s = audio::out::aaudio_stats();
+        check(s.lost == 3 && s.opens == opens + 3, "one new stream for each");
+        check(d->stop(), "it stopped");
+        lose();
+        usleep(500000);
+        s = audio::out::aaudio_stats();
+        check(s.lost == 4 && s.opens == opens + 3, "lost while paused: closed, not reopened");
+        const uint64_t calls = r.calls;
+        usleep(300000);
+        check(r.calls == calls, "and nothing renders");
+        check(d->start() && renders(r), "the next start opens another and plays");
+        check(audio::out::aaudio_stats().opens == opens + 4, "one stream for that");
+        lose();   // and at once gone again, while the device is closing
+        d.reset();
+        check(true, "closing right after a loss returns");
+    }
+    {
+        std::atomic<uint64_t> frames{0};
+        auto mic = audio::in::open(kRate, [](void* n, const int16_t*, uint32_t f) { *static_cast<std::atomic<uint64_t>*>(n) += f; }, &frames);
+        usleep(600000);
+        const uint64_t first = frames;
+        lose();
+        usleep(1000000);
+        const uint64_t then = frames;
+        usleep(500000);
+        printf("  recorded %llu frames, lost, %llu more in the last 0.5 s (uid %d)\n", (unsigned long long)first,
+               (unsigned long long)(frames - then), (int)getuid());
+        if (first) check(frames - then > kRate / 4, "recording again after the loss");
+        else puts("  (no permission to record: run as root to check the microphone)");
+    }
+}
+
+void server_mode(int seconds) {
+    printf("server: %d s of playing; restart the audio server now (pid %d)\n", seconds, (int)getpid());
     Recorder r;
     r.chunks.resize(100);
     auto d = audio::out::open(kRate, &Recorder::render, &r);
@@ -288,8 +363,6 @@ void lost_mode(int seconds) {
         before = now;
     }
     print_stats("in all");
-    const audio::out::AAudioStats s = audio::out::aaudio_stats();
-    check(s.lost >= 1 && s.opens >= 2, "the stream was lost and another opened");
     check(stalled < (uint64_t)seconds / 2, "it played again");
     check(d->stop(), "it stopped");
 }
@@ -346,7 +419,8 @@ int main(int argc, char** argv) {
     if (mode == "ring") ring_mode(argc > 2 ? argv[2] : ".", num(3, 60));
     else if (mode == "timing") timing_mode(num(2, 60));
     else if (mode == "cycle") cycle_mode();
-    else if (mode == "lost") lost_mode(num(2, 20));
+    else if (mode == "lost") lost_mode();
+    else if (mode == "server") server_mode(num(2, 20));
     else if (mode == "idle") idle_mode();
     else if (mode == "mic") mic_mode(num(2, 5), (uint32_t)num(3, kRate));
     else {
