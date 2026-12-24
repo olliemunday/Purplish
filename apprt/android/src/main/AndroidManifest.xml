@@ -12,6 +12,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- a download or a build goes on with the screen off -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- allowNativeHeapPointerTagging: the core keeps flag bits of its own in pointers.
          extractNativeLibs: the libraries are real files in the app's library folder. -->
