@@ -2,7 +2,7 @@
 # android-device.sh: the Android emulators of the port, and firmware on them.
 #
 #   tools/android-device.sh avd <30|36|36-16k>            create the AVD (start does it when it is missing)
-#   tools/android-device.sh start <30|36|36-16k> [--gpu host|swiftshader_indirect]
+#   tools/android-device.sh start <30|36|36-16k> [--gpu host|swiftshader_indirect] [--memory MB]
 #   tools/android-device.sh stop                          the emulator this script started on PORT
 #   tools/android-device.sh status
 #   tools/android-device.sh install <apk>                 adb install -r; never uninstalls
@@ -26,7 +26,8 @@
 # the rootfs folder is marked, so that the guest still sees it. --no-guest-modes leaves both out.
 #
 # Env: PORT (console port, default 5620; every command but avd works on emulator-$PORT), AVD (another AVD name,
-# default purplish<30|36|36-16k>: one AVD can only run once), OUT (default ~/Developer/ios-android-t62),
+# default purplish<30|36|36-16k>: one AVD can only run once. Any AVD that exists is taken; only names that start with
+# 'purplish' are created), OUT (default ~/Developer/ios-android-t62),
 # EMU_WAIT (s to wait while two emulators are up, default 900), WINDOW=1 (show the emulator's window),
 # SHELL_BASE (default /data/local/tmp/purplish/fw).
 #
@@ -76,9 +77,9 @@ ini_set() {   # ini_set <file> <key> <value>
 make_avd() {   # make_avd <30|36|36-16k> <name>
     local image ini
     image=$(image_of "$1") || die "unknown image '$1' (30, 36 or 36-16k)"
-    case $2 in purplish*) ;; *) die "AVD names of this script start with 'purplish', not '$2'" ;; esac
     ini="$ANDROID_AVD_HOME/$2.avd/config.ini"
     [ -f "$ini" ] && return 0
+    case $2 in purplish*) ;; *) die "no AVD '$2', and this script creates only names that start with 'purplish'" ;; esac
     [ -d "$ANDROID_HOME/$(echo "$image" | tr ';' '/')" ] || die "image not installed: $image"
     echo no | avdmanager create avd -n "$2" -k "$image" >"$OUT/avd-$2.log" 2>&1 || die "avdmanager failed, see $OUT/avd-$2.log"
     [ -f "$ini" ] || die "no $ini"
@@ -107,7 +108,7 @@ free_to_start() {   # free_to_start <avd>: the port and the AVD are still unused
     local pid
     running && die "$S is already in use: set another PORT"
     pid=$(avd_in_use "$1")
-    [ -z "$pid" ] || die "AVD $1 already runs (pid $pid) and can only run once: set AVD=<another purplish name>"
+    [ -z "$pid" ] || die "AVD $1 already runs (pid $pid) and can only run once: set AVD=<another AVD>"
 }
 next_task() { [ -n "${EMU_NEXT:-}" ] && [ -f "$EMU_NEXT" ] && tr -d '[:space:]' <"$EMU_NEXT"; }
 my_turn() { local t; t=$(next_task); [ -z "$t" ] || [ "$t" = "${TASK:-}" ]; }
@@ -125,17 +126,20 @@ device_facts() {
     echo "/data: $(adbs shell df -h /data </dev/null | tr -d '\r' | tail -1 | tr -s ' ')"
 }
 cmd_start() {
-    local kind=${1:-} gpu=swiftshader_indirect avd t0 n=0 pid=
+    local kind=${1:-} gpu=swiftshader_indirect memory=5120 avd t0 n=0 pid=
     [ -n "$kind" ] || usage
     shift
     while [ $# -gt 0 ]; do
         case $1 in
         --gpu) gpu=${2:?}; shift ;;
+        --memory) memory=${2:?}; shift ;;
         *) usage ;;
         esac
         shift
     done
     case $gpu in host | swiftshader_indirect) ;; *) die "--gpu is host or swiftshader_indirect" ;; esac
+    case $memory in "" | *[!0-9]*) die "--memory is in MB" ;; esac
+    [ "$memory" -ge 1024 ] && [ "$memory" -le 5120 ] || die "--memory is 1024 to 5120 MB"
     image_of "$kind" >/dev/null || die "start takes 30, 36 or 36-16k"
     [ -z "${EMU_NEXT:-}" ] || [ -n "${TASK:-}" ] || die "EMU_NEXT is set: say who you are with TASK=<name>"
     avd=${AVD:-purplish$kind}
@@ -167,7 +171,7 @@ cmd_start() {
 p = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=open(sys.argv[1], "wb"),
                      stderr=subprocess.STDOUT, start_new_session=True)
 print(p.pid)' "$OUT/emulator-$PORT.log" "$ANDROID_HOME/emulator/emulator" -avd "$avd" -port "$PORT" $window \
-        -no-audio -no-boot-anim -no-snapshot -no-metrics -memory 5120 -cores 6 -gpu "$gpu") || die "cannot start the emulator"
+        -no-audio -no-boot-anim -no-snapshot -no-metrics -memory "$memory" -cores 6 -gpu "$gpu") || die "cannot start the emulator"
     echo "$pid $avd" >"$PIDFILE"
     until [ "$(limit 10 "$ADB" -s "$S" shell getprop sys.boot_completed </dev/null 2>/dev/null | tr -d '\r')" = 1 ]; do
         kill -0 "$pid" 2>/dev/null || { tail -n 15 "$OUT/emulator-$PORT.log" >&2; rm -f "$PIDFILE"; die "the emulator exited"; }
