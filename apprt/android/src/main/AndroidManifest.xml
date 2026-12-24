@@ -40,5 +40,10 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Runs an emulated phone that the user started; it keeps running while they look away." />
         </service>
+
+        <service
+            android:name=".ToolService"
+            android:process=":tool"
+            android:exported="false" />
     </application>
 </manifest>

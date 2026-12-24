@@ -34,6 +34,7 @@ mkdir -p "$L" "$B/classes" "$B/dex" "$B/obj"
 so=(-shared -fPIC -O2 -g0 -Wall -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL -Wl,--no-undefined)
 
 "$CC" "${so[@]}" -Wextra -fvisibility=hidden -s "$here/src/main/cpp/launcher.c" -o "$L/libcorelaunch.so" -llog -ldl
+"$CC" "${so[@]}" -Wextra -fvisibility=hidden -D_GNU_SOURCE -s "$here/src/main/cpp/toollaunch.c" -o "$L/libtoollaunch.so" -llog -ldl
 if [ -n "$core" ]; then
     "$NDK/bin/llvm-strip" --strip-unneeded -o "$L/libpurplish.so" "$core"
     # The FFmpeg libraries are shared (LGPL). tools/android-core.sh copies them next to the core; the ones the
