@@ -53,9 +53,10 @@ std::mutex g_ca_mu;
 std::string g_ca_file;   // empty: libcurl's built-in default; on Android, the folder PURPLISH_CA_PATH
 
 #ifdef __ANDROID__
-// Android has no file of root certificates, only a folder with one per file, each followed by its text form. Opening
-// them for every new connection is slow, so the certificates are kept in memory and the folder is read again only when
-// it is another one or had files added, removed or replaced. nullptr: there is no usable folder.
+// Android has no file of root certificates, only a folder with one per file, each followed by its text form. Given the
+// folder, Mbed TLS opens every file again for each new connection; instead the certificates are kept in memory (curl
+// still parses them per connection) and the folder is read again only when it is another one or had files added,
+// removed or replaced. nullptr: there is no usable folder.
 std::shared_ptr<const std::string> folder_certs() {
     static std::mutex mu;
     static std::shared_ptr<const std::string> certs;
