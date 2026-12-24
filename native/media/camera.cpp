@@ -17,8 +17,6 @@
 #include <vector>
 
 namespace media {
-namespace {
-using namespace kern::iokit;
 
 // Moving colour bars: the picture when the host has no camera (headless runs, permission refused).
 void testPattern(int w, int h, uint32_t n, bool front, std::vector<uint8_t>& y, std::vector<uint8_t>& uv) {
@@ -38,6 +36,9 @@ void testPattern(int w, int h, uint32_t n, bool front, std::vector<uint8_t>& y, 
     int top = (int)(n * 8 % (uint32_t)h);   // a white line that moves, to show frames arrive
     for (int r = top; r < std::min(h, top + 8); r++) memset(&y[(size_t)r * w], 235, w);
 }
+
+namespace {
+using namespace kern::iokit;
 
 struct CameraClient : UserClient {
     int width = 0, height = 0;
