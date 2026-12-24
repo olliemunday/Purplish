@@ -1,0 +1,4 @@
+{
+  global: purplish_core_main;
+  local: *;
+};

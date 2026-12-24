@@ -16,7 +16,11 @@ target_include_directories(purplish_ipsw PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 if (APPLE)
     target_link_libraries(purplish_ipsw PUBLIC z bz2 "-framework Foundation")
 else()
-    target_link_libraries(purplish_ipsw PUBLIC z bz2 purplish_plat)
+    if (ANDROID)   # no bzip2 in the NDK: cmake/android.cmake
+        target_link_libraries(purplish_ipsw PUBLIC z BZip2::BZip2 purplish_plat)
+    else()
+        target_link_libraries(purplish_ipsw PUBLIC z bz2 purplish_plat)
+    endif()
     # jailbreak.cpp embeds a file with #embed, which clang 18 lacks: generate the bytes instead.
     set(_apt ${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/apt7-lib_0.7.25.3-16.tar.gz)
     set(_inc ${CMAKE_CURRENT_BINARY_DIR}/apt7.inc)

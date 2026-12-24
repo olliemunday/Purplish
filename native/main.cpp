@@ -536,6 +536,9 @@ int main(int argc, char** argv) {
     // --on-reboot: restart = re-exec the process (default), exit = end with code 3, warm = end every guest task and
     // boot a fresh launchd in this process (the host app: no exec on iOS, and the JIT pool must survive).
     enum class RebootMode { Restart, Exit, Warm } reboot_mode = RebootMode::Restart;
+#ifdef __ANDROID__
+    reboot_mode = RebootMode::Warm;   // an app cannot exec itself
+#endif
     char start_cwd[PATH_MAX] = {};
     // IOSUSER_DUMP_SYSCALLS=3|4|6: print the registered BSD syscall numbers of that iOS table, exit.
     if (const char* ds = getenv("IOSUSER_DUMP_SYSCALLS")) {
