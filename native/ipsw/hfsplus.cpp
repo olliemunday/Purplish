@@ -483,8 +483,9 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         bool wrote = man != nullptr;
         for (auto& l : lines)
             if (wrote) wrote = fprintf(man, "%s\t%o\t%u\t%u\n", l.first->c_str(), l.second->mode, l.second->uid, l.second->gid) > 0;
-        if (man && fclose(man) != 0) wrote = false;
-        if (!wrote) { st->errors++; setErr(err, "cannot write " + manifest_path); }
+        int why = wrote ? 0 : errno;   // a full disk shows at a write or only at the close
+        if (man && fclose(man) != 0 && wrote) { why = errno; wrote = false; }
+        if (!wrote) { st->errors++; setErr(err, "cannot write " + manifest_path + ": " + strerror(why)); }
     }
     // Exact modes, deepest first (e.g. 0555 on /dev and the dyld cache dir, like the real volume). Owner r-x is kept so
     // the tree can still be walked and removed (package.mm remove_tree adds write back). Off Apple: rwx, above.

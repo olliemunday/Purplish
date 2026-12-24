@@ -1,6 +1,7 @@
 // Orchestration: ipsw (path or URL) -> outdir/rootfs + outdir/DeviceTree.bin.
 #include "ipsw.h"
 #include <cstdio>
+#include <cerrno>
 #include <cstring>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -146,8 +147,10 @@ BuildResult build_root(const BuildOptions& o) {
                         : img3_payload(img, o.keys.dt_key, o.keys.dt_iv, &pay, &err))) return fail(err);
         std::string p = o.outdir + "/DeviceTree.bin";
         FILE* f = fopen(p.c_str(), "wb");
-        if (!f || fwrite(pay.data(), 1, pay.size(), f) != pay.size()) { if (f) fclose(f); return fail("cannot write " + p); }
-        fclose(f);
+        bool wrote = f && fwrite(pay.data(), 1, pay.size(), f) == pay.size();
+        int why = wrote ? 0 : errno;
+        if (f && fclose(f) != 0 && wrote) { why = errno; wrote = false; }
+        if (!wrote) return fail("cannot write " + p + ": " + strerror(why));
         if (!prog("devicetree", 1, 1)) return fail("cancelled");
     }
 
