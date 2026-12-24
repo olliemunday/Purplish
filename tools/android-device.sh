@@ -8,6 +8,8 @@
 #   tools/android-device.sh install <apk>                 adb install -r; never uninstalls
 #   tools/android-device.sh stub                          a tiny debuggable org.purplish.app, if none is installed
 #   tools/android-device.sh firmware <profile> <source dir> [--app] [--shell] [--verify] [--force]
+#   tools/android-device.sh overlay <name> [--gl] [--app] [--shell]
+#                                                         a fresh 6.1.4 overlay that boots to Home without Setup
 #   tools/android-device.sh pull-log [dir]                logcat and the app's files/log
 #   tools/android-device.sh shot [file.png]
 #
@@ -25,6 +27,15 @@
 # default purplish<30|36|36-16k>: one AVD can only run once), OUT (default ~/Developer/ios-android-t62),
 # EMU_WAIT (s to wait while two emulators are up, default 900), WINDOW=1 (show the emulator's window),
 # SHELL_BASE (default /data/local/tmp/purplish/fw).
+#
+# Taking turns: with EMU_NEXT=<file> and TASK=<name>, start also waits while the file names another task (an empty
+# or missing file: anyone may start).
+#
+# overlay: --app writes files/ov/<name>/, --shell the folder ov/<name>/ next to the shell firmware. --gl adds the
+# guest OpenGLES override and enable-dylibs-to-override-cache that GL needs; without it neither is there. It comes
+# from the Linux gate's inputs (OVERLAY_INPUTS, default ~/Developer/ios-linux-baseline/inputs): overlay-base-n41ap614
+# with the guest owners and modes of overlay-attrs.tsv, put back on the device by native/plat/tests/overlay_import.
+# PURPLISH_GLES=<file> takes another OpenGLES, OVERLAY_IMPORT=<program> an overlay_import built elsewhere.
 set -u
 set -o pipefail
 
@@ -36,7 +47,9 @@ PKG=org.purplish.app
 S="emulator-$PORT"
 
 die() { echo "android-device: $*" >&2; exit 1; }
-usage() { sed -n '2,30p' "$0" >&2; exit 2; }
+usage() { sed -n '2,/^set -u/p' "$0" | sed '$d' >&2; exit 2; }
+limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }   # macOS has no timeout(1)
+SELF=$(cd "$(dirname "$0")" && pwd)
 
 [ -n "${ANDROID_NDK_HOME:-}" ] && [ -n "${JAVA_HOME:-}" ] || . /Volumes/Android/env.sh >/dev/null || die "no /Volumes/Android/env.sh"
 ADB="$ANDROID_HOME/platform-tools/adb"
@@ -94,6 +107,8 @@ free_to_start() {   # free_to_start <avd>: the port and the AVD are still unused
     pid=$(avd_in_use "$1")
     [ -z "$pid" ] || die "AVD $1 already runs (pid $pid) and can only run once: set AVD=<another purplish name>"
 }
+next_task() { [ -n "${EMU_NEXT:-}" ] && [ -f "$EMU_NEXT" ] && tr -d '[:space:]' <"$EMU_NEXT"; }
+my_turn() { local t; t=$(next_task); [ -z "$t" ] || [ "$t" = "${TASK:-}" ]; }
 PIDFILE="$OUT/emulator-$PORT.pid"
 ours() {   # sets EPID, EAVD; true if the pidfile's process is still the emulator this script started on PORT
     EPID= EAVD=
@@ -120,6 +135,7 @@ cmd_start() {
     done
     case $gpu in host | swiftshader_indirect) ;; *) die "--gpu is host or swiftshader_indirect" ;; esac
     image_of "$kind" >/dev/null || die "start takes 30, 36 or 36-16k"
+    [ -z "${EMU_NEXT:-}" ] || [ -n "${TASK:-}" ] || die "EMU_NEXT is set: say who you are with TASK=<name>"
     avd=${AVD:-purplish$kind}
     if running; then
         ours && [ "$EAVD" = "$avd" ] && { echo "$S already runs $avd (pid $EPID)"; device_facts; return 0; }
@@ -127,9 +143,16 @@ cmd_start() {
     fi
     make_avd "$kind" "$avd"
     free_to_start "$avd"
-    while [ "$(emulators_up)" -ge 2 ]; do
-        [ $n -lt "$EMU_WAIT" ] || die "two emulators are still up after $EMU_WAIT s"
-        [ $n = 0 ] && echo "two emulators are up: waiting (at most $EMU_WAIT s)"
+    local why said=
+    while :; do
+        why=
+        if [ "$(emulators_up)" -ge 2 ]; then why="two emulators are up"
+        elif ! my_turn; then why="the next slot is $(next_task)'s"
+        fi
+        [ -n "$why" ] || break
+        [ $n -lt "$EMU_WAIT" ] || die "$why: still so after $EMU_WAIT s"
+        [ "$why" = "$said" ] || echo "$why: waiting (at most $EMU_WAIT s)"
+        said=$why
         sleep 10
         n=$((n + 10))
     done
@@ -144,7 +167,7 @@ p = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=open(sys.arg
 print(p.pid)' "$OUT/emulator-$PORT.log" "$ANDROID_HOME/emulator/emulator" -avd "$avd" -port "$PORT" $window \
         -no-audio -no-boot-anim -no-snapshot -no-metrics -memory 5120 -cores 6 -gpu "$gpu") || die "cannot start the emulator"
     echo "$pid $avd" >"$PIDFILE"
-    until [ "$(prop sys.boot_completed)" = 1 ]; do
+    until [ "$(limit 10 "$ADB" -s "$S" shell getprop sys.boot_completed </dev/null 2>/dev/null | tr -d '\r')" = 1 ]; do
         kill -0 "$pid" 2>/dev/null || { tail -n 15 "$OUT/emulator-$PORT.log" >&2; rm -f "$PIDFILE"; die "the emulator exited"; }
         [ $((SECONDS - t0)) -le 420 ] || die "no boot after 420 s (pid $pid, see $OUT/emulator-$PORT.log; 'stop' ends it)"
         sleep 2
@@ -160,8 +183,8 @@ cmd_stop() {
         return 0
     fi
     local n=0
-    adbs shell sync </dev/null >/dev/null 2>&1
-    adbs emu kill </dev/null >/dev/null 2>&1
+    limit 30 "$ADB" -s "$S" shell sync </dev/null >/dev/null 2>&1
+    limit 15 "$ADB" -s "$S" emu kill </dev/null >/dev/null 2>&1
     while kill -0 "$EPID" 2>/dev/null && [ $n -lt 60 ]; do sleep 1; n=$((n + 1)); done
     kill -0 "$EPID" 2>/dev/null && { echo "still up after 60 s: kill $EPID"; kill "$EPID"; }
     n=0
@@ -485,6 +508,97 @@ cmd_firmware() {
     [ $shell = 0 ] || put_firmware shell "$name" "$src" "$plan" "$digest" "$entries" "$bytes" $verify $force
 }
 
+# ---- overlays
+read -r -d '' OVPY <<'PYEOF'
+import io, os, stat, sys, tarfile
+base, gl, gles = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
+GLES_DIR = "System/Library/Frameworks/OpenGLES.framework"
+FLAG = "System/Library/Caches/com.apple.dyld/enable-dylibs-to-override-cache"
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.GNU_FORMAT, bufsize=1 << 20) as tar:
+    def add(rel):
+        with os.scandir(base + ("/" + rel if rel else "")) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for e in entries:
+            r = rel + "/" + e.name if rel else e.name
+            st = e.stat(follow_symlinks=False)
+            if e.name == ".DS_Store" or e.name.startswith("._") or (not gl and r in (GLES_DIR, FLAG)):
+                continue
+            t = tarfile.TarInfo(r)
+            t.mtime, t.uid, t.gid = int(st.st_mtime), 0, 0
+            if stat.S_ISDIR(st.st_mode):
+                t.type, t.mode = tarfile.DIRTYPE, stat.S_IMODE(st.st_mode) | 0o700
+                tar.addfile(t)
+                add(r)
+            elif stat.S_ISLNK(st.st_mode):
+                t.type, t.mode, t.linkname = tarfile.SYMTYPE, 0o777, os.readlink(e.path)
+                tar.addfile(t)
+            elif stat.S_ISREG(st.st_mode):
+                path = gles if gl and gles and r == GLES_DIR + "/OpenGLES" else e.path
+                with open(path, "rb") as f:
+                    data = f.read()
+                t.size, t.mode = len(data), stat.S_IMODE(st.st_mode) | 0o600
+                tar.addfile(t, io.BytesIO(data))
+    add("")
+PYEOF
+cmd_overlay() {
+    local name=${1:-} gl=0 app=0 shell=0 in base attrs tool
+    [ -n "$name" ] || usage
+    shift
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --gl) gl=1 ;;
+        --app) app=1 ;;
+        --shell) shell=1 ;;
+        *) usage ;;
+        esac
+        shift
+    done
+    [ $app = 1 ] || [ $shell = 1 ] || app=1
+    echo "$name" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9._-]*$' || die "overlay name: letters, digits, . _ -"
+    in=${OVERLAY_INPUTS:-$HOME/Developer/ios-linux-baseline/inputs}
+    base="$in/overlay-base-n41ap614" attrs="$in/overlay-attrs.tsv"
+    [ -d "$base" ] && [ -f "$attrs" ] || die "no overlay-base-n41ap614 and overlay-attrs.tsv in $in (OVERLAY_INPUTS)"
+    [ -z "${PURPLISH_GLES:-}" ] || [ -f "$PURPLISH_GLES" ] || die "no $PURPLISH_GLES"
+    need_device
+    tool=${OVERLAY_IMPORT:-$HOME/Developer/ios-android-device-tools/overlay_import}
+    if [ -z "${OVERLAY_IMPORT:-}" ]; then
+        "$SELF/android-core.sh" -n device-tools overlay_import >"$OUT/overlay_import.log" 2>&1 ||
+            die "overlay_import did not build, see $OUT/overlay_import.log"
+    fi
+    [ -x "$tool" ] || die "no $tool"
+    mkdir -p "$OUT"
+    local stripped="$OUT/overlay_import.stripped" nb
+    nb=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
+    "$nb/llvm-strip" "$tool" -o "$stripped" || die "cannot strip $tool"
+    [ $app = 0 ] || put_overlay app "$name" $gl "$base" "$attrs" "$stripped"
+    [ $shell = 0 ] || put_overlay shell "$name" $gl "$base" "$attrs" "$stripped"
+}
+put_overlay() {   # put_overlay <app|shell> <name> <gl> <base> <attrs> <overlay_import>
+    local where=$1 name=$2 gl=$3 base=$4 attrs=$5 tool=$6 root
+    if [ "$where" = app ]; then
+        have_pkg || cmd_stub || exit 1
+        AS="run-as $PKG"
+        root=files
+    else
+        AS=
+        [ "$(adbs shell id -u </dev/null | tr -d '\r')" = 2000 ] || AS="su 2000"
+        root=$(dirname "$SHELL_BASE")
+    fi
+    dev_sh <<EOF || die "cannot prepare $root/ov/$name"
+mkdir -p "$root/ov" "$root/.ov-tools" || exit 1
+chmod -R u+rwx "$root/ov/$name" 2>/dev/null
+rm -rf "$root/ov/$name" && mkdir "$root/ov/$name"
+EOF
+    python3 -I -c "$OVPY" "$base" "$gl" "${PURPLISH_GLES:-}" |
+        adbs shell -T $AS sh -c "'umask 0; tar -x -p -f - -C $root/ov/$name'" || die "copying the overlay failed"
+    adbs shell -T $AS sh -c "'cat > $root/.ov-tools/overlay_import && chmod 700 $root/.ov-tools/overlay_import'" <"$tool" ||
+        die "cannot copy overlay_import"
+    adbs shell -T $AS sh -c "'cat > $root/.ov-tools/attrs.tsv'" <"$attrs" || die "cannot copy the attributes"
+    echo "$root/.ov-tools/overlay_import $root/ov/$name $root/.ov-tools/attrs.tsv && sync" | dev_sh ||
+        die "overlay_import failed on the device"
+    echo "$where: fresh overlay in $root/ov/$name (GL files: $([ "$gl" = 1 ] && echo yes || echo no))"
+}
+
 # ---- logs and pictures
 cmd_pull_log() {
     need_device
@@ -522,6 +636,7 @@ status) cmd_status ;;
 install) cmd_install "$@" ;;
 stub) cmd_stub ;;
 firmware) cmd_firmware "$@" ;;
+overlay) cmd_overlay "$@" ;;
 pull-log) cmd_pull_log "$@" ;;
 shot) cmd_shot "$@" ;;
 *) usage ;;
