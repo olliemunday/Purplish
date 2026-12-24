@@ -1,5 +1,7 @@
-// libtoollaunch.so: runs libpurplish.so's purplish_tool_main() on a thread of its own, inside the :tool process
-// (ToolService). Output goes to <log>; <log>.res gets "<exit status> <seconds> <peak MB>" when it returns.
+// libtoollaunch.so: runs libpurplish.so's purplish_tool_main() inside the :tool process (ToolService), in one of two
+// ways. nativeRun: one command on a thread of its own, the process ends with it; output goes to <log>, and <log>.res
+// gets "<exit status> <seconds> <peak MB>". nativeCall: a command on the calling thread, which returns; several may
+// run at once, each writes its answer to its own --out file, and what they say goes where nativeLog() put it.
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -82,5 +84,48 @@ JNIEXPORT jint JNICALL Java_org_purplish_app_ToolService_nativeRun(JNIEnv *env, 
     const int rc = pthread_create(&t, &attr, run, NULL);
     pthread_attr_destroy(&attr);
     if (!rc) started = 1;
+    return rc;
+}
+
+// stdout and stderr to the end of <log>. Returns 0 or an errno value.
+JNIEXPORT jint JNICALL Java_org_purplish_app_ToolService_nativeLog(JNIEnv *env, __attribute__((unused)) jclass cls, jstring jlog) {
+    const char *log = (*env)->GetStringUTFChars(env, jlog, NULL);
+    if (!log) return ENOMEM;
+    signal(SIGPIPE, SIG_IGN);
+    const int fd = open(log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    const int bad = fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0 ? errno : 0;
+    if (fd > 2) close(fd);
+    (*env)->ReleaseStringUTFChars(env, jlog, log);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    return bad;
+}
+
+// purplish_tool_main's exit status; 127 when it could not be called.
+JNIEXPORT jint JNICALL Java_org_purplish_app_ToolService_nativeCall(JNIEnv *env, __attribute__((unused)) jclass cls, jstring jlib,
+                                                                    jobjectArray jargv) {
+    const char *lib = (*env)->GetStringUTFChars(env, jlib, NULL);
+    if (!lib) return 127;
+    void *h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);   // the same library again only counts up
+    (*env)->ReleaseStringUTFChars(env, jlib, lib);
+    tool_main_fn tool = h ? (tool_main_fn)dlsym(h, "purplish_tool_main") : NULL;
+    if (!tool) {
+        __android_log_print(ANDROID_LOG_ERROR, TAG, "%s", dlerror());
+        return 127;
+    }
+    const int argc = (*env)->GetArrayLength(env, jargv);
+    char **argv = calloc((size_t)argc + 1, sizeof *argv);
+    int rc = argv ? 0 : 127;
+    for (int i = 0; !rc && i < argc; i++) {
+        jstring a = (*env)->GetObjectArrayElement(env, jargv, i);
+        const char *u = (*env)->GetStringUTFChars(env, a, NULL);
+        if (!u || !(argv[i] = strdup(u))) rc = 127;
+        if (u) (*env)->ReleaseStringUTFChars(env, a, u);
+        (*env)->DeleteLocalRef(env, a);
+    }
+    if (!rc) rc = tool(argc, argv);
+    for (int i = 0; argv && i < argc; i++) free(argv[i]);
+    free(argv);
+    fflush(NULL);
     return rc;
 }
