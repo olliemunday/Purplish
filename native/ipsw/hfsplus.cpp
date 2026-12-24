@@ -31,7 +31,9 @@ void setErr(std::string* e, const std::string& m) { if (e) *e = m; }
 // Rule 9 of the port plan: the owner can read and write every host file (and search every folder), and the image's
 // mode goes into the guest's attribute (kern/gattr.h) where the host mode can no longer say it. attr_store writes
 // nothing when the two agree, so only those entries carry one.
-mode_t host_mode_keeping(const std::string& path, int fd, mode_t mode, bool dir) {
+// widened counts them: with any, the rootfs folder is marked so that the core reads its attributes.
+mode_t host_mode_keeping(const std::string& path, int fd, mode_t mode, bool dir, int* widened) {
+    if (kern::attr_needed({0, 0, (uint32_t)mode}, dir)) ++*widened;
     kern::attr_store(path, fd, {0, 0, (uint32_t)mode}, dir, false);
     return kern::host_mode((uint32_t)mode, dir);
 }
@@ -353,6 +355,9 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
 #endif
     struct DirFix { std::string path; mode_t mode; };
     std::vector<DirFix> dirfix;
+#ifndef __APPLE__
+    int widened = 0;   // entries whose host mode says more than the image's
+#endif
     // Lines are written sorted by path, so the manifest does not depend on the host's sort or on extraction order.
     // (The paths stay where dl and items keep them: nothing is copied.)
     std::vector<std::pair<const std::string*, const Rec*>> lines;
@@ -463,7 +468,7 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
 #ifdef __APPLE__
         ::fchmod(fd, (mode_t)(f.mode & 07777));
 #else
-        ::fchmod(fd, host_mode_keeping(full, fd, (mode_t)(f.mode & 07777), false));
+        ::fchmod(fd, host_mode_keeping(full, fd, (mode_t)(f.mode & 07777), false, &widened));
 #endif
         ::close(fd);
         if (!good) { st->errors++; if (cancelled) break; continue; }
@@ -487,7 +492,11 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
     for (auto it = dirfix.rbegin(); it != dirfix.rend(); ++it) ::chmod(it->path.c_str(), it->mode | 0500);
 #else
     for (auto it = dirfix.rbegin(); it != dirfix.rend(); ++it)
-        ::chmod(it->path.c_str(), host_mode_keeping(it->path, -1, it->mode, true));
+        ::chmod(it->path.c_str(), host_mode_keeping(it->path, -1, it->mode, true, &widened));
+    if (widened && plat::xattr_set({outdir.c_str()}, kern::kWidenedXattr, "1", 1) != 0) {
+        st->errors++;
+        setErr(err, "cannot mark " + outdir);
+    }
 #endif
     (void)used_blocks;
     if (cancelled) return false;
