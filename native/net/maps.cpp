@@ -184,7 +184,11 @@ struct Image {
 int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
 #ifdef PURPLISH_NO_FFMPEG
-Image decode(const std::string&) { return {}; }
+Image decode(const std::string&) {
+    static std::once_flag said;
+    std::call_once(said, [] { fprintf(stderr, "[android] stub: built without FFmpeg: no map overzoom or hybrid tiles\n"); });
+    return {};
+}
 Reply encode_jpeg(const Image&) { Reply r; r.status = 503; return r; }
 #else
 // A decoded frame as RGBA. false for a pixel format a PNG or JPEG tile does not use.

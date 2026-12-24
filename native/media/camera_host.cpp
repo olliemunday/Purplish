@@ -24,8 +24,13 @@ bool frame(int, int, std::vector<uint8_t>&, std::vector<uint8_t>&) { return fals
 
 #ifdef PURPLISH_NO_FFMPEG
 
-bool jpeg(const uint8_t*, size_t, const uint8_t*, size_t, int, int, bool, float, std::vector<uint8_t>&) { return false; }
-bool decode(const uint8_t*, size_t, int, int, std::vector<uint8_t>&) { return false; }
+static void stub() {
+    static int said;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "[android] stub: built without FFmpeg: no camera JPEG\n");
+}
+bool jpeg(const uint8_t*, size_t, const uint8_t*, size_t, int, int, bool, float, std::vector<uint8_t>&) { stub(); return false; }
+bool decode(const uint8_t*, size_t, int, int, std::vector<uint8_t>&) { stub(); return false; }
 
 #else
 

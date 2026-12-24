@@ -15,11 +15,15 @@
 #if defined(__ANDROID__) && !__has_include(<curl/curl.h>)
 // The NDK has no libcurl. The Android app has to build one (port plan L4.4); until then the core
 // compiles and every request fails.
+#include <cstdio>
+#include <mutex>
 namespace plat::http {
 struct Client::Impl {};
 Client::Client() = default;
 Client::~Client() = default;
 Response Client::fetch(const Request&, const Sink&) {
+    static std::once_flag said;
+    std::call_once(said, [] { fprintf(stderr, "[android] stub: built without libcurl: HTTP requests fail\n"); });
     Response r;
     r.error = "HTTP unavailable: built without libcurl";
     return r;

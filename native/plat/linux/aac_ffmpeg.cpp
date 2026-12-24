@@ -12,8 +12,14 @@
 
 #if defined(__ANDROID__) && !__has_include(<libavcodec/avcodec.h>)
 // The NDK compile check runs without FFmpeg.
+#include <cstdio>
+#include <mutex>
 namespace audio::aac {
-Decoder* create(const Format&, const Format&, const void*, size_t) { return nullptr; }
+Decoder* create(const Format&, const Format&, const void*, size_t) {
+    static std::once_flag said;
+    std::call_once(said, [] { fprintf(stderr, "[android] stub: built without FFmpeg: no AAC decoding\n"); });
+    return nullptr;
+}
 int decode(Decoder*, const void*, uint32_t, uint32_t, std::vector<uint8_t>&) { return -1; }
 void reset(Decoder*) {}
 void destroy(Decoder*) {}

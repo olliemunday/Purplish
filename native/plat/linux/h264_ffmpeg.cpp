@@ -8,9 +8,17 @@
 
 #if defined(__ANDROID__) && !__has_include(<libavcodec/avcodec.h>)
 // The NDK compile check runs without FFmpeg.
+#include <cstdio>
+#include <mutex>
 namespace media::h264 {
-std::unique_ptr<Decoder> create_h264(const std::vector<Nal>&, const std::vector<Nal>&, int) { return nullptr; }
-std::unique_ptr<Decoder> create_mpeg4(const uint8_t*, size_t, uint32_t, uint32_t) { return nullptr; }
+namespace {
+void stub() {
+    static std::once_flag said;
+    std::call_once(said, [] { fprintf(stderr, "[android] stub: built without FFmpeg: no video decoding\n"); });
+}
+}
+std::unique_ptr<Decoder> create_h264(const std::vector<Nal>&, const std::vector<Nal>&, int) { stub(); return nullptr; }
+std::unique_ptr<Decoder> create_mpeg4(const uint8_t*, size_t, uint32_t, uint32_t) { stub(); return nullptr; }
 }
 #else
 
