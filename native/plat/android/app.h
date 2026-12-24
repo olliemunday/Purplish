@@ -1,0 +1,50 @@
+// What the Android app calls in libpurplish.so while the core runs (entry.h starts it). Same meaning as the iPhone
+// app's functions in apprt/ios/Bridge.h, but in the :core process only: the UI reaches them through ICore.aidl.
+// Every function may be called from any thread, before purplish_core_main has made its display and after it is gone:
+// then it keeps the last value (window, active, battery, location, ringer) or does nothing.
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define PURPLISH_APP __attribute__((visibility("default")))
+
+struct ANativeWindow;
+
+// The window the guest's screen is drawn into, scaled to fill it (the app keeps the shape right); NULL: none.
+// The core holds its own reference. When this returns, the core no longer draws into the window it had before.
+PURPLISH_APP void purplish_app_set_window(struct ANativeWindow* window);
+
+typedef struct { uint64_t id; int32_t phase, x, y; } PurplishTouch;   // 0 began, 1 moved, 2 ended; guest pixels
+PURPLISH_APP void purplish_app_touches(const PurplishTouch* t, int n);   // the changed fingers of one event
+// 0 home, 1 power, 2 volume up, 3 volume down, 4 ringer (down = ring), 5 Home press with no finger
+PURPLISH_APP void purplish_app_button(int button, bool down);
+
+// Any of the three may be NULL. iOS axes: g with gravity in it (upright portrait is about 0,-1,0), rad/s, microtesla.
+PURPLISH_APP void purplish_app_motion(const float accel[3], const float gyro[3], const float mag[3]);
+PURPLISH_APP void purplish_app_battery(int percent, bool charging, bool external);
+PURPLISH_APP void purplish_app_location(double lat, double lon, double accuracy, double alt, double speed, double course);
+PURPLISH_APP void purplish_app_location_clear(void);
+// Which sensors the guest reads now: bit 0 accelerometer, 1 gyro, 2 compass, 3 location, 4 microphone, 5 camera.
+// The app turns the phone's own on only for these.
+PURPLISH_APP uint32_t purplish_app_wanted(void);
+
+// false: the app is not in front. No GL call runs once this returns (gles_host_set_app_active), and nothing is drawn.
+PURPLISH_APP void purplish_app_set_active(bool active);
+PURPLISH_APP void purplish_app_trim_memory(int level);   // ComponentCallbacks2's level
+
+// One JSON object, always whole: {"phase":"starting|booting|running|ended","width":640,"height":1136,"lit":true,
+// "frames":123,"presented":120,"wanted":1,"error":""}. Returns its length, or what it needs if n is too small.
+PURPLISH_APP size_t purplish_app_status(char* buf, size_t n);
+
+// Queues an IPA for the running guest and takes the file away from path. false: refused, with the reason in why.
+PURPLISH_APP bool purplish_app_install_ipa(const char* path, char* why, size_t n);
+// 1: asked. force: the host ends the guest without its own shutdown.
+PURPLISH_APP int purplish_app_shut_down(bool force);
+
+#ifdef __cplusplus
+}
+#endif
