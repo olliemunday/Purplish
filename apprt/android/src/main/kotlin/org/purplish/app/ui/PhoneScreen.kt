@@ -182,7 +182,7 @@ fun PhoneScreen(model: AppModel, id: String) {
 
             Box(Modifier.offset { IntOffset(x, y) }.size(width, height)) {
                 key(deaths) {
-                    AndroidView({ surface }, Modifier.fillMaxSize().semantics { contentDescription = "iOS screen" })
+                    AndroidView({ surface }, Modifier.fillMaxSize())
                 }
                 if (page !is PhonePage.Live) Cover(model, page)
             }

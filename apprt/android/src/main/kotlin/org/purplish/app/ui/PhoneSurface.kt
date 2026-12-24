@@ -21,6 +21,9 @@ class PhoneSurface(context: Context, private val core: Core) : SurfaceView(conte
 
     init {
         holder.addCallback(this)
+        // For TalkBack; a label set from Compose does not reach a view's own node.
+        contentDescription = "iOS screen"
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {}
