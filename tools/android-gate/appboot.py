@@ -151,15 +151,17 @@ class AppBoot(bootdrive.Boot):
     def real_home(self):
         """Unlocked is not yet Home: a swipe too many opens the search page. Press Home until the picture is Home."""
         self.unlock()
+        first = None
         for attempt in range(4):
             self.tick(3)
             ok, text = self.check("home", self.latest()[1])
             if ok:
                 print("Home: " + text, flush=True)
                 return self.latest()
+            first = first or text
             if attempt < 3:
                 self.send("button home")
-        raise RuntimeError("not on Home (%s)" % text)
+        raise RuntimeError("not on Home (first look: %s; after pressing Home: %s)" % (first, text))
 
     def run(self):
         a = self.a
