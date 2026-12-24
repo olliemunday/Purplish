@@ -130,6 +130,23 @@ adbs shell svc wifi disable </dev/null
 logged "a network change reaches the core" "dummy: network changed"
 adbs shell svc wifi enable </dev/null
 
+# The API token: a new one for every start, and never in logcat.
+token() { adbs shell run-as $PKG cat files/api.token </dev/null; }
+fresh
+run "$API"
+expect "start" "activity: running"
+t1=$(token)
+start --ez stop true
+expect "stop" "stopped:"
+mark
+run "$API"
+expect "start" "activity: running"
+t2=$(token)
+[ ${#t1} = 32 ] && [ ${#t2} = 32 ] && [ "$t1" != "$t2" ] && echo "ok   a new API token for every start" ||
+    { echo "FAIL tokens: ${#t1} and ${#t2} characters, equal: $([ "$t1" = "$t2" ] && echo yes || echo no)"; fails=$((fails + 1)); }
+n=$(adbs logcat -b all -d </dev/null | grep -cE "$t1|$t2")
+[ "$n" = 0 ] && echo "ok   neither token in logcat" || { echo "FAIL a token is in $n logcat lines"; fails=$((fails + 1)); }
+
 # Only the activity's process dies; the next activity has to get the core's arguments from the service.
 fresh
 run "$API --exit 3 --after 25"

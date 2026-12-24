@@ -3,9 +3,10 @@
 //   adb forward tcp:7341 tcp:7341
 //   TOKEN=$(adb shell run-as org.purplish.app cat files/api.token)
 //   node apprt/android/test/check.mjs "ws://127.0.0.1:7341/?token=$TOKEN" [--tap x,y] [--swipe x0,y0,x1,y1]
-//        [--png out.png] [--lit <seconds>] [--home] [--before out.png] [--quit]
+//        [--png out.png] [--lit <seconds>] [--home] [--hold power,4000] [--before out.png] [--quit]
 //   --lit: first wait until most of the screen is lit (a boot), at most that long.
-//   --home: then press Home (wakes a sleeping screen). --before: a PNG taken before the tap or swipe.
+//   --home: then press Home (wakes a sleeping screen). --hold: then hold a button for that many milliseconds.
+//   --before: a PNG taken before the tap or swipe.
 //   Unlocking an iPhone 5 (640x1136): --home --swipe 115,1039,600,1039
 import fs from 'node:fs';
 import zlib from 'node:zlib';
@@ -65,6 +66,12 @@ try {
   if (rest.includes('--home')) {
     await c.press('home');
     await sleep(1500);
+  }
+  const hold = opt('--hold');
+  if (hold) {
+    const [name, ms] = hold.split(',');
+    await c.press(name, Number(ms));
+    await sleep(2000);
   }
   if (opt('--before')) png(opt('--before'), c.pixels, c.width, c.height);
   const at = (x, y) => Array.from(c.pixels.subarray((y * c.width + x) * 4, (y * c.width + x) * 4 + 3)).join(',');

@@ -156,11 +156,12 @@ public class CoreService extends Service {
         File guest = unpackGuest(files);
         if (guest != null) setenv("PURPLISH_GUEST_DIR", guest.getPath());
         setenv("PURPLISH_RAM_LIMIT_MB", Long.toString(ramLimitMb()));
-        token = token(files);
-        setenv("PURPLISH_API_TOKEN", token);
+        // The API listens on 127.0.0.1, which every app on the device can reach: a new secret for every start.
+        setenv("PURPLISH_API_TOKEN", newToken());
         for (String k : extras.keySet())
             if (k.startsWith("env.")) setenv(k.substring(4), extras.getString(k, ""));
         token = System.getenv("PURPLISH_API_TOKEN");
+        writeToken(files, token);
 
         List<String> argv = new ArrayList<>();
         argv.add("ios-user");
@@ -297,16 +298,19 @@ public class CoreService extends Service {
         return m.totalMem >> 21;
     }
 
-    /** The API token of this installation, in a private file so that a test can read it with run-as. */
-    private static String token(File files) throws IOException {
-        File f = new File(files, "api.token");
-        if (f.length() > 0) return new String(Files.readAllBytes(f.toPath()), StandardCharsets.US_ASCII).trim();
+    private static String newToken() {
         byte[] b = new byte[16];
         new SecureRandom().nextBytes(b);
         StringBuilder s = new StringBuilder();
         for (byte x : b) s.append(String.format(Locale.ROOT, "%02x", x & 0xff));
-        Files.write(f.toPath(), s.toString().getBytes(StandardCharsets.US_ASCII));
         return s.toString();
+    }
+
+    /** This run's token in a private file, so that a test can read it with run-as. Never in logcat. */
+    private static void writeToken(File files, String token) throws IOException {
+        File f = new File(files, "api.token"), tmp = new File(files, "api.token.new");
+        Files.write(tmp.toPath(), token.getBytes(StandardCharsets.US_ASCII));
+        if (!tmp.renameTo(f)) throw new IOException("cannot write " + f);
     }
 
     // ---- javacheck: the runtime's own implicit checks are SIGSEGVs; do they still work next to the core's handlers?
