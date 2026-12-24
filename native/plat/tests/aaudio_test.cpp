@@ -4,11 +4,12 @@
 //   aaudio_test timing [seconds]       the due times out::Render gets: rising, at the rate, not too far ahead
 //   aaudio_test cycle                  stop and start: no render after stop, sound soon after start
 //   aaudio_test lost                   AAudio's "stream is gone" callback, playing, paused and recording
+//   aaudio_test front                  the app leaves the front and comes back, playing and recording
 //   aaudio_test server [seconds]       plays while someone restarts the audio server
 //   aaudio_test idle                   plays, stops the guest's side, reports the CPU used once paused
 //   aaudio_test mic [seconds] [rate]   records through host_in (without permission: silence, no crash)
 // "nostamp" after any of them: AAudioStream_getTimestamp always fails, as on a route without timestamps.
-// Run without arguments: ring (10 s), timing (10 s), cycle.
+// Run without arguments: ring (10 s), timing (10 s), cycle, front.
 #include <cstdio>
 
 #ifndef __ANDROID__
@@ -29,8 +30,8 @@ int main() {
 #include <thread>
 #include <vector>
 
+#include "audio/app_audio.h"
 #include "audio/host_out.h"
-#include "audio/in_aaudio.h"
 #include "audio/in_device.h"
 #include "audio/out_aaudio.h"
 #include "audio/out_device.h"
@@ -398,12 +399,12 @@ void idle_mode() {
 void mic_mode(int seconds, uint32_t rate) {
     printf("mic: %d s at %u Hz, uid %d\n", seconds, rate, (int)getuid());
     std::vector<int16_t> ring(kRing * 2);
-    check(!audio::in::wanted(), "not wanted before the start");
+    check(!audio::app::mic_wanted(), "not wanted before the start");
     const uint64_t t0 = plat::ticks();
     const double tpf = (double)plat::ns_to_ticks(1000000000) / rate;
     audio::host::capture_start(ring.data(), kRing, rate, t0, tpf);
     usleep(300000);
-    check(audio::in::wanted(), "wanted while capturing");
+    check(audio::app::mic_wanted(), "wanted while capturing");
     const double c = cpu_seconds();
     sleep((unsigned)seconds);
     printf("  %.1f ms of CPU a second\n", (cpu_seconds() - c) * 1000 / seconds);
@@ -412,7 +413,94 @@ void mic_mode(int seconds, uint32_t rate) {
     printf("  %zu of %u samples in the ring are not zero\n", loud, kRing * 2);
     audio::host::capture_stop();   // logs frames, non-silent and resyncs
     usleep(500000);
-    check(!audio::in::wanted(), "not wanted after the stop");
+    check(!audio::app::mic_wanted(), "not wanted after the stop");
+}
+
+// Frames a render or a sink got over `ms`, as a share of what the rate gives.
+double share(const std::atomic<uint64_t>& frames, int ms) {
+    const uint64_t was = frames, a = plat::monotonic_ns();
+    usleep((useconds_t)ms * 1000);
+    return (double)(frames - was) / ((plat::monotonic_ns() - a) / 1e9 * kRate);
+}
+
+struct Mic {
+    std::atomic<uint64_t> frames{0}, loud{0};
+    static void sink(void* self, const int16_t* f, uint32_t n) {
+        auto* m = static_cast<Mic*>(self);
+        for (uint32_t i = 0; i < n; i++) m->loud += f[i] != 0;
+        m->frames += n;
+    }
+};
+
+void front_mode() {
+    printf("front: the app leaves and comes back (uid %d)\n", (int)getuid());
+    struct Out {
+        std::atomic<uint64_t> frames{0}, back{0}, last{0};
+        static void render(void* self, int16_t* out, uint32_t n, const audio::out::Timing& t) {
+            auto* o = static_cast<Out*>(self);
+            memset(out, 0, (size_t)n * 4);
+            if (t.time <= o->last && !t.resync) o->back++;
+            o->last = t.time;
+            o->frames += n;
+        }
+    } o;
+    auto d = audio::out::open(kRate, &Out::render, &o);
+    if (!d || !d->start()) return check(false, "a device opened and started");
+    Mic m;
+    auto mic = audio::in::open(kRate, &Mic::sink, &m);
+    usleep(1000000);
+    const uint64_t loud_first = m.loud, mic_first = m.frames;
+    printf("  in front: %llu frames recorded, %llu not zero\n", (unsigned long long)mic_first, (unsigned long long)loud_first);
+
+    const uint64_t a = plat::monotonic_ns();
+    audio::app::set_active(false);
+    printf("  set_active(false) took %.1f ms\n", (plat::monotonic_ns() - a) / 1e6);
+    uint64_t callbacks = audio::out::aaudio_stats().callbacks, loud = m.loud;
+    const double played = share(o.frames, 3000), recorded = share(m.frames, 3000);
+    printf("  away: frames taken at %.3f of the rate, silence given at %.3f\n", played, recorded);
+    check(played > 0.97 && played < 1.03, "away: the guest's frames are taken at the rate");
+    check(recorded > 0.97 && recorded < 1.03, "away: the guest is given frames at the rate");
+    check(audio::out::aaudio_stats().callbacks == callbacks, "away: the stream is paused");
+    check(m.loud == loud, "away: and they are silence");
+
+    audio::app::set_active(true);
+    usleep(1000000);
+    callbacks = audio::out::aaudio_stats().callbacks;
+    const double after = share(o.frames, 2000);
+    printf("  back: frames taken at %.3f of the rate; %llu recorded since, %llu not zero\n", after,
+           (unsigned long long)(m.frames - mic_first), (unsigned long long)(m.loud - loud));
+    check(audio::out::aaudio_stats().callbacks > callbacks, "back: the stream plays");
+    check(after > 0.9 && after < 1.1, "back: at the rate");
+    if (loud_first) check(m.loud > loud, "back: the microphone records again");
+    else puts("  (no permission to record: run as root to see the microphone come back)");
+
+    // Stopped and started while away: nothing is played until the app is back.
+    check(d->stop(), "stopped");
+    audio::app::set_active(false);
+    callbacks = audio::out::aaudio_stats().callbacks;
+    check(d->start(), "started while away");
+    const double away = share(o.frames, 1000);
+    check(away > 0.9 && away < 1.1, "away: its frames are taken");
+    check(audio::out::aaudio_stats().callbacks == callbacks, "away: without the stream");
+    check(d->stop(), "stopped while away");
+    const uint64_t frames = o.frames;
+    usleep(300000);
+    check(o.frames == frames, "and nothing is taken then");
+    check(d->start(), "started again while away");
+    audio::app::set_active(true);
+    usleep(500000);
+    check(audio::out::aaudio_stats().callbacks > callbacks, "back: it plays");
+    // A stream and a microphone opened while away stay quiet.
+    audio::app::set_active(false);
+    mic.reset();
+    d.reset();
+    loud = m.loud;
+    mic = audio::in::open(kRate, &Mic::sink, &m);
+    const double quiet = share(m.frames, 1000);
+    check(quiet > 0.9 && quiet < 1.1 && m.loud == loud, "a microphone opened while away gives silence");
+    mic.reset();
+    audio::app::set_active(true);
+    check(o.back == 0, "due times never went back, resyncs aside");
 }
 
 }  // namespace
@@ -427,6 +515,7 @@ int main(int argc, char** argv) {
     else if (mode == "timing") timing_mode(num(2, 60));
     else if (mode == "cycle") cycle_mode();
     else if (mode == "lost") lost_mode();
+    else if (mode == "front") front_mode();
     else if (mode == "server") server_mode(num(2, 20));
     else if (mode == "idle") idle_mode();
     else if (mode == "mic") mic_mode(num(2, 5), (uint32_t)num(3, kRate));
@@ -435,6 +524,7 @@ int main(int argc, char** argv) {
         ring_mode(dir ? dir : ".", 10);
         timing_mode(10);
         cycle_mode();
+        front_mode();
     }
     printf("%s\n", g_failed ? "FAIL" : "PASS");
     return g_failed ? 1 : 0;

@@ -10,7 +10,9 @@
 // again at the due time (a resync, and a short silence).
 //
 // A stream the device takes away (headphones, Bluetooth, the audio server restarting) is replaced on a thread of
-// the device's own. IOSUSER_AUDIO_TRACE=1 logs the stream and, at each stop, what it counted.
+// the device's own. While the app is not in front that thread also stands in for the stream, which is paused: it
+// takes the guest's sound at the same rate and drops it, so that the ring is read and erased as always.
+// IOSUSER_AUDIO_TRACE=1 logs the stream and, at each pause, what it counted.
 #include <time.h>
 
 #include <algorithm>
@@ -19,8 +21,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "audio/aaudio_stream.h"
+#include "audio/app_audio.h"
 #include "audio/out_aaudio.h"
 #include "audio/out_device.h"
 
@@ -53,11 +57,19 @@ void complain(const char* what, aaudio_result_t r) {
 
 int64_t monotonic() { return (int64_t)plat::monotonic_ns(); }   // CLOCK_MONOTONIC, as the timestamps
 
+class AAudioDevice;
+std::mutex g_devices_mu;
+std::vector<AAudioDevice*> g_devices;   // the open ones, for aaudio_apply_active()
+
 class AAudioDevice final : public Device {
 public:
     AAudioDevice(uint32_t rate, Render render, void* ctx) : render_(render), ctx_(ctx), rate_(rate), clock_(rate) {}
 
     ~AAudioDevice() override {
+        {
+            std::lock_guard<std::mutex> g(g_devices_mu);
+            std::erase(g_devices, this);
+        }
         {
             std::lock_guard<std::mutex> g(lost_mu_);
             quit_ = true;
@@ -69,14 +81,33 @@ public:
     }
 
     bool init() {
-        std::lock_guard<std::mutex> g(mu_);
-        if (!open_locked()) return false;
-        watcher_ = std::thread([this] { watch(); });
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (!open_locked()) return false;
+            watcher_ = std::thread([this] { watch(); });
+        }
+        std::lock_guard<std::mutex> g(g_devices_mu);
+        g_devices.push_back(this);
         return true;
+    }
+
+    // The app left the front or is back.
+    void apply_active() {
+        std::lock_guard<std::mutex> g(mu_);
+        if (aaudio::g_suspended) pause_locked();
+        else if (wanted_ && !gate_.live && !run_locked()) close_locked();   // the watcher opens another
+        poke();
     }
 
     bool start() override {
         std::lock_guard<std::mutex> g(mu_);
+        if (aaudio::g_suspended) {   // the watcher takes the frames until the app is back
+            if (!wanted_) {
+                wanted_ = true;
+                poke();
+            }
+            return true;
+        }
         if (wanted_ && gate_.live) return true;
         wanted_ = true;
         if (run_locked()) return true;
@@ -90,6 +121,14 @@ public:
     bool stop() override {
         std::lock_guard<std::mutex> g(mu_);
         wanted_ = false;
+        pause_locked();
+        return true;
+    }
+
+private:
+    using Link = aaudio::Link<AAudioDevice>;
+
+    void pause_locked() {
         const bool was = gate_.live;
         gate_.drain();   // from here on a callback plays silence
         // A paused stream has no callbacks and lets the audio server drop its wake lock. A stream that cannot be
@@ -110,11 +149,30 @@ public:
                     (unsigned long long)s.late, (unsigned long long)s.restarts, (unsigned long long)s.unstamped, s.lead_min_ns / 1e6, s.lead_max_ns / 1e6,
                     (unsigned long long)(s.frames - frames_at_start_), (monotonic() - start_ns_) / 1e9);
         }
-        return true;
     }
 
-private:
-    using Link = aaudio::Link<AAudioDevice>;
+    void poke() {
+        {
+            std::lock_guard<std::mutex> g(lost_mu_);
+            poked_ = true;
+        }
+        lost_cv_.notify_all();
+    }
+
+    // Under mu_, with the stream paused: the frames due by now, dropped.
+    void pump() {
+        const int64_t now = monotonic();
+        if (!pump_from_ || now - pump_from_ - pumped_ * kSecondNs / rate_ > kSecondNs / 2) pump_from_ = now, pumped_ = 0;
+        const int64_t due = (int64_t)((__int128)(now - pump_from_) * rate_ / kSecondNs);
+        int16_t scratch[2 * kChunkFrames];
+        while (pumped_ < due) {
+            const uint32_t m = (uint32_t)std::min<int64_t>(due - pumped_, kChunkFrames);
+            const int64_t at = pump_from_ + (int64_t)((__int128)pumped_ * kSecondNs / rate_);
+            render_(ctx_, scratch, m, Timing{frame_, plat::ns_to_ticks((uint64_t)at), pumped_ == 0});
+            frame_ += m;
+            pumped_ += m;
+        }
+    }
 
     bool open_locked() {
         const char* what = "open";
@@ -308,17 +366,20 @@ private:
         d->lost_cv_.notify_all();
     }
 
-    // Closes a lost stream and, while the guest plays, opens the next one, trying again each second.
+    // Closes a lost stream and, while the guest plays, opens the next one, trying again each second. While the
+    // app is away it takes the guest's frames instead.
     void watch() {
-        bool again = false;
+        bool again = false, pumping = false;
         std::unique_lock<std::mutex> l(lost_mu_);
         for (;;) {
-            const auto due = [this] { return quit_ || lost_gen_; };
-            if (again) lost_cv_.wait_for(l, std::chrono::seconds(1), due);
+            const auto due = [this] { return quit_ || lost_gen_ || poked_; };
+            if (pumping) lost_cv_.wait_for(l, std::chrono::milliseconds(10), due);
+            else if (again) lost_cv_.wait_for(l, std::chrono::seconds(1), due);
             else lost_cv_.wait(l, due);
             if (quit_) return;
             const uint64_t gone = lost_gen_;
             lost_gen_ = 0;
+            poked_ = false;
             l.unlock();
             {
                 std::lock_guard<std::mutex> g(mu_);
@@ -327,9 +388,15 @@ private:
                     g_counts.lost++;
                 }
                 again = false;
-                if (wanted_ && !stream_ && (!open_locked() || !run_locked())) {
-                    close_locked();
-                    again = true;
+                pumping = wanted_ && aaudio::g_suspended && !gate_.live;   // never beside the callback
+                if (pumping) {
+                    pump();
+                } else {
+                    pump_from_ = 0;
+                    if (wanted_ && !stream_ && (!open_locked() || !run_locked())) {
+                        close_locked();
+                        again = true;
+                    }
                 }
             }
             l.lock();
@@ -340,7 +407,7 @@ private:
     void* ctx_;
     uint32_t rate_;
 
-    std::mutex mu_;   // stream_, link_, wanted_: start(), stop() and the watcher
+    std::mutex mu_;   // stream_, link_, wanted_: start(), stop(), apply_active() and the watcher
     AAudioStream* stream_ = nullptr;
     Link* link_ = nullptr;
     uint64_t gen_ = 0;
@@ -350,8 +417,9 @@ private:
     std::mutex lost_mu_;
     std::condition_variable lost_cv_;
     uint64_t lost_gen_ = 0;
-    bool quit_ = false;
+    bool quit_ = false, poked_ = false;
     std::thread watcher_;
+    int64_t pump_from_ = 0, pumped_ = 0;   // the watcher's, under mu_
 
     aaudio::Gate gate_;
     // The callback thread's while the gate is open; run_locked() sets them while it is shut.
@@ -372,6 +440,11 @@ AAudioStats aaudio_stats() {
             c.restarts.load(), c.unstamped.load(), c.lead_min.load(), c.lead_max.load(), c.low_latency.load()};
 }
 
+void aaudio_apply_active() {
+    std::lock_guard<std::mutex> g(g_devices_mu);
+    for (AAudioDevice* d : g_devices) d->apply_active();
+}
+
 std::unique_ptr<Device> open(uint32_t rate, Render render, void* ctx) {
     if (!rate || !render) return nullptr;
     auto d = std::make_unique<AAudioDevice>(rate, render, ctx);
@@ -380,3 +453,14 @@ std::unique_ptr<Device> open(uint32_t rate, Render render, void* ctx) {
 }
 
 }  // namespace audio::out
+
+namespace audio::app {
+void set_active(bool active) {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> g(mu);
+    if (aaudio::g_suspended.exchange(!active) == !active) return;
+    if (getenv("IOSUSER_AUDIO_TRACE")) fprintf(stderr, "[audio] app %s the front\n", active ? "is back in" : "left");
+    out::aaudio_apply_active();
+    in::aaudio_apply_active();
+}
+}  // namespace audio::app

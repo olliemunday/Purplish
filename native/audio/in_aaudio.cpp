@@ -2,15 +2,19 @@
 // voice-recognition preset (no gain control or noise suppression to speak of).
 //
 // Without the RECORD_AUDIO permission the open fails. The app only asks for it once the guest records
-// (audio::in::wanted), so the device stays, silent, and tries again each second: the recording that made the app
-// ask gets sound as soon as the permission is granted. The same thread replaces a stream that is taken away.
+// (audio::app::mic_wanted), so the device stays, silent, and tries again each second: the recording that made the app
+// ask gets sound as soon as the permission is granted. The same thread replaces a stream that is taken away, and
+// gives the guest silence at the same rate while the app is not in front, when the microphone is closed.
+#include <algorithm>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 #include "audio/aaudio_stream.h"
-#include "audio/in_aaudio.h"
+#include "audio/app_audio.h"
 #include "audio/in_device.h"
+#include "plat/clock.h"
 
 namespace audio::in {
 namespace {
@@ -23,14 +27,27 @@ bool tracing() {
 }
 std::atomic<bool> g_complained{false};
 
+class AAudioMic;
+std::mutex g_mics_mu;
+std::vector<AAudioMic*> g_mics;   // the open ones, for aaudio_apply_active()
+
 class AAudioMic final : public Device {
 public:
     AAudioMic(uint32_t rate, Sink sink, void* ctx) : rate_(rate), sink_(sink), ctx_(ctx) {
         g_devices++;
-        open_stream();
+        {
+            std::lock_guard<std::mutex> g(stream_mu_);
+            if (!aaudio::g_suspended) open_stream();
+        }
         watcher_ = std::thread([this] { watch(); });
+        std::lock_guard<std::mutex> g(g_mics_mu);
+        g_mics.push_back(this);
     }
     ~AAudioMic() override {
+        {
+            std::lock_guard<std::mutex> g(g_mics_mu);
+            std::erase(g_mics, this);
+        }
         {
             std::lock_guard<std::mutex> g(mu_);
             quit_ = true;
@@ -41,10 +58,23 @@ public:
         g_devices--;
     }
 
+    // The app left the front (close the microphone before returning) or is back (the watcher opens it).
+    void apply_active() {
+        if (aaudio::g_suspended) {
+            std::lock_guard<std::mutex> g(stream_mu_);
+            close_stream();
+        }
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            poked_ = true;
+        }
+        cv_.notify_all();
+    }
+
 private:
     using Link = aaudio::Link<AAudioMic>;
 
-    // Only the constructor, the watcher and the destructor (after the watcher) open and close.
+    // Under stream_mu_ (the destructor, after the watcher, needs none).
     void open_stream() {
         const char* what = "open";
         aaudio_result_t r = AAUDIO_OK;
@@ -131,18 +161,45 @@ private:
         d->cv_.notify_all();
     }
 
+    // Under stream_mu_, with no stream: the silent frames due by now.
+    void silence() {
+        const int64_t now = (int64_t)plat::monotonic_ns();
+        if (!quiet_from_ || now - quiet_from_ - quiet_ * 1000000000 / rate_ > 500000000) quiet_from_ = now, quiet_ = 0;
+        const int64_t due = (int64_t)((__int128)(now - quiet_from_) * rate_ / 1000000000);
+        static const int16_t zeros[512] = {};
+        while (quiet_ < due) {
+            const uint32_t m = (uint32_t)std::min<int64_t>(due - quiet_, 512);
+            sink_(ctx_, zeros, m);
+            quiet_ += m;
+        }
+    }
+
     void watch() {
+        bool away = aaudio::g_suspended, open = false;   // opened while away: silence from the start
         std::unique_lock<std::mutex> l(mu_);
         while (!quit_) {
-            const auto due = [this] { return quit_ || lost_gen_; };
-            if (stream_) cv_.wait(l, due);
+            const auto due = [this] { return quit_ || lost_gen_ || poked_; };
+            if (away) cv_.wait_for(l, std::chrono::milliseconds(10), due);
+            else if (open) cv_.wait(l, due);
             else cv_.wait_for(l, std::chrono::seconds(1), due);
             if (quit_) break;
             const uint64_t gone = lost_gen_;
             lost_gen_ = 0;
+            poked_ = false;
             l.unlock();
-            if (gone && link_ && link_->gen == gone) close_stream();
-            if (!stream_) open_stream();
+            {
+                std::lock_guard<std::mutex> g(stream_mu_);
+                if (gone && link_ && link_->gen == gone) close_stream();
+                away = aaudio::g_suspended;
+                if (away) {
+                    close_stream();   // it may not have been yet, and the sink has one caller at a time
+                    silence();
+                } else {
+                    quiet_from_ = 0;
+                    if (!stream_) open_stream();
+                }
+                open = stream_ != nullptr;
+            }
             l.lock();
         }
     }
@@ -151,21 +208,26 @@ private:
     const Sink sink_;
     void* const ctx_;
 
+    std::mutex stream_mu_;   // stream_, link_
     AAudioStream* stream_ = nullptr;
     Link* link_ = nullptr;
     uint64_t gen_ = 0;
     aaudio::Gate gate_;
+    int64_t quiet_from_ = 0, quiet_ = 0;   // the watcher's
 
-    std::mutex mu_;   // lost_gen_, quit_
+    std::mutex mu_;   // lost_gen_, quit_, poked_
     std::condition_variable cv_;
     uint64_t lost_gen_ = 0;
-    bool quit_ = false;
+    bool quit_ = false, poked_ = false;
     std::thread watcher_;
 };
 
 }  // namespace
 
-bool wanted() { return g_devices.load(std::memory_order_relaxed) > 0; }
+void aaudio_apply_active() {
+    std::lock_guard<std::mutex> g(g_mics_mu);
+    for (AAudioMic* m : g_mics) m->apply_active();
+}
 
 void prepare() {}
 
@@ -175,3 +237,7 @@ std::unique_ptr<Device> open(uint32_t rate, Sink sink, void* ctx) {
 }
 
 }  // namespace audio::in
+
+namespace audio::app {
+bool mic_wanted() { return in::g_devices.load(std::memory_order_relaxed) > 0; }
+}  // namespace audio::app

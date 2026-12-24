@@ -1,5 +1,5 @@
-// What audio/out_aaudio.cpp and audio/in_aaudio.cpp share: the callbacks' way to their device, and waiting for
-// a stream to change state.
+// What audio/out_aaudio.cpp and audio/in_aaudio.cpp share: the callbacks' way to their device, waiting for a
+// stream to change state, and the app being out of the front (audio::app::set_active).
 #pragma once
 #include <aaudio/AAudio.h>
 
@@ -9,7 +9,16 @@
 #include <mutex>
 #include <thread>
 
+namespace audio::out {
+void aaudio_apply_active();   // every open device follows aaudio::g_suspended
+}
+namespace audio::in {
+void aaudio_apply_active();
+}
+
 namespace audio::aaudio {
+
+inline std::atomic<bool> g_suspended{false};   // the app is not in front
 
 // A stream's user data. AAudio can call the error callback late, even after the stream was closed, so this is
 // never freed (a few bytes for each stream ever opened).
