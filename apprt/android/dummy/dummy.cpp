@@ -9,6 +9,8 @@
 //   --probe             measurements (probe.c), then carry on
 // Unknown arguments are accepted, so the app's default command line works.
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <signal.h>
 #include <time.h>
@@ -109,11 +111,59 @@ extern "C" __attribute__((visibility("default"))) void purplish_core_network_cha
     printf("dummy: network changed, DNS %s\n", dns ? dns : "(kept)");
 }
 
+// The package tool, as far as the services need it:
+//   purplish [options] fake <seconds> <exit status>     a job for ToolService
+//   purplish --ios-user P ... boot <device> -- <args>    a plan for BootPlan: exec P as `purplish boot` does, holding
+//                                                        the lock <state>/dummy.lock. Device "none:x" is unknown.
+extern "C" __attribute__((visibility("default"))) int purplish_tool_main(int argc, char** argv) {
+    std::string ios_user, state = ".";
+    std::vector<std::string> rest, extra;
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i];
+        if (a == "--") {
+            extra.assign(argv + i + 1, argv + argc);
+            break;
+        }
+        if (a == "--headless") continue;
+        if (a.rfind("--", 0) == 0 && i + 1 < argc) {
+            if (a == "--ios-user") ios_user = argv[i + 1];
+            if (a == "--state") state = argv[i + 1];
+            i++;
+        } else rest.push_back(a);
+    }
+    if (rest.size() == 3 && rest[0] == "fake") {
+        fprintf(stderr, "purplish:  50%% fake job of %s s\n", rest[1].c_str());
+        usleep((useconds_t)(atof(rest[1].c_str()) * 1e6));
+        fprintf(stderr, "purplish: 100%% done\n");
+        return atoi(rest[2].c_str());
+    }
+    if (rest.size() != 2 || rest[0] != "boot" || rest[1] == "none:x") {
+        fprintf(stderr, "purplish: unknown device or command\n");
+        return 1;
+    }
+    mkdir(state.c_str(), 0700);
+    const int fd = open((state + "/dummy.lock").c_str(), O_RDWR | O_CREAT, 0644);
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB)) {
+        fprintf(stderr, "purplish: %s is in use\n", rest[1].c_str());
+        return 1;
+    }
+    setenv("PURPLISH_DUMMY_PLAN", rest[1].c_str(), 1);
+    std::vector<std::string> plan = {"ios-user", "--root", "/nowhere", "--profile", rest[1]};
+    plan.insert(plan.end(), extra.begin(), extra.end());
+    plan.push_back("/sbin/launchd");
+    std::vector<char*> av;
+    for (auto& s : plan) av.push_back(s.data());
+    av.push_back(nullptr);
+    execv(ios_user.c_str(), av.data());
+    perror("purplish: cannot start");
+    return 1;
+}
+
 extern "C" __attribute__((visibility("default"))) int purplish_core_main(int argc, char** argv) {
     printf("dummy: pid %d, %d arguments\n", (int)getpid(), argc);
     for (int i = 0; i < argc; i++) printf("dummy: argv[%d] = %s\n", i, argv[i]);
     for (const char* n : {"HOME", "TMPDIR", "PURPLISH_DNS", "PURPLISH_TZ", "PURPLISH_REGION", "PURPLISH_ZONEINFO",
-                          "PURPLISH_GUEST_DIR", "PURPLISH_RAM_LIMIT_MB", "IOSUSER_RESTARTED", "IOSUSER_TEST"}) {
+                          "PURPLISH_GUEST_DIR", "PURPLISH_CA_PATH", "PURPLISH_DUMMY_PLAN", "PURPLISH_GL", "PURPLISH_RAM_LIMIT_MB", "IOSUSER_RESTARTED", "IOSUSER_TEST"}) {
         const char* v = getenv(n);
         printf("dummy: %s=%s\n", n, v ? v : "(unset)");
     }

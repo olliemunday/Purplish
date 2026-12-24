@@ -165,6 +165,38 @@ logged "  with the first arguments" "argv\\[[0-9]+\\] = --exit"
 [ -n "$(corepid)" ] && [ "$(corepid)" != "$pid" ] && echo "ok     in a new process: $(corepid)" ||
     { echo "FAIL core pid '$(corepid)', was $pid"; fails=$((fails + 1)); }
 
+# The package tool: a job in a foreground service, its end shown by the activity.
+fresh
+start "--esa tool fake,6,0"
+expect "tool job" "activity: tool: starting fake 6 0"
+sleep 2
+adbs shell dumpsys activity services $PKG/.ToolService </dev/null | grep -q 'isForeground=true' &&
+    echo "ok     in the foreground" || { echo "FAIL the tool service is not in the foreground"; fails=$((fails + 1)); }
+expect "  and its result" "activity: tool: exit 0 after [0-9.]+ s, peak [0-9]+ MB" 30
+mark
+start "--esa tool fake,1,7"
+expect "tool job that fails" "activity: tool: exit 7 "
+
+# A package in files/state: the core gets what the shared logic planned (BootPlan, here the dummy's).
+lockis() {   # lockis <held|free> <name>
+    local is
+    is=$(adbs shell "run-as $PKG sh -c 'exec 9<files/state/dummy.lock && if flock -n 9; then echo free; else echo held; fi'" </dev/null | tr -d '\r')
+    [ "$is" = "$1" ] && echo "ok     $2" || { echo "FAIL $2: the lock is '$is'"; fails=$((fails + 1)); }
+}
+fresh
+start "--ez start true --es fw dummy9.9-x1ap --es gl off"
+expect "plan boot" "activity: running, pid [0-9]+"
+logged "  the plan's device" "argv\\[[0-9]+\\] = dummy9.9:x1ap"
+logged "  the app's arguments after it" "argv\\[[0-9]+\\] = --on-reboot"
+logged "  the plan's environment" "PURPLISH_DUMMY_PLAN=dummy9.9:x1ap"
+logged "  the setting it was given" "PURPLISH_GL=off"
+lockis held "the package lock is held"
+fresh
+sleep 1
+lockis free "and free once the core ended"
+start "--ez start true --es fw none-x"
+logged "plan that fails" "core: cannot start: .*unknown device"
+
 n=$(adbs shell run-as $PKG ls files/log </dev/null | grep -c '^core')
 [ "$n" = 5 ] && echo "ok   5 logs kept" || { echo "FAIL logs kept: $n"; fails=$((fails + 1)); }
 fresh
