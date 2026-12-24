@@ -12,8 +12,13 @@ interface Core {
     fun close()
     /** fw: the tool's id of the iOS. false: refused (one runs already, or Android would not start the service). */
     suspend fun start(fw: String): Boolean
-    /** null takes it away; the old one is no longer drawn into when this returns. Kept for the next connection. */
-    fun setSurface(surface: Surface?)
+    /** Counts the core processes that have died. The next one needs a new Surface, so a new view. */
+    val deaths: StateFlow<Int>
+    /** The surface that is drawn into from now on. */
+    fun setSurface(surface: Surface)
+    /** That surface is going. Nothing happens if another one has taken its place; else it is no longer drawn into
+     *  when this returns. */
+    fun dropSurface(surface: Surface)
     /** The changed fingers of one event: two numbers in xy for each id, in guest pixels. 0 down, 1 move, 2 up. */
     fun touches(ids: LongArray, phases: IntArray, xy: IntArray)
     fun button(button: Int, down: Boolean)

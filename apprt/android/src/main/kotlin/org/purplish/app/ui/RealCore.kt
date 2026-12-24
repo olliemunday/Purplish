@@ -22,8 +22,12 @@ import org.purplish.app.ICoreListener
 import java.io.IOException
 
 /**
- * The binding to CoreService. A core process runs one iOS once, so its death is ordinary: this binds again at once,
- * which makes a new process, and hands it the listener, the surface and whether the app is in front.
+ * The binding to CoreService. A core process runs one iOS once, so its death is ordinary: this unbinds, binds again,
+ * which makes a new process, and hands it the listener and whether the app is in front. The old Surface still counts
+ * as connected to the dead process, so it is not handed on: [deaths] makes the screen build a new one.
+ *
+ * CoreService does not know who calls it, so the whole UI process has one of these, and it counts its users: an old
+ * activity that stops or goes must not take away what a new one has set up.
  */
 class RealCore(private val context: Context) : Core {
     private val state = MutableStateFlow<Status?>(null)
@@ -33,7 +37,9 @@ class RealCore(private val context: Context) : Core {
     private var bound = false
     private var closed = false
     private var surface: Surface? = null
-    private var active = false
+    private var clients = 0
+    private var front = 0   // activities that are started
+    override val deaths = MutableStateFlow(0)
 
     private val listener = object : ICoreListener.Stub() {
         override fun changed(status: String) {
@@ -48,7 +54,7 @@ class RealCore(private val context: Context) : Core {
             call {
                 it.listen(listener)
                 it.setSurface(surface)
-                it.setActive(active)
+                it.setActive(front > 0)
                 state.value = Status.of(it.status())
             }
         }
@@ -58,17 +64,24 @@ class RealCore(private val context: Context) : Core {
         override fun onNullBinding(name: ComponentName) = lost()
     }
 
-    private val rebind = Runnable { connect() }
+    private val rebind = Runnable { bind() }
 
     private fun lost() {
         core = null
+        surface = null
         state.value = null
+        deaths.value++
         unbind()
         if (!closed) main.postDelayed(rebind, 300)
     }
 
     override fun connect() {
+        clients++
         closed = false
+        bind()
+    }
+
+    private fun bind() {
         if (bound) return
         bound = context.bindService(Intent(context, CoreService::class.java), connection, Context.BIND_AUTO_CREATE)
     }
@@ -79,6 +92,7 @@ class RealCore(private val context: Context) : Core {
     }
 
     override fun close() {
+        if (--clients > 0) return
         closed = true
         main.removeCallbacks(rebind)
         core = null
@@ -107,9 +121,15 @@ class RealCore(private val context: Context) : Core {
         return true
     }
 
-    override fun setSurface(surface: Surface?) {
+    override fun setSurface(surface: Surface) {
         this.surface = surface
         call { it.setSurface(surface) }
+    }
+
+    override fun dropSurface(surface: Surface) {
+        if (this.surface !== surface) return
+        this.surface = null
+        call { it.setSurface(null) }   // synchronous: nothing draws into it once this returns
     }
 
     override fun touches(ids: LongArray, phases: IntArray, xy: IntArray) {
@@ -121,8 +141,8 @@ class RealCore(private val context: Context) : Core {
     }
 
     override fun setActive(active: Boolean) {
-        this.active = active
-        call { it.setActive(active) }
+        front = (front + if (active) 1 else -1).coerceAtLeast(0)
+        call { it.setActive(front > 0) }
     }
 
     override suspend fun installApp(uri: Uri, name: String): String? = withContext(Dispatchers.IO) {

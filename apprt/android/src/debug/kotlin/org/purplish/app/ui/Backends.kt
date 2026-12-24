@@ -15,10 +15,12 @@ import androidx.lifecycle.SavedStateHandle
  * Without "fake" the app is the real one.
  */
 fun createBackends(app: Application, saved: SavedStateHandle): Backends {
-    val scenario = saved.get<String>("fake") ?: return realBackends(app)
+    val open = saved.get<String>("open")?.split(',')?.filter { it.isNotEmpty() } ?: emptyList()
+    val boot = saved.get<String>("boot") ?: ""
+    val scenario = saved.get<String>("fake") ?: return realBackends(app).let {
+        // With nothing to stand in: the same extras go to the real services.
+        Backends(it.core, it.tool, open, boot, skipWelcome = open.isNotEmpty() || boot.isNotEmpty())
+    }
     val tool = FakeTool(scenario, saved.get<String>("file") ?: "ok")
-    return Backends(FakeCore(scenario, tool), tool,
-        open = saved.get<String>("open")?.split(',')?.filter { it.isNotEmpty() } ?: emptyList(),
-        autoBoot = saved.get<String>("boot") ?: "",
-        skipWelcome = saved.get<Boolean>("welcome") != true)
+    return Backends(FakeCore(scenario, tool), tool, open, boot, skipWelcome = saved.get<Boolean>("welcome") != true)
 }

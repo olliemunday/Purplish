@@ -6,7 +6,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /** The app as it ships: the two services. */
-fun realBackends(app: Application) = Backends(RealCore(app), NoTool())
+private var core: RealCore? = null   // one client for the whole process, see RealCore
+
+fun realBackends(app: Application) = Backends(core ?: RealCore(app.applicationContext).also { core = it }, NoTool())
 
 /** Until ToolService answers ITool (T72): nothing can be listed or built. */
 class NoTool : Tool {

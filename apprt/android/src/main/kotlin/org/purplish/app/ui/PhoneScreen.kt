@@ -47,11 +47,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -114,7 +117,9 @@ fun PhoneScreen(model: AppModel, id: String) {
     val ios = model.catalog?.find(id)
     var menu by rememberSaveable { mutableStateOf(false) }
     var asking by rememberSaveable { mutableStateOf("") }   // "leave" or "force"
-    val surface = remember { PhoneSurface(activity, model.core) }
+    val deaths by model.core.deaths.collectAsStateWithLifecycle()
+    val surface = remember(deaths) { PhoneSurface(activity, model.core) }
+    val shown by rememberUpdatedState(surface)
     val pick = rememberPicker(model::install)
 
     DisposableEffect(Unit) {
@@ -123,7 +128,7 @@ fun PhoneScreen(model: AppModel, id: String) {
             hideBars(activity, false)
             activity.window.decorView.keepScreenOn = false
             model.keysToGuest = false
-            surface.release()
+            shown.release()
             model.releaseButtons()
         }
     }
@@ -176,7 +181,9 @@ fun PhoneScreen(model: AppModel, id: String) {
             val height = with(density) { sh.toDp() }
 
             Box(Modifier.offset { IntOffset(x, y) }.size(width, height)) {
-                AndroidView({ surface }, Modifier.fillMaxSize().semantics { contentDescription = "iOS screen" })
+                key(deaths) {
+                    AndroidView({ surface }, Modifier.fillMaxSize().semantics { contentDescription = "iOS screen" })
+                }
                 if (page !is PhonePage.Live) Cover(model, page)
             }
             // A hairline where the guest's black would run into the background.

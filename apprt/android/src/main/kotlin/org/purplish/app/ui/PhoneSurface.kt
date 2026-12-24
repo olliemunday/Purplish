@@ -28,8 +28,7 @@ class PhoneSurface(context: Context, private val core: Core) : SurfaceView(conte
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
         core.setSurface(holder.surface)
 
-    // Synchronous on purpose: nothing draws into the surface once this returns.
-    override fun surfaceDestroyed(holder: SurfaceHolder) = core.setSurface(null)
+    override fun surfaceDestroyed(holder: SurfaceHolder) = core.dropSurface(holder.surface)
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)

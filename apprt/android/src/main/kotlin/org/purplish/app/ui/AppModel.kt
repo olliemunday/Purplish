@@ -331,14 +331,16 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         }
     }
 
+    private fun appName(file: String) = if (file.endsWith(".ipa", true)) file.dropLast(4) else file
+
     /** What the queue of this run finished or gave up since it was last heard. */
     private fun installs(before: Status?, now: Status) {
         if (before == null || before.pid != now.pid) return
         val was = before.install
         val q = now.install
-        if (q.failed > was.failed) notice = Notice("Could not install ${q.last}", q.error)
+        if (q.failed > was.failed) notice = Notice("Could not install ${appName(q.last)}", q.error)
         else if (q.done > was.done) {
-            installed = q.last
+            installed = appName(q.last)
             installedTimer?.cancel()
             installedTimer = viewModelScope.launch {
                 delay(4000)

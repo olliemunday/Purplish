@@ -99,10 +99,18 @@ class FakeCore(private val scenario: String, private val tool: FakeTool) : Core 
         state.value = Status(pid = pid, exit = how, exitAsked = asked)
     }
 
-    override fun setSurface(surface: Surface?) {
-        say("setSurface ${if (surface == null) "null" else "given"}")
+    override val deaths = MutableStateFlow(0)
+
+    override fun setSurface(surface: Surface) {
+        say("setSurface given")
         this.surface = surface
         draw()
+    }
+
+    override fun dropSurface(surface: Surface) {
+        if (this.surface !== surface) return
+        say("setSurface null")
+        this.surface = null
     }
 
     override fun touches(ids: LongArray, phases: IntArray, xy: IntArray) {
