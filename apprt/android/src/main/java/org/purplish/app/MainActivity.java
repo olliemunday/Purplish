@@ -241,9 +241,9 @@ public class MainActivity extends Activity {
         }
         // Gone. The system writes its record a little later than the process disappears.
         ApplicationExitInfo info = exitOf(pid, expectedSince);
-        // Android 11 writes the record first and fills in the reason and status afterwards.
-        if (info == null || info.getReason() == ApplicationExitInfo.REASON_UNKNOWN
-                && System.currentTimeMillis() - info.getTimestamp() < 5000) {
+        // Android writes the record first and fills in the reason and status afterwards (seen: no reason on
+        // Android 11, a native crash with signal 0 on Android 16).
+        if (info == null || incomplete(info) && System.currentTimeMillis() - info.getTimestamp() < 5000) {
             if (pid != 0) say("core ended, waiting for the reason");
             return;
         }
@@ -294,6 +294,12 @@ public class MainActivity extends Activity {
         if (client != null) client.close();
         client = null;
         screen.client = null;
+    }
+
+    private static boolean incomplete(ApplicationExitInfo i) {
+        int why = i.getReason();
+        return why == ApplicationExitInfo.REASON_UNKNOWN || i.getStatus() == 0
+                && (why == ApplicationExitInfo.REASON_CRASH_NATIVE || why == ApplicationExitInfo.REASON_SIGNALED);
     }
 
     private static String describe(ApplicationExitInfo i) {

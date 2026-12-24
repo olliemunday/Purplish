@@ -143,9 +143,10 @@ mark
 start
 expect "a new activity finds the core" "activity: running, pid $pid"
 expect "  and restarts it on exit 3" "core ended: exit status 3" 40
-expect "  in a new process" "activity: running, pid" 10
-logged "  with the first arguments" "argv\\[[0-9]+\\] = --exit"
 logged "  marked as a restart" "dummy: IOSUSER_RESTARTED=1"
+logged "  with the first arguments" "argv\\[[0-9]+\\] = --exit"
+[ -n "$(corepid)" ] && [ "$(corepid)" != "$pid" ] && echo "ok     in a new process: $(corepid)" ||
+    { echo "FAIL core pid '$(corepid)', was $pid"; fails=$((fails + 1)); }
 
 n=$(adbs shell run-as $PKG ls files/log </dev/null | grep -c '^core')
 [ "$n" = 5 ] && echo "ok   5 logs kept" || { echo "FAIL logs kept: $n"; fails=$((fails + 1)); }
