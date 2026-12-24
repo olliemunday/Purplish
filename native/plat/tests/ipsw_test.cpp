@@ -18,6 +18,10 @@
 #include <unistd.h>
 #include "plat/crypto.h"
 #ifndef __APPLE__
+#include "kern/gattr.h"
+#include "plat/xattr.h"
+#endif
+#ifndef __APPLE__
 #include <sys/mman.h>
 #include <sys/resource.h>
 #endif
@@ -367,7 +371,16 @@ static void check_tree(const std::string& r, bool linked) {
     for (int i = 0; i < 40; ++i) deep += "/deep-folder-name-xx";
     CHECK(slurp(deep + "/bottom") == "deep");
     struct stat a, b;
+#ifdef __APPLE__
     CHECK(::stat((r + "/ro").c_str(), &a) == 0 && (a.st_mode & 07777) == 0555);
+#else   // the owner keeps rw on the host; the guest's mode is in the attribute, and the rootfs says so
+    CHECK(::stat((r + "/ro").c_str(), &a) == 0 && (a.st_mode & 07777) == 0755);
+    uint32_t attr[3] = {};
+    const std::string ro = r + "/ro";
+    CHECK(plat::xattr_get({ro.c_str()}, kern::kAttrXattr, attr, sizeof attr) == sizeof attr && attr[2] == 0555);
+    char mark = 0;
+    CHECK(plat::xattr_get({r.c_str()}, kern::kWidenedXattr, &mark, 1) == 1);
+#endif
     CHECK(::stat((r + "/ro/suid").c_str(), &a) == 0 && (a.st_mode & 0777) == 0755);
     CHECK(::stat((r + "/sbin/link-a").c_str(), &a) == 0 && ::stat((r + "/sbin/link-b").c_str(), &b) == 0 && (a.st_ino == b.st_ino) == linked);
     char t[256] = {};
@@ -380,6 +393,9 @@ static void check_tree(const std::string& r, bool linked) {
 
 // Android's app sandbox and shell may refuse link(): the extractor then copies.
 static bool links_work() {
+#ifndef __APPLE__
+    if (!getenv("IOSUSER_HARDLINKS")) return false;   // off Apple a hard link becomes a copy unless asked for
+#endif
     std::string a = g_dir + "/link-probe", b = a + "2";
     save(a, {});
     bool ok = ::linkat(AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), 0) == 0;
