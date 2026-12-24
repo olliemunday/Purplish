@@ -51,6 +51,7 @@ PKG = "org.purplish.app"
 
 class AppBoot(bootdrive.Boot):
     def __init__(self, a):
+        a.su, a.adb = "", None   # bootdrive.py's own target, not used here
         super().__init__(a)
         self.adb = [os.path.join(os.environ["ANDROID_HOME"], "platform-tools", "adb"), "-s", a.serial]
         self.pid, self.bridge = None, None
@@ -64,13 +65,18 @@ class AppBoot(bootdrive.Boot):
         return self.shell("run-as %s sh -c '%s'" % (PKG, cmd))
 
     # --- in place of the shell boot's polling, pulling and live script
+    def measure(self):
+        """One sample of the whole process. /proc/uptime is for the shell, the process's files for the app's user."""
+        n = len(self.samples)
+        self.sample(self.shell("cat /proc/uptime; echo STAT $(run-as %s cat /proc/%d/stat); "
+                               "run-as %s grep -E \"VmRSS|VmHWM|Threads\" /proc/%d/status"
+                               % (PKG, self.pid, PKG, self.pid)))
+        return len(self.samples) > n
+
     def tick(self, secs=1.0):
         end = time.time() + secs
         while True:
-            n = len(self.samples)
-            self.sample(self.app("cat /proc/uptime; echo STAT $(cat /proc/%d/stat); "
-                                 "grep -E \"VmRSS|VmHWM|Threads\" /proc/%d/status" % (self.pid, self.pid)))
-            if len(self.samples) == n:
+            if not self.measure():
                 raise RuntimeError("the core's process is gone")
             self.frames = sorted((float(f.split("-")[2][:-5]), f) for f in os.listdir(self.local) if f.endswith("s.png"))
             if self.bridge.poll() is not None:
@@ -106,8 +112,9 @@ class AppBoot(bootdrive.Boot):
         if not self.pid:
             raise RuntimeError("the app did not start its core")
         subprocess.run(self.adb + ["forward", "tcp:%d" % a.api_port, "tcp:7341"], check=True, capture_output=True)
-        self.sample(self.app("cat /proc/uptime; echo STAT $(cat /proc/%d/stat)" % self.pid))
-        age = self.samples[-1]["t"] if self.samples else 0
+        if not self.measure():
+            raise RuntimeError("cannot read the core's CPU time")
+        age = self.samples[-1]["t"]
         url = "ws://127.0.0.1:%d/?token=%s" % (a.api_port, token)
         for attempt in range(20):   # the API listens a moment after the token is written
             self.bridge = subprocess.Popen(["node", os.path.join(HERE, "appbridge.mjs"), url, self.local, str(age)],

@@ -169,7 +169,7 @@ boot_one() {   # boot_one <off|on>
         --gl "$gl" --out "$d" --refs "$PICTURE_REFS" --api-port "$API_LOCAL" >"$d/boot.log" 2>&1; then
         pass "boot GL $gl: $(grep -m1 '^Home: ' "$d/boot.log")"
     else
-        fail "boot GL $gl: $(grep -m1 '^ERROR' "$d/boot.log" | cut -c1-220) ($d/boot.log)"
+        fail "boot GL $gl: $({ grep -m1 '^ERROR' "$d/boot.log" || tail -1 "$d/boot.log"; } | cut -c1-220) ($d/boot.log)"
         "$here/android-device.sh" pull-log "$d/logs" >/dev/null 2>&1
     fi
     if text=$(lock_picture "$d/metrics.json"); then pass "boot GL $gl: lock screen: $text"
