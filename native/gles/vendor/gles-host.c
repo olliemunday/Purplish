@@ -7922,6 +7922,7 @@ static bool gles_refresh_surfaces_1(CPUState *cpu)
             }
 #if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_ANGLE)
             if (surface->hold) {        /* NV12: read again from the memory it holds */
+                if (gles_surface_flush_memory(cpu, surface->base, surface->serial)) { ok = false; break; }
                 g_autofree uint8_t *pixels = g_malloc((size_t)surface->width * surface->height *
                                                       gles_surface_pixel_bytes(surface->format));
                 if (!gles_surface_read_nv12(cpu, surface, pixels) ||
