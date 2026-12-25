@@ -684,6 +684,9 @@ part_real() {
     sh_ cmd statusbar collapse
     start "--ez start true --es fw ios6.1.4-n41ap --es gl on"
     lit && pass "  started again" || fail "  no lit frame after the second start"
+    # Just after boot AppleIDAuthAgent holds a transaction and iOS is powered off instead of shutting down
+    # (ios_user_request_shutdown in native/main.cpp).
+    sleep 20
     mark
     start --ez stop true
     # A kill and the core's own power off after 5 s both look like a stop: the exit and the log have to agree.
