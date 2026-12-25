@@ -19,6 +19,9 @@ class PhoneSurface(context: Context, private val core: Core) : SurfaceView(conte
     private val fingers = HashMap<Int, Finger>()   // by Android's pointer id
     private var next = 1L
 
+    // API 30 names a SurfaceView android.view.View; test scripts look for the SurfaceView.
+    override fun getAccessibilityClassName(): CharSequence = SurfaceView::class.java.name
+
     init {
         holder.addCallback(this)
         // For TalkBack; a label set from Compose does not reach a view's own node.

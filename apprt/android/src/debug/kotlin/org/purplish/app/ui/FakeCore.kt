@@ -76,7 +76,7 @@ class FakeCore(private val scenario: String, private val tool: FakeTool) : Core 
             draw()
             when (scenario) {
                 "crash" -> { delay(1500); died("exit status 6", false) }
-                "restart" -> { delay(1500); died("exit status 3", false); delay(6000); start(id) }
+                "restart" -> { delay(1500); died("exit status 3", false, restarting = true); delay(6000); start(id) }
                 "lost" -> { delay(1500); state.value = null; delay(6000); state.value = running("running", true); draw() }
                 // Late, so that the question about notifications is still open.
                 "wants" -> { delay(6000); wanted = 0x38; state.value = running("running", true) }
@@ -91,12 +91,12 @@ class FakeCore(private val scenario: String, private val tool: FakeTool) : Core 
     }
 
     /** As the real one: the binder dies, and a new process says how the run ended. */
-    private suspend fun died(how: String, asked: Boolean) {
+    private suspend fun died(how: String, asked: Boolean, restarting: Boolean = false) {
         tool.setRunning(id, false)
         state.value = null
         delay(200)
         pid++
-        state.value = Status(pid = pid, exit = how, exitAsked = asked)
+        state.value = Status(pid = pid, exit = how, exitAsked = asked, restarting = restarting)
     }
 
     override val deaths = MutableStateFlow(0)

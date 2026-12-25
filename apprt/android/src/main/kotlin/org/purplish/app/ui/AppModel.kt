@@ -277,8 +277,8 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
                 when {
                     s.exitAsked && sawRun -> { sawRun = false; endBetween(); pop() }
                     booting -> {}
-                    // --on-reboot exit's status: the service starts the iOS again by itself.
-                    sawRun && s.exit == "exit status 3" -> startBetween("Restarting iOS", 30_000)
+                    // The service starts the iOS again by itself.
+                    sawRun && s.restarting -> startBetween("Restarting iOS", 30_000)
                     sawRun && s.exit.isEmpty() -> startBetween("Reconnecting", 20_000)
                     !sawRun && !startFailed && s.exit.isEmpty() -> pop()   // restored after everything was gone
                     else -> endBetween()
@@ -333,16 +333,15 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         }
     }
 
-    private fun appName(file: String) = if (file.endsWith(".ipa", true)) file.dropLast(4) else file
 
     /** What the queue of this run finished or gave up since it was last heard. */
     private fun installs(before: Status?, now: Status) {
         if (before == null || before.pid != now.pid) return
         val was = before.install
         val q = now.install
-        if (q.failed > was.failed) notice = Notice("Could not install ${appName(q.last)}", q.error)
+        if (q.failed > was.failed) notice = Notice("Could not install ${q.last}", q.error)
         else if (q.done > was.done) {
-            installed = appName(q.last)
+            installed = q.last
             installedTimer?.cancel()
             installedTimer = viewModelScope.launch {
                 delay(4000)

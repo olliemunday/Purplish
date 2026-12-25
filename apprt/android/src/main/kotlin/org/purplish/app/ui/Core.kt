@@ -56,6 +56,8 @@ data class Status(
     /** how the last run ended, "" when none has */
     val exit: String = "",
     val exitAsked: Boolean = false,
+    /** true from a restart asked in iOS until the core of the next boot starts */
+    val restarting: Boolean = false,
     val install: Install = Install(),
 ) {
     /** The queue of apps being installed, counts of this run (purplish_app_install_status). */
@@ -74,7 +76,8 @@ data class Status(
                 i.optInt("done"), i.optInt("failed"), i.optString("last"), i.optString("error"))
             return Status(o.optString("phase", "ended"), o.optInt("width"), o.optInt("height"), o.optBoolean("lit"),
                 o.optInt("wanted"), o.optString("error"), o.optString("fw"), o.optBoolean("running"),
-                o.optInt("pid"), o.optString("exit"), o.optBoolean("exitAsked"), install)
+                o.optInt("pid"), o.optString("exit"), o.optBoolean("exitAsked"),
+                o.optBoolean("restarting"), install)
         }
     }
 }
