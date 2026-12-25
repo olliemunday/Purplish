@@ -265,10 +265,12 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     private fun lost(pid: Int) {
         restarting = false
         viewModelScope.launch {
-            var tries = 0
-            while (status == null && tries++ < 10) {
-                if (core.restarted(pid)) restarting = true
-                if (restarting) break
+            // For up to 5 s: the record can be complete only when the next run is already there.
+            repeat(25) {
+                if (core.restarted(pid)) {
+                    restarting = true
+                    return@launch
+                }
                 delay(200)
             }
         }
