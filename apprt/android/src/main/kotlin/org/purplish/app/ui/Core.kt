@@ -25,6 +25,8 @@ interface Core {
     fun setActive(active: Boolean)
     /** The "Location" switch; off until said. */
     fun setLocationAllowed(allowed: Boolean)
+    /** Whether the core's process with this id ended because iOS restarted itself. */
+    fun restarted(pid: Int): Boolean = false
     /** null: queued. Else why not. */
     suspend fun installApp(uri: Uri, name: String): String?
     suspend fun shutDown(force: Boolean): Boolean

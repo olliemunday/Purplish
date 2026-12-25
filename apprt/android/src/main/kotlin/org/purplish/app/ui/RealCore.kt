@@ -1,5 +1,7 @@
 package org.purplish.app.ui
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -148,6 +150,11 @@ class RealCore(private val context: Context) : Core {
         locationAllowed = allowed
         call { it.setLocationAllowed(allowed) }
     }
+
+    // "--on-reboot exit": the core ends with status 3 when iOS restarts, and Android keeps what its processes ended with.
+    override fun restarted(pid: Int): Boolean = context.getSystemService(ActivityManager::class.java)
+        .getHistoricalProcessExitReasons(context.packageName, pid, 1)
+        .any { it.reason == ApplicationExitInfo.REASON_EXIT_SELF && it.status == 3 }
 
     override fun setActive(active: Boolean) {
         front = (front + if (active) 1 else -1).coerceAtLeast(0)

@@ -191,6 +191,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         booting = true
         startFailed = false
         shuttingDown = false
+        restarting = false
         sawRun = false
         litPid = 0
         saved[LIT] = 0
@@ -208,11 +209,15 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         get() {
             val s = status
             val version = catalog?.find(route.substringAfter("phone:", ""))?.version
-            val starting = if (version == null) "Starting iOS" else "Starting iOS $version"
+            val starting = when {
+                restarting -> "Restarting iOS"
+                version == null -> "Starting iOS"
+                else -> "Starting iOS $version"
+            }
             return when {
                 booting -> PhonePage.Waiting(starting)
                 startFailed -> PhonePage.Ended("iOS did not start", "Try again. If it keeps failing, restart this app.")
-                s == null -> PhonePage.Waiting(if (sawRun) "Reconnecting" else starting)
+                s == null -> PhonePage.Waiting(if (sawRun && !restarting) "Reconnecting" else starting)
                 s.running && s.phase == "ended" -> PhonePage.Waiting("Shutting down")
                 s.running && shuttingDown -> PhonePage.Waiting("Shutting down")
                 s.running && (s.phase == "running" || litPid == s.pid) -> PhonePage.Live
@@ -253,10 +258,32 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     /** The last status of a connection: what a new one is compared with. */
     private var last: Status? = null
 
+    /** iOS restarted itself, and the new run has no picture yet. */
+    private var restarting by mutableStateOf(false)
+
+    /** The core's process is gone. Android says why a little later: a restart of iOS's own is said as one. */
+    private fun lost(pid: Int) {
+        restarting = false
+        viewModelScope.launch {
+            var tries = 0
+            while (status == null && tries++ < 10) {
+                if (core.restarted(pid)) restarting = true
+                if (restarting) break
+                delay(200)
+            }
+        }
+    }
+
     private fun heard(s: Status?) {
         val before = status
         status = s
-        if (s == null) return
+        if (s == null) {
+            if (before?.running == true) lost(before.pid)
+            return
+        }
+        // The run that restarted can be heard of only when its successor is already there.
+        if (s.running && last?.running == true && last?.pid != s.pid && core.restarted(last!!.pid)) restarting = true
+        if (s.running && (s.phase == "running" || litPid == s.pid)) restarting = false
         installs(last, s)
         last = s
         if (s.running) {
@@ -403,7 +430,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         }
         // iOS goes on without them: say why it hears and sees nothing.
         if (refused(permissions, Manifest.permission.RECORD_AUDIO)) stays("Microphone", "iOS records silence. ")
-        if (refused(permissions, Manifest.permission.CAMERA)) stays("Camera", "iOS gets no picture. ")
+        if (refused(permissions, Manifest.permission.CAMERA)) stays("Camera", "iOS sees a test pattern. ")
     }
 
     private fun refused(asked: Set<String>, permission: String) = permission in asked &&
