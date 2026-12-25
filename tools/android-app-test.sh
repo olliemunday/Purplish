@@ -8,6 +8,7 @@
 # The app's data on that emulator is cleared, so it has an AVD of its own (purplish-apptest-<kind>). Nothing is
 # downloaded: the download button is never pressed, and PURPLISH_URL_PREFIX points the tool at a closed local port.
 # The guest boots run under tools/bootlock.sh. The pictures and logs stay in OUT; look at them.
+# --phase build stops when iOS is built, before anything boots (with --keep, to go on by hand).
 #
 # Env: PORT (default 5660), AVD, OUT (default ~/Developer/ios-android-apptest), and tools/android-device.sh's
 # EMU_MAX, EMU_NEXT, TASK. --keep leaves the emulator running.
@@ -19,7 +20,7 @@ SELF=$ROOT/tools/android-app-test.sh
 PKG=org.purplish.app
 DATA=/data/data/$PKG
 NAME=iPod4,1_6.1.6_10B500_Restore.ipsw
-usage() { sed -n '2,11p' "$SELF" >&2; exit 2; }
+usage() { sed -n '2,12p' "$SELF" >&2; exit 2; }
 
 KIND= APK= IPSW= KEEP=0 PHASE=
 while [ $# -gt 0 ]; do
@@ -358,7 +359,7 @@ result "first run: the note" wait_for Continue 30
 # The second lock against a download, in the app's own folder, before anything can ask.
 sh_ "mkdir -p $DATA/files/state && echo PURPLISH_URL_PREFIX=http://127.0.0.1:9/ > $DATA/files/state/purplish.env &&
      chown \$(stat -c %u:%g $DATA) $DATA/files $DATA/files/state $DATA/files/state/purplish.env &&
-     restorecon -R $DATA/files"
+     restorecon -R $DATA/files" >/dev/null 2>&1
 [ "$(sh_ cat $DATA/files/state/purplish.env)" = PURPLISH_URL_PREFIX=http://127.0.0.1:9/ ] ||
     die "downloads are pointed away from Apple" "not an image that allows adb root?"
 shot 01-first-run
@@ -395,6 +396,7 @@ done
 [ $seen = 1 ] && pass "the build shows its progress" || fail "the build shows its progress"
 result "the build ends ready" has 'iOS 6.1.6 is ready'
 shot 05-ready
+[ "$PHASE" != build ] || { echo "$KIND: $FAILS failed, built and not booted"; exit $((FAILS > 0)); }
 
 "$ROOT/tools/bootlock.sh" "$SELF" "$KIND" --phase boot
 FAILS=$((FAILS + $?))

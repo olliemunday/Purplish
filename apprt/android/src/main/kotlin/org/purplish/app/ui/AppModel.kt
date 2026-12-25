@@ -397,9 +397,20 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
 
     /** A permission request came back; only the switch asks for the location ones. */
     fun answered(permissions: Set<String>) {
-        if (Manifest.permission.ACCESS_FINE_LOCATION !in permissions) return
-        allowLocation(mayLocate())
-        if (!location) notice = Notice("Location stays off", "You can allow it for Purplish in Android's settings.")
+        if (Manifest.permission.ACCESS_FINE_LOCATION in permissions) {
+            allowLocation(mayLocate())
+            if (!location) stays("Location", "")
+        }
+        // iOS goes on without them: say why it hears and sees nothing.
+        if (refused(permissions, Manifest.permission.RECORD_AUDIO)) stays("Microphone", "iOS records silence. ")
+        if (refused(permissions, Manifest.permission.CAMERA)) stays("Camera", "iOS gets no picture. ")
+    }
+
+    private fun refused(asked: Set<String>, permission: String) = permission in asked &&
+        getApplication<Application>().checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED
+
+    private fun stays(what: String, so: String) {
+        notice = Notice("$what stays off", "${so}You can allow it for Purplish in Android's settings.")
     }
 
     /** Permissions to ask for now; the activity takes them. */
