@@ -29,6 +29,8 @@ PURPLISH_APP void purplish_app_motion(const float accel[3], const float gyro[3],
 PURPLISH_APP void purplish_app_battery(int percent, bool charging, bool external);
 PURPLISH_APP void purplish_app_location(double lat, double lon, double accuracy, double alt, double speed, double course);
 PURPLISH_APP void purplish_app_location_clear(void);
+// Display.getRotation(), 0 to 3: turns the motion sensors and the camera into the window's frame.
+PURPLISH_APP void purplish_app_rotation(int quarter_turns);
 // Which sensors the guest reads now: bit 0 accelerometer, 1 gyro, 2 compass, 3 location, 4 microphone, 5 camera.
 // The app turns the phone's own on, and asks for its permission, only for these.
 PURPLISH_APP uint32_t purplish_app_wanted(void);

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "plat/android/screen.h"
+#include "host/sensors_android.h"
 #include "plat/android/screen_logic.h"
 
 extern "C" bool ios_user_request_shutdown(void);       // main.cpp
@@ -143,9 +144,10 @@ void purplish_app_battery(int percent, bool charging, bool external) {
     if (f) f(percent, charging, external);
 }
 
-uint32_t purplish_app_wanted(void) { return g_wanted; }
+uint32_t purplish_app_wanted(void) { return g_wanted | sensors_android::wanted(); }
 
 void purplish_app_set_active(bool active) {
+    sensors_android::app_active(active);
     std::lock_guard<std::mutex> life(g_life);
     g_active = active;
     if (!active) {
@@ -183,7 +185,7 @@ size_t purplish_app_status(char* buf, size_t n) {
         if (g_renderer) g_renderer->stats(s.lit, s.frames, s.presented);
         s.phase = g_ended ? "ended" : !g_attached ? "starting" : s.lit ? "running" : "booting";
     }
-    s.wanted = g_wanted;
+    s.wanted = purplish_app_wanted();
     return purplish_app::status_json(s, buf, n);
 }
 

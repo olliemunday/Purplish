@@ -675,6 +675,7 @@ public:
     bool savePNG(const std::string& p) override { return inner->savePNG(p); }
     void run() override { inner->run(); }
     void quit() override { inner->quit(); }
+    void motionWanted(int sensor, uint32_t us) override { inner->motionWanted(sensor, us); }
     uint64_t framesPresented() const override { return inner->framesPresented(); }
     uint64_t framesShown() const override { return inner->framesShown(); }
     bool latestFrame(std::vector<uint32_t>& out) override { return inner->latestFrame(out); }

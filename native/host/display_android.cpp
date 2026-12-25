@@ -23,6 +23,7 @@
 #include <thread>
 
 #include "host/display.h"
+#include "host/sensors_android.h"
 #include "plat/android/screen.h"
 #include "plat/android/screen_logic.h"
 
@@ -125,7 +126,7 @@ public:
         out = frames_[latest_];
         return true;
     }
-    void motionWanted(int sensor, uint32_t us) override { purplish_app::set_wanted(sensor, us != 0); }
+    void motionWanted(int sensor, uint32_t us) override { sensors_android::motion_wanted(sensor, us); }
 
     // --- purplish_app::Renderer ---
     void set_window(ANativeWindow* window) override {

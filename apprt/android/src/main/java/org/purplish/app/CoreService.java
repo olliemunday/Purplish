@@ -111,6 +111,7 @@ public class CoreService extends Service {
     static native void nativeMotion(float[] accel, float[] gyro, float[] mag);
     static native void nativeLocation(double lat, double lon, double accuracy, double alt, double speed, double course);
     static native void nativeLocationClear();
+    static native void nativeRotation(int r);
 
     // One per process, like the run: the service object itself can be destroyed and made again while there is none.
     private static boolean claimed;           // a start was accepted; guarded by CoreService.class
@@ -192,7 +193,7 @@ public class CoreService extends Service {
                 nativeLocation(lat, lon, accuracy, alt, speed, course);
             }
             public void locationClear() { nativeLocationClear(); }
-            public void rotation(int quarterTurns) { }   // until app.h has purplish_app_rotation: upright phones need none
+            public void rotation(int quarterTurns) { nativeRotation(quarterTurns); }
         });
         resolvePrevious();
     }

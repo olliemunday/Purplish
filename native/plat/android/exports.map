@@ -16,5 +16,6 @@
     purplish_app_install_ipa;
     purplish_app_install_status;
     purplish_app_shut_down;
+    purplish_app_rotation;
   local: *;
 };
