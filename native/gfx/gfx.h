@@ -91,6 +91,12 @@ struct Surface {
         return nullptr;
     }
     uint32_t seed = 1, useCount = 0, refs = 1;
+    // A shared surface (hasHost) is mapped once per task, as IOSurfaceRootUserClient maps it: every connection of
+    // the task is given that address, and the task's last release takes the mapping away. refs = the task's own
+    // references (create, lookup), which its releases count down.
+    struct Task { const void* space = nullptr; int pid = 0; uint32_t addr = 0, refs = 0; };
+    std::vector<Task> tasks;
+    Task& task(const UserClientHost* h);
     uint32_t valueGen = 0, valuesSize = 0;  // iOS 10: value generation, serialized size of the values
     std::map<std::string, std::string> values;  // IOSurfaceSetValue: key -> serialized XML value
     // IOSurfacePlaneInfo (planar formats such as '420v'): offsets are from the surface base.
@@ -167,6 +173,9 @@ public:
     void composeAndPresent(const uint8_t* swap140, size_t n = 0);   // n = block size (312: iOS 7 layout)
     // A connection's UserClientHost is going away: forget surfaces/state blocks that live in it.
     void dropHost(UserClientHost* host);
+    // `host`'s task took / gave up a reference to s (mu held).
+    void retain(Surface& s, UserClientHost* host) { s.task(host).refs++; }
+    void release(Surface& s, UserClientHost* host);
     // Warm reboot, every guest task gone: framebuffer (id 1) pixels to black, layers off, screen black, as the
     // boot loader leaves a device. Else the next boot's first swap shows the last boot's screen.
     void resetForBoot();

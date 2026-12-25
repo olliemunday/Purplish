@@ -271,7 +271,8 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
             s.stateOff = px;
         }
         if (!s.maps.count(host)) {
-            uint32_t a = host->map_object(s.memObj, s.hostSize);
+            Surface::Task& t = s.task(host);
+            uint32_t a = t.addr ? t.addr : host->map_object(s.memObj, s.hostSize);
 #else
     if (!s.wrapped && host->map_shared) {
         if (!s.hostMem) {
@@ -294,9 +295,11 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
             s.stateOff = px;
         }
         if (!s.maps.count(host)) {
-            uint32_t a = host->map_shared(s.hostMem.get(), s.hostSize);
+            Surface::Task& t = s.task(host);
+            uint32_t a = t.addr ? t.addr : host->map_shared(s.hostMem.get(), s.hostSize);
 #endif
             if (!a) return false;
+            t.addr = a;
             s.maps[host] = a;
             if (cfg.trace) fprintf(stderr, "[gfx] surface %u mapped at 0x%08x (host %p)\n", s.id, a, (void*)host);
         }
@@ -567,6 +570,28 @@ static void nv12Row(bool full, const uint8_t* yr, const uint8_t* cr, int skip, u
     }
 }
 
+Surface::Task& Surface::task(const UserClientHost* h) {
+    for (auto& t : tasks)
+        if (t.space == h->space && t.pid == h->pid) return t;
+    tasks.push_back(Task{h->space, h->pid});
+    return tasks.back();
+}
+
+void Gfx::release(Surface& s, UserClientHost* host) {
+    for (auto it = s.tasks.begin(); it != s.tasks.end(); ++it) {
+        if (it->space != host->space || it->pid != host->pid) continue;
+        // refs 0: mapped by a lock alone, not counted: it stays.
+        if (!it->refs || --it->refs) return;
+        if (it->addr && host->unmap_shared) {
+            for (auto m = s.maps.begin(); m != s.maps.end();)
+                m = m->first->space == host->space && m->first->pid == host->pid ? s.maps.erase(m) : std::next(m);
+            host->unmap_shared(it->addr, s.hostSize);
+        }
+        s.tasks.erase(it);
+        return;
+    }
+}
+
 void Gfx::dropHost(UserClientHost* host) {
     std::lock_guard<std::mutex> lk(mu);
     statePages.erase(host);
@@ -616,6 +641,7 @@ void Gfx::setSize(uint32_t w, uint32_t h) {
 #endif
             s->hostSize = s->stateOff = 0;
             s->maps.clear();
+            for (auto& t : s->tasks) t.addr = 0;
             s->views.clear();
             s->owner = nullptr;
             s->address = s->statePtr = 0;
