@@ -123,6 +123,16 @@ guest_changed() { pixels changed "$1" "$2" "$GX1" "$GY1" "$GX2" "$GY2"; }
 # something is shown: not black, and more than a plain colour or a logo
 lit() { local mean colours; read -r mean colours <<<"$(guest_stats "$1")"; [ "$mean" -gt 12 ] && [ "$colours" -gt 8 ]; }
 dark() { local mean colours; read -r mean colours <<<"$(guest_stats "$1")"; [ "$mean" -lt 8 ]; }
+# A tap on the guest that should open something: again if the picture stays as it was (a tap can be lost).
+open_by_tap() {   # open_by_tap <x> <y>
+    local n
+    shot closed
+    for n in 1 2 3; do
+        gtap "$1" "$2"; sleep 4; shot opened
+        [ "$(guest_changed closed opened)" -ge 10 ] && return 0
+    done
+    return 1
+}
 # iOS turns its screen off by itself after about 10 s on the lock screen, so every look wakes it first.
 wake() { tap Home; sleep 1; }
 wait_lit() {   # wait_lit <name> <seconds>
@@ -252,10 +262,16 @@ boot_checks() {
     gswipe 105 880 600 880 250; sleep 3; shot home
     changed_by "touch: slide to unlock" locked home 20
 
-    # iOS's volume picture is gone in a second or so: no looking for the button between the tap and the picture
-    local vx vy
+    # iOS's volume picture comes and goes in a second or two, sooner or later with the Mac's load: no looking for
+    # the button between a tap and its pictures, and more than one of each
+    local vx vy n
     read -r vx vy <<<"$(centre 'Volume up')"
-    tap_xy "$vx" "$vy"; sleep 0.4; shot volume
+    for n in 1 2 3; do
+        tap_xy "$vx" "$vy"; sleep 0.3; shot volume
+        [ "$(guest_changed home volume)" -ge 1 ] && break
+        sleep 0.6; shot volume
+        [ "$(guest_changed home volume)" -ge 1 ] && break
+    done
     changed_by "volume: iOS shows its volume" home volume 1
     sleep 4
 
@@ -266,7 +282,8 @@ boot_checks() {
     two "$hx" "$hy" "$px" "$py" "$hx" "$hy" "$px" "$py"
     result "two fingers: Home and the power button together take a screenshot in iOS" wait_screenshot 30
     sleep 3
-    gtap 396 124; sleep 6; gtap 320 182; sleep 4; gtap 80 210; sleep 5; shot photo
+    open_by_tap 396 124; open_by_tap 320 182; open_by_tap 80 210   # Photos, Camera Roll, the picture
+    sleep 3; shot photo
     two 450 1000 630 1200 200 650 880 1550; sleep 3; shot pinched
     changed_by "two fingers: a pinch zooms the screenshot just taken" photo pinched 20
 
