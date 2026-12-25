@@ -222,7 +222,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
                 s.running && shuttingDown -> PhonePage.Waiting("Shutting down")
                 s.running && (s.phase == "running" || litPid == s.pid) -> PhonePage.Live
                 s.running -> PhonePage.Waiting(starting)
-                between != null -> PhonePage.Waiting(between!!)
+                between != null -> PhonePage.Waiting(if (restarting) "Restarting iOS" else between!!)
                 else -> ended(s.exit)
             }
         }
