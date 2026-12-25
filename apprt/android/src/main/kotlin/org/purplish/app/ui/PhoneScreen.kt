@@ -1,6 +1,7 @@
 package org.purplish.app.ui
 
 import android.app.Activity
+import android.content.pm.ActivityInfo
 import android.view.WindowInsets as AndroidInsets
 import android.view.WindowInsetsController
 import androidx.activity.compose.BackHandler
@@ -124,7 +125,11 @@ fun PhoneScreen(model: AppModel, id: String) {
 
     DisposableEffect(Unit) {
         hideBars(activity, true)
+        // A phone stays upright, so that tilting it turns iOS (by the sensors) and not Android's window.
+        if (activity.resources.configuration.smallestScreenWidthDp < 600)
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         onDispose {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             hideBars(activity, false)
             activity.window.decorView.keepScreenOn = false
             model.keysToGuest = false
@@ -399,6 +404,8 @@ private fun PhoneMenu(model: AppModel, page: PhonePage, close: () -> Unit, onIns
     Scrim(close, Alignment.BottomCenter) {
         Panel("Menu") {
             SwitchLine("Silent", model.silent, { model.toggleSilent() }, "The switch on the side")
+            Divide()
+            SwitchLine("Location", model.location, { model.toggleLocation() }, "Let iOS use this device's location")
             Divide()
             if (page is PhonePage.Live) {
                 Line("Install App", "From an IPA file", onClick = onInstall)

@@ -175,6 +175,12 @@ public class CoreService extends Service {
         }
 
         @Override
+        public void setLocationAllowed(boolean allowed) {
+            locationAllowed = allowed;
+            if (!allowed) followSensors(0);   // the next status brings back what else is wanted
+        }
+
+        @Override
         public String installApp(ParcelFileDescriptor ipa, String name) {
             return CoreService.this.installApp(ipa, name);
         }
@@ -199,10 +205,12 @@ public class CoreService extends Service {
     }
 
     private Sensors sensors;
+    /** The person's "Location" switch. iOS keeps its GPS open from boot, so "wanted" alone does not say it. */
+    private volatile boolean locationAllowed;
 
     /** What the guest uses of the phone's location (and, for the screen's turn, sensors); nothing while not in front. */
     private void followSensors(int wanted) {
-        main.post(() -> sensors.update(active ? wanted : 0));
+        main.post(() -> sensors.update(!active ? 0 : locationAllowed ? wanted : wanted & ~8));
     }
 
     @Override

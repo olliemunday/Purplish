@@ -36,4 +36,8 @@ interface ICore {
     /** null: queued. Else why not. */
     String installApp(in ParcelFileDescriptor ipa, String name);
     boolean shutDown(boolean force);
+
+    /** Whether iOS may use this device's location: off until a client says so, and nothing asks Android for a
+     *  place while it is off. The permission is the client's to ask for. */
+    void setLocationAllowed(boolean allowed);
 }

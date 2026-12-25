@@ -361,6 +361,32 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
 
     // ---- permissions
 
+    /** The "Location" switch: off at first, remembered, and off again when the permission is not there. */
+    var location by mutableStateOf(prefs.getBoolean("location", false) && mayLocate())
+        private set
+
+    private fun mayLocate() = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        .any { getApplication<Application>().checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+    private fun allowLocation(on: Boolean) {
+        location = on
+        prefs.edit().putBoolean("location", on).apply()
+        core.setLocationAllowed(on)
+    }
+
+    fun toggleLocation() {
+        if (location) allowLocation(false)
+        else if (mayLocate()) allowLocation(true)
+        else ask = ask + listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+    }
+
+    /** A permission request came back; only the switch asks for the location ones. */
+    fun answered(permissions: Set<String>) {
+        if (Manifest.permission.ACCESS_FINE_LOCATION !in permissions) return
+        allowLocation(mayLocate())
+        if (!location) notice = Notice("Location stays off", "You can allow it for Purplish in Android's settings.")
+    }
+
     /** Permissions to ask for now; the activity takes them. */
     var ask by mutableStateOf<List<String>>(emptyList())
         private set
@@ -388,14 +414,13 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     private fun wanted(bits: Int) {
         if (bits and Status.WANTS_MICROPHONE != 0) want(Manifest.permission.RECORD_AUDIO)
         if (bits and Status.WANTS_CAMERA != 0) want(Manifest.permission.CAMERA)
-        if (bits and Status.WANTS_LOCATION != 0)
-            want(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
     }
 
     private var seenCore = false
 
     init {
         val fresh = saved.get<ArrayList<String>>(STACK) == null
+        core.setLocationAllowed(location)
         viewModelScope.launch {
             core.status.collect {
                 heard(it)

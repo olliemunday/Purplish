@@ -44,6 +44,7 @@ class AppActivity : ComponentActivity() {
         var asking by rememberSaveable { mutableStateOf(false) }
         val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             asking = false
+            model.answered(it.keys)
         }
         LaunchedEffect(model.ask, asking) {
             if (!asking && model.ask.isNotEmpty()) {

@@ -123,6 +123,8 @@ class FakeCore(private val scenario: String, private val tool: FakeTool) : Core 
         draw()
     }
 
+    override fun setLocationAllowed(allowed: Boolean) {}
+
     override fun button(button: Int, down: Boolean) {
         val name = listOf("Home", "Power", "Volume up", "Volume down", "Ringer", "Home").getOrElse(button) { "?" }
         lastKey = "$name ${if (down) "down" else "up"}"

@@ -38,6 +38,7 @@ class RealCore(private val context: Context) : Core {
     private var closed = false
     private var surface: Surface? = null
     private var clients = 0
+    private var locationAllowed = false
     private var front = 0   // activities that are started
     override val deaths = MutableStateFlow(0)
 
@@ -55,6 +56,7 @@ class RealCore(private val context: Context) : Core {
                 it.listen(listener)
                 it.setSurface(surface)
                 it.setActive(front > 0)
+                it.setLocationAllowed(locationAllowed)
                 state.value = Status.of(it.status())
             }
         }
@@ -140,6 +142,11 @@ class RealCore(private val context: Context) : Core {
 
     override fun button(button: Int, down: Boolean) {
         call { it.button(button, down) }
+    }
+
+    override fun setLocationAllowed(allowed: Boolean) {
+        locationAllowed = allowed
+        call { it.setLocationAllowed(allowed) }
     }
 
     override fun setActive(active: Boolean) {

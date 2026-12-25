@@ -23,6 +23,8 @@ interface Core {
     fun touches(ids: LongArray, phases: IntArray, xy: IntArray)
     fun button(button: Int, down: Boolean)
     fun setActive(active: Boolean)
+    /** The "Location" switch; off until said. */
+    fun setLocationAllowed(allowed: Boolean)
     /** null: queued. Else why not. */
     suspend fun installApp(uri: Uri, name: String): String?
     suspend fun shutDown(force: Boolean): Boolean
