@@ -5,6 +5,8 @@
 #include <android/native_window.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -29,6 +31,8 @@ namespace {
 std::mutex g_life, g_mu;
 ANativeWindow* g_window;                  // g_life
 bool g_active = true;                     // g_life
+bool g_stopping;                          // g_life: iOS is shutting down, its GL calls have to return
+uint32_t g_actives;                       // g_life: counts set_active, to drop a late gate that is out of date
 purplish_app::Renderer* g_renderer;       // written under both, read under either
 host::DisplayCallbacks g_cb;              // g_mu
 int g_width, g_height;                    // g_mu
@@ -146,14 +150,31 @@ void purplish_app_battery(int percent, bool charging, bool external) {
 
 uint32_t purplish_app_wanted(void) { return g_wanted | sensors_android::wanted(); }
 
+#ifdef IOS_USER_GLES
+// Android lets an app that is not in front use GL: the gate only keeps a busy guest off the processor. Closed at
+// once, it also held up a restart or shutdown of iOS's own (launchd waits for jobs that sit in a GL call), so it
+// closes after a grace, like the one iOS gives an app.
+constexpr std::chrono::seconds kGlGrace{30};
+static void close_gl_later(uint32_t actives) {
+    std::thread([actives] {
+        std::this_thread::sleep_for(kGlGrace);
+        std::lock_guard<std::mutex> life(g_life);
+        if (actives != g_actives || g_stopping) return;
+        fprintf(stderr, "[gles] the app has been away %lld s: the guest's GL calls wait\n", (long long)kGlGrace.count());
+        gles_host_set_app_active(0);
+    }).detach();
+}
+#endif
+
 void purplish_app_set_active(bool active) {
     sensors_android::app_active(active);
     std::lock_guard<std::mutex> life(g_life);
     g_active = active;
+    g_actives++;
     if (!active) {
         if (g_renderer) g_renderer->set_active(false);
 #ifdef IOS_USER_GLES
-        gles_host_set_app_active(0);
+        close_gl_later(g_actives);
 #endif
         if (purplish_audio_set_active) purplish_audio_set_active(false);
     } else {
@@ -191,5 +212,14 @@ size_t purplish_app_status(char* buf, size_t n) {
 
 int purplish_app_shut_down(bool force) {
     // force: reboot(RB_HALT) from the host, without iOS's own shutdown
-    return (force ? ios_user_request_reboot(8) : ios_user_request_shutdown()) ? 1 : 0;
+    if (force) return ios_user_request_reboot(8) ? 1 : 0;
+    if (!ios_user_request_shutdown()) return 0;
+#ifdef IOS_USER_GLES
+    // The gate may be closed by now, and would turn the shutdown into a power off. Leaving it open cannot last:
+    // the core powers iOS off itself if it has not stopped after 5 s (main.cpp).
+    std::lock_guard<std::mutex> life(g_life);
+    g_stopping = true;
+    gles_host_set_app_active(1);
+#endif
+    return 1;
 }

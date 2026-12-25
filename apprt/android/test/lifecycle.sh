@@ -625,11 +625,17 @@ part_secrets() {
 
 # The real core once: build.sh --core's APK installed, ios6.1.4-n41ap in files/fw and a fresh overlay
 # (tools/android-device.sh firmware, overlay --gl). Takes a frame over the API (Node 22+). Run it under tools/bootlock.sh.
+# Boots three times, and resets the guest's settings.
 part_real() {
     # By its exit status: check.mjs ends with process.exit, which loses what it wrote to a pipe.
     frame() {   # frame <check.mjs options>
         command node "$(dirname "$0")/check.mjs" "ws://127.0.0.1:7740/?token=$(sh_ run-as $PKG cat files/api.token)" "$@" \
             >/dev/null 2>&1
+    }
+    lit() {   # a lit screen from a core that may not serve its API yet; then time for iOS to settle
+        local n=0
+        until frame --lit 150; do n=$((n + 1)); [ $n -lt 30 ] || return 1; sleep 5; done
+        sleep 10
     }
     fresh
     adbs forward tcp:7740 tcp:7341 >/dev/null
@@ -645,6 +651,39 @@ part_real() {
     sleep 3
     [ "$(corepid)" = "$pid" ] && pass "  to the background and back: the same iOS" || fail "  core pid '$(corepid)', was $pid"
     frame --home && pass "  which still draws" || fail "  no frame after the return"
+    # A restart of iOS's own with the screen off right after: the guest's GL calls must still return, or launchd waits
+    # for the jobs that sit in one. Settings > General > Reset > Reset All Settings, in iOS 6.1.4's points on 640x1136.
+    frame --swipe 80,1080,600,1080
+    for step in "--tap 84,827" "--tap 170,718" "--swipe 320,900,320,200" "--tap 320,1028" "--tap 318,193" \
+        "--tap 318,912"; do
+        sleep 2
+        frame $step
+    done
+    sleep 2
+    mark
+    frame --tap 318,912 || fail "  no tap on the second Reset All Settings"
+    sh_ input keyevent KEYCODE_SLEEP
+    expect "  iOS restarts itself with the screen off" "core: iOS restarted, booting it again" 30
+    sh_ input keyevent KEYCODE_WAKEUP
+    sh_ wm dismiss-keyguard >/dev/null 2>&1
+    lit && pass "  and comes up again" || fail "  no lit frame after the restart"
+    # Shut Down in the notification after more than the 30 s grace, when the guest's GL calls wait.
+    home
+    logged "  away for 30 s, the guest's GL calls wait" "the guest's GL calls wait" 1 45
+    mark
+    sh_ cmd statusbar expand-notifications
+    sleep 1
+    if uinode 'text="(Shut Down|SHUT DOWN)"' || { uinode 'text="Purplish"' && sh_ input swipe $cx $cy $cx $((cy + 500)) 200 &&
+            uinode 'text="(Shut Down|SHUT DOWN)"'; }; then
+        sh_ input tap $cx $cy
+        expect "  Shut Down in the notification while away" "core: the last run: exit status 0, as asked" 40
+        corelog | grep -q 'iOS still up' && fail "  iOS was powered off, it had not shut down" || pass "  by iOS itself"
+    else
+        fail "no Shut Down button in the shade"
+    fi
+    sh_ cmd statusbar collapse
+    start "--ez start true --es fw ios6.1.4-n41ap --es gl on"
+    lit && pass "  started again" || fail "  no lit frame after the second start"
     mark
     start --ez stop true
     # A kill and the core's own power off after 5 s both look like a stop: the exit and the log have to agree.

@@ -35,8 +35,9 @@ PURPLISH_APP void purplish_app_rotation(int quarter_turns);
 // The app turns the phone's own on, and asks for its permission, only for these.
 PURPLISH_APP uint32_t purplish_app_wanted(void);
 
-// false: the app is not in front. No GL call runs once this returns (gles_host_set_app_active), and nothing is drawn.
-// Sound out and the microphone pause too, as on the iPhone.
+// false: the app is not in front. Once this returns nothing is drawn and sound out and the microphone are paused, as on
+// the iPhone. The guest's GL calls wait only after 30 s away (gles_host_set_app_active), so that a restart or shutdown
+// of iOS's own gets through; never while the host has asked iOS to shut down.
 PURPLISH_APP void purplish_app_set_active(bool active);
 PURPLISH_APP void purplish_app_trim_memory(int level);   // ComponentCallbacks2's level
 
