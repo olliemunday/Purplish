@@ -428,18 +428,22 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     fun answered(permissions: Set<String>) {
         if (Manifest.permission.ACCESS_FINE_LOCATION in permissions) {
             allowLocation(mayLocate())
-            if (!location) stays("Location", "")
+            if (!location) stays("Location stays off")
         }
-        // iOS goes on without them: say why it hears and sees nothing.
-        if (refused(permissions, Manifest.permission.RECORD_AUDIO)) stays("Microphone", "iOS records silence. ")
-        if (refused(permissions, Manifest.permission.CAMERA)) stays("Camera", "iOS sees a test pattern. ")
+        // iOS goes on without them: say why it hears and sees nothing. Both can be asked for at once.
+        val microphone = refused(permissions, Manifest.permission.RECORD_AUDIO)
+        val camera = refused(permissions, Manifest.permission.CAMERA)
+        if (microphone && camera) stays("Microphone and camera stay off", "iOS records silence and sees a test pattern. ",
+            "them")
+        else if (microphone) stays("Microphone stays off", "iOS records silence. ")
+        else if (camera) stays("Camera stays off", "iOS sees a test pattern. ")
     }
 
     private fun refused(asked: Set<String>, permission: String) = permission in asked &&
         getApplication<Application>().checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED
 
-    private fun stays(what: String, so: String) {
-        notice = Notice("$what stays off", "${so}You can allow it for Purplish in Android's settings.")
+    private fun stays(title: String, so: String = "", it: String = "it") {
+        notice = Notice(title, "${so}You can allow $it for Purplish in Android's settings.")
     }
 
     /** Permissions to ask for now; the activity takes them. */
