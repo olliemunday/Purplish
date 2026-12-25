@@ -140,24 +140,35 @@ TOUCH= TMAX=32767
 find_touch() {
     local out
     out=$(sh_ getevent -lp)
-    TOUCH=$(echo "$out" | awk '/add device/ { d = $NF } /ABS_MT_POSITION_X/ { print d; exit }')
+    # the emulator has one per possible display, listed in any order: the first display's is number 1
+    TOUCH=$(echo "$out" | awk '/add device/ { d = $NF } /name:/ { n = $NF } /ABS_MT_POSITION_X/ { if (!f) f = d
+        if (n ~ /multi_touch_1"$/) { f = d; exit } } END { print f }')
     TMAX=$(echo "$out" | awk '/ABS_MT_POSITION_X/ { for (i = 1; i < NF; i++) if ($i == "max") { print $(i + 1) + 0; exit } }')
     [ -n "$TOUCH" ] && [ "${TMAX:-0}" -gt 0 ]
 }
 # two x1 y1 x2 y2 x3 y3 x4 y4 (screen pixels): finger one from 1 to 3, finger two from 2 to 4
-two() {
-    local pw ph lw lh sc ox oy
+# raw_map: sets what finger() needs, in the function that calls it (pw ph sc ox oy)
+raw_map() {
+    local lw lh
     read -r pw ph lw lh <<<"$(sh_ wm size | awk -F': ' '/Physical/ { split($2, p, "x") } /Override/ { split($2, o, "x") }
         END { if (!o[1]) { o[1] = p[1]; o[2] = p[2] } print p[1], p[2], o[1], o[2] }')"
     sc=$((pw * 100000 / lw))
     [ $((ph * 100000 / lh)) -lt $sc ] && sc=$((ph * 100000 / lh))
     ox=$(((pw - lw * sc / 100000) / 2)) oy=$(((ph - lh * sc / 100000) / 2))
+}
+# finger <slot> <x> <y>: the events that put it there
+finger() {
+    echo "s 3 47 $1; s 3 53 $(((ox + $2 * sc / 100000) * TMAX / pw)); s 3 54 $(((oy + $3 * sc / 100000) * TMAX / ph)); s 3 58 50"
+}
+play() {   # play: runs on the device the events read from stdin
+    { echo "s() { sendevent $TOUCH \$1 \$2 \$3; }"; cat; } >"$SHOTS/touch.sh"
+    A push "$SHOTS/touch.sh" /data/local/tmp/touch.sh >/dev/null && sh_ sh /data/local/tmp/touch.sh
+}
+# two x1 y1 x2 y2 x3 y3 x4 y4 (screen pixels): finger one from 1 to 3, finger two from 2 to 4
+two() {
+    local pw ph sc ox oy i
+    raw_map
     {
-        echo "s() { sendevent $TOUCH \$1 \$2 \$3; }"
-        local i
-        finger() {
-            echo "s 3 47 $1; s 3 53 $(((ox + $2 * sc / 100000) * TMAX / pw)); s 3 54 $(((oy + $3 * sc / 100000) * TMAX / ph)); s 3 58 50"
-        }
         echo "s 3 47 0; s 3 57 100; s 1 330 1"; finger 0 "$1" "$2"; echo "s 0 0 0"
         echo "s 3 47 1; s 3 57 101"; finger 1 "$3" "$4"; echo "s 0 0 0; sleep 0.2"
         # A chord of two keys is a short press: fingers that stay put are not moved, which takes a second.
@@ -167,8 +178,25 @@ two() {
             echo "s 0 0 0"
         done
         echo "sleep 0.1; s 3 47 0; s 3 57 -1; s 3 47 1; s 3 57 -1; s 1 330 0; s 0 0 0"
-    } >"$SHOTS/two.sh"
-    A push "$SHOTS/two.sh" /data/local/tmp/two.sh >/dev/null && sh_ sh /data/local/tmp/two.sh
+    } | play
+}
+# A real finger's tap on what has this text. "input tap" names no kind of pointer before API 33 or so, and the
+# rows of the system's file picker take only a finger or a mouse.
+finger_tap() {   # finger_tap <regex> [seconds]
+    local b pw ph sc ox oy x1 y1 x2 y2 end=$((SECONDS + ${2:-10}))
+    while :; do
+        b=$(node "$1")
+        [ -n "$b" ] && break
+        [ $SECONDS -lt $end ] || return 1
+        sleep 1
+    done
+    read -r x1 y1 x2 y2 <<<"$b"
+    raw_map
+    {
+        echo "s 3 47 0; s 3 57 100; s 1 330 1"; finger 0 $(((x1 + x2) / 2)) $(((y1 + y2) / 2)); echo "s 0 0 0"
+        echo "s 3 57 -1; s 1 330 0; s 0 0 0"
+    } | play
+    sleep 1
 }
 centre() { local x1 y1 x2 y2; read -r x1 y1 x2 y2 <<<"$(node "$1")"; echo "$(((x1 + x2) / 2)) $(((y1 + y2) / 2))"; }
 granted() { sh_ dumpsys package $PKG | grep -q "android.permission.$1: granted=true"; }
@@ -319,8 +347,9 @@ size=$(wc -c <"$IPSW" | tr -d ' ')
 sh_ am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Download/$NAME" >/dev/null
 
 tap 'Add from IPSW File' || die "the picker opens"
-if ! tap "$NAME" 5; then
-    tap 'Show roots' 5 && tap 'Downloads' 5 && tap "$NAME" 10
+find_touch || fail "the emulator's touchscreen is found"
+if ! finger_tap "$NAME" 5; then
+    tap 'Show roots' 5 && tap 'Downloads' 5 && finger_tap "$NAME" 10
 fi
 result "the picked IPSW is recognised" wait_for 'Add iOS 6.1.6' 60
 shot 03-picked
@@ -349,6 +378,6 @@ if A logcat -d | grep -E "FATAL EXCEPTION|ANR in $PKG" >"$SHOTS/crashes.log"; th
 else
     pass "no crash or ANR in the log"
 fi
-rm -f "$SHOTS"/*.raw "$SHOTS/two.sh" "$SHOTS/buddy.plist"
+rm -f "$SHOTS"/*.raw "$SHOTS/touch.sh" "$SHOTS/buddy.plist"
 echo "$KIND: $FAILS failed; pictures in $SHOTS"
 [ $FAILS = 0 ]
