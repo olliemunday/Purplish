@@ -310,7 +310,7 @@ static void test_option_table() {
     }
     // accepted, no host call
     struct { int gl, gn; } ignored[] = {{S, SO_DEBUG_}, {S, SO_USELOOPBACK_}, {S, SO_TIMESTAMP_MONOTONIC_}, {S, SO_DONTTRUNC_},
-        {S, SO_WANTMORE_}, {S, SO_WANTOOBFLAG_}, {S, SO_SNDLOWAT_}, {S, SO_NOSIGPIPE_}, {S, SO_NOADDRERR_},
+        {S, SO_WANTMORE_}, {S, SO_WANTOOBFLAG_}, {S, SO_NOWAKEFROMSLEEP_}, {S, SO_SNDLOWAT_}, {S, SO_NOSIGPIPE_}, {S, SO_NOADDRERR_},
         {S, SO_REUSESHAREUID_}, {S, SO_NOTIFYCONFLICT_}, {S, SO_RANDOMPORT_}, {S, SO_NP_EXTENSIONS_}, {S, SO_NET_SERVICE_TYPE_},
         {IP, IP_PORTRANGE_}, {IP, IP_BOUND_IF_}, {IP, IP_RECVIF_}, {V6, IPV6_BOUND_IF_}, {T, TCP_NOOPT_}, {T, TCP_CONNECTIONTIMEOUT_}, {T, TCP_FASTOPEN_}};
     for (auto& o : ignored) {

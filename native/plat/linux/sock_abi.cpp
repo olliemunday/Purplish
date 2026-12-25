@@ -85,6 +85,7 @@ constexpr Opt kOpts[] = {
     {SOL_SOCKET_, SO_DONTTRUNC_, 0, 0, Kind::Ignore},
     {SOL_SOCKET_, SO_WANTMORE_, 0, 0, Kind::Ignore},
     {SOL_SOCKET_, SO_WANTOOBFLAG_, 0, 0, Kind::Ignore},
+    {SOL_SOCKET_, SO_NOWAKEFROMSLEEP_, 0, 0, Kind::Ignore},   // iOS 9 lockdownd drops a connection that refuses it
     {SOL_SOCKET_, SO_SNDBUF_, SOL_SOCKET, SO_SNDBUF, Kind::BufSize},
     {SOL_SOCKET_, SO_RCVBUF_, SOL_SOCKET, SO_RCVBUF, Kind::BufSize},
     {SOL_SOCKET_, SO_SNDLOWAT_, 0, 0, Kind::Ignore},   // not settable on Linux
