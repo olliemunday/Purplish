@@ -261,6 +261,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         last = s
         if (s.running) {
             sawRun = true
+            followGps(s)
             endBetween()
             if (s.phase == "running" && litPid != s.pid) {
                 litPid = s.pid
@@ -329,10 +330,11 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         viewModelScope.launch {
             val name = nameOf(uri)
             val why = core.installApp(uri, name)
-            if (why != null) notice = Notice("Could not install $name", why)
+            // The queue's own lines name an app without ".ipa": so does this one.
+            val app = if (name.endsWith(".ipa", ignoreCase = true)) name.dropLast(4) else name
+            if (why != null) notice = Notice("Could not install $app", why)
         }
     }
-
 
     /** What the queue of this run finished or gave up since it was last heard. */
     private fun installs(before: Status?, now: Status) {
@@ -360,6 +362,19 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     }
 
     // ---- permissions
+
+    /**
+     * Whether this run of iOS has opened its GPS, which a device without one never does: only then is there a switch for
+     * it. Kept with the run's process id, for a screen that comes back after iOS has closed the GPS again.
+     */
+    var hasGps by mutableStateOf(false)
+        private set
+
+    private fun followGps(s: Status) {
+        if (s.wanted and Status.WANTS_LOCATION != 0 && prefs.getInt("gps", 0) != s.pid)
+            prefs.edit().putInt("gps", s.pid).apply()
+        hasGps = prefs.getInt("gps", 0) == s.pid
+    }
 
     /** The "Location" switch: off at first, remembered, and off again when the permission is not there. */
     var location by mutableStateOf(prefs.getBoolean("location", false) && mayLocate())

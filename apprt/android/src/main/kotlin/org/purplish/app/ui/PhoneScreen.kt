@@ -405,8 +405,10 @@ private fun PhoneMenu(model: AppModel, page: PhonePage, close: () -> Unit, onIns
         Panel("Menu") {
             SwitchLine("Silent", model.silent, { model.toggleSilent() }, "The switch on the side")
             Divide()
-            SwitchLine("Location", model.location, { model.toggleLocation() }, "Let iOS use this device's location")
-            Divide()
+            if (model.hasGps) {
+                SwitchLine("Location", model.location, { model.toggleLocation() }, "Let iOS use this device's location")
+                Divide()
+            }
             if (page is PhonePage.Live) {
                 Line("Install App", "From an IPA file", onClick = onInstall)
                 Divide()
