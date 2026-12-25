@@ -317,7 +317,11 @@ boot_checks() {
     result "turned sideways: the phone screen stays upright" upright sideways
     sh_ settings put system user_rotation 0; sleep 4; find_guest
 
+    # iOS can open the microphone at any time (a Home press held by a busy Mac is its Voice Control), and
+    # Android's question then covers the app: answer it, before and after.
+    tap "$WHILE_USING" 1 >/dev/null 2>&1
     sh_ kill -9 "$(sh_ pidof $PKG:core)"
+    tap "$WHILE_USING" 3 >/dev/null 2>&1
     result "the core dies: the app says so" wait_for 'iOS stopped unexpectedly' 30
     shot died
     tap 'Back to List'
