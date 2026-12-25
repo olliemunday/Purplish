@@ -351,14 +351,17 @@ void lost_mode() {
         auto mic = audio::in::open(kRate, [](void* n, const int16_t*, uint32_t f) { *static_cast<std::atomic<uint64_t>*>(n) += f; }, &frames);
         usleep(600000);
         const uint64_t first = frames;
+        if (!first) {   // no stream was opened, so none can be lost: the callback's object is gone
+            puts("  (no permission to record: run as root to check the microphone)");
+            return;
+        }
         lose();
         usleep(1000000);
         const uint64_t then = frames;
         usleep(500000);
         printf("  recorded %llu frames, lost, %llu more in the last 0.5 s (uid %d)\n", (unsigned long long)first,
                (unsigned long long)(frames - then), (int)getuid());
-        if (first) check(frames - then > kRate / 4, "recording again after the loss");
-        else puts("  (no permission to record: run as root to check the microphone)");
+        check(frames - then > kRate / 4, "recording again after the loss");
     }
 }
 
