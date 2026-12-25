@@ -4643,14 +4643,22 @@ static void gles_present_verify(uint32_t w, uint32_t h)
  * successful present.
  */
 #ifdef GLES_HOST_EAGL2
-static int gles_present_staged(CPUState *cpu, uint32_t base, uint32_t stride, uint32_t rw, uint32_t rh);
+static int gles_present_staged(CPUState *cpu, const GLESSurface *dst, uint32_t stride, uint32_t rw, uint32_t rh);
 #endif
 
-static int gles_present_to_surface(CPUState *cpu, uint32_t base, uint32_t stride,
+/* A row of a present into the drawable's memory: through the hold the call took, else the caller's mapping. */
+static int gles_present_row(CPUState *cpu, const GLESSurface *dst, uint32_t va, const void *src, size_t len)
+{
+    if (!dst->hold) return gles_guest_rw(cpu, va, (void *)src, len, 1);
+    memcpy(dst->host + (va - dst->base), src, len);
+    return 0;
+}
+
+static int gles_present_to_surface(CPUState *cpu, const GLESSurface *dst, uint32_t stride,
                                    uint32_t width, uint32_t height,
                                    uint32_t format)
 {
-    uint32_t y;
+    uint32_t base = dst->base, y;
     /* Bytes per pixel of the DESTINATION surface. CA picks this from the
      * drawable's format, so every size below follows it rather than assuming
      * the 32-bit case. */
@@ -4765,8 +4773,7 @@ static int gles_present_to_surface(CPUState *cpu, uint32_t base, uint32_t stride
                 /* GL's origin is bottom-left, the surface's is top-left. */
                 const uint8_t *src = frame + (size_t)(rh - 1 - y) * fstride;
 
-                if (gles_guest_rw(cpu, base + (hwaddr)y * stride,
-                                        (void *)src, rw * 4, 1) != 0) {
+                if (gles_present_row(cpu, dst, base + (hwaddr)y * stride, src, rw * 4) != 0) {
                     /* a page being faulted in reissues the whole present: not a refusal */
                     if (!gles_guest_fault_pending() && gles_refuse("present:write")) {
                         fprintf(stderr, "[gles] present-surface: write failed at "
@@ -4810,9 +4817,7 @@ static int gles_present_to_surface(CPUState *cpu, uint32_t base, uint32_t stride
                     p16[i] = 0xF800;              /* RGB565 red */
                 }
                 for (y = 0; y < rh; y++) {
-                    gles_guest_rw(cpu, base + (hwaddr)y * stride,
-                                        (uint8_t *)p16 + (size_t)y * rw * 2,
-                                        rw * 2, 1);
+                    gles_present_row(cpu, dst, base + (hwaddr)y * stride, (uint8_t *)p16 + (size_t)y * rw * 2, rw * 2);
                 }
                 gh.presents++;
                 gles_frame_end();
@@ -4825,7 +4830,7 @@ static int gles_present_to_surface(CPUState *cpu, uint32_t base, uint32_t stride
          * refuses GL_RGB on a 'BGRA' surface, and RGBA storage would give GL_DST_ALPHA the wrong value),
          * so it goes through the writeback staging surface on the GPU instead of glReadPixels. */
         if (gh.drawable_rgb && bpp == 4 && bgra && !gles_swizzle) {
-            int staged = gles_present_staged(cpu, base, stride, rw, rh);
+            int staged = gles_present_staged(cpu, dst, stride, rw, rh);
 
             if (staged != 0) {
                 glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, gles_host_fbo(gh.bound_framebuffer));
@@ -4910,8 +4915,7 @@ static int gles_present_to_surface(CPUState *cpu, uint32_t base, uint32_t stride
              * already in the destination's layout. */
             uint8_t *src = gh.readback + (size_t)(rh - 1 - y) * rw * bpp;
 
-            if (gles_guest_rw(cpu, base + (hwaddr)y * stride,
-                                    src, rw * bpp, 1) != 0) {
+            if (gles_present_row(cpu, dst, base + (hwaddr)y * stride, src, rw * bpp) != 0) {
                 if (!gles_guest_fault_pending() && gles_refuse("present:write")) {
                     fprintf(stderr, "[gles] present-surface: write failed at row %u "
                             "(guest 0x%08x)\n", y, base + y * stride);
@@ -7452,7 +7456,7 @@ static bool gles_wb_ios_copy(GLESSurface *s)
  * (~18 ms a 640x1136 frame on the A18). 1 = presented, 0 = unavailable (the caller reads back),
  * -1 = the guest write failed. PURPLISH_GL_PRESENT=2: the first 40 also read back and compare.
  */
-static int gles_present_staged(CPUState *cpu, uint32_t base, uint32_t stride, uint32_t rw, uint32_t rh)
+static int gles_present_staged(CPUState *cpu, const GLESSurface *dst, uint32_t stride, uint32_t rw, uint32_t rh)
 {
     GLESSurface tmp;
     const uint8_t *frame;
@@ -7507,10 +7511,10 @@ static int gles_present_staged(CPUState *cpu, uint32_t base, uint32_t stride, ui
         /* GL's origin is bottom-left, the surface's is top-left. */
         const uint8_t *src = frame + (size_t)(rh - 1 - y) * gh.wb_stride;
 
-        if (gles_guest_rw(cpu, base + (hwaddr)y * stride, (void *)src, rw * 4, 1) != 0) {
+        if (gles_present_row(cpu, dst, dst->base + (hwaddr)y * stride, src, rw * 4) != 0) {
             if (!gles_guest_fault_pending() && gles_refuse("present:write")) {
                 fprintf(stderr, "[gles] present-surface: write failed at row %u (guest 0x%08x)\n",
-                        y, base + y * stride);
+                        y, dst->base + y * stride);
             }
             gles_eagl2_iosurface_unlock(gh.wb_ios, true);
             return -1;
@@ -9397,7 +9401,13 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             }
         }
         uint64_t gp_p0 = GP_T0();
-        int64_t r = gles_present_to_surface(cpu, a[0], a[1], a[2], a[3], a[4]);
+        /* The drawable's memory, held for the call: another thread of the app may let the surface go meanwhile. */
+        __attribute__((cleanup(gles_surface_release))) GLESSurface dst = { .base = a[0] };
+        unsigned dbpp = a[4] == GLES_SURFACE_RGB565 ? 2 : 4;
+        if (a[2] <= 4096 && a[3] <= 4096 && gles_surface_range(a[0], a[1], a[3], a[2] * dbpp)) {
+            gles_surface_hold(cpu, &dst, 0, (uint64_t)(a[3] - 1) * a[1] + (uint64_t)a[2] * dbpp);
+        }
+        int64_t r = gles_present_to_surface(cpu, &dst, a[1], a[2], a[3], a[4]);
         GP_ADD(GP_PRES, gp_p0);
         gh.t_present += gles_t() - t0;
         gles_ctx_stats[gles_ctx_slot(ctx)].present_surface++;

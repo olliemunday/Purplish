@@ -347,6 +347,17 @@ int main() {
             release(b);
         }
     }
+    {   // a present: the drawable's rows are written through a hold taken for the call
+        Surf drawable = create(150, kRed);
+        gl(GLES_OP_DRAWABLE_STORAGE, {kSide, kSide});
+        gl(GLES_ID_glBindFramebuffer, {FRAMEBUFFER, 0});
+        gl(GLES_ID_glViewport, {0, 0, kSide, kSide});
+        gl(GLES_ID_glClearColor, {F(0), F(0), F(1), F(1)});
+        gl(GLES_ID_glClear, {COLOR_BUFFER_BIT});
+        int64_t r = gl(GLES_OP_PRESENT_SURFACE, {drawable.va, kSide * 4, kSide, kSide, GLES_SURFACE_BGRA32});
+        check("present: the frame reaches the drawable", r == 0 && pixel(drawable) == kBlue, pixel(drawable));
+        release(drawable);
+    }
     {   // the reference goes with a rebind, a detach and a delete, however often it was bound
         Surf a = create(120, kGreen), b = create(121, kRed);
         uint32_t t = texture();
