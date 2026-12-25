@@ -160,6 +160,19 @@ void check(const char* what, bool ok, uint32_t got = 0) {
     g_failed += !ok;
 }
 
+// Video frames: a luma plane and a chroma plane in one surface (grey: chroma 128).
+constexpr uint32_t k420v = 0x34323076, kChroma = kSide * kSide;
+void fill_nv12(const Surf& s, uint8_t luma) {
+    std::vector<uint8_t> px((size_t)kChroma * 3 / 2, 128);
+    memset(px.data(), luma, kChroma);
+    g_mem->write(s.va, px.data(), px.size());
+}
+uint8_t luma(const Surf& s) {
+    uint8_t y = 0;
+    g_mem->read(s.va + (kSide / 2) * kSide + kSide / 2, &y, 1);
+    return y;
+}
+
 // ---- GL ----
 uint32_t gen(uint32_t id) {
     uint32_t p = galloc(4);
@@ -177,6 +190,9 @@ uint32_t texture() {
 }
 int64_t bind_surface(const Surf& s) {
     return gl(GLES_OP_BIND_SURFACE, {TEXTURE_2D, s.va, kSide * 4, kSide, kSide, GLES_SURFACE_BGRA32, 0, 0, s.id});
+}
+int64_t bind_nv12(const Surf& s) {
+    return gl(GLES_OP_BIND_SURFACE, {TEXTURE_2D, s.va, kSide, kSide, kSide, k420v, s.va + kChroma, kSide, s.id});
 }
 void unbind_surface() { gl(GLES_OP_BIND_SURFACE, {TEXTURE_2D, 0, 0, 0, 0, 0, 0, 0, 0}); }
 uint32_t framebuffer_on(uint32_t tex) {
@@ -290,6 +306,46 @@ int main() {
         gl(GLES_ID_glDeleteTextures, {1, name});
         check("write: deleting the texture frees the surface's memory", memory.expired());
         release(b);
+    }
+    Surf probe = create(130, 0);
+    fill_nv12(probe, 235);
+    uint32_t video = texture();
+    if (bind_nv12(probe) != 0) {
+        printf("NV12: this GL host does not bind it, not tested\n");
+    } else {
+        {   // sampled after the release: the chroma and luma planes are read again from the held memory
+            Surf out = create(131, 0);
+            const void* old = gm_translate(nullptr, probe.va, false);
+            release(probe);
+            Surf b = successor(132, old);
+            fill_nv12(b, 16);
+            uint32_t got = draw_with(video, out);
+            check("NV12 sample: white, as its own surface", (got & 0xff) > 0xe0 && (got >> 8 & 0xff) > 0xe0, got);
+            release(b);
+            release(out);
+        }
+        for (int gone = 0; gone < 2; gone++) {  // rendered into: the planes are written back
+            Surf a = create(140, 0);
+            fill_nv12(a, 16);
+            uint32_t t = texture();
+            bind_nv12(a);
+            framebuffer_on(t);
+            gl(GLES_ID_glClearColor, {F(1), F(1), F(1), F(1)});
+            gl(GLES_ID_glClear, {COLOR_BUFFER_BIT});
+            const void* old = gm_translate(nullptr, a.va, false);
+            Surf b = a;
+            if (gone) {
+                release(a);
+                b = successor(141, old);
+                fill_nv12(b, 16);
+            }
+            gl(GLES_ID_glFinish, {});
+            if (gone) check("NV12 write: the frame stays out of the new surface", luma(b) == 16, luma(b));
+            else check("NV12 write: the frame reaches its surface", luma(b) > 0xe0, luma(b));
+            uint32_t name = gdata(&t, 4);
+            gl(GLES_ID_glDeleteTextures, {1, name});
+            release(b);
+        }
     }
     {   // the reference goes with a rebind, a detach and a delete, however often it was bound
         Surf a = create(120, kGreen), b = create(121, kRed);
