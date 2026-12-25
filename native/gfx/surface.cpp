@@ -592,6 +592,21 @@ void Gfx::release(Surface& s, UserClientHost* host) {
     }
 }
 
+void Gfx::forgetSpace(const void* space) {
+    std::lock_guard<std::mutex> lk(mu);
+    for (auto it = surfaces.begin(); it != surfaces.end();) {
+        Surface& s = *it->second;
+        uint32_t held = 0;
+        for (auto t = s.tasks.begin(); t != s.tasks.end();)
+            if (t->space == space) { held += t->refs; t = s.tasks.erase(t); } else ++t;
+        for (auto m = s.maps.begin(); m != s.maps.end();)
+            m = m->first->space == space ? s.maps.erase(m) : std::next(m);
+        s.refs -= std::min(held, s.refs);
+        if (held && !s.refs && s.id != 1) it = surfaces.erase(it);
+        else ++it;
+    }
+}
+
 void Gfx::dropHost(UserClientHost* host) {
     std::lock_guard<std::mutex> lk(mu);
     statePages.erase(host);

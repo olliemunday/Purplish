@@ -318,6 +318,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
 #endif
         drained = t.threads.size() == 1;
     }
+    if (k.on_task_mem_gone) k.on_task_mem_gone(t.mem);
     t.mem->clear();
     // Same GuestMem (and per-task code space) for the new image: drop every old block (never
     // filtered). The code-page bits restart empty only when no other thread can still translate.

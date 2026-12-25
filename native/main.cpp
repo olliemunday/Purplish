@@ -1371,8 +1371,13 @@ int main(int argc, char** argv) {
         }
         fprintf(stderr, "ios-user: iOS booting again (warm) at %.1f s\n", since_start());
     };
+    k.on_task_mem_gone = [gfx = std::weak_ptr<gfx::Gfx>(gfxDev)](mem::GuestMem* m) {
+        if (auto g = gfx.lock()) g->forgetSpace(m);
 #ifdef IOS_USER_GLES
-    if (g_gles) k.on_task_mem_gone = [](mem::GuestMem* m) { g_gles->drop_owner(m); };   // gles_service's opaque
+        if (g_gles) g_gles->drop_owner(m);   // gles_service's opaque
+#endif
+    };
+#ifdef IOS_USER_GLES
     if (g_gles) k.on_task_halt = gles_host_wake_gate;
 #endif
     k.on_reboot = [&, argv](int howto) {

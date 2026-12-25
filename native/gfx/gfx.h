@@ -176,6 +176,9 @@ public:
     // `host`'s task took / gave up a reference to s (mu held).
     void retain(Surface& s, UserClientHost* host) { s.task(host).refs++; }
     void release(Surface& s, UserClientHost* host);
+    // A task's address space is gone (exit, kill, or exec, which starts over in the same GuestMem): its mappings
+    // went with it and it gives back its references.
+    void forgetSpace(const void* space);
     // Warm reboot, every guest task gone: framebuffer (id 1) pixels to black, layers off, screen black, as the
     // boot loader leaves a device. Else the next boot's first swap shows the last boot's screen.
     void resetForBoot();

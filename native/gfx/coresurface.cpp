@@ -512,6 +512,7 @@ struct CoreSurfaceClient : UserClient {
                 if (stOutSize) *stOutSize = outCap;
                 int r = infoOut(*s, stOut, stOutSize);
                 if (r) g->surfaces.erase(s->id);
+                else g->retain(*s, caller ? caller : host);
                 return r;
             }
             case 7: case 10: case 14: case 15: case 21:  // YCbCr set/get, bind accel, remove notify: accepted
