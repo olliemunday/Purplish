@@ -106,6 +106,11 @@ else:
 EOF
 }
 
+upright() {   # upright <name>: the whole picture is taller than wide, as the display was when it was taken
+    python3 -I -c 'import struct, sys; w, h = struct.unpack("<II", open(sys.argv[1], "rb").read(8)); sys.exit(w >= h)' \
+        "$SHOTS/$1.raw"
+}
+
 # ---- the guest, in its own pixels (640x960), through the app's "iOS screen" view
 GW=640 GH=960 GX1=0 GY1=0 GX2=0 GY2=0
 find_guest() { read -r GX1 GY1 GX2 GY2 <<<"$(node 'iOS screen')"; [ "${GX2:-0}" -gt 0 ]; }
@@ -292,7 +297,7 @@ boot_checks() {
     result "back from the background: the picture returns" lit back
     sh_ settings put system accelerometer_rotation 0
     sh_ settings put system user_rotation 1; sleep 4; find_guest; wake; shot sideways
-    result "turned sideways: the phone screen stays upright" [ $((GY2 - GY1)) -gt $((GX2 - GX1)) ]
+    result "turned sideways: the phone screen stays upright" upright sideways
     sh_ settings put system user_rotation 0; sleep 4; find_guest
 
     sh_ kill -9 "$(sh_ pidof $PKG:core)"
