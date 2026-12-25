@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # android-app-test.sh: the release app used the way a person uses it, on one emulator, a PASS or FAIL line per check:
 # pick an IPSW in the system's picker, build, Start, Setup, Shut Down, Start, touch, two fingers, Home, lock,
-# volume, sound, the Location switch, the camera, background, rotation, the core dying.
+# volume, sound, no Location switch for an iPod, the camera, Install App, background, rotation, the core dying.
 #
 #   tools/android-app-test.sh <30|36|36-16k> [--apk <release apk>] [--ipsw <iPod4,1 6.1.6 file>] [--keep]
 #
@@ -82,6 +82,7 @@ wait_for() { local end=$((SECONDS + $2)); while ! has "$1"; do [ $SECONDS -lt $e
 # ---- pictures: screencap's raw form, read with nothing but Python's own library
 shot() { A exec-out screencap -p >"$SHOTS/$1.png" 2>/dev/null; A exec-out screencap >"$SHOTS/$1.raw" 2>/dev/null; }
 # pixels stats <name> x1 y1 x2 y2 -> "mean colours" ; pixels changed <name> <name> x1 y1 x2 y2 -> percent
+# pixels find <name> r g b x1 y1 x2 y2 -> "x y percent" of the middle of that colour there ("0 0 0": none)
 pixels() {
     python3 -I - "$SHOTS" "$@" <<'EOF'
 import struct, sys
@@ -100,6 +101,17 @@ def points(img, box):
 if what == 'stats':
     p = list(points(load(a[0]), list(map(int, a[1:]))))
     print(sum(map(sum, p)) // (3 * len(p)), len({(r >> 4, g >> 4, b >> 4) for r, g, b in p}))
+elif what == 'find':
+    colour, box = list(map(int, a[1:4])), list(map(int, a[4:]))
+    w, px = load(a[0])
+    at, all_ = [], 0
+    for y in range(box[1] + 3, box[3] - 2, 7):
+        for x in range(box[0] + 3, box[2] - 2, 7):
+            all_ += 1
+            if all(abs(px[(y * w + x) * 4 + c] - colour[c]) < 12 for c in range(3)):
+                at.append((x, y))
+    n = len(at)
+    print(sum(x for x, y in at) // n if n else 0, sum(y for x, y in at) // n if n else 0, 100 * n // all_)
 else:
     box = list(map(int, a[2:]))
     p, q = list(points(load(a[0]), box)), list(points(load(a[1]), box))
@@ -227,6 +239,34 @@ wait_screenshot() {
 # the core's process has started an AAudio stream (the stream stops again when iOS is silent)
 sound_started() { A logcat -d --pid="$(sh_ pidof $PKG:core)" </dev/null | grep -q 'AAudioStream_requestStart.*returned 0'; }
 
+# Menu, Install App, and that file in the system's picker.
+pick_file() {   # pick_file <name>
+    tap Menu && tap 'Install App' || return 1
+    finger_tap "$1" 5 || { tap 'Show roots' 5 && tap 'Downloads' 5 && finger_tap "$1" 10; }
+}
+# From Home's first page: tools/android-app-test-ipa.sh's app (a magenta icon, a green screen) is installed, found
+# and opened, and a file that is no app is refused in words.
+install_checks() {
+    local n x y part
+    result "install: the system's picker gives the app an IPA" pick_file 'Test App.ipa'
+    sleep 8
+    for n in 1 2 3; do
+        shot installed
+        read -r x y part <<<"$(pixels find installed 255 0 255 "$GX1" "$GY1" "$GX2" "$GY2")"
+        [ "$part" -gt 0 ] && break
+        gswipe 560 500 80 500 200; sleep 3   # (no Home here: on an awake Home it goes to search)
+    done
+    [ "$part" -gt 0 ] && pass "install: the app's icon is on Home" || { fail "install: the app's icon is on Home"; return; }
+    tap_xy "$x" "$y"; sleep 6; shot app
+    read -r x y part <<<"$(pixels find app 0 255 0 "$GX1" "$GY1" "$GX2" "$GY2")"
+    [ "$part" -ge 80 ] && pass "install: the app opens" || fail "install: the app opens" "see $SHOTS/app.png"
+    tap Home; sleep 2
+    pick_file 'Not an App.ipa' || fail "install: the picker shows the file that is no app"
+    result "install: a file that is no app is refused in words" wait_for 'This file is not an app.*' 15
+    shot refused
+    tap OK; tap Home; sleep 2
+}
+
 # ---- the checks that need a running guest (under tools/bootlock.sh)
 start_guest() {   # start_guest <what>
     tap Start 15 || die "$1: there is a Start button"
@@ -288,11 +328,10 @@ boot_checks() {
     two 450 1000 630 1200 200 650 880 1550; sleep 3; shot pinched
     changed_by "two fingers: a pinch zooms the screenshot just taken" photo pinched 20
 
-    # An iPod touch has no GPS, so here only the switch and Android's permission can be seen.
-    result "location: not asked for before the switch" not granted ACCESS_FINE_LOCATION
-    tap Menu; tap 'Location'
-    result "location: the switch asks Android" tap "$WHILE_USING" 10
-    result "location: allowed" granted ACCESS_FINE_LOCATION
+    # An iPod touch has no GPS: its menu has no Location switch.
+    tap Menu
+    if wait_for 'Silent' 10 && ! has 'Location'; then pass "location: no switch for an iPod touch"
+    else fail "location: no switch for an iPod touch"; fi
     sh_ input keyevent BACK; sleep 1
 
     tap Home; sleep 2; gtap 548 124
@@ -300,7 +339,10 @@ boot_checks() {
     tap "$WHILE_USING" 4 >/dev/null 2>&1   # the microphone, if Camera wants it too
     sleep 8; shot camera
     result "camera: iOS shows a picture from it" lit camera
+    # iOS's own question, whether Camera may use the location, would stay over Home: "Don't Allow"
+    gtap 184 628; sleep 2
     tap Home; sleep 2
+    install_checks
 
     tap 'Sleep/Wake'; sleep 1
     result "sound: iOS's sounds start an AAudio stream" sound_started
@@ -372,6 +414,12 @@ size=$(wc -c <"$IPSW" | tr -d ' ')
 [ "$(sh_ stat -c %s "/sdcard/Download/$NAME" 2>/dev/null)" = "$size" ] || A push "$IPSW" "/sdcard/Download/$NAME" >/dev/null ||
     die "the IPSW goes into Download"
 sh_ am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Download/$NAME" >/dev/null
+
+"$ROOT/tools/android-app-test-ipa.sh" "$SHOTS/Test App.ipa" || die "the test IPA builds" "it needs Xcode's clang and ldid"
+echo 'not an app' >"$SHOTS/Not an App.ipa"
+for f in 'Test App.ipa' 'Not an App.ipa'; do
+    A push "$SHOTS/$f" "/sdcard/Download/$f" >/dev/null || die "the test IPA goes into Download"
+done
 
 tap 'Add from IPSW File' || die "the picker opens"
 find_touch || fail "the emulator's touchscreen is found"
