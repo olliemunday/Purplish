@@ -26,6 +26,9 @@
 #else
 #include "plat/jitmem.h"    // the pool's RW + RX views, and give-back
 #include "plat/meminfo.h"   // the governor's footprint and available memory
+#ifndef __APPLE__
+#include "plat/hostinfo.h"  // RAM size, for the default pool
+#endif
 #endif
 #include <sys/mman.h>
 #include <TargetConditionals.h>
@@ -488,7 +491,8 @@ bool map_jit_region(size_t size, void** rx, void** rw) {
 void gov_start();   // JIT memory governor (below), started once the pool is up
 
 // Shared pool: prepared once (iOS: before the debugger detaches), handed out in slices.
-// IOSUSER_JIT_POOL_MB: pool size (iOS default 192; macOS default off = one region per chunk).
+// IOSUSER_JIT_POOL_MB: pool size (iOS default 192, its app always sets one; Linux and Android by RAM; macOS default
+// off = one region per chunk).
 // Any size works: every JIT chunk has helpers within B/BL range and far block links fall back to
 // the dispatcher, so a space's chunks need not be within B/BL range. Placement still keeps most
 // links direct: a new chunk goes to the free slice nearest the space's current chunk, and big
@@ -526,7 +530,12 @@ struct Pool {
     void setup() {
         if (init) return;
         init = true;
-#if PURPLISH_PHONE_HOST
+#ifndef __APPLE__
+        // No app picks a size here, so by the host's RAM, in the iPhone app's steps (auto_pool_mb, apprt/ios/main.mm).
+        // 192 MB is not enough for arm64 iOS 9 and 10: the boot ran out of code memory and exited.
+        const int gb = (int)((plat::ram_bytes() + (512ull << 20)) >> 30);
+        size_t mb = gb >= 6 ? 512 : gb >= 3 ? 384 : gb >= 2 ? 256 : 128;
+#elif PURPLISH_PHONE_HOST
         size_t mb = 192;
 #else
         size_t mb = 0;
