@@ -62,6 +62,7 @@ struct Surface {
     uint8_t* hostBase() const { return hostMem.get(); }
 #endif
     uint32_t hostSize = 0, stateOff = 0;
+    uint64_t serial = 0;    // names the memory above, or wrapAlias: a new one for each allocation (Gfx::hold)
     std::map<UserClientHost*, uint32_t> maps;
     // Private backing (wrapped surfaces, standalone test): pixels in one task's guest memory.
     UserClientHost* owner = nullptr;  // whose address space holds the pixels
@@ -179,6 +180,10 @@ public:
     // A task's address space is gone (exit, kill, or exec, which starts over in the same GuestMem): its mappings
     // went with it and it gives back its references.
     void forgetSpace(const void* space);
+    // A GPU binding's reference to surface memory (gles_host.h GuestMemory::hold): the backing of `space`'s
+    // mapping at [va, va + len) stays until unhold, whatever the task releases or unmaps.
+    void* hold(const void* space, uint32_t id, uint32_t va, uint32_t len, void** host, uint64_t* serial);
+    static void unhold(void* hold);
     // Warm reboot, every guest task gone: framebuffer (id 1) pixels to black, layers off, screen black, as the
     // boot loader leaves a device. Else the next boot's first swap shows the last boot's screen.
     void resetForBoot();

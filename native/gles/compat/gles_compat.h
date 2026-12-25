@@ -66,6 +66,9 @@ typedef struct CPUState {
     int (*rw)(void *opaque, uint32_t va, void *buf, size_t len, bool write);
     /* Host pointer of guest VA va, valid for the rest of va's page, or NULL. */
     void *(*translate)(void *opaque, uint32_t va, bool write);
+    /* A reference to IOSurface memory, for a binding that outlives the call (gles_host.h GuestMemory). */
+    void *(*hold)(void *opaque, uint32_t id, uint32_t va, uint32_t len, void **host, uint64_t *serial);
+    void (*unhold)(void *hold);
 } CPUState;
 
 static inline int gles_compat_rw(CPUState *cpu, vaddr va, void *buf, size_t len, bool write)

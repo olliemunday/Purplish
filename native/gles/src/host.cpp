@@ -128,7 +128,7 @@ bool Host::handle_call(const GuestMemory& mem, uint32_t guest_call) {
             memcpy(&op, q + 4, 4);
             if (op == 0x1000 || op == 0x1001) ph();   // GLES_OP_PRESENT / GLES_OP_PRESENT_SURFACE
         }
-        CPUState cpu{mem.opaque, mem.rw, mem.translate};
+        CPUState cpu{mem.opaque, mem.rw, mem.translate, mem.hold, mem.unhold};
         retval = gles_ios_call(&cpu, q + 4);
         {
             uint32_t op;
@@ -184,7 +184,7 @@ int Host::writeback(const GuestMemory& mem, uint32_t base) {
     GateCall gate(mem.killed);   // no GL while the app is not active
     if (!gate.open) return 0;
 #endif
-    CPUState cpu{mem.opaque, mem.rw, mem.translate};
+    CPUState cpu{mem.opaque, mem.rw, mem.translate, mem.hold, mem.unhold};
     return gles_ios_writeback(&cpu, base);
 }
 void Host::reset() { gles_ios_reset(); }

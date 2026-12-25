@@ -509,6 +509,13 @@ typedef struct {
     uint8_t *shadow;
     /* gles_refresh_surfaces: the check epoch and time this surface's memory was last compared. */
     uint64_t checked_epoch, checked_ns;
+    /* The surface memory this binding holds (gles_surface_hold), as the GPU's mapping holds it whatever
+     * the app releases or unmaps: pages[] point into it and `host` is base's byte. NULL: the pages are
+     * found through the page tables. serial names the memory, and stays when a detached record lets go. */
+    void *hold;
+    void (*unhold)(void *);
+    uint8_t *host;
+    uint64_t serial;
     ram_addr_t pages[];
 } GLESSurface;
 
@@ -6201,6 +6208,27 @@ static bool gles_surface_nv12(unsigned w, unsigned h, uint32_t format,
     return true;
 }
 
+/* One plane of surface s, from the memory it holds or else through the caller's address space. */
+static bool gles_surface_plane(CPUState *cpu, const GLESSurface *s, uint32_t va, uint32_t stride,
+                               unsigned rows, unsigned rowbytes, uint8_t *dst)
+{
+    if (!s->hold) return gles_surface_read(cpu, va, stride, rows, rowbytes, dst);
+    for (unsigned row = 0; row < rows; row++) {
+        memcpy(dst + (size_t)row * rowbytes, s->host + (va - s->base) + (size_t)row * stride, rowbytes);
+    }
+    return true;
+}
+
+static bool gles_surface_read_nv12(CPUState *cpu, const GLESSurface *s, uint8_t *bgra)
+{
+    unsigned w = s->width, h = s->height;
+    g_autofree uint8_t *planes = g_malloc((size_t)w * h * 3 / 2);
+
+    return gles_surface_plane(cpu, s, s->base, s->stride, h, w, planes) &&
+        gles_surface_plane(cpu, s, s->uv, s->uvstride, h / 2, w, planes + (size_t)w * h) &&
+        gles_surface_nv12(w, h, s->format, planes, bgra);
+}
+
 /* Render targets use the same BT.601 ranges as imported camera surfaces.
  * Average the four RGB pixels before subsampling each chroma pair. */
 static bool gles_bgra_to_nv12(unsigned w, unsigned h, bool full,
@@ -6241,12 +6269,43 @@ static bool gles_bgra_to_nv12(unsigned w, unsigned h, bool full,
  * 8C148: the 32-bit orders, the two packed 16-bit RGBA orders, the opaque 16-bit pair)
  * plus the 8-bit masks CoreAnimation builds at runtime. */
 static int gles_surface_flush(CPUState *cpu, uint32_t base);
+static int gles_surface_flush_memory(CPUState *cpu, uint32_t base, uint64_t serial);
+
+
+static void gles_surface_release(GLESSurface *s)
+{
+    if (s->hold) s->unhold(s->hold);
+    s->hold = NULL;
+    s->host = NULL;
+}
 
 static void gles_surface_free(gpointer p)
 {
     GLESSurface *s = p;
-    if (s) g_free(s->shadow);
+    if (s) {
+        g_free(s->shadow);
+        gles_surface_release(s);
+    }
     g_free(s);
+}
+
+static void gles_surface_autofree(GLESSurface **s)
+{
+    if (*s) gles_surface_free(*s);
+}
+
+/* Takes a hold on the `span` bytes at s->base, if they are a surface's (by its kernel ID, 0: by address). */
+static void gles_surface_hold(CPUState *cpu, GLESSurface *s, uint32_t id, uint64_t span)
+{
+    void *host = NULL;
+    uint64_t serial = 0;
+
+    if (!cpu || !cpu->hold || !s->base || !span || span > UINT32_MAX) return;
+    s->hold = cpu->hold(cpu->opaque, id, s->base, (uint32_t)span, &host, &serial);
+    if (!s->hold) return;
+    s->unhold = cpu->unhold;
+    s->host = host;
+    s->serial = serial;
 }
 
 /*
@@ -6809,6 +6868,7 @@ static bool gles_surface_mapped(CPUState *cpu, GLESSurface *s)
     unsigned last = s->npages - 1;
     ram_addr_t now;
 
+    if (s->hold) return true;       /* the binding's own memory: the app's mapping is not what is read */
     for (unsigned i = 0; i < s->npages; i++) {
         size_t page = s->pages[i] >> TARGET_PAGE_BITS;
 
@@ -6915,7 +6975,7 @@ static bool gles_surface_same(const GLESSurface *a, const GLESSurface *b)
 {
     return a->npages && a->npages == b->npages && a->base == b->base && a->stride == b->stride &&
         a->width == b->width && a->height == b->height && a->format == b->format &&
-        a->window == b->window &&
+        a->window == b->window && a->serial == b->serial &&
         !memcmp(a->pages, b->pages, a->npages * sizeof(ram_addr_t));
 }
 
@@ -7023,6 +7083,7 @@ static int64_t gles_bind_surface(CPUState *cpu, const uint32_t *a, uint32_t id)
         GLESSurface *s = gh.surfaces ? g_hash_table_lookup(gh.surfaces, GUINT_TO_POINTER(texture)) : NULL;
         if (s && s->npages && !s->dirty) {
             s->detached = true;         /* the texture still holds the surface's pixels */
+            gles_surface_release(s);    /* and no longer the surface */
         } else if (s) {                 /* rendered pixels that never reach the guest, as on detach */
             g_hash_table_remove(gh.surfaces, GUINT_TO_POINTER(texture));
         }
@@ -7051,15 +7112,25 @@ static int64_t gles_bind_surface(CPUState *cpu, const uint32_t *a, uint32_t id)
         gles_debug_texture(target);
         return -1;
     }
-    if (gles_surface_flush(cpu, a[1])) return -1;     /* a rendered alias: its pixels are on the host */
-
     unsigned npages = gles_surface_npages(a[1], a[2], w, h, bpp, nv12);
-    g_autofree GLESSurface *surface = g_malloc0(sizeof(GLESSurface) + npages * sizeof(ram_addr_t));
+    __attribute__((cleanup(gles_surface_autofree)))
+    GLESSurface *surface = g_malloc0(sizeof(GLESSurface) + npages * sizeof(ram_addr_t));
     surface->base = a[1]; surface->stride = a[2]; surface->width = w; surface->height = h;
     surface->format = fmt; surface->uv = a[6]; surface->uvstride = a[7]; surface->target = target;
     surface->window = window;
     surface->npages = npages;
-    if (npages) {
+    /* NV12 is one range too: the chroma plane follows the luma in the same surface. */
+    if (nv12 ? h >= 2 && a[6] >= a[1] : npages != 0) {
+        uint64_t luma = (uint64_t)(h - 1) * a[2] + (nv12 ? w : (uint64_t)w * bpp);
+        uint64_t chroma = nv12 ? (uint64_t)(a[6] - a[1]) + (uint64_t)(h / 2 - 1) * a[7] + w : 0;
+        gles_surface_hold(cpu, surface, id, MAX(luma, chroma));
+    }
+    /* A rendered alias: its pixels are on the host. */
+    if (gles_surface_flush_memory(cpu, a[1], surface->serial)) return -1;
+    if (surface->hold) {
+        uintptr_t first = (uintptr_t)surface->host - (surface->base & ~TARGET_PAGE_MASK);
+        for (unsigned i = 0; i < npages; i++) surface->pages[i] = first + (ram_addr_t)i * TARGET_PAGE_SIZE;
+    } else if (npages) {
         int r = gles_surface_resolve(cpu, id, surface);
         if (r < 0) return -1;                   /* reissued once the page is in */
         if (r > 0) surface->npages = 0;         /* not RAM: re-read through the MMU at every draw */
@@ -7070,6 +7141,12 @@ static int64_t gles_bind_surface(CPUState *cpu, const uint32_t *a, uint32_t id)
         WSTAT(1);
         gp_cnt[GP_HIT]++;
         gles_trace_surface(cpu, old, texture, id, "cache-hit", NULL);
+        if (!old->hold && surface->hold) {      /* detached: it holds the surface again */
+            old->hold = surface->hold;
+            old->unhold = surface->unhold;
+            old->host = surface->host;
+            surface->hold = NULL;
+        }
         old->detached = false;  /* the same memory, unwritten since it was uploaded: the texture is current */
         return 0;
     }
@@ -7105,10 +7182,7 @@ static int64_t gles_bind_surface(CPUState *cpu, const uint32_t *a, uint32_t id)
             gles_debug_texture(target);
             return -1;
         }
-        g_autofree uint8_t *planes = g_malloc((size_t)w * h * 3 / 2);
-        if (!gles_surface_read(cpu, a[1], a[2], h, w, planes) ||
-            !gles_surface_read(cpu, a[6], a[7], h / 2, w, planes + (size_t)w * h) ||
-            !gles_surface_nv12(w, h, fmt, planes, pixels)) {
+        if (!gles_surface_read_nv12(cpu, surface, pixels)) {
             if (!gles_guest_fault_pending()) {
                 gles_refuse("surface:read:%s", gles_fourcc(fmt, fourcc));
                 gles_debug_texture(target);
@@ -7599,6 +7673,11 @@ static int gles_surface_writeback_1(CPUState *cpu, GLuint texture, GLESSurface *
             const uint8_t *src = planes + (plane ? (size_t)s->width * s->height : 0);
             if (!gles_surface_range(bases[plane], strides[plane], rows, s->width)) return -1;
             for (unsigned row = 0; row < rows; row++) {
+                if (s->hold) {
+                    memcpy(s->host + (bases[plane] - s->base) + (size_t)row * strides[plane],
+                           src + (size_t)row * s->width, s->width);
+                    continue;
+                }
                 for (unsigned done = 0; done < s->width;) {
                     vaddr va = bases[plane] + row * strides[plane] + done;
                     unsigned in = va & ~TARGET_PAGE_MASK;
@@ -7688,7 +7767,8 @@ static int gles_surface_store(CPUState *cpu, GLuint texture, GLESSurface *s, con
         unsigned from = s->window ? s->height - 1 - row : row;
         const uint8_t *src = pixels + (size_t)from * pitch;
         if (!s->npages) {
-            if (gles_guest_rw(cpu, s->base + row * s->stride, (uint8_t *)src, s->width * bpp, 1)) return -1;
+            if (s->hold) memcpy(s->host + (size_t)row * s->stride, src, s->width * bpp);
+            else if (gles_guest_rw(cpu, s->base + row * s->stride, (uint8_t *)src, s->width * bpp, 1)) return -1;
             continue;
         }
         uint64_t off = (s->base & ~TARGET_PAGE_MASK) + (uint64_t)row * s->stride;
@@ -7716,6 +7796,12 @@ static int gles_surface_store(CPUState *cpu, GLuint texture, GLESSurface *s, con
  * is reissued and the rest stays dirty. */
 static int gles_surface_flush(CPUState *cpu, uint32_t base)
 {
+    return gles_surface_flush_memory(cpu, base, 0);
+}
+
+/* The same, and also those holding the memory `serial` names, which may have been mapped elsewhere. */
+static int gles_surface_flush_memory(CPUState *cpu, uint32_t base, uint64_t serial)
+{
     GHashTableIter it;
     gpointer key, value;
 
@@ -7723,7 +7809,7 @@ static int gles_surface_flush(CPUState *cpu, uint32_t base)
     g_hash_table_iter_init(&it, gh.surfaces);
     while (g_hash_table_iter_next(&it, &key, &value)) {
         GLESSurface *s = value;
-        if (s->dirty && (!base || s->base == base) &&
+        if (s->dirty && (!base || s->base == base || (serial && s->serial == serial)) &&
             gles_surface_writeback(cpu, GPOINTER_TO_UINT(key), s)) return -1;
     }
     return 0;
@@ -7834,6 +7920,15 @@ static bool gles_refresh_surfaces_1(CPUState *cpu)
                 if (gles_surface_reload(surface)) { ok = false; break; }
                 continue;
             }
+#if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_ANGLE)
+            if (surface->hold) {        /* NV12: read again from the memory it holds */
+                g_autofree uint8_t *pixels = g_malloc((size_t)surface->width * surface->height *
+                                                      gles_surface_pixel_bytes(surface->format));
+                if (!gles_surface_read_nv12(cpu, surface, pixels) ||
+                    gles_surface_upload(surface, GLES_SURFACE_BGRA32, pixels)) { ok = false; break; }
+                continue;
+            }
+#endif
             uint32_t a[] = { targets[t] | (surface->window ? GLES_SURFACE_WINDOW_ORDER : 0), surface->base, surface->stride,
                 surface->width, surface->height, surface->format, surface->uv, surface->uvstride };
             if (gles_bind_surface(cpu, a, 0)) { ok = false; break; }

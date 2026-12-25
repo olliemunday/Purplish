@@ -255,6 +255,47 @@ uint32_t Gfx::allocState(UserClientHost* host) {
     return a;
 }
 
+static std::atomic<uint64_t> g_serial{0};   // Surface::serial
+
+void* Gfx::hold(const void* space, uint32_t id, uint32_t va, uint32_t len, void** host, uint64_t* serial) {
+    auto in = [&](uint32_t start, uint64_t size) { return start && va >= start && (uint64_t)va + len <= start + size; };
+    // va's byte in s, sharing ownership of the memory it is in; null when the range is not in a mapping of s here.
+    auto at = [&](Surface& s) -> std::shared_ptr<uint8_t> {
+        if (s.hasHost()) {
+            for (auto& t : s.tasks)
+                if (t.space == space && in(t.addr, s.hostSize)) {
+#ifdef IOS_USER_SOFT_MMU
+                    return std::shared_ptr<uint8_t>(s.memObj, s.hostBase() + (va - t.addr));
+#else
+                    return std::shared_ptr<uint8_t>(s.hostMem, s.hostBase() + (va - t.addr));
+#endif
+                }
+        }
+        if (!s.wrapAlias) return {};
+        const uint64_t size = s.wrapAliasLen - s.wrapDelta;   // wrapped: the client's own pages, through the alias
+        auto alias = [&](uint32_t start) {
+            return std::shared_ptr<uint8_t>(s.wrapAlias, s.wrapAlias.get() + s.wrapDelta + (va - start));
+        };
+        if (s.owner && s.owner->space == space && in(s.address, size)) return alias(s.address);
+        for (auto& v : s.views)
+            if (v.space == space && in(v.addr, size)) return alias(v.addr);
+        return {};
+    };
+    std::lock_guard<std::mutex> lk(mu);
+    std::shared_ptr<uint8_t> p;
+    Surface* found = nullptr;
+    auto named = surfaces.find(id);
+    if (named != surfaces.end() && (p = at(*named->second))) found = named->second.get();
+    for (auto it = surfaces.begin(); !found && it != surfaces.end(); ++it)
+        if ((p = at(*it->second))) found = it->second.get();
+    if (!found) return nullptr;
+    *host = p.get();
+    *serial = found->serial;
+    return new std::shared_ptr<uint8_t>(std::move(p));
+}
+
+void Gfx::unhold(void* hold) { delete static_cast<std::shared_ptr<uint8_t>*>(hold); }
+
 bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
     if (!host) return false;
 #ifdef IOS_USER_SOFT_MMU
@@ -269,6 +310,7 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
             if (!s.memObj || !s.memObj->host_ptr()) { s.memObj.reset(); return false; }
             s.hostSize = total;
             s.stateOff = px;
+            s.serial = ++g_serial;
         }
         if (!s.maps.count(host)) {
             Surface::Task& t = s.task(host);
@@ -293,6 +335,7 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
 #endif
             s.hostSize = total;
             s.stateOff = px;
+            s.serial = ++g_serial;
         }
         if (!s.maps.count(host)) {
             Surface::Task& t = s.task(host);
@@ -331,6 +374,7 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
             s.wrapAlias = std::shared_ptr<uint8_t>((uint8_t*)p, [hlen](uint8_t* q) { SURF_UNVIEW(q, hlen); });
             s.wrapAliasLen = hlen;
             s.wrapDelta = delta;
+            s.serial = ++g_serial;
         }
     }
     if (s.owner != host) {
