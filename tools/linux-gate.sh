@@ -30,7 +30,7 @@ KNOWN_KQUEUE='  poll kq drained, before kevent: not readable
 TESTS="alias_test guest_mem_test jit_test jitmem_test meminfo_test file_abi_test events_test kqueue_test seed_test
 plist_file_test plist_test servers_test install_queue_test net_test sock_abi_test xattr_test names_test siri_test apptapp_test pty_test
 thread_test ipsw_test h264_test aac_test services_test crypto_test errno_test hostinfo_test http_test
-gles_regex_test gles_scenes gles_pvrtc host_logic_test host_out_test sdl_demo
+gles_regex_test gles_scenes gles_pvrtc gles_surface_hold host_logic_test host_out_test sdl_demo
 camera_host_test host_in_test api_input_test overlay_import"
 
 # --- inside Linux ---------------------------------------------------------------------------------------------
@@ -103,6 +103,7 @@ port_tests() {
     par gles_regex 60 ./gles_regex_test
     par gles_scenes 100 "$ROOT/native/plat/tests/gles_scenes.sh" ./gles_scenes "$D" @T@
     par gles_pvrtc 100 ./gles_pvrtc --budget
+    par gles_surface_hold 60 ./gles_surface_hold
     par guestfs 120 ./guestfs_test
     par host_logic 200 ./host_logic_test
     par host_out 60 ./host_out_test

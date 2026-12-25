@@ -141,6 +141,17 @@ std::weak_ptr<void> release(const Surf& s) {
     g_gfx->surfaces.erase(s.id);
     return memory;
 }
+// The next surface made after `a` went: tried again until the freed memory is handed out to it once more, so that
+// an old host pointer names it. That happens at once on Apple (the host pointer is the guest address); with soft
+// memory the freed frames come back from the pool after a few rounds, and never while something holds them.
+Surf successor(uint32_t id, const void* old_host) {
+    Surf s = create(id, kRed);
+    for (int i = 0; i < 64 && gm_translate(nullptr, s.va, false) != old_host; i++) {
+        release(s);
+        s = create(id, kRed);
+    }
+    return s;
+}
 uint32_t pixel(const Surf& s) { return rd32(s.va + (kSide / 2) * kSide * 4 + kSide / 2 * 4); }
 void check(const char* what, bool ok, uint32_t got = 0) {
     printf("%-64s %s", what, ok ? "ok" : "FAIL");
@@ -252,8 +263,9 @@ int main() {
         Surf a = create(100, kGreen), out = create(101, 0);
         uint32_t t = texture();
         bind_surface(a);
+        const void* old = gm_translate(nullptr, a.va, false);
         release(a);
-        Surf b = create(102, kRed);
+        Surf b = successor(102, old);
         check("sample: the new surface is at the old address", b.va == a.va, b.va);
         uint32_t got = draw_with(t, out);
         check("sample: the texture still shows its own surface", got == kGreen, got);
@@ -268,8 +280,9 @@ int main() {
         framebuffer_on(t);
         gl(GLES_ID_glClearColor, {F(0), F(0), F(1), F(1)});
         gl(GLES_ID_glClear, {COLOR_BUFFER_BIT});
+        const void* old = gm_translate(nullptr, a.va, false);
         std::weak_ptr<void> memory = release(a);
-        Surf b = create(111, kRed);
+        Surf b = successor(111, old);
         check("write: the new surface is at the old address", b.va == a.va, b.va);
         gl(GLES_ID_glFinish, {});
         check("write: the frame stays out of the new surface", pixel(b) == kRed, pixel(b));
