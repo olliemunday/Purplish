@@ -6,7 +6,8 @@
 #   tools/android-app-test.sh <30|36|36-16k> [--apk <release apk>] [--ipsw <iPod4,1 6.1.6 file>] [--keep]
 #
 # The app's data on that emulator is cleared, so it has an AVD of its own (purplish-apptest-<kind>). Nothing is
-# downloaded: the download button is never pressed, and PURPLISH_URL_PREFIX points the tool at a closed local port.
+# downloaded: the emulator's network is off, the download button is never pressed, and PURPLISH_URL_PREFIX points
+# the tool at a closed local port.
 # The guest boots run under tools/bootlock.sh. The pictures and logs stay in OUT; look at them.
 # --phase build stops when iOS is built, before anything boots (with --keep, to go on by hand).
 #
@@ -20,7 +21,7 @@ SELF=$ROOT/tools/android-app-test.sh
 PKG=org.purplish.app
 DATA=/data/data/$PKG
 NAME=iPod4,1_6.1.6_10B500_Restore.ipsw
-usage() { sed -n '2,12p' "$SELF" >&2; exit 2; }
+usage() { sed -n '2,15p' "$SELF" >&2; exit 2; }
 
 KIND= APK= IPSW= KEEP=0 PHASE=
 while [ $# -gt 0 ]; do
@@ -391,6 +392,9 @@ sh_ wm size 1080x2400; sh_ wm density 420
 sh_ settings put system screen_off_timeout 1800000
 sh_ settings put secure immersive_mode_confirmations confirmed
 for k in window_animation_scale transition_animation_scale animator_duration_scale; do sh_ settings put global $k 0; done
+# iOS has servers of its own to talk to (Apple's): the emulator is offline for the whole run. adb needs no network.
+sh_ svc wifi disable; sh_ svc data disable; sleep 3
+case $(sh_ ping -c 1 -W 2 8.8.8.8 2>&1) in *unreachable*) ;; *) die "the emulator is offline" ;; esac
 
 sh_ pm clear $PKG >/dev/null 2>&1
 A install -r -d "$APK" >"$SHOTS/install.log" 2>&1 || die "the APK installs" "$SHOTS/install.log"
