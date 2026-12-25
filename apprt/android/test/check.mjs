@@ -5,6 +5,8 @@
 //   node apprt/android/test/check.mjs "ws://127.0.0.1:7341/?token=$TOKEN" [--tap x,y] [--swipe x0,y0,x1,y1]
 //        [--png out.png] [--lit <seconds>] [--home] [--hold power,4000] [--before out.png] [--quit]
 //   --lit: first wait until most of the screen is lit (a boot), at most that long.
+//   --wake: with --lit, press Home while the screen is dark (iOS lets the lock screen sleep), and take any picture
+//           that is more than a boot logo: the charging lock screen is mostly black.
 //   --home: then press Home (wakes a sleeping screen). --hold: then hold a button for that many milliseconds.
 //   --before: a PNG taken before the tap or swipe.
 //   Unlocking an iPhone 5 (640x1136): --home --swipe 115,1039,600,1039
@@ -53,10 +55,12 @@ try {
     const lit = () => {
       let n = 0, on = 0;
       for (let i = 0; i < c.pixels.length; i += 4 * 97, n++) if (c.pixels[i] + c.pixels[i + 1] + c.pixels[i + 2] > 30) on++;
-      return on > n * 0.3;
+      return on > n * (rest.includes('--wake') ? 0.05 : 0.3);
     };
     const t0 = Date.now();
+    let pressed = 0;
     while (!lit()) {
+      if (rest.includes('--wake') && Date.now() - pressed > 8000) { await c.press('home'); pressed = Date.now(); }
       if (Date.now() - t0 > Number(opt('--lit')) * 1000) fail('screen not lit');
       await sleep(500);
     }

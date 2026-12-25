@@ -634,7 +634,7 @@ part_real() {
     }
     lit() {   # a lit screen from a core that may not serve its API yet; then time for iOS to settle
         local n=0
-        until frame --lit 150; do n=$((n + 1)); [ $n -lt 30 ] || return 1; sleep 5; done
+        until frame --lit 150 --wake; do n=$((n + 1)); [ $n -lt 30 ] || return 1; sleep 5; done
         sleep 10
     }
     fresh
@@ -643,7 +643,7 @@ part_real() {
     expect "the real core starts" "activity: running, pid [0-9]+" 40 || return
     pid=$(corepid)
     sleep 5
-    frame --lit 150 && pass "  and its screen lights up" || fail "  no lit frame (check.mjs by hand says why)"
+    frame --lit 150 --wake && pass "  and its screen lights up" || fail "  no lit frame (check.mjs by hand says why)"
     logged "  before_boot set the installer up" "ipa-server. listening" 1 30
     home
     sleep 10
