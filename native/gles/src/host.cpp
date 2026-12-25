@@ -43,7 +43,8 @@ static std::atomic<bool> g_live{false};
 // app (gpus_ReturnNotPermittedKillClient). gles_host_set_app_active(0) (the app, from willResignActive /
 // didEnterBackground) blocks new calls and waits for the ones in flight; each finishes its own context's
 // work (glFinish) before leaving. gles_host_set_app_active(1) (didBecomeActive) releases the blocked
-// guest threads. Before the first call the app counts as active.
+// guest threads. A blocked thread whose task is killed leaves without running its call
+// (gles_host_wake_gate). Before the first call the app counts as active.
 static std::mutex g_gate_mu;
 static std::condition_variable g_gate_cv;
 static bool g_app_active = true;
@@ -63,24 +64,35 @@ extern "C" void gles_host_set_app_active(int active) {
         fprintf(stderr, "[gles] app inactive: %d GL call(s) still running after 2 s\n", g_in_flight);
 }
 
+extern "C" void gles_host_wake_gate() {
+    { std::lock_guard<std::mutex> l(g_gate_mu); }   // a waiter has read its task's flag or is in the wait
+    g_gate_cv.notify_all();
+}
+
 struct GateCall {
-    GateCall() {
+    bool open = false;   // false: the task was killed while waiting, the call must not run
+    explicit GateCall(const std::atomic<bool>* killed) {
         std::unique_lock<std::mutex> l(g_gate_mu);
         if (!g_app_active) {
             static std::atomic<uint64_t> blocked{0};
             uint64_t n = ++blocked;
             if (!(n & (n - 1))) fprintf(stderr, "[gles] app inactive: GL call blocked until active (%llu so far)\n",
                                         (unsigned long long)n);
+            g_gate_cv.wait(l, [killed] { return g_app_active || (killed && killed->load()); });
+            if (killed && killed->load()) return;
         }
-        g_gate_cv.wait(l, [] { return g_app_active; });
+        open = true;
         g_in_flight++;
     }
     ~GateCall() {
+        if (!open) return;
         std::unique_lock<std::mutex> l(g_gate_mu);
         if (!g_app_active) glFinish();   // this thread's current context: submit + complete before backgrounding
         if (--g_in_flight == 0) g_gate_cv.notify_all();
     }
 };
+#else
+extern "C" void gles_host_wake_gate() {}
 #endif
 
 Host::Host(Config cfg) {
@@ -103,7 +115,8 @@ bool Host::handle_call(const GuestMemory& mem, uint32_t guest_call) {
     uint32_t number;
     memcpy(&number, q, 4);
 #ifdef GLES_HOST_EAGL2
-    GateCall gate;   // blocks here while the app is not active (see gles_host_set_app_active)
+    GateCall gate(mem.killed);   // blocks here while the app is not active (see gles_host_set_app_active)
+    if (!gate.open) return false;
 #endif
     auto* perf_hook = gles_perf_hook;
     auto perf_t0 = perf_hook ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -168,7 +181,8 @@ void Host::set_lazy_flush(bool on) { gles_ios_set_lazy_flush(on); }
 void Host::set_framebuffer_fetch(bool on) { gles_ios_set_framebuffer_fetch(on); }
 int Host::writeback(const GuestMemory& mem, uint32_t base) {
 #ifdef GLES_HOST_EAGL2
-    GateCall gate;   // no GL while the app is not active
+    GateCall gate(mem.killed);   // no GL while the app is not active
+    if (!gate.open) return 0;
 #endif
     CPUState cpu{mem.opaque, mem.rw, mem.translate};
     return gles_ios_writeback(&cpu, base);

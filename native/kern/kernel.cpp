@@ -933,6 +933,7 @@ void Kernel::exit_task_locked(Task& t, int code, bool set_status) {
     if (ipc::targeted_wake(ipc::kSiteExitTask)) ipc.cv.notify_owner(nullptr, &t, ipc::kWakeTaskAll | ipc::kWakeUnkeyed, ipc::kSiteExitTask);
     else ipc.cv.notify_all(ipc::kSiteExitTask);
     if (ipc.on_enqueue) ipc.on_enqueue(nullptr);
+    if (on_task_halt) on_task_halt();
 }
 
 void Kernel::suspend_point(Thread& th) {

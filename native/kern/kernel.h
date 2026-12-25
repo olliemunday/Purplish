@@ -217,6 +217,9 @@ public:
     std::function<void(mem::GuestMem*)> on_task_mem_gone;
     // A task has exited (task_died, under ipc.mu, after its "[proc] ... exited" line). Must not block or take ipc.mu.
     std::function<void(const Task&)> on_task_exit;
+    // exit_task marked a task exiting and halted its threads (under ipc.mu): main.cpp wakes those waiting outside the
+    // kernel's own waits (the GL gate). Must not take ipc.mu.
+    std::function<void()> on_task_halt;
 
     // helpers
     std::string str(uint32_t a) { return mem().read_cstr(a); }

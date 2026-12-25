@@ -350,6 +350,7 @@ static void gles_service(mem::GuestMem& m, uint32_t rt) {
         th->sys_pc = th->cpu->reg(15); th->sys_lr = th->cpu->reg(14); th->sys_r7 = th->cpu->reg(7);
         th->in_sys = kern::kInSysGles;
     }
+    if (th && th->task) gm.killed = &th->task->exiting;
     g_gles->handle_call(gm, rt);
     if (mark) th->in_sys = 0;
 }
@@ -890,6 +891,7 @@ int main(int argc, char** argv) {
                 gm.opaque = th->task->mem;
                 gm.rw = gles_rw;
                 gm.translate = gles_translate;
+                gm.killed = &th->task->exiting;
                 g_gles->writeback(gm, address);
             };
 #endif
@@ -1371,6 +1373,7 @@ int main(int argc, char** argv) {
     };
 #ifdef IOS_USER_GLES
     if (g_gles) k.on_task_mem_gone = [](mem::GuestMem* m) { g_gles->drop_owner(m); };   // gles_service's opaque
+    if (g_gles) k.on_task_halt = gles_host_wake_gate;
 #endif
     k.on_reboot = [&, argv](int howto) {
         g_reboots++;
