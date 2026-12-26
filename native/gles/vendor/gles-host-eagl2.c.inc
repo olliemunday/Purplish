@@ -26,7 +26,7 @@
  * GLES_HOST_EGL: the same adapter over EGL + OpenGL ES on a host that is not Apple (src/egl_ctx.cpp).
  * gles_eagl2_* are the gles_egl_* functions there, and the differences are under that name below: a context
  * is current on one thread at a time, so the thread lets it go when the bridge's lock is released
- * (gles_host_thread_leave); ES 1.1's OES entry points are loaded; and without APPLE_texture_format_BGRA8888
+ * (gles_host_thread_leave), or keeps it until it leaves guest code (egl_ctx.cpp); ES 1.1's OES entry points are loaded; and without APPLE_texture_format_BGRA8888
  * BGRA texels are turned into RGBA here, so that storage and what may be uploaded to it stay as on Apple.
  */
 #include <OpenGLES/ES1/gl.h>
@@ -283,13 +283,19 @@ static int CGLSetCurrentContext(CGLContextObj c)
     return 0;
 }
 #ifdef GLES_HOST_EGL
-/* The bridge is letting go of its lock (src/gles_entry.c): the next call may come on another thread. */
-void gles_host_thread_leave(void)
+/* This thread stops having a context current. Its own state only: no lock of the bridge's (src/egl_ctx.cpp). */
+void gles_host_thread_release(void)
 {
-    if (!eagl_current_serial || gles_egl_keep_current()) return;
     gles_egl_set_current(NULL);    /* flushes */
     eagl_current_serial = 0;
     angle_current = NULL;
+}
+/* The bridge is letting go of its lock (src/gles_entry.c): the next call may come on another thread. A guest GL
+ * thread keeps its context all the same, and lets go when it leaves guest code (src/egl_ctx.cpp). */
+void gles_host_thread_leave(void)
+{
+    if (!eagl_current_serial || gles_egl_keep()) return;
+    gles_host_thread_release();
 }
 #endif
 static CGLContextObj CGLRetainContext(CGLContextObj c) { c->refs++; return c; }

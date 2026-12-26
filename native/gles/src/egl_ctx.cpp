@@ -13,7 +13,22 @@
  * released. What that flush gave is kept by hand: before a context of a sharegroup is bound, a sibling
  * that let go with commands pending is flushed, and so is a context about to be destroyed, so every
  * context of the group still sees all that was done before. PURPLISH_GL_EGL_FLUSH=1 keeps the old way.
- * Calls into this file are made one at a time (the bridge's lock).
+ * Calls into this file are made one at a time (the bridge's lock), except a thread letting go of its own context.
+ *
+ * Kept contexts. eglMakeCurrent costs far more than a GL trap (on the Android emulator's host GPU it was two
+ * thirds of the compositor's time), so a guest thread keeps its context current when the bridge's lock is released
+ * (gles_egl_keep) and binds nothing at its next call. A context is current on one thread at a time, and binding one
+ * flushes a sibling that let go with work pending, so: no thread has a context of a group current while another
+ * binds or destroys one of that group. The one that wants it (it holds the bridge's lock) pokes the holder and
+ * waits (take). The holder lets go by itself, without the bridge's lock, whenever it is not running guest code:
+ * on every system call and Mach trap (Kernel::on_svc), whenever cpu::Cpu::run comes out of guest code (a poke, a
+ * halt for a signal, suspend or exit), before a guest fault takes Ipc::mu, before any sleep or wait inside a GL
+ * call (present pacing, the app-inactive gate, the bridge's lock itself when it is not free at once), and at thread
+ * exit (cpu/gl_hold.h). Why nothing deadlocks: only the owner of the bridge's lock waits for a context, so there is
+ * one waiter at a time; a holder is running guest code (the poke brings it out) or is in a callback from it that
+ * either lets go first or takes only locks whose owners never wait for the bridge's lock (guest memory's, the
+ * JIT's). Anything new that can block a thread in guest code or in a GL call must call glhold::drop() first.
+ * PURPLISH_GL_EGL_KEEP=0: every call lets go when the lock is released, as before.
  *
  * EGL has no sharegroup object: a group here is a context that is never made current, which every
  * context of the group shares with, so the group's objects outlive any one context.
@@ -27,10 +42,14 @@
 #include <GLES2/gl2.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
+#include "../../cpu/gl_hold.h"
 #include "egl_ctx.h"
 #include "es1_gl.h"
 
@@ -51,10 +70,17 @@ constexpr uint32_t kContextTag = 0x45474c43, kGroupTag = 0x45474c47;   // gles_e
 #endif
 
 struct Context;
+struct Thread;
+
+// Who has a context of a group current. Leaf locks: nothing else is taken under them. Never destroyed, as threads
+// let go of their contexts while the process ends.
+std::mutex& g_hold_mu = *new std::mutex;
+std::condition_variable& g_hold_cv = *new std::condition_variable;
 
 struct Group {
     uint32_t tag = kGroupTag;
     Context* unflushed = nullptr;   // released without a flush; only one can be, since binding a sibling flushes it
+    Thread* holder = nullptr;       // has one of the group's contexts current (under g_hold_mu)
     std::atomic<int> refs{1};
     EGLContext root = EGL_NO_CONTEXT;
     bool es2 = false;               // the guest's API
@@ -142,14 +168,47 @@ bool choose_config(const Display& d, bool es2, EGLConfig* out) {
 struct Thread {
     Context* current = nullptr;
     bool used = false;
-    ~Thread() {
-        if (used) eglReleaseThread();
-    }
+    Group* holds = nullptr;          // the group whose `holder` this thread is
+    glhold::Poke kick;               // while it keeps a context (under g_hold_mu)
+    ~Thread();
 };
 thread_local Thread t_thread;
 
-// Runs what `c` still has pending. It is current nowhere else: a thread lets go before the bridge's lock is
-// released. The caller binds what it wants afterwards.
+// This thread's current context is now one of `g`'s (nullptr: it has none).
+void hold(Thread& t, Group* g) {
+    std::lock_guard<std::mutex> l(g_hold_mu);
+    if (t.holds && t.holds != g) {
+        t.holds->holder = nullptr;
+        g_hold_cv.notify_all();
+    }
+    t.holds = g;
+    if (g) {
+        g->holder = &t;
+    } else {
+        t.kick = {};
+        glhold::release = nullptr;
+    }
+}
+
+// Until no other thread has a context of `g` current. Only the owner of the bridge's lock waits here.
+void take(Group* g) {
+    std::unique_lock<std::mutex> l(g_hold_mu);
+    if (!g->holder || g->holder == &t_thread) return;
+    const auto since = std::chrono::steady_clock::now();
+    bool said = false;
+    while (g->holder && g->holder != &t_thread) {
+        // Again each time: the first may have landed before the thread went into guest code.
+        if (g->holder->kick.fn) g->holder->kick.fn(g->holder->kick.arg);
+        g_hold_cv.wait_for(l, std::chrono::milliseconds(1));
+        if (!said && std::chrono::steady_clock::now() - since > std::chrono::seconds(2)) {
+            fprintf(stderr, "[gles-egl] still waiting after 2 s for a context another thread keeps\n");
+            said = true;
+        }
+    }
+}
+
+// Runs what `c` still has pending. It is current nowhere else: the caller has taken its group, and binds what it
+// wants afterwards.
 void flush_released(Context* c) {
     c->group->unflushed = nullptr;
     if (c->lost) return;
@@ -159,7 +218,16 @@ void flush_released(Context* c) {
 
 // This thread is about to stop having `c` current.
 void leaving(Context* c) {
-    if (c && c->no_flush) c->group->unflushed = c;
+    if (!c || !c->no_flush) return;
+    std::lock_guard<std::mutex> l(g_hold_mu);
+    c->group->unflushed = c;
+}
+
+Thread::~Thread() {
+    if (!used) return;
+    leaving(current);
+    eglReleaseThread();   // before the group is given up: another thread may bind it at once
+    hold(*this, nullptr);
 }
 
 void group_unref(Group* g) {
@@ -382,8 +450,11 @@ bool gles_egl_set_current(void* ctx) {
         leaving(t_thread.current);
         t_thread.current = nullptr;
         gles_es1 = nullptr;
-        return eglMakeCurrent(display().dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        const bool ok = eglMakeCurrent(display().dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        hold(t_thread, nullptr);   // after: another thread may bind it at once
+        return ok;
     }
+    take(c->group);
     if (c->lost) return false;
     t_thread.used = true;
     if (t_thread.current != c) leaving(t_thread.current);
@@ -397,6 +468,7 @@ bool gles_egl_set_current(void* ctx) {
                     e == EGL_BAD_ACCESS ? " (current on another thread)" : e == EGL_CONTEXT_LOST ? " (context lost)" : "");
         return false;
     }
+    hold(t_thread, c->group);
     t_thread.current = c;
     gles_es1 = c->es1;
     if (c->group->unflushed == c) c->group->unflushed = nullptr;
@@ -421,7 +493,9 @@ bool gles_egl_current_es1(void) { return t_thread.current && !t_thread.current->
 
 void gles_egl_release_thread(void) {
     if (!t_thread.used) return;
+    leaving(t_thread.current);
     eglReleaseThread();
+    hold(t_thread, nullptr);
     t_thread.current = nullptr;
     t_thread.used = false;
     gles_es1 = nullptr;
@@ -437,6 +511,7 @@ void gles_egl_release(void* obj) {
     if (tag != kContextTag) return;
     Context* c = static_cast<Context*>(obj);
     Display& d = display();
+    take(c->group);   // kept elsewhere: it, or a sibling that would be flushed here
     if (t_thread.current == c && eglGetCurrentContext() == c->ctx) gles_egl_set_current(nullptr);
     if (c->es1) {   // its programs are the group's objects: delete them on it
         void* before = gles_egl_get_current();
@@ -450,10 +525,10 @@ void gles_egl_release(void* obj) {
         t_thread.used = true;
         flush_released(c);
         eglMakeCurrent(d.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        hold(t_thread, nullptr);
         t_thread.current = nullptr;
         if (before && before != c) gles_egl_set_current(before);
     }
-    // A context another thread still holds current is destroyed when that thread lets go of it.
     if (c->ctx != EGL_NO_CONTEXT) eglDestroyContext(d.dpy, c->ctx);
     if (c->surface != EGL_NO_SURFACE) eglDestroySurface(d.dpy, c->surface);
     group_unref(c->group);
@@ -463,9 +538,20 @@ void gles_egl_release(void* obj) {
 
 bool gles_egl_es1(void) { return es1_mode() != Es1::kNone; }
 
-bool gles_egl_keep_current(void) {
-    static const bool keep = env_on("PURPLISH_GL_EGL_KEEP");
-    return keep;
+bool gles_egl_keep(void) {
+    static const bool on = [] {
+        const char* e = getenv("PURPLISH_GL_EGL_KEEP");
+        return !e || atoi(e) != 0;
+    }();
+    Thread& t = t_thread;
+    // Only a guest thread in a GL call, which can be poked and whose system calls let go.
+    if (!on || !glhold::poke.fn || !t.current || t.current->lost) return false;
+    {
+        std::lock_guard<std::mutex> l(g_hold_mu);
+        t.kick = glhold::poke;
+    }
+    glhold::release = gles_host_thread_release;
+    return true;
 }
 
 void* gles_egl_proc(const char* name) {

@@ -16,6 +16,7 @@
 #include <cstdio>
 
 #include "cpu/dynarmic_a32.h"
+#include "cpu/gl_hold.h"
 #include "kern/bootstrap.h"
 #include "kern/iokit/registry.h"
 #include "kern/sync.h"
@@ -518,6 +519,7 @@ void Kernel::wire_cpu(Thread* raw, cpu::Cpu* c) {
         // must not turn a clean exit into SIGSEGV (wifiFirmwareLoader / passd: a workqueue thread ran on with a
         // syscall result that was never written back, see Kernel::bsd).
         if (task().exiting) { cp->halt(); return; }
+        glhold::drop();   // Ipc::mu below may be held by a thread that waits for the context (cpu/gl_hold.h)
         // A guest handler for the fault's signal gets it (xnu: exception_triage -> ux_exception ->
         // threadsignal): SIGSEGV for an unmapped address, SIGBUS for a protection failure, SIGILL
         // for an undefined instruction. The Jit halts and run_current builds the frame; the saved
@@ -1787,6 +1789,9 @@ static void syscall_lr_note(Kernel& k, cpu::Cpu& c, int num) {
 }
 
 void Kernel::on_svc(uint32_t imm) {
+    // A system call may block: no GL context is kept across one (cpu/gl_hold.h). The iOS 4 lock and barrier
+    // stand-ins never do, and come with every guest lock.
+    if (imm != kSvcSwap && imm != kSvcUnlock && imm != kSvcFence) glhold::drop();
     if (ipc::keyed_rescue_log()) ipc::rescue_flush("svc");   // IOSUSER_KEYED_RESCUE_LOG (ipc/wait.h)
     cpu::Cpu& c = cpu();
     if (imm == kSvcBkpt) {

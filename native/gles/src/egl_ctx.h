@@ -1,9 +1,10 @@
 /*
  * EGL contexts for the ES-host GL bridge off Apple, as plain C; the EGL twin of eagl_ctx.h.
  * Implemented by T17 (src/egl_ctx.cpp). Handles are opaque; release each +1 with gles_egl_release.
- * A context may be current on ONE thread at a time (unlike EAGL): making it current elsewhere fails
- * until it is released there. So the bridge releases the thread's context whenever it lets go of its
- * lock (gles_egl_keep_current says not to). Errors: NULL / false, details logged.
+ * A context may be current on ONE thread at a time (unlike EAGL). A guest thread keeps its own between calls
+ * (gles_egl_keep); making one current or releasing one waits for the thread that keeps a context of its
+ * sharegroup to let go. Every other user of a context releases it when the bridge's lock is released.
+ * Errors: NULL / false, details logged.
  *
  * License: GPL-2.0-or-later (links against qemu-ios's gles-host.c; see vendor/COPYING).
  */
@@ -21,8 +22,8 @@ extern "C" {
  * retained sharegroup it is in. Initialises EGL on first use. NULL on failure. An ES 1.1 context is the
  * driver's, or an ES 3 one under the layer of es1_gl.h (egl_ctx.cpp's es1_mode). */
 void *gles_egl_create(bool es2, void *sharegroup, void **sharegroup_out);
-/* On this thread; NULL releases (which flushes). False: the context is current on another thread, or
- * lost (every later call on it fails too). */
+/* On this thread; NULL releases (which flushes). False: the context is lost (every later call on it
+ * fails too), or EGL refused it. */
 bool gles_egl_set_current(void *ctx);
 void *gles_egl_get_current(void);       /* this thread's, not retained */
 void gles_egl_release_thread(void);     /* before a thread that used GL exits (eglReleaseThread); also run at thread exit */
@@ -35,9 +36,11 @@ bool gles_egl_bgra_in_rgba(void);
 /* Whether ES1 guests get contexts (decided once, on the first ask or ES 1.1 context). When not, they are
  * refused when the guest makes them, as an unsupported API. PURPLISH_GL_ES1=0 says no. */
 bool gles_egl_es1(void);
-/* PURPLISH_GL_EGL_KEEP=1: the bridge leaves a context current between calls. Only for guests whose
- * contexts never move between host threads; a move then fails. Default 0. */
-bool gles_egl_keep_current(void);
+/* The bridge is releasing its lock: whether this thread keeps its current context (see egl_ctx.cpp). If so,
+ * cpu/gl_hold.h's release lets it go later. PURPLISH_GL_EGL_KEEP=0: never. */
+bool gles_egl_keep(void);
+/* This thread lets go of its context, if it has one (vendor/gles-host-eagl2.c.inc). Needs no lock. */
+void gles_host_thread_release(void);
 /* eglGetProcAddress, for extension functions; NULL before the first context if EGL will not start. */
 void *gles_egl_proc(const char *name);
 

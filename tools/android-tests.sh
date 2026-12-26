@@ -43,6 +43,7 @@ events|120||events_test
 file_abi|120||file_abi_test @T@
 gles_regex|60||gles_regex_test
 gles_scenes|120||gles_scenes @T@
+gles_keep|120||gles_keep
 guest_mem|120||guest_mem_test @T@
 guest_mem:memfd|120|PURPLISH_ALIAS=memfd|guest_mem_test @T@
 host_out|60||host_out_test

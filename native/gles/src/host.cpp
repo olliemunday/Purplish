@@ -38,6 +38,10 @@ namespace gles {
 
 static std::atomic<bool> g_live{false};
 
+#ifdef GLES_HOST_EGL
+extern "C" void gles_host_thread_release(void);   // vendor/gles-host-eagl2.c.inc
+#endif
+
 #ifdef GLES_HOST_EAGL2
 // App-lifecycle gate (iOS): a GL command submitted while the app is in the background makes iOS kill the
 // app (gpus_ReturnNotPermittedKillClient). gles_host_set_app_active(0) (the app, from willResignActive /
@@ -78,6 +82,9 @@ struct GateCall {
             uint64_t n = ++blocked;
             if (!(n & (n - 1))) fprintf(stderr, "[gles] app inactive: GL call blocked until active (%llu so far)\n",
                                         (unsigned long long)n);
+#ifdef GLES_HOST_EGL
+            gles_host_thread_release();   // not held while blocked (egl_ctx.cpp)
+#endif
             g_gate_cv.wait(l, [killed] { return g_app_active || (killed && killed->load()); });
             if (killed && killed->load()) return;
         }
@@ -87,7 +94,12 @@ struct GateCall {
     ~GateCall() {
         if (!open) return;
         std::unique_lock<std::mutex> l(g_gate_mu);
-        if (!g_app_active) glFinish();   // this thread's current context: submit + complete before backgrounding
+        if (!g_app_active) {
+            glFinish();   // this thread's current context: submit + complete before backgrounding
+#ifdef GLES_HOST_EGL
+            gles_host_thread_release();
+#endif
+        }
         if (--g_in_flight == 0) g_gate_cv.notify_all();
     }
 };

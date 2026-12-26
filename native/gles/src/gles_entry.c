@@ -33,12 +33,20 @@ uint64_t gles_mu_wait_ns, gles_mu_wait_n;
 /* How deep this thread holds gles_mu (it is recursive): gles_mu_drop_for_wait only lets go of an outermost hold. */
 static __thread int gles_mu_depth;
 
+#ifdef GLES_HOST_EGL
+void gles_host_thread_release(void);   /* vendor/gles-host-eagl2.c.inc */
+#endif
+
 static void gles_mu_take(void)
 {
     if (gles_mu_prof < 0) {
         const char *e = getenv("PURPLISH_GL_PROF");
         gles_mu_prof = e && atoi(e) > 0;
     }
+#ifdef GLES_HOST_EGL
+    if (pthread_mutex_trylock(&gles_mu) == 0) return;
+    gles_host_thread_release();   /* the lock's owner may be waiting for the context this thread keeps (egl_ctx.cpp) */
+#endif
     if (!gles_mu_prof) {
         pthread_mutex_lock(&gles_mu);
         return;
@@ -238,6 +246,9 @@ static void gles_owned_note(CPUState *cpu, uint32_t slot, uint32_t ctx, const ui
 static void gles_drop_dead(void)
 {
     if (!gles_dead_pending) return;
+#ifdef GLES_HOST_EGL
+    gles_host_thread_release();   /* deleting starts with no context current: not with one this thread kept */
+#endif
     pthread_mutex_lock(&gles_dead_mu);
     void **dead = gles_dead;
     size_t n = gles_dead_n;
@@ -391,6 +402,10 @@ static int64_t gles_handle_call(CPUState *cpu, qc_gles_args_t *a)
 #ifdef GLES_HOST_EGL
     gles_threads_note(a->ctx);
 #endif
+#ifdef GLES_HOST_EGL
+    /* As gles_drop_dead: making and deleting contexts starts with none current. */
+    if (a->slot >= GLES_OP_NEW_SHAREGROUP && a->slot <= GLES_OP_DELETE_CONTEXT) gles_host_thread_release();
+#endif
     if (a->slot == GLES_OP_BATCH) return gles_run_batch(cpu, a);
     if (a->slot >= GLES_MAX_SLOTS) {
         gles_bad_slots++;
@@ -438,6 +453,9 @@ int gles_ios_writeback(struct CPUState *cpu, uint32_t base)
 {
     int n = 0;
     gles_mu_lock();
+#ifdef GLES_HOST_EGL
+    gles_host_thread_release();
+#endif
     for (size_t i = 0; i < gles_owned_n; i++) {
         if (gles_owned[i].group || gles_owned[i].owner != cpu->opaque) continue;
         int r = gles_host_writeback_ctx(cpu, gles_owned[i].handle, base);
@@ -483,6 +501,9 @@ int64_t gles_ios_hello(uint32_t proto, uint64_t name_table)
 void gles_ios_reset(void)
 {
     gles_mu_lock();
+#ifdef GLES_HOST_EGL
+    gles_host_thread_release();
+#endif
     gles_host_reset();
     gles_owned_n = 0;   /* every native context is gone */
     gles_mu_unlock();

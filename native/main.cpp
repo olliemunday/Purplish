@@ -37,6 +37,7 @@
 #include "plat/platform.h"
 #endif
 #include "cpu/dynarmic_a32.h"
+#include "cpu/gl_hold.h"
 #include "gfx/gfx.h"
 #include "bio/mesa.h"
 #include "hid/hid.h"
@@ -327,6 +328,7 @@ static void gles_pace(kern::Task* t, uint32_t rt, mem::GuestMem& m) {
     const uint64_t period = 1000000000ull / (uint64_t)hz;
     uint64_t now = kern::timerq::steady_ns(), due = t->pace_due_ns.load(std::memory_order_relaxed);
     if (due && now < due) {
+        glhold::drop();   // no GL context kept across a sleep (cpu/gl_hold.h)
         std::this_thread::sleep_for(std::chrono::nanoseconds(due - now));
         now = due;
     }
@@ -363,7 +365,14 @@ static void gles_service(mem::GuestMem& m, uint32_t rt) {
         th->in_sys = kern::kInSysGles;
     }
     if (th && th->task) gm.killed = &th->task->exiting;
+#ifndef __APPLE__
+    // For the time of the call this thread may be made to leave guest code again: it can keep its GL context.
+    if (th && th->cpu) glhold::poke = {[](void* c) { static_cast<cpu::Cpu*>(c)->poke(); }, th->cpu.get()};
     g_gles->handle_call(gm, rt);
+    glhold::poke = {};
+#else
+    g_gles->handle_call(gm, rt);
+#endif
     if (mark) th->in_sys = 0;
 }
 #endif

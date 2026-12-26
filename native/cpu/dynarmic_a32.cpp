@@ -1,4 +1,5 @@
 #include "cpu/dynarmic_a32.h"
+#include "cpu/gl_hold.h"
 #include "kern/yield.h"
 
 #include <algorithm>
@@ -343,6 +344,7 @@ public:
 #else
             { GilHold gh_; hr = jit_->Run(); }
 #endif
+            glhold::drop();   // out of guest code: no GL context kept
             if (stop_) break;
             if (Has(hr, HaltReason::UserDefined1)) break;
             if (Has(hr, HaltReason::CodeMemoryLow)) {
@@ -356,6 +358,9 @@ public:
         }
     }
     void halt() override { stop_ = true; jit_->HaltExecution(); }
+#ifndef __APPLE__
+    void poke() override { jit_->HaltExecution(HaltReason::UserDefined3); }
+#endif
     uint32_t reg(int i) const override { return jit_->Regs()[i]; }
     void set_reg(int i, uint32_t v) override { jit_->Regs()[i] = v; }
     uint32_t cpsr() const override { return jit_->Cpsr(); }
