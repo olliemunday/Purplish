@@ -56,6 +56,7 @@ GLES_OES_FUNCTIONS(GLES_OES_DEFINE)
 #define CGLRetainContext gles_angle_retain
 #define CGLReleaseContext gles_angle_release
 
+#define GLES_KNOWN_UNITS 96
 /* A guest sharegroup's host side: one EAGLSharegroup per API, and the rectangle sizes of each. */
 typedef struct GLESEaglFamily {
     unsigned refs;
@@ -75,10 +76,139 @@ typedef struct GLESAngleContext {
     GLuint rect[8];
     bool rect_on[8];
     GHashTable *rect_size;
+#ifdef GLES_HOST_EGL
+    /* What this context would answer, kept here (gles_known_* below). */
+    GLint known_units;          /* texture units, 0 = not asked yet */
+    GLint known_active;         /* GL_ACTIVE_TEXTURE as an index */
+    GLuint known_tex[GLES_KNOWN_UNITS];     /* GL_TEXTURE_BINDING_2D of each unit */
+    unsigned known_fb;          /* bits 0, 1: known_fb_value holds colour attachment 0's type, name */
+    GLint known_fb_value[2];
+#endif
 } *CGLContextObj;
 static __thread CGLContextObj angle_current;
 static __thread uint64_t eagl_current_serial;   /* this thread's EAGL current context, 0 = none */
 static uint64_t eagl_next_serial = 1;
+
+#ifdef GLES_HOST_EGL
+/*
+ * State the bridge asks for at each draw, answered without the driver. The Android emulator's driver sends every
+ * glGet to the Mac and waits (and glGetError with it): with a question per texture unit and draw, iOS 6 scrolled
+ * at 14 frames a second. Everything that changes this state goes through these names, so they stand in front of
+ * all code below. PURPLISH_GL_CHECK_KNOWN=1 asks the driver as well and logs where it disagrees.
+ */
+static bool gles_known_check(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PURPLISH_GL_CHECK_KNOWN");
+        on = e && atoi(e);
+    }
+    return on;
+}
+static void gles_known_compare(const char *what, GLint known, GLint real)
+{
+    static unsigned said;
+    if (known != real && said++ < 32) {
+        fprintf(stderr, "[gles-egl] known state: %s is %d, the driver says %d\n", what, known, real);
+    }
+}
+static GLint gles_known_units(CGLContextObj c)
+{
+    if (!c->known_units) {
+        glGetIntegerv(c->es2 ? GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS : GL_MAX_TEXTURE_UNITS, &c->known_units);
+    }
+    return c->known_units;
+}
+static void gles_known_ActiveTexture(GLenum texture)
+{
+    CGLContextObj c = angle_current;
+    glActiveTexture(texture);
+    if (c && texture >= GL_TEXTURE0 && texture - GL_TEXTURE0 < (GLenum)gles_known_units(c)) {
+        c->known_active = texture - GL_TEXTURE0;
+    }
+}
+static void gles_known_BindTexture(GLenum target, GLuint name)
+{
+    CGLContextObj c = angle_current;
+    glBindTexture(target, name);
+    if (c && target == GL_TEXTURE_2D && c->known_active < GLES_KNOWN_UNITS) c->known_tex[c->known_active] = name;
+}
+static void gles_known_DeleteTextures(GLsizei n, const GLuint *names)
+{
+    CGLContextObj c = angle_current;
+    glDeleteTextures(n, names);
+    if (!c) return;
+    c->known_fb = 0;            /* a deleted texture leaves the bound framebuffer */
+    for (GLsizei i = 0; i < n; i++) {
+        for (unsigned u = 0; names[i] && u < GLES_KNOWN_UNITS; u++) {
+            if (c->known_tex[u] == names[i]) c->known_tex[u] = 0;
+        }
+    }
+}
+static void gles_known_GetIntegerv(GLenum pname, GLint *v)
+{
+    CGLContextObj c = angle_current;
+    GLint known;
+    if (c && pname == GL_ACTIVE_TEXTURE) {
+        known = GL_TEXTURE0 + c->known_active;
+    } else if (c && pname == GL_TEXTURE_BINDING_2D && c->known_active < GLES_KNOWN_UNITS) {
+        known = c->known_tex[c->known_active];
+    } else if (c && pname == (c->es2 ? GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS : GL_MAX_TEXTURE_UNITS)) {
+        known = gles_known_units(c);
+    } else {
+        glGetIntegerv(pname, v);
+        return;
+    }
+    if (gles_known_check()) {
+        GLint real = 0;
+        glGetIntegerv(pname, &real);
+        gles_known_compare(pname == GL_ACTIVE_TEXTURE ? "the active unit" :
+                           pname == GL_TEXTURE_BINDING_2D ? "a unit's texture" : "the number of units", known, real);
+    }
+    *v = known;
+}
+/* Before anything that may change which framebuffer is bound or what is attached to it. */
+static void gles_known_fb_changes(void)
+{
+    if (angle_current) angle_current->known_fb = 0;
+}
+/* Colour attachment 0 of the bound framebuffer: `ask` is the driver's call. An answer that is an error (the
+ * default framebuffer) writes nothing and is not kept. */
+typedef void (*GLESFbAsk)(GLenum, GLenum, GLenum, GLint *);
+static void gles_known_attachment(GLESFbAsk ask, GLenum target, GLenum attachment, GLenum pname, GLint *v)
+{
+    CGLContextObj c = angle_current;
+    /* 0x8CD0, 0x8CD1: GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, _NAME */
+    if (!c || !v || target != GL_FRAMEBUFFER || attachment != GL_COLOR_ATTACHMENT0 ||
+        (pname != 0x8CD0 && pname != 0x8CD1)) {
+        ask(target, attachment, pname, v);
+        return;
+    }
+    unsigned i = pname - 0x8CD0;
+    if (!(c->known_fb & (1u << i))) {
+        GLint got = -1;
+        ask(target, attachment, pname, &got);
+        if (got == -1) return;
+        c->known_fb |= 1u << i;
+        c->known_fb_value[i] = got;
+    } else if (gles_known_check()) {
+        GLint real = -1;
+        ask(target, attachment, pname, &real);
+        gles_known_compare(i ? "the attached texture" : "the attachment's type", c->known_fb_value[i], real);
+    }
+    *v = c->known_fb_value[i];
+}
+#undef glActiveTexture
+#define glActiveTexture gles_known_ActiveTexture
+#undef glBindTexture
+#define glBindTexture gles_known_BindTexture
+#undef glDeleteTextures
+#define glDeleteTextures gles_known_DeleteTextures
+#undef glGetIntegerv
+#define glGetIntegerv gles_known_GetIntegerv
+#else
+static inline void gles_known_fb_changes(void) {}
+#endif
 
 static void gles_eagl_family_unref(GLESEaglFamily *f)
 {
@@ -302,27 +432,34 @@ static GLboolean gles_angle_IsFramebuffer(GLuint a) { return gles_angle_es2() ? 
 static GLboolean gles_angle_IsRenderbuffer(GLuint a) { return gles_angle_es2() ? glIsRenderbuffer(a) : glIsRenderbufferOES(a); }
 static void gles_angle_GenerateMipmap(GLenum a) { if (gles_angle_es2()) glGenerateMipmap(a); else glGenerateMipmapOES(a); }
 static void gles_angle_GenFramebuffers(GLsizei a, GLuint *b) { if (gles_angle_es2()) glGenFramebuffers(a, b); else glGenFramebuffersOES(a, b); }
-static void gles_angle_BindFramebuffer(GLenum a, GLuint b) { if (gles_angle_es2()) glBindFramebuffer(a, b); else glBindFramebufferOES(a, b); }
+static void gles_angle_BindFramebuffer(GLenum a, GLuint b) { gles_known_fb_changes(); if (gles_angle_es2()) glBindFramebuffer(a, b); else glBindFramebufferOES(a, b); }
 static void gles_angle_FramebufferTexture2D(GLenum a, GLenum b, GLenum c, GLuint d, GLint e)
 {
+    gles_known_fb_changes();
     if (c == 0x84F5) c = GL_TEXTURE_2D;         /* GL_TEXTURE_RECTANGLE: a 2D texture here (below) */
     if (gles_angle_es2()) glFramebufferTexture2D(a, b, c, d, e); else glFramebufferTexture2DOES(a, b, c, d, e);
 }
 static void gles_angle_GenRenderbuffers(GLsizei a, GLuint *b) { if (gles_angle_es2()) glGenRenderbuffers(a, b); else glGenRenderbuffersOES(a, b); }
 static void gles_angle_BindRenderbuffer(GLenum a, GLuint b) { if (gles_angle_es2()) glBindRenderbuffer(a, b); else glBindRenderbufferOES(a, b); }
 static void gles_angle_RenderbufferStorage(GLenum a, GLenum b, GLsizei c, GLsizei d) { if (gles_angle_es2()) glRenderbufferStorage(a, b, c, d); else glRenderbufferStorageOES(a, b, c, d); }
-static void gles_angle_FramebufferRenderbuffer(GLenum a, GLenum b, GLenum c, GLuint d) { if (gles_angle_es2()) glFramebufferRenderbuffer(a, b, c, d); else glFramebufferRenderbufferOES(a, b, c, d); }
+static void gles_angle_FramebufferRenderbuffer(GLenum a, GLenum b, GLenum c, GLuint d) { gles_known_fb_changes(); if (gles_angle_es2()) glFramebufferRenderbuffer(a, b, c, d); else glFramebufferRenderbufferOES(a, b, c, d); }
 static GLenum gles_angle_CheckFramebufferStatus(GLenum a) { return gles_angle_es2() ? glCheckFramebufferStatus(a) : glCheckFramebufferStatusOES(a); }
-static void gles_angle_DeleteFramebuffers(GLsizei a, const GLuint *b) { if (gles_angle_es2()) glDeleteFramebuffers(a, b); else glDeleteFramebuffersOES(a, b); }
-static void gles_angle_DeleteRenderbuffers(GLsizei a, const GLuint *b) { if (gles_angle_es2()) glDeleteRenderbuffers(a, b); else glDeleteRenderbuffersOES(a, b); }
+static void gles_angle_DeleteFramebuffers(GLsizei a, const GLuint *b) { gles_known_fb_changes(); if (gles_angle_es2()) glDeleteFramebuffers(a, b); else glDeleteFramebuffersOES(a, b); }
+static void gles_angle_DeleteRenderbuffers(GLsizei a, const GLuint *b) { gles_known_fb_changes(); if (gles_angle_es2()) glDeleteRenderbuffers(a, b); else glDeleteRenderbuffersOES(a, b); }
 static void gles_angle_GetRenderbufferParameteriv(GLenum a, GLenum b, GLint *c) { if (gles_angle_es2()) glGetRenderbufferParameteriv(a, b, c); else glGetRenderbufferParameterivOES(a, b, c); }
 static void gles_angle_GetFramebufferAttachmentParameteriv(GLenum a, GLenum b, GLenum c, GLint *d)
 {
+#ifdef GLES_HOST_EGL
+    gles_known_attachment(gles_angle_es2() ? glGetFramebufferAttachmentParameteriv
+                                           : glGetFramebufferAttachmentParameterivOES, a, b, c, d);
+    if (gles_angle_es2()) return;
+#else
     if (gles_angle_es2()) {
         glGetFramebufferAttachmentParameteriv(a, b, c, d);
         return;
     }
     glGetFramebufferAttachmentParameterivOES(a, b, c, d);
+#endif
 #ifdef GLES_HOST_EGL
     /* The Android emulator's ES 1.1 answers a texture's target for its type: nothing is drawn back then. */
     if (c == 0x8CD0 /* ..._OBJECT_TYPE */ && d && *d == GL_TEXTURE_2D) *d = GL_TEXTURE;
