@@ -320,10 +320,14 @@ const char* driver_es1_problem() {
             glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
             const bool decal_ok = px[0] > 90 && px[0] < 170 && px[1] > 90 && px[1] < 170;
             problem = !alpha_ok ? "glAlphaFunc refused" : !decal_ok ? "GL_DECAL drawn wrong" : nullptr;
-            glDeleteTextures(1, &tex);
-            bind_fb(GL_FRAMEBUFFER_OES, 0);
-            del_fb(1, &fb);
-            del_rb(1, &rb);
+            // A driver that failed is not asked to delete them (the emulator's host-GPU driver crashes in
+            // glDeleteFramebuffersOES): they go with the context below.
+            if (!problem) {
+                glDeleteTextures(1, &tex);
+                bind_fb(GL_FRAMEBUFFER_OES, 0);
+                del_fb(1, &fb);
+                del_rb(1, &rb);
+            }
         }
     }
     gles_egl_set_current(before);
