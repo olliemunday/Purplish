@@ -370,8 +370,10 @@ def archive(src, plan_path, expect_path, out_path):
                 tar.addfile(t)
             else:
                 t.size = size
-                with os.fdopen(os.open(src + "/" + arc, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
-                    if os.fstat(f.fileno()).st_size != size:
+                # An empty file is not opened: there is nothing to read, and iOS has one with mode 0 (/.file).
+                with (os.fdopen(os.open(src + "/" + arc, os.O_RDONLY | os.O_NOFOLLOW), "rb") if size
+                      else open(os.devnull, "rb")) as f:
+                    if size and os.fstat(f.fileno()).st_size != size:
                         die("%s changed while copying" % arc)
                     r = Hashing(f)
                     tar.addfile(t, r)
