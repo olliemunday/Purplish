@@ -281,10 +281,11 @@ static void gles_known_fb_bound(GLenum target, GLuint name)
     if (c && (target == GL_FRAMEBUFFER || target == 0x8CA9)) c->known_fb_name = name;
 }
 /* Before anything is attached to the framebuffer bound at `target`. */
-static void gles_known_fb_attach(GLenum target)
+static void gles_known_fb_attach(GLenum target, GLenum attachment)
 {
     CGLContextObj c = angle_current;
-    if (!c) return;
+    /* Only colour attachment 0 is kept, and depth, stencil and the other colours leave it alone. */
+    if (!c || attachment != GL_COLOR_ATTACHMENT0) return;
     if (target != GL_FRAMEBUFFER && target != 0x8CA9) {
         gles_known_fb_deleted();    /* which one is not kept: forget all */
         return;
@@ -358,7 +359,7 @@ static void gles_known_attachment(GLESFbAsk ask, GLenum target, GLenum attachmen
 #define glGetUniformLocation gles_known_GetUniformLocation
 #else
 static inline void gles_known_fb_bound(GLenum target, GLuint name) {}
-static inline void gles_known_fb_attach(GLenum target) {}
+static inline void gles_known_fb_attach(GLenum target, GLenum attachment) {}
 static inline void gles_known_fb_removed(GLsizei n, const GLuint *names) {}
 static inline void gles_known_fb_deleted(void) {}
 #endif
@@ -597,14 +598,14 @@ static void gles_angle_GenFramebuffers(GLsizei a, GLuint *b) { if (gles_angle_es
 static void gles_angle_BindFramebuffer(GLenum a, GLuint b) { gles_known_fb_bound(a, b); if (gles_angle_es2()) glBindFramebuffer(a, b); else glBindFramebufferOES(a, b); }
 static void gles_angle_FramebufferTexture2D(GLenum a, GLenum b, GLenum c, GLuint d, GLint e)
 {
-    gles_known_fb_attach(a);
+    gles_known_fb_attach(a, b);
     if (c == 0x84F5) c = GL_TEXTURE_2D;         /* GL_TEXTURE_RECTANGLE: a 2D texture here (below) */
     if (gles_angle_es2()) glFramebufferTexture2D(a, b, c, d, e); else glFramebufferTexture2DOES(a, b, c, d, e);
 }
 static void gles_angle_GenRenderbuffers(GLsizei a, GLuint *b) { if (gles_angle_es2()) glGenRenderbuffers(a, b); else glGenRenderbuffersOES(a, b); }
 static void gles_angle_BindRenderbuffer(GLenum a, GLuint b) { if (gles_angle_es2()) glBindRenderbuffer(a, b); else glBindRenderbufferOES(a, b); }
 static void gles_angle_RenderbufferStorage(GLenum a, GLenum b, GLsizei c, GLsizei d) { if (gles_angle_es2()) glRenderbufferStorage(a, b, c, d); else glRenderbufferStorageOES(a, b, c, d); }
-static void gles_angle_FramebufferRenderbuffer(GLenum a, GLenum b, GLenum c, GLuint d) { gles_known_fb_attach(a); if (gles_angle_es2()) glFramebufferRenderbuffer(a, b, c, d); else glFramebufferRenderbufferOES(a, b, c, d); }
+static void gles_angle_FramebufferRenderbuffer(GLenum a, GLenum b, GLenum c, GLuint d) { gles_known_fb_attach(a, b); if (gles_angle_es2()) glFramebufferRenderbuffer(a, b, c, d); else glFramebufferRenderbufferOES(a, b, c, d); }
 static GLenum gles_angle_CheckFramebufferStatus(GLenum a) { return gles_angle_es2() ? glCheckFramebufferStatus(a) : glCheckFramebufferStatusOES(a); }
 static void gles_angle_DeleteFramebuffers(GLsizei a, const GLuint *b) { gles_known_fb_removed(a, b); if (gles_angle_es2()) glDeleteFramebuffers(a, b); else glDeleteFramebuffersOES(a, b); }
 static void gles_angle_DeleteRenderbuffers(GLsizei a, const GLuint *b) { gles_known_fb_deleted(); if (gles_angle_es2()) glDeleteRenderbuffers(a, b); else glDeleteRenderbuffersOES(a, b); }
