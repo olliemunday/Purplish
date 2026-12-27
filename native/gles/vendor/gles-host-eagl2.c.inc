@@ -63,6 +63,9 @@ typedef struct GLESEaglFamily {
     void *sg[2];                /* retained EAGLSharegroup: [0] ES1, [1] ES3 */
     GHashTable *rect_size[2];
     bool warned;
+#ifdef GLES_HOST_EGL
+    GHashTable *uniforms;       /* ES2 program -> uniform name -> location + 1 (gles_known_GetUniformLocation) */
+#endif
 } GLESEaglFamily;
 
 typedef struct GLESAngleContext {
@@ -83,6 +86,9 @@ typedef struct GLESAngleContext {
     GLuint known_tex[GLES_KNOWN_UNITS];     /* GL_TEXTURE_BINDING_2D of each unit */
     unsigned known_fb;          /* bits 0, 1: known_fb_value holds colour attachment 0's type, name */
     GLint known_fb_value[2];
+    unsigned known_store, known_store_ok;   /* a bit per gles_known_store name: the value is known, sets are seen */
+    GLint known_store_value[6];
+    int reads_bgra;             /* GL_EXT_read_format_bgra: 0 = not looked yet, 1 yes, -1 no */
 #endif
 } *CGLContextObj;
 static __thread CGLContextObj angle_current;
@@ -145,11 +151,95 @@ static void gles_known_DeleteTextures(GLsizei n, const GLuint *names)
         }
     }
 }
+/* Pixel store state: index in known_store_value, -1 for a name that is not kept. */
+static int gles_known_store(GLenum pname)
+{
+    switch (pname) {
+    case GL_UNPACK_ALIGNMENT: return 0;
+    case GL_PACK_ALIGNMENT: return 1;
+    case GL_UNPACK_ROW_LENGTH: return 2;
+    case GL_PACK_ROW_LENGTH: return 3;
+    case GL_UNPACK_SKIP_ROWS: return 4;
+    case GL_UNPACK_SKIP_PIXELS: return 5;
+    }
+    return -1;
+}
+/* A driver that answers for a name takes sets of it too (an ES 2 one without the row lengths does neither), so
+ * a set is trusted once the name was asked for; a value GL refuses changes nothing. */
+static void gles_known_PixelStorei(GLenum pname, GLint value)
+{
+    CGLContextObj c = angle_current;
+    int i = gles_known_store(pname);
+    glPixelStorei(pname, value);
+    if (!c || i < 0) return;
+    if (i < 2 ? value != 1 && value != 2 && value != 4 && value != 8 : value < 0) return;
+    if (c->known_store_ok & (1u << i)) {
+        c->known_store |= 1u << i;
+        c->known_store_value[i] = value;
+    }
+}
+/* Uniform locations are fixed from one link of a program to the next, and iOS asks for them at every draw. */
+static void gles_known_program_changes(GLuint program)
+{
+    CGLContextObj c = angle_current;
+    if (c && c->family->uniforms) g_hash_table_remove(c->family->uniforms, GUINT_TO_POINTER(program));
+}
+static void gles_known_LinkProgram(GLuint program)
+{
+    glLinkProgram(program);
+    gles_known_program_changes(program);
+}
+static void gles_known_DeleteProgram(GLuint program)
+{
+    glDeleteProgram(program);
+    gles_known_program_changes(program);
+}
+static GLint gles_known_GetUniformLocation(GLuint program, const GLchar *name)
+{
+    CGLContextObj c = angle_current;
+    if (!c || !c->es2 || !name) return glGetUniformLocation(program, name);
+    GHashTable **all = &c->family->uniforms;
+    GHashTable *of = *all ? g_hash_table_lookup(*all, GUINT_TO_POINTER(program)) : NULL;
+    gpointer v;
+    if (of && g_hash_table_lookup_extended(of, name, NULL, &v)) {
+        GLint known = GPOINTER_TO_INT(v) - 1;
+        if (gles_known_check()) {
+            gles_known_compare("a uniform's location", known, glGetUniformLocation(program, name));
+        }
+        return known;
+    }
+    GLint at = glGetUniformLocation(program, name);
+    if (at < 0) {               /* no such uniform, or an error: only the first stays so */
+        GLint linked = 0;
+        if (glIsProgram(program)) glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        if (!linked) return at;
+    }
+    if (!of) {
+        if (!*all) {
+            *all = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)g_hash_table_destroy);
+        }
+        of = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        g_hash_table_insert(*all, GUINT_TO_POINTER(program), of);
+    }
+    g_hash_table_insert(of, g_strdup(name), GINT_TO_POINTER(at + 1));
+    return at;
+}
 static void gles_known_GetIntegerv(GLenum pname, GLint *v)
 {
     CGLContextObj c = angle_current;
     GLint known;
-    if (c && pname == GL_ACTIVE_TEXTURE) {
+    int store = gles_known_store(pname);
+    if (c && store >= 0) {
+        if (!(c->known_store & (1u << store))) {
+            GLint got = -1;
+            glGetIntegerv(pname, &got);
+            if (got == -1) return;      /* refused: nothing is written, as the driver does */
+            c->known_store |= 1u << store;
+            c->known_store_ok |= 1u << store;
+            c->known_store_value[store] = got;
+        }
+        known = c->known_store_value[store];
+    } else if (c && pname == GL_ACTIVE_TEXTURE) {
         known = GL_TEXTURE0 + c->known_active;
     } else if (c && pname == GL_TEXTURE_BINDING_2D && c->known_active < GLES_KNOWN_UNITS) {
         known = c->known_tex[c->known_active];
@@ -163,7 +253,8 @@ static void gles_known_GetIntegerv(GLenum pname, GLint *v)
         GLint real = 0;
         glGetIntegerv(pname, &real);
         gles_known_compare(pname == GL_ACTIVE_TEXTURE ? "the active unit" :
-                           pname == GL_TEXTURE_BINDING_2D ? "a unit's texture" : "the number of units", known, real);
+                           pname == GL_TEXTURE_BINDING_2D ? "a unit's texture" :
+                           store >= 0 ? "a pixel store value" : "the number of units", known, real);
     }
     *v = known;
 }
@@ -206,6 +297,14 @@ static void gles_known_attachment(GLESFbAsk ask, GLenum target, GLenum attachmen
 #define glDeleteTextures gles_known_DeleteTextures
 #undef glGetIntegerv
 #define glGetIntegerv gles_known_GetIntegerv
+#undef glPixelStorei
+#define glPixelStorei gles_known_PixelStorei
+#undef glLinkProgram
+#define glLinkProgram gles_known_LinkProgram
+#undef glDeleteProgram
+#define glDeleteProgram gles_known_DeleteProgram
+#undef glGetUniformLocation
+#define glGetUniformLocation gles_known_GetUniformLocation
 #else
 static inline void gles_known_fb_changes(void) {}
 #endif
@@ -217,6 +316,9 @@ static void gles_eagl_family_unref(GLESEaglFamily *f)
         gles_eagl2_release(f->sg[i]);
         if (f->rect_size[i]) g_hash_table_unref(f->rect_size[i]);
     }
+#ifdef GLES_HOST_EGL
+    if (f->uniforms) g_hash_table_destroy(f->uniforms);
+#endif
     g_free(f);
 }
 
@@ -520,6 +622,13 @@ static void gles_angle_get_clip_plane(GLenum plane, double *value)
 #ifdef GLES_HOST_EGL
 static bool gles_angle_es2(void);
 static bool gles_egl_has(const char *name);
+static bool gles_egl_reads_bgra(void)
+{
+    CGLContextObj c = angle_current;
+    if (!c) return true;
+    if (!c->reads_bgra) c->reads_bgra = gles_egl_has("GL_EXT_read_format_bgra") ? 1 : -1;
+    return c->reads_bgra > 0;
+}
 #endif
 static void gles_eagl_swap_rb(uint8_t *p, size_t w, size_t rows, size_t stride)
 {
@@ -587,8 +696,10 @@ static void gles_eagl_ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum 
         GLint pref = 0;
 #ifdef GLES_HOST_EGL
         /* An ES 1.1 driver without OES_read_format has no such query (and would raise an error the guest
-         * would see); and BGRA is only known to be readable as bytes when that is the preferred pair. */
-        if (gles_angle_es2() || gles_egl_has("GL_OES_read_format")) {
+         * would see); and BGRA is only known to be readable as bytes when that is the preferred pair.
+         * Without EXT_read_format_bgra it never is: not asked, as the answer costs a wait. */
+        if (!gles_egl_reads_bgra()) {
+        } else if (gles_angle_es2() || gles_egl_has("GL_OES_read_format")) {
             GLint pref_type = 0;
             glGetIntegerv(0x8B9B /* GL_IMPLEMENTATION_COLOR_READ_FORMAT */, &pref);
             glGetIntegerv(0x8B9A /* GL_IMPLEMENTATION_COLOR_READ_TYPE */, &pref_type);
