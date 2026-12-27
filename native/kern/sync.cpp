@@ -142,7 +142,7 @@ int32_t sem_trap(Kernel& k, int num, std::unique_lock<std::mutex>& lk) {
 }
 
 int semwait_signal(Kernel& k, uint32_t cond, uint32_t mutex, bool timeout, bool relative, int64_t sec, int32_t nsec) {
-    std::unique_lock<std::mutex> lk(k.ipc.mu);
+    ipc::BriefLock lk(k.ipc.mu);
     Task& t = k.task();
     Semaphore* cs = cond ? sem_of(t, cond) : nullptr;
     Semaphore* ms = mutex ? sem_of(t, mutex) : nullptr;
@@ -191,7 +191,7 @@ TimerService::TimerService(Kernel& k) : k_(k) { th_ = timerq::service("mk_timer"
 
 TimerService::~TimerService() {
     {
-        std::lock_guard<std::mutex> g(k_.ipc.mu);
+        ipc::BriefLock g(k_.ipc.mu);
         quit_ = true;
     }
     cv_.notify_all();
@@ -204,7 +204,7 @@ static uint64_t ticks_to_ns(uint64_t t) {
 }
 
 void TimerService::loop() {
-    std::unique_lock<std::mutex> lk(k_.ipc.mu);
+    ipc::BriefLock lk(k_.ipc.mu);
     while (!quit_) {
         uint64_t now = plat::ticks();
         uint64_t next = UINT64_MAX;
@@ -262,7 +262,7 @@ int32_t TimerService::arm(Task& t, uint32_t name, uint64_t deadline) {
 #ifdef IOS_USER_COOPERATIVE
     // S9: one scheduler timer per arm (mach ticks = steady ns on web). A stale one finds nothing due.
     timerq::run_at(deadline, plat::ticks, [this](uint64_t) -> uint64_t {
-        std::lock_guard<std::mutex> g(k_.ipc.mu);
+        ipc::BriefLock g(k_.ipc.mu);
         uint64_t next = UINT64_MAX;
         deliver_due(plat::ticks(), next);
         return 0;

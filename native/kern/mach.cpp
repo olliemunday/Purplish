@@ -380,7 +380,7 @@ void Kernel::mach_trap(int num) {
         c.set_reg(0, 0);
         return;
     }
-    std::unique_lock<std::mutex> lk(ipc.mu);
+    ipc::BriefLock lk(ipc.mu);
     Task& t = task();
     switch (num) {
     case -26: {  // mach_reply_port
