@@ -141,6 +141,14 @@ int32_t sem_trap(Kernel& k, int num, std::unique_lock<std::mutex>& lk) {
     return KERN_FAILURE;
 }
 
+// misd (Internet sharing) starts at boot with sleep(5) when no request is queued yet, to stay out
+// of the way of a slow boot. SpringBoard then asks it a question before the lock screen and waits for the answer. A
+// device gets there after the 5 seconds; here SpringBoard is ready after 3 and stood still for the rest. misd
+// skips the sleep itself when a request is already queued, so ending it at once is a path it has.
+static bool is_boot_delay(const Task& t, int64_t sec, int32_t nsec) {
+    return sec == 5 && nsec == 0 && t.exe == "/usr/libexec/misd";
+}
+
 int semwait_signal(Kernel& k, uint32_t cond, uint32_t mutex, bool timeout, bool relative, int64_t sec, int32_t nsec) {
     ipc::BriefLock lk(k.ipc.mu);
     Task& t = k.task();
@@ -154,6 +162,7 @@ int semwait_signal(Kernel& k, uint32_t cond, uint32_t mutex, bool timeout, bool 
     Clock::time_point d{};
     if (timeout) {
         if (relative) {
+            if (is_boot_delay(t, sec, nsec)) return ETIMEDOUT;
             d = Clock::now() + std::chrono::seconds(sec) + std::chrono::nanoseconds(nsec);
         } else {
             struct timeval tv;
