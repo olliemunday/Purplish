@@ -59,7 +59,7 @@ struct UdifDev : BlockDev {
             lasterr = "unsupported dmg chunk type"; return nullptr;
         }
         cache.push_front({idx, std::move(d)});
-        if (cache.size() > 6) cache.pop_back();
+        if (cache.size() > 16) cache.pop_back();
         return &cache.front().data;
     }
 

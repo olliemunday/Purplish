@@ -41,7 +41,6 @@ struct Stage3DView: View {
     /// false while Adaptive shows the 2D phone: the stage stays alive (model loaded, shaders compiled) but hidden and
     /// paused, so leaving Adaptive fades in a ready phone instead of a blank view that is still loading.
     var active = true
-    @State private var menuOpen = false
     @State private var dropToken = 0          // bump = play the intro
     @State private var panelIn = true         // picker panel up; down (off the bottom) while the intro plays
 
@@ -132,7 +131,7 @@ struct Stage3DView: View {
                     }
                     let column = PhoneView.sideColumn(ins)
                     (column ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
-                        if !PlatformInfo.windowChrome { CornerMenu(open: $menuOpen) }
+                        if !PlatformInfo.windowChrome { CornerMenu() }
                         // Short host (iPhone SE): Real Size runs the top edge, and its Sleep/Wake button, off the screen.
                         if mode == .real && !PlatformInfo.windowChrome && PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit).trim > 0 {
                             HoldGlassButton(symbol: "power", width: 22, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
@@ -164,7 +163,11 @@ struct Stage3DView: View {
     /// Background loads for the picker: every device's picked colourway (swipes), then the current device's other
     /// colourways (colour picks swap at once).
     private var preloadModels: [String] {
-        var names = m.devices.map { m.model(for: $0) }
+        // Little memory: the two devices either side only (the rest load as the carousel gets near them; the others go,
+        // Phone3DController.trim).
+        let n = m.devices.count
+        let near = JitCache.lowMemory && n > 5 ? [0, 1, -1, 2, -2].map { m.devices[(m.deviceIndex + $0 + n) % n] } : m.devices
+        var names = near.map { m.model(for: $0) }
         for c in m.device.colors where !names.contains(c.model) { names.append(c.model) }
         return names
     }
@@ -317,6 +320,13 @@ struct DevicePickerPanel: View {
         .windowDrag()
         .glassPanel()
         .environment(\.colorScheme, .dark)
+        .alert(m.lowRAMTitle,
+               isPresented: Binding(get: { m.lowRAMNotice != nil }, set: { if !$0 { m.lowRAMNotice = nil } }),
+               presenting: m.lowRAMNotice) { step in
+            Button("Continue") { m.acceptLowRAM(step, never: false) }
+            Button("Continue, Don't Show Again") { m.acceptLowRAM(step, never: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in Text(m.lowRAMText) }
     }
 
     private func wide(_ title: String) -> some View { Text(title).fontWeight(.semibold).frame(maxWidth: .infinity) }
@@ -1214,10 +1224,19 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
                 let r = self.load(n)
                 DispatchQueue.main.async {
                     self.preloading.remove(n)
+                    if JitCache.lowMemory, !self.lastPreload.contains(n) { return }   // no longer wanted (trim)
                     if self.loaded[n] == nil, let r { self.loaded[n] = r; self.warm(r.node) }
                 }
             }
         }
+    }
+
+    /// Little memory: drops every model but the one on the stage, its neighbours and the ones to preload (none once iOS
+    /// starts). Measured on a Mac: 17 models kept 575 MB, 375 MB after dropping 16 of them; 5 loaded and 4 dropped, 161 MB.
+    func trim() {
+        guard JitCache.lowMemory else { return }
+        let keep = Set(lastPreload + neighborKey.map { $0.model } + [modelName])
+        for n in loaded.keys where !keep.contains(n) { loaded[n] = nil; mutes[n] = nil }
     }
 
     /// After a swap: row back at 0, the new phone untilted; sway starts again. A swap sent from a grab (rebaseK) keeps
@@ -2499,6 +2518,7 @@ private func update(_ c: Phone3DController, _ s: Phone3DScene) {
     c.setSilent(s.silent)
     c.onSwipe = s.swipe
     c.preload(s.preload)
+    c.trim()
     c.onIntroDone = s.introDone
     c.onHeading = s.heading
     if s.dropToken != c.dropToken {          // first sight in the picker: drop in

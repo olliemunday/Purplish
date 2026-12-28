@@ -6,6 +6,7 @@
 #include "kern/task.h"
 #include "profile/profile.h"
 
+#include <sys/socket.h>
 #include <atomic>
 #include <cerrno>
 
@@ -107,6 +108,29 @@ Ret sys_connectx(Kernel& k, const uint32_t* a) {
     return r;
 }
 
+// necp_match_policy's parameters (iOS 9: {u8 type, u32 length, value} packed): is the remote address (13,
+// necp_policy_condition_addr {u8 prefix, sockaddr}) loopback, or the bound interface (9, a name) lo0?
+bool necp_to_loopback(Kernel& k, uint32_t params, uint32_t size) {
+    uint8_t p[1024];
+    if (!params || size > sizeof p || !k.mem().read(params, p, size)) return false;
+    for (uint32_t o = 0; o + 5 <= size;) {
+        uint32_t len;
+        memcpy(&len, p + o + 1, 4);
+        const uint8_t* v = p + o + 5;
+        if (len > size - o - 5) break;
+        if (p[o] == 9 && len >= 3 && !memcmp(v, "lo0", 3) && (len == 3 || !v[3])) return true;
+        if (p[o] == 13 && len >= 1 + 16) {
+            if (v[2] == AF_INET) return v[1 + 4] == 127;
+            if (v[2] == 30 /* AF_INET6 */ && len >= 1 + 28) {
+                static const uint8_t one[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+                return !memcmp(v + 1 + 8, one, 16);
+            }
+        }
+        o += 5 + len;
+    }
+    return false;
+}
+
 }  // namespace
 
 const SyscallTable& ios8_table() {
@@ -167,10 +191,11 @@ const SyscallTable& ios8_table() {
             // iOS 9 (xnu-3248) widened necp_aggregate_result to 0xd0 bytes; routed_interface_index sits at +0x28.
             // libnetwork's nw_path_network_is_satisfied_update_reason marks a path unsatisfied when it is 0 and the
             // path cannot span interfaces, so every SCNetworkReachability flags word came back 0. The default
-            // route runs over en0 (net.cpp Ifc index 2).
+            // route runs over en0 (net.cpp Ifc index 2), a loopback destination over lo0 (1): with en0 there,
+            // iOS 9 CFNetwork dropped every http://127.0.0.1 load.
             uint8_t z[0xd0] = {};
             size_t n = 40;
-            if (profile::ios9plus()) { n = sizeof z; z[0x28] = 2; }
+            if (profile::ios9plus()) { n = sizeof z; z[0x28] = necp_to_loopback(k, a[0], a[1]) ? 1 : 2; }
             if (a[2] && !k.mem().write(a[2], z, n)) return Ret::fail(EFAULT);
             return Ret::ok(0);
         };

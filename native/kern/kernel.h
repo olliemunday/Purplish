@@ -86,6 +86,8 @@ public:
     uint32_t cache_lo = 0, cache_hi = 0;
     std::unique_ptr<mem::GuestMem> cache_template64;   // dyld_shared_cache_arm64 (64-bit device), window offsets
     uint32_t cache_lo64 = 0, cache_hi64 = 0;
+    // iOS is off (every task gone): the templates go too, the next boot's first task loads them again.
+    void drop_cache_templates() { cache_template.reset(); cache_template64.reset(); }
     // dyld's all_image_infos (load_image): dyld always loads at its preferred address, so one value for every task.
     // task_info TASK_DYLD_INFO returns it (xnu task_set_dyld_info at exec); cynject finds dyld in its target with it.
     std::atomic<uint32_t> dyld_info_addr{0}, dyld_info_size{0};
@@ -114,11 +116,14 @@ public:
     // guest memory first, at most max_kills (-1: all), then post EVFILT_VM pressure to the running apps (each at most
     // once per 10 s). Returns apps killed. Takes Ipc::mu.
     int relieve_memory_pressure(const char* why, int max_kills = -1);
-    // Memory governor critical (cpu/dual_map.cpp): SIGKILL one app, the one holding the most guest memory + code,
-    // suspended ones first. A running app started under 20 s ago (an app launch is the usual footprint spike) gets
-    // 3 s of critical of its own first: counted from crit_since_ns (steady clock, start of this critical spell) or
-    // its start, whichever is later. False: nothing to kill. Takes Ipc::mu.
-    bool kill_for_memory(bool suspended_only, uint64_t crit_since_ns);
+    // Memory governor critical (cpu/dual_map.cpp): SIGKILL one app: suspended ones first, then those iOS runs in the
+    // background, then the one on screen; the one holding the most guest memory + code within a group. Background stops
+    // before any app that may be on screen. A running app started under 20 s ago (an app launch is the usual footprint
+    // spike) gets 3 s of critical of its own first, counted from crit_since_ns (steady clock, start of this critical
+    // spell) or its start, whichever is later; AnyNow: no such wait. Returns the MB it held (at least 1), 0: nothing to
+    // kill. Takes Ipc::mu.
+    enum class KillScope { Suspended, Background, Any, AnyNow };
+    int kill_for_memory(KillScope scope, uint64_t crit_since_ns);
     // Starts the guest memorystatus thread (see kern::memstatus) unless IOSUSER_MEMSTATUS=0. Once per process.
     void memstatus_start();
     // Host memory pressure (relieve_memory_pressure) holds a guest pressure episode open until then (steady ns):

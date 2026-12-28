@@ -40,6 +40,8 @@
 
 namespace kern {
 
+static int code_grow_level(Kernel& k, const Task& t);   // below is_app
+
 std::string open_write_path(Kernel& k, const std::string& g, const std::string& cwd, int flags);   // kern/bsd_file.cpp
 
 namespace {
@@ -156,9 +158,11 @@ Ret do_fork(Kernel& k, bool vfork) {
 #ifdef IOSUSER_SOFTMEM
     k.fork_quiesce(p, true);
     m->fork_from(*p.mem);
+    m->grow_level.store(p.mem->grow_level.load(std::memory_order_relaxed), std::memory_order_relaxed);   // until it execs
     k.fork_quiesce(p, false);
 #else
     m->fork_from(*p.mem);
+    m->grow_level.store(p.mem->grow_level.load(std::memory_order_relaxed), std::memory_order_relaxed);   // until it execs
 #endif
     cpu::Context ctx;
     k.cpu().save(ctx);
@@ -414,6 +418,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
     {
         std::lock_guard<std::mutex> g(k.ipc.mu);
         t.exe = exe;
+        t.mem->grow_level.store(code_grow_level(k, t), std::memory_order_relaxed);
         t.home = env_home(envp);
 #ifndef IOS_USER_COOPERATIVE
         qos::note_exe(t);
@@ -704,6 +709,7 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
     if (flags & kPS_SETPGROUP) c->pgid = pgroup ? pgroup : c->pid;
     if (flags & kPS_RESETIDS) { c->euid = c->uid; c->egid = c->gid; }
     c->jetsam_prio = jetsam_prio;
+    c->mem->grow_level.store(code_grow_level(k, *c), std::memory_order_relaxed);
     apply_setuid_image(k, *c, path);
     c->sugid = c->euid != c->uid || c->egid != c->gid;
     k.arm_breakpoints(*c);   // IOSUSER_BKPT, as after execve
@@ -2272,6 +2278,9 @@ void register_bsd_proc(SyscallTable& t) {
     t.bsd[328] = sys_pthread_kill;
 }
 
+namespace { bool is_app(const Task& t); int kill_rank(const Task& t); }
+static const char* const kKillRank[] = {"suspended", "background", "running", "on screen"};
+
 bool Kernel::kill_for_code_pool(bool suspended_only) {
     std::lock_guard<std::mutex> lk(ipc.mu);
     // Apps only, installed (App Store / IPA) and stock (/Applications/X.app), as jetsam would: system daemons
@@ -2281,24 +2290,24 @@ bool Kernel::kill_for_code_pool(bool suspended_only) {
     // (kern_memorystatus.c), so the app on screen is closed only when no background app is left.
     Task* best = nullptr;
     size_t best_n = 0;
-    bool best_susp = false;
+    int best_rank = 0;
     for (auto& tp : tasks) {
         Task& t = *tp;
-        if (t.zombie || t.exiting || t.pid <= 1) continue;
-        const bool stock = t.exe.rfind("/Applications/", 0) == 0;
-        if (!stock && t.exe.find("/var/mobile/Applications/") == std::string::npos &&
-            !(profile::ios8plus() && t.exe.find("/Containers/Bundle/Application/") != std::string::npos)) continue;
-        const bool susp = t.pid_suspended;
-        if (suspended_only && !susp) continue;
+        if (t.zombie || t.exiting || t.pid <= 1 || !is_app(t)) continue;
+        const int rank = kill_rank(t);
+        if (suspended_only && rank != 0) continue;
         const size_t n = t.code_pages.count();
-        if (!best || (susp && !best_susp) || (susp == best_susp && n > best_n)) { best = &t; best_n = n; best_susp = susp; }
+        if (!best || rank < best_rank || (rank == best_rank && n > best_n)) { best = &t; best_n = n; best_rank = rank; }
     }
     if (!best) {
         if (!suspended_only) fprintf(stderr, "[jit] JIT cache full and no app to close\n");
         return false;
     }
     fprintf(stderr, "[jit] JIT cache full: killing pid %d (%s, %s, %zu KB of translated guest code) to free it\n", best->pid,
-            best->exe.c_str(), best_susp ? "suspended" : "running", best_n * 4);
+            best->exe.c_str(), kKillRank[best_rank], best_n * 4);
+    if (Thread* cur = current(); cur && cur->task && cur->cpu)   // whose wait this is (the governor's thread has none)
+        fprintf(stderr, "[jit]   for pid %d (%s) at pc 0x%llx\n", cur->task->pid, cur->task->exe.c_str(),
+                (unsigned long long)(cur->cpu->is64() ? cur->cpu->xreg(32) : cur->cpu->reg(15)));
     terminate_by_signal(*this, *best, kSIGKILL);
     return true;
 }
@@ -2312,6 +2321,18 @@ bool is_app(const Task& t) {
     return e.rfind("/Applications/", 0) == 0 || e.find("/var/mobile/Applications/") != std::string::npos ||
            e.find("/Containers/Bundle/Application/") != std::string::npos;
 }
+// Order jetsam takes apps in (xnu kern_memorystatus.c, lowest band first). SpringBoard / assertiond put each app in its
+// band with memorystatus_control (iOS 7+): 10 = foreground, 9 = foreground support, below that it is in the background
+// (iOS prelaunches Mail and keeps it running). No band set (-1; always so before iOS 7): it may be the one on screen.
+// Setup is in the background only while the screen is locked over it.
+bool is_setup(const Task& t) { return t.exe.rfind("/Applications/Setup.app/", 0) == 0; }
+int kill_rank(const Task& t) {
+    if (is_setup(t)) return 3;
+    if (t.pid_suspended) return 0;
+    if (t.jetsam_prio >= 0 && t.jetsam_prio < 9) return 1;
+    // An app extension in a foreground band (Spotlight's importers, while their app opens) is not what is on screen.
+    return t.jetsam_prio < 0 || t.exe.find(".appex/") != std::string::npos ? 2 : 3;
+}
 // Host bytes a kill would give back: guest pool frames the task holds + its translated code.
 uint64_t mem_weight(const Task& t) {
     const int64_t f = t.mem ? t.mem->pool_frames.load(std::memory_order_relaxed) : 0;
@@ -2321,32 +2342,55 @@ uint64_t steady_ns() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 }  // namespace
+// GuestMem::grow_level (Ipc::mu held). Every frame needs SpringBoard and backboardd, and critical never kills them; it
+// kills apps. The tools an app runs count as the app: it waits for them (Cydia: apt's http and gpgv, dpkg). So does the
+// keyboard's daemon (typing waits for it) and assertiond (launches do).
+static int code_grow_level(Kernel& k, const Task& t) {
+    const std::string name = t.exe.substr(t.exe.rfind('/') + 1);
+    if (name == "SpringBoard" || name == "backboardd") return 3;
+    if (name == "kbd" || name == "assertiond") return 2;
+    const Task* p = &t;
+    for (int depth = 0; p && depth < 8; depth++) {
+        if (is_app(*p)) return 2;
+        p = p->ppid > 1 ? k.find_task(p->ppid) : nullptr;
+    }
+    return 0;
+}
 
-bool Kernel::kill_for_memory(bool suspended_only, uint64_t crit_since_ns) {
+int Kernel::kill_for_memory(KillScope scope, uint64_t crit_since_ns) {
     std::lock_guard<std::mutex> lk(ipc.mu);
     // As xnu memorystatus: one victim per decision (the governor waits for the footprint to fall before the next),
-    // suspended apps before running ones, the largest first. Never daemons, SpringBoard or launchd.
+    // the lowest band first (kill_rank), then the largest. Never daemons, SpringBoard or launchd.
     const uint64_t now = steady_ns();
     Task* best = nullptr;
     uint64_t best_w = 0;
-    bool best_susp = false;
+    int best_rank = 0;
+    const int max_rank = scope == KillScope::Suspended ? 0 : scope == KillScope::Background ? 1 : 3;
+    // A background app iOS starts again right after the kill (prelaunch) gives nothing back: once a minute at most.
+    static std::map<std::string, uint64_t> bg_killed;   // Ipc::mu
     for (auto& tp : tasks) {
         Task& t = *tp;
         if (t.zombie || t.exiting || t.pid <= 1 || !is_app(t)) continue;
-        const bool susp = t.pid_suspended;
-        if (suspended_only && !susp) continue;
-        if (!susp && t.start_ns && now - t.start_ns < 20000000000ull &&
+        // Never Setup: SpringBoard starts it again at once from its first page, so a kill gives nothing back and
+        // setup never ends (iPhone 6s, 9.3.5, 1720 MB limit: 11 kills, 36 MB free at the lowest; without, done, 40 MB).
+        if (is_setup(t)) continue;
+        const int rank = kill_rank(t);
+        if (rank > max_rank) continue;
+        if (rank == 1)
+            if (auto it = bg_killed.find(t.exe); it != bg_killed.end() && now - it->second < 60000000000ull) continue;
+        if (scope != KillScope::AnyNow && rank > 0 && t.start_ns && now - t.start_ns < 20000000000ull &&
             now - std::max<uint64_t>(t.start_ns, crit_since_ns) < 3000000000ull)
             continue;   // young: its own 3 s of critical first
         const uint64_t w = mem_weight(t);
-        if (!best || (susp && !best_susp) || (susp == best_susp && w > best_w)) { best = &t; best_w = w; best_susp = susp; }
+        if (!best || rank < best_rank || (rank == best_rank && w > best_w)) { best = &t; best_w = w; best_rank = rank; }
     }
-    if (!best) return false;
+    if (!best) return 0;
     fprintf(stderr, "[jetsam] memory critical: killing pid %d (%s, %s, ~%.0f MB guest memory + code)\n", best->pid,
-            best->exe.c_str(), best_susp ? "suspended" : "running", best_w / 1048576.0);
-    if (best_susp) { best->pid_suspended = false; hold_task(*best, 2, false); }   // let parked threads run to exit
+            best->exe.c_str(), kKillRank[best_rank], best_w / 1048576.0);
+    if (best_rank == 1) bg_killed[best->exe] = now;
+    if (best_rank == 0) { best->pid_suspended = false; hold_task(*best, 2, false); }   // let parked threads run to exit
     terminate_by_signal(*this, *best, kSIGKILL);
-    return true;
+    return std::max(1, (int)(best_w >> 20));
 }
 
 int Kernel::relieve_memory_pressure(const char* why, int max_kills) {
@@ -2362,7 +2406,7 @@ int Kernel::relieve_memory_pressure(const char* why, int max_kills) {
     std::vector<std::pair<uint64_t, Task*>> victims;
     for (auto& tp : tasks) {
         Task& t = *tp;
-        if (t.zombie || t.exiting || t.pid <= 1 || !t.pid_suspended || !is_app(t)) continue;
+        if (t.zombie || t.exiting || t.pid <= 1 || !t.pid_suspended || !is_app(t) || is_setup(t)) continue;
         victims.push_back({mem_weight(t), &t});
     }
     std::sort(victims.begin(), victims.end(), [](auto& x, auto& y) { return x.first > y.first; });
@@ -2403,9 +2447,9 @@ int Kernel::relieve_memory_pressure(const char* why, int max_kills) {
 extern "C" uint64_t ios_user_gfx_bytes();   // host/memstat.cpp
 extern "C" void ios_user_host_headroom(long* va_free_mb, long* ram_avail_mb);   // host/memstat.cpp
 
-// memorystatus_control(command, pid, flags, buffer, buffersize), iOS 10 table (xnu-3789 kern_memorystatus.c).
+// memorystatus_control(command, pid, flags, buffer, buffersize), iOS 7 and later (xnu-2422 .. 3789 kern_memorystatus.c).
 // MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES (2): buffer = memorystatus_priority_properties_t {int32 priority;
-// uint64 user_data}: the band the guest jetsam uses. Everything else succeeds with nothing done, as before (sys_ok):
+// uint64 user_data}: the band the guest jetsam and the memory governor (kill_rank) use. Everything else succeeds with nothing done, as before (sys_ok):
 // GET_PRIORITY_LIST returns 0 entries, limits are not enforced.
 Ret sys_memorystatus_control10(Kernel& k, const uint32_t* a) {
     const uint32_t cmd = a[0];
@@ -2661,7 +2705,7 @@ void Kernel::memstatus_start() {
             if (avail >= critical) crit_said = false;
             else if (now >= next_kill) {
                 next_kill = now + 1000000000ull;   // one at a time: let the footprint fall
-                if (!kill_for_memory(true, 0) && !crit_said) {
+                if (!kill_for_memory(KillScope::Suspended, 0) && !crit_said) {
                     crit_said = true;
                     fprintf(stderr, "[memstatus] critical (%u MB free) and no suspended app to kill\n", avail >> 8);
                 }

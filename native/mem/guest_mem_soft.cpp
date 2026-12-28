@@ -854,16 +854,32 @@ bool GuestMem::map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int ho
 bool GuestMem::map_private_file(uint32_t addr, uint32_t len, uint8_t prot, int hostfd, int64_t off) {
     std::lock_guard<std::recursive_mutex> g(mu);
     uint64_t hp = host_page_;
-    if ((addr & (hp - 1)) || (off & (int64_t)(hp - 1)) || !len) return false;
-    uint64_t hlen = ((uint64_t)len + hp - 1) & ~(hp - 1);
-    if ((uint64_t)addr + hlen > (1ull << 32)) return false;
-    // Clean pages stay file-backed and droppable, shared by every task mapping them; a store copies the 4K.
-    void* p = mmap(nullptr, hlen, PROT_READ, MAP_PRIVATE, hostfd, off);
+    // The page table maps 4K pages anywhere, so only the file offset of the host map needs a host page start.
+    const uint64_t skip = (uint64_t)off & (hp - 1);
+    if ((addr & kPageMask) || (off & (int64_t)kPageMask) || off < 0 || !len) return false;
+    uint64_t hlen = (skip + len + hp - 1) & ~(hp - 1);
+    if ((uint64_t)addr + len > (1ull << 32)) return false;
+    // Clean pages stay file-backed and droppable, shared by every task mapping them; a store copies the 4K. (The host
+    // map is never written: every task's pages are F_NOWRITE.)
+#ifdef __APPLE__
+    void* p = mmap(nullptr, hlen, PROT_READ, MAP_PRIVATE, hostfd, off - (int64_t)skip);
+#else   // host pages may be smaller than the 16K the caller rounds to: past the file's last page they are zeros, not SIGBUS
+    void* p = mmap(nullptr, hlen, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    struct stat st;
+    const uint64_t left = fstat(hostfd, &st) == 0 && st.st_size > off - (int64_t)skip ? (uint64_t)st.st_size - (uint64_t)(off - (int64_t)skip) : 0;
+    const uint64_t flen = std::min<uint64_t>(hlen, (left + hp - 1) & ~(hp - 1));
+    if (p != MAP_FAILED && flen && mmap(p, flen, PROT_READ, MAP_PRIVATE | MAP_FIXED, hostfd, off - (int64_t)skip) == MAP_FAILED) {
+        const int e = errno;
+        munmap(p, hlen);
+        p = MAP_FAILED;
+        errno = e;
+    }
+#endif
     if (p == MAP_FAILED) { perror("[mem] mmap MAP_PRIVATE"); if (errno == ENOMEM) dump_host_vm("MAP_PRIVATE"); return false; }
     auto r = std::make_shared<Region>();
     r->base = (uint8_t*)p; r->len = hlen; r->kind = VA_FILE_PRIV; va_add(VA_FILE_PRIV, (int64_t)hlen);
     uint32_t n4 = (uint32_t)((((uint64_t)len + kPageMask) & ~(uint64_t)kPageMask));
-    install(addr, r, r->base, n4, prot, F_NOWRITE);
+    install(addr, r, r->base + skip, n4, prot, F_NOWRITE);
     return true;
 }
 
@@ -926,33 +942,56 @@ void GuestMem::unmap_shared(uint32_t addr, uint32_t size) { unmap(addr, size); }
 
 uint8_t* GuestMem::share_range(uint32_t addr, uint32_t len) {
     std::lock_guard<std::recursive_mutex> g(mu);
-    uint64_t hp = host_page_;
-    if ((addr & (hp - 1)) || (len & (hp - 1)) || !len) return nullptr;
+    const uint64_t hp = host_page_;
+    const uint64_t s = addr & ~(uint64_t)kPageMask, e = ((uint64_t)addr + len + kPageMask) & ~(uint64_t)kPageMask;
+    if (!len || e > (1ull << 32)) return nullptr;
+    const uint32_t hs = (uint32_t)(s & ~(hp - 1));
     // Already one shared region?
     for (auto& m : maps_)
-        if (m.reg->shared && m.addr <= addr && (uint64_t)m.addr + m.len >= (uint64_t)addr + len)
-            return m.reg->base + (addr - m.reg->gaddr);
+        if (m.reg->shared && m.addr <= s && (uint64_t)m.addr + m.len >= e)
+            return m.reg->base + (hs - m.reg->gaddr);
+    const uint32_t hlen = (uint32_t)(((e + hp - 1) & ~(hp - 1)) - hs);
 #ifdef __APPLE__
-    void* p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(kTagGuestShared), 0);   // zero-filled
+    void* p = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(kTagGuestShared), 0);   // zero-filled
 #else   // an alias source must be shared; fork still copies it (fork_copy, fork_from)
-    void* p = plat::alias_alloc(len);
+    void* p = plat::alias_alloc(hlen);
     if (!p) { p = MAP_FAILED; if (errno == ENOMEM) dump_host_vm("share_range"); }
 #endif
     if (p == MAP_FAILED) return nullptr;
     auto r = std::make_shared<Region>();
-    r->base = (uint8_t*)p; r->len = len; r->shared = true; r->gaddr = addr; r->fork_copy = true;
-    r->kind = VA_SHARE; va_add(VA_SHARE, (int64_t)len);
-    for (uint32_t o = 0; o < len; o += kPageSize) {
-        uintptr_t e = pte((addr + o) >> 12);
-        if (e) memcpy(r->base + o, hp_of(e), kPageSize);
+    r->base = (uint8_t*)p; r->len = hlen; r->shared = true; r->gaddr = hs; r->fork_copy = true;
+    r->kind = VA_SHARE; va_add(VA_SHARE, (int64_t)hlen);
+    // The range asked for, and the rest of its host pages, except pages there that are shared already: another task maps
+    // those where they are. (iOS 7 mediaserverd on 4K pages: two audio queue buffers side by side in one 16K host page, each
+    // shared by itself. The second share moved the first buffer away from the app that filled it, so the server read a packet
+    // of size 0 for ever, and Temple Run 2 froze when a run started.)
+    auto stays = [&](uint64_t a) {
+        if (a >= s && a < e) return false;
+        for (auto& m : maps_)
+            if (m.reg->shared && a >= m.addr && a < (uint64_t)m.addr + m.len) return true;
+        return false;
+    };
+    std::vector<std::pair<uint32_t, uint32_t>> runs;   // offset, length
+    for (uint32_t o = 0; o < hlen; o += kPageSize) {
+        if (stays((uint64_t)hs + o)) continue;
+        if (!runs.empty() && runs.back().first + runs.back().second == o) runs.back().second += kPageSize;
+        else runs.push_back({o, kPageSize});
     }
-    trim_maps(addr, len);
-    release_pages(addr, len);
-    for (uint32_t o = 0; o < len; o += kPageSize) {
-        uint32_t i = (addr + o) >> 12;
-        if (prot_[i] & Mapped) set_pte(i, (uintptr_t)(r->base + o));
+    for (auto [ro, rl] : runs) {
+        // Pages the guest never wrote are the zero page, and so is the new region: not copied, or sharing a big reservation
+        // makes all of it resident (iOS 10 JavaScriptCore remaps its 128 MB code heap: +160 MB when Safari starts).
+        for (uint32_t o = ro; o < ro + rl; o += kPageSize) {
+            const uintptr_t pe = pte((hs + o) >> 12);
+            if (pe && (hp_of(pe) < g_zero || hp_of(pe) >= g_zero + sizeof g_zero)) memcpy(r->base + o, hp_of(pe), kPageSize);
+        }
+        trim_maps(hs + ro, rl);
+        release_pages(hs + ro, rl);
+        for (uint32_t o = ro; o < ro + rl; o += kPageSize) {
+            uint32_t i = (hs + o) >> 12;
+            if (prot_[i] & Mapped) set_pte(i, (uintptr_t)(r->base + o));
+        }
+        add_map(hs + ro, rl, r);
     }
-    add_map(addr, len, r);
     return r->base;
 }
 

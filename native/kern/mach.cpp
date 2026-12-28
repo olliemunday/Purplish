@@ -239,6 +239,9 @@ uint32_t vm_map_anon(Kernel& k, Task& tt, uint32_t addr, uint32_t size, uint32_t
         // 64-bit task: 16K VM granule (xnu rounds the size and aligns the address to its map page).
         const uint32_t gpm = tt.mem->is64 ? 0x3fffu : mem::kPageMask;
         uint32_t align = mask + 1 > gpm + 1 ? mask + 1 : gpm + 1;
+        // A 32-bit task on a 16K kernel (A9, iOS 9+): the commpage says the kernel's pages are 16K (kernel.cpp), and its
+        // libmalloc takes a large block to be its own only if it starts on one ("pointer being freed was not allocated").
+        if (!tt.mem->is64 && profile::kernel16k() && align < 0x4000) align = 0x4000;
         const uint64_t len64 = ((uint64_t)size + gpm) & ~(uint64_t)gpm;
         uint32_t len = (uint32_t)len64;
         // xnu vm_map_enter: a size that rounds past the map (here a 32-bit task's 4 GB) fails. Truncated to 32
@@ -1700,6 +1703,14 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         uint32_t perm = q.arg(4);
         Desc* parent = q.desc(0);
         bool create = perm & 0x20000;   // MAP_MEM_NAMED_CREATE: a new zero-filled object, not task memory
+        // vm_user.c: map_offset = trunc_page(offset), map_size = round_page(size). The offset inside the page is dropped (kept,
+        // every byte of the map sat that far off: PLCrashReporter in Temple Run 2 maps its Mach-O headers from 0x401c, read a
+        // load command of size 0 and looped for ever with dyld's lock held). MAP_MEM_USE_DATA_ADDR (0x100000, iOS 7+) keeps
+        // it. 4K pages for 64-bit tasks too: CVMServer (iOS 8, iPhone 6) shares ranges that start at 4K, not 16K, addresses.
+        if (!create && !(perm & 0x300000)) {
+            off &= ~0xfffull;
+            size = (size + 0xfff) & ~0xfffull;
+        }
         if ((parent && parent->right.port) || !size || (!create && off + size > 0x100000000ull)) { simple(KERN_INVALID_ARGUMENT); break; }
         if (!create) {
             // mach_make_memory_entry_64 (vm_user.c): the start must be mapped (vm_map_lookup_locked,
@@ -1739,7 +1750,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             e->host = nullptr;
 #elif defined(IOSUSER_SOFTMEM)
             {   // soft-table memory: move the range into a host-contiguous shared region, then alias that
-                uint8_t* sp = share_range_quiesced(*this, tt, (uint32_t)hs, (uint32_t)e->hlen);
+                uint8_t* sp = share_range_quiesced(*this, tt, (uint32_t)off, (uint32_t)size);
                 e->host = sp ? host_alias(sp, e->hlen) : nullptr;
             }
 #else
@@ -1816,7 +1827,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             uint32_t hlen = (delta + size + hp - 1) & ~(hp - 1);
             uint32_t from = (flags & 1) ? 0x10000000 : ((taddr - delta) & ~(hp - 1));
 #ifdef IOSUSER_SOFTMEM
-            uint8_t* shp = share_range_quiesced(*this, *st, hs, hlen);
+            uint8_t* shp = share_range_quiesced(*this, *st, saddr, size);
             uint32_t a = shp ? tt.mem->map_shared(shp, hlen, 3, from) : 0;
 #else
             uint32_t a = tt.mem->map_shared_from(*st->mem, hs, hlen, 3, from);

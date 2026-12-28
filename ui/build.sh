@@ -14,6 +14,7 @@ xcrun swiftc -swift-version 5 -O -parse-as-library \
 cp "$HERE/Info.plist" "$APP/Info.plist"
 cp "$HERE/boot.jpeg" "$APP/boot.jpeg"
 cp "$HERE/boot7.png" "$APP/boot7.png"
+cp "$HERE"/../{THIRD_PARTY_NOTICES.md,LICENSE,native/gles/vendor/COPYING,art/icon-512.png} "$HERE"/../legal/*.txt "$APP/"   # Settings > About
 cp "$HERE/../3d/iphone4_black/iphone4_black.usdz" "$APP/iphone4_black.usdz"   # 3D phones
 cp "$HERE/../3d/iphone4_white/iphone4_white.usdz" "$APP/iphone4_white.usdz"
 cp "$HERE/../3d/iphone4s_black/iphone4s_black.usdz" "$APP/iphone4s_black.usdz"

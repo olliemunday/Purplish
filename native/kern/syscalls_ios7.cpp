@@ -7,6 +7,8 @@
 
 namespace kern {
 
+Ret sys_memorystatus_control10(Kernel& k, const uint32_t* a);   // proc.cpp
+
 namespace {
 // connectx(s, src, srclen, dsts, dstlen, ifscope, associd, connid_t* cid) (xnu-2422 uipc_syscalls.c, OS X 10.9 / iOS 7:
 // MPTCP). CFNetwork's TCP connects on iOS 7.1 go through it; with ENOSYS every HTTP(S) request (Safari, Cydia's apt
@@ -39,6 +41,7 @@ const SyscallTable& ios7_table() {
         // (same as guarded_open_np / guarded_close_np 441/442), so it is plain kqueue().
         s.bsd[443] = s.bsd.at(362);
         s.bsd[444] = [](Kernel&, const uint32_t*) { return Ret::ok(0); };   // change_fdguard_np
+        s.bsd[440] = sys_memorystatus_control10;   // proc.cpp: which app is on screen, for the memory governor
         s.bsd[446] = [](Kernel&, const uint32_t*) { return Ret::ok(0); };   // proc_rlimit_control
         s.bsd[447] = connectx7;
         // disconnectx(s, associd, connid): the socket's one connection: shutdown both ways.

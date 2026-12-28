@@ -11,7 +11,7 @@ if (APPLE)
 else()
     set(_platform http_dev.cpp package.cpp)   # T12, T18
 endif()
-add_library(purplish_ipsw STATIC zip.cpp crypt.cpp udif.cpp hfsplus.cpp build.cpp ${_platform} jailbreak.cpp)
+add_library(purplish_ipsw STATIC zip.cpp crypt.cpp udif.cpp hfsplus.cpp apfs.cpp build.cpp ${_platform} jailbreak.cpp)
 target_include_directories(purplish_ipsw PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 if (APPLE)
     target_link_libraries(purplish_ipsw PUBLIC z bz2 "-framework Foundation")

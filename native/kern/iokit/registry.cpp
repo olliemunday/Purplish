@@ -1209,13 +1209,33 @@ void Registry::load_device_tree(const std::string& path) {
     // MGGetProductType (a 20-byte table keyed by "product-id") matches the bytes of each word
     // swapped, as iBoot hands them over. Unswapped, the product type is -1 and VirtualAudio logs "Unknown device!"
     // (no routing database, no sound). All-zero ids (iOS 6/7 images) are left alone.
+    // iOS 10 DeviceTrees (14G60) ship them already in byte order: swapped again, CoreMotion's MGIsDeviceOfType
+    // checks all fail, it has no accelerometer for the unknown hardware, and the screen never rotates.
     for (auto& c : pe->children)
         if (c->dt_name == "product")
-            if (const Value* v = c->props.get("product-id"); v && v->str.size() == 20 && v->str != std::string(20, '\0') && atoi(profile::os().version) >= 8) {
+            if (const Value* v = c->props.get("product-id"); v && v->str.size() == 20 && v->str != std::string(20, '\0') && atoi(profile::os().version) >= 8 && !profile::ios10plus()) {
                 std::string s = v->str;
                 for (int i = 0; i < 20; i += 4) std::swap(s[i], s[i + 3]), std::swap(s[i + 1], s[i + 2]);
                 c->set("product-id", Value::d(s));
             }
+    // iOS 7/8 DeviceTrees ship product-id as zeros (iBoot writes it). CoreMotion there also needs it to know the
+    // hardware (no accelerometer otherwise), so fill it for boards whose value is known. After the swap above:
+    // these are already in byte order. n61ap: product-id in the 14G60 DeviceTree of the same board.
+    if (atoi(profile::os().version) >= 7) {
+        static const struct { const char* board; const unsigned char id[20]; } kProductIds[] = {
+            // iPhone 4: inferred, one of the two 7.1.2 MobileGestalt entries 10007 (both CoreMotion platform 10).
+            {"n90ap", {0x1e, 0xdd, 0x21, 0x60, 0x59, 0x20, 0x2d, 0x7c, 0xf2, 0x6c, 0x0e, 0x50, 0x98, 0x97, 0x7a, 0x6c, 0xf5, 0x44, 0x36, 0xd9}},
+            // iPhone 5s: inferred, 7.1.2 MobileGestalt 10035 (CoreMotion platform 33; 10035/10036 are the 5s pair).
+            {"n51ap", {0xdc, 0xd1, 0xfc, 0xb1, 0xee, 0x14, 0x19, 0x95, 0xff, 0xe4, 0xc5, 0x93, 0xb7, 0xfd, 0xce, 0x9a, 0x30, 0xb5, 0xab, 0x01}},
+            {"n61ap", {0x17, 0x2a, 0x43, 0x56, 0x9a, 0x47, 0x2d, 0x69, 0xa2, 0xe4, 0x55, 0x63, 0x5e, 0x55, 0x92, 0xb4, 0xc4, 0x2a, 0xb4, 0xd1}},
+        };
+        for (auto& p : kProductIds)
+            if (!strcmp(profile::dev().id, p.board))
+                for (auto& c : pe->children)
+                    if (c->dt_name == "product")
+                        if (const Value* v = c->props.get("product-id"); v && v->str == std::string(20, '\0'))
+                            c->set("product-id", Value::d(std::string((const char*)p.id, 20)));
+    }
     // iBoot fills product/device-color-policy from syscfg (zero in the image). MobileGestalt answers it as
     // DeviceColorMapPolicy; iOS 7+ ProgressUI (boot logo) draws black on white when it is 1, as white/silver/gold
     // phones show it. The app sets IOSUSER_DEVICE_COLOR_POLICY from the picked colourway (EmuModel.applyBootLook).
@@ -1577,7 +1597,7 @@ static void bindTaskMemory(UserClientHost& h, Task& t, Kernel& k) {
         uint32_t hs = addr & ~(hp - 1), delta = addr - hs;
         uint32_t hlen = (delta + size + hp - 1) & ~(hp - 1);
 #ifdef IOSUSER_SOFTMEM
-        uint8_t* src = share_range_quiesced(*kp, *st, hs, hlen);
+        uint8_t* src = share_range_quiesced(*kp, *st, addr, size);
 #else
         (void)kp;
         uint8_t* src = m->host_pages(hs);

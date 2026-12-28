@@ -22,11 +22,15 @@ file(GLOB UI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/Sou
 set(UI_BOOT_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot.jpeg" "${CMAKE_CURRENT_SOURCE_DIR}/../../ui/boot7.png")
 # 3d/iphone4{,s}_{black,white}/*.usdz (colourways), 3d/iphone5_{slate,white}/*.usdz, 3d/iphone5s_{spacegray,silver,gold}/*.usdz (colourways), 3d/iphone3gs/iphone3gs.usdz, 3d/iphone3g/iphone3g.usdz, 3d/iphone2g/iphone2g.usdz, 3d/ipodtouch1g/ipodtouch1g.usdz, 3d/ipodtouch2g/ipodtouch2g.usdz: the 3D phones (ui/Sources/Phone3D.swift; exported from 3d/<model>/<model>.blend).
 set(UI_PHONE_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_black/iphone4_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4_white/iphone4_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_black/iphone4s_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone4s_white/iphone4s_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_slate/iphone5_slate.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5_white/iphone5_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_spacegray/iphone5s_spacegray.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_silver/iphone5s_silver.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone5s_gold/iphone5s_gold.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3gs/iphone3gs.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone3g/iphone3g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone2g/iphone2g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipodtouch1g/ipodtouch1g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipodtouch2g/ipodtouch2g.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/hdri/studio.exr" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipadmini1_slate/ipadmini1_slate.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipadmini1_white/ipadmini1_white.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipad1/ipad1.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipodtouch5g_slate/ipodtouch5g_slate.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipodtouch5g_silver/ipodtouch5g_silver.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipodtouch5g_pink/ipodtouch5g_pink.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipodtouch5g_yellow/ipodtouch5g_yellow.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipodtouch5g_blue/ipodtouch5g_blue.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipodtouch5g_red/ipodtouch5g_red.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone6_spacegray/iphone6_spacegray.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone6_silver/iphone6_silver.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone6_gold/iphone6_gold.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone6s_spacegray/iphone6s_spacegray.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone6s_silver/iphone6s_silver.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone6s_gold/iphone6s_gold.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/iphone6s_rosegold/iphone6s_rosegold.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipodtouch4g_black/ipodtouch4g_black.usdz" "${CMAKE_CURRENT_SOURCE_DIR}/../../3d/ipodtouch4g_white/ipodtouch4g_white.usdz")
+# Settings > About (ui/Sources/About.swift): the icon, the legal notices and the licence texts they name.
+file(GLOB LEGAL_TEXTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../legal/*.txt")
+list(APPEND LEGAL_TEXTS "${CMAKE_CURRENT_SOURCE_DIR}/../../THIRD_PARTY_NOTICES.md" "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../native/gles/vendor/COPYING" "${CMAKE_CURRENT_SOURCE_DIR}/../../art/icon-512.png")   # icon: About's header
 # native/ipsw: the app builds its iOS package from Apple's IPSW (main.mm ensure_rootfs). Resources it seeds the
 # overlay with: the guest OpenGLES override (gles-public build, native/gles/guest/make-guest-gles.sh) and
 # the iOS 6 GSCapabilities plist.
 set(IPSW_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../native/ipsw")
-set(IPSW_SOURCES "${IPSW_DIR}/zip.cpp" "${IPSW_DIR}/crypt.cpp" "${IPSW_DIR}/udif.cpp" "${IPSW_DIR}/hfsplus.cpp"
+set(IPSW_SOURCES "${IPSW_DIR}/zip.cpp" "${IPSW_DIR}/crypt.cpp" "${IPSW_DIR}/udif.cpp" "${IPSW_DIR}/hfsplus.cpp" "${IPSW_DIR}/apfs.cpp"
     "${IPSW_DIR}/build.cpp" "${IPSW_DIR}/http_dev.mm" "${IPSW_DIR}/package.mm" "${IPSW_DIR}/jailbreak.cpp")
 # Default: the fat armv6+armv7+arm64 build core.sh makes in the core build dir (native/gles/guest/make-guest-gles.sh,
 # from this repo only).
@@ -70,7 +74,7 @@ else()
 endif()
 if(LDID)
     add_custom_command(OUTPUT "${GUEST_OUT}/appinstalld.guest" "${GUEST_OUT}/syslogd-wrap.guest" "${GUEST_OUT}/appcompat.guest" "${GUEST_OUT}/fullscreen.guest" "${GUEST_OUT}/jbme.guest"
-                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest" "${GUEST_OUT}/jbme-armv6.guest" "${GUEST_OUT}/cydiaui.guest" "${GUEST_OUT}/uicache.guest" ${TLS_OUT}
+                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest" "${GUEST_OUT}/jbme-armv6.guest" "${GUEST_OUT}/cydiaui.guest" "${GUEST_OUT}/uicache.guest" "${GUEST_OUT}/misshim.guest" "${GUEST_OUT}/storeshim.guest" ${TLS_OUT}
         COMMAND "${GUEST_DIR}/build.sh" "${GUEST_OUT}"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/appinstalld.armv6" "${GUEST_OUT}/appinstalld-armv6.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/syslogd-wrap.armv6" "${GUEST_OUT}/syslogd-wrap-armv6.guest"
@@ -82,23 +86,25 @@ if(LDID)
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/jbme.armv6.dylib" "${GUEST_OUT}/jbme-armv6.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/cydiaui.dylib" "${GUEST_OUT}/cydiaui.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/uicache" "${GUEST_OUT}/uicache.guest"
+        COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/misshim.dylib" "${GUEST_OUT}/misshim.guest"
+        COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/storeshim.dylib" "${GUEST_OUT}/storeshim.guest"
         ${TLS_WRAP}
         DEPENDS "${GUEST_DIR}/build.sh" "${GUEST_DIR}/wrap.sh" "${GUEST_DIR}/appinstalld.c" "${GUEST_DIR}/syslogd-wrap.c" "${GUEST_DIR}/start.s"
                 "${GUEST_DIR}/start6.s" "${GUEST_DIR}/armv6fix.py"
-                "${GUEST_DIR}/appcompat.c" "${GUEST_DIR}/fullscreen.c" "${GUEST_DIR}/jbme.c" "${GUEST_DIR}/cydiaui.c" "${GUEST_DIR}/uicache.c" "${GUEST_DIR}/uicache.entitlements" "${GUEST_DIR}/libSystem.tbd" "${GUEST_DIR}/libobjc.tbd"
+                "${GUEST_DIR}/appcompat.c" "${GUEST_DIR}/fullscreen.c" "${GUEST_DIR}/jbme.c" "${GUEST_DIR}/cydiaui.c" "${GUEST_DIR}/uicache.c" "${GUEST_DIR}/uicache.entitlements" "${GUEST_DIR}/misshim.c" "${GUEST_DIR}/storeshim.c" "${GUEST_DIR}/libSystem.tbd" "${GUEST_DIR}/libobjc.tbd"
                 "${GUEST_DIR}/appinstalld.entitlements" "${GUEST_DIR}/libgcc_s.1.tbd"
                 "${GUEST_DIR}/tls/tlsshim.c" "${GUEST_DIR}/tls/mbedtls_config.h"
         COMMENT "guest IPA installer (armv7 + armv6) + app compat and TLS shim dylibs (armv7)")
     list(APPEND PKG_RESOURCES "${GUEST_OUT}/appinstalld.guest" "${GUEST_OUT}/syslogd-wrap.guest" "${GUEST_OUT}/appcompat.guest" "${GUEST_OUT}/fullscreen.guest" "${GUEST_OUT}/jbme.guest"
-                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest" "${GUEST_OUT}/jbme-armv6.guest" "${GUEST_OUT}/cydiaui.guest" "${GUEST_OUT}/uicache.guest" ${TLS_OUT})
+                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest" "${GUEST_OUT}/jbme-armv6.guest" "${GUEST_OUT}/cydiaui.guest" "${GUEST_OUT}/uicache.guest" "${GUEST_OUT}/misshim.guest" "${GUEST_OUT}/storeshim.guest" ${TLS_OUT})
 else()
     message(WARNING "ldid not found (brew install ldid): the app is built without IPA installs")
 endif()
 # App icon: Assets.xcassets (AppIcon, one 1024 PNG; actool makes the sizes). Source: art/make-icon.swift.
 set(APP_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/Assets.xcassets")
 add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_server.cpp ../shared/store_server.cpp Bridge.swift BuiltInJIT.swift ../shared/GuestFiles.swift ${UI_SOURCES} ${UI_BOOT_IMAGE} ${UI_PHONE_MODEL}
-    "${APP_ASSETS}" ${IPSW_SOURCES} ${PKG_RESOURCES})
-set_source_files_properties(${UI_BOOT_IMAGE} ${UI_PHONE_MODEL} "${APP_ASSETS}" ${PKG_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    "${APP_ASSETS}" ${IPSW_SOURCES} ${PKG_RESOURCES} ${LEGAL_TEXTS})
+set_source_files_properties(${UI_BOOT_IMAGE} ${UI_PHONE_MODEL} "${APP_ASSETS}" ${PKG_RESOURCES} ${LEGAL_TEXTS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 target_include_directories(Purplish PRIVATE "${IPSW_DIR}")
 target_link_libraries(Purplish PRIVATE
     "${EMU_BUILD}/libios-user.a"

@@ -75,6 +75,11 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
                  ExtractStats* st, const std::function<bool(uint64_t, uint64_t)>& cb, std::string* err);
 bool hfs_probe(BlockDev& dev, uint64_t base);
 
+// The same for an APFS container (iOS 10.3+ arm64 OS images).
+bool apfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std::string& manifest_path,
+                  ExtractStats* st, const std::function<bool(uint64_t, uint64_t)>& cb, std::string* err);
+bool apfs_probe(BlockDev& dev, uint64_t base);
+
 // ---- IMG3 ----
 // Decrypts the DATA payload of an IMG3 with AES-CBC (key 16/24/32 bytes, iv 16). Empty key = payload as stored.
 // IMG4 (.im4p, A7+) payload, decrypted with key/iv when given.

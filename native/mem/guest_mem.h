@@ -103,8 +103,8 @@ public:
     // Host address of guest address a (valid to the end of its 4K page only), or null if unmapped.
     // write=true breaks copy-on-write first, so the page may be stored to.
     uint8_t* page_ptr(uint32_t a, bool write);
-    // Host-contiguous shared memory backing [addr, addr+len) (both host-page aligned): pages that are
-    // not already backed that way are moved into a fresh shared region (contents kept). Null on failure.
+    // Host-contiguous shared memory backing [addr, addr+len) (any 4K pages): pages that are not already backed that way
+    // are moved into a fresh shared region (contents kept). Returns the host page that holds addr; null on failure.
     // The region stays alive as long as this task maps it.
     uint8_t* share_range(uint32_t addr, uint32_t len);
     // Store to a page that is NOWRITE: gives it a private frame. False if unmapped.
@@ -222,6 +222,11 @@ public:
     // install/release only, never per access: jetsam ranks victims by it (kern/proc.cpp).
     std::atomic<int64_t> pool_frames{0};
     std::atomic<bool> sc_private{false};
+    // The task draws the screen: the highest JIT governor level (cpu/dual_map.cpp) in which its threads may still grow
+    // their code. 2 (red): an app (a suspended one's threads are parked) and the tools it runs. 3 (critical):
+    // SpringBoard, backboardd.
+    // 0: any other task. Set at exec (kern/proc.cpp).
+    std::atomic<int> grow_level{0};
     // Per-page instead (32-bit tasks, shared-cache text; IOSUSER_SC_PERPAGE=0: off, whole task as before): a store
     // into a page of [sc_text_lo, sc_text_hi) sets the page's bit here, bumps sc_pages_gen and marks the page
     // hooked in the cross-task space (sc_page_hook, before the store lands). The task's Jits translate only those

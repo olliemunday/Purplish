@@ -37,6 +37,8 @@
 #include "ipsw.h"   // native/ipsw: IPSW -> package
 #include "../shared/jb_boot.h"
 #include "../shared/jbme_install.h"
+#include "../shared/mis_shim.h"
+#include "../shared/store_shim.h"
 #include "../shared/ipa_server.h"
 #include "../shared/store_server.h"   // apprt/shared: backend for the stock App Store app
 
@@ -343,6 +345,16 @@ static void set_exec_rule(const std::string& rule, bool on) {
     if (v.empty()) unsetenv("IOSUSER_EXEC_ENV");
     else setenv("IOSUSER_EXEC_ENV", v.c_str(), 1);
 }
+// Drops every rule that starts with prefix (a rule whose tail can change after it was set).
+static void clear_exec_rules(const std::string& prefix) {
+    const char* cur = getenv("IOSUSER_EXEC_ENV");
+    for (std::string s = cur ? cur : ""; !s.empty();) {
+        size_t semi = s.find(';');
+        std::string part = s.substr(0, semi);
+        if (part.compare(0, prefix.size(), prefix) == 0) set_exec_rule(part, false);
+        s = semi == std::string::npos ? "" : s.substr(semi + 1);
+    }
+}
 static void set_app_compat_env(bool on) {
     set_exec_rule("/mobile/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/appcompat.dylib", on);
 }
@@ -362,6 +374,19 @@ static void seed_tls_shim(const std::string& ov, NSString* res = @"tlsshim") {
         return;
     }
     set_exec_rule(kTlsShimRule, true);
+}
+// iOS 8+: installd accepts decrypted IPAs (apprt/shared/mis_shim.h).
+static void seed_mis_shim(const std::string& pkg, const std::string& ov) {
+    NSString* dylib = [NSBundle.mainBundle pathForResource:@"misshim" ofType:@"guest"];
+    std::error_code ec;
+    std::filesystem::create_directories(ov + "/usr/lib/purplish", ec);
+    if (!dylib || !std::filesystem::copy_file(dylib.UTF8String, ov + "/usr/lib/purplish/misshim.dylib",
+                                              std::filesystem::copy_options::overwrite_existing, ec) ||
+        !mis_shim_unrestrict_installd(pkg + "/rootfs", ov)) {
+        LOG("misshim: seed failed, installd will refuse IPAs");
+        return;
+    }
+    set_exec_rule(kMisShimRule, true);
 }
 // JailbreakMe 3.0 on iOS 4.x and 2.0 on iOS 3.1.x (apprt/ios/guest/jbme.c; jbme-armv6, which armv7 boards run too):
 // the payload-PDF hook in Safari, the downloading Cydia icon in SpringBoard; the host half is ios_user_guest_event.
@@ -411,10 +436,10 @@ static void seed_app_compat(const std::string& ov) {
 // PURPLISH_SCREEN=<w>x<h> test switch (launch env; native/profile/profile.cpp sizes the panel): fullscreen.dylib
 // tells every app's UIKit the panel's point size, as on the iPhone (apprt/ios/main.mm seed_fullscreen). iOS 6 only.
 extern "C" int purplish_screen_mode(unsigned* w, unsigned* h);   // native/profile/profile.cpp
-static std::string g_fullscreen_rule;
+static const char* const kFullscreenRule = ".app/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/fullscreen.dylib,PURPLISH_FS_PT=";
 static void seed_fullscreen(const std::string& ov, bool on) {
-    if (!g_fullscreen_rule.empty()) set_exec_rule(g_fullscreen_rule, false);
-    g_fullscreen_rule.clear();
+    // Cleared by prefix: a live panel switch (native/main.cpp g_set_screen) rewrites the size at the end of the rule.
+    clear_exec_rules(kFullscreenRule);
     unsigned w = 0, h = 0;
     const int mode = purplish_screen_mode(&w, &h);   // 0 off, 1 custom panel now, 2 PURPLISH_SCREEN_ADAPTIVE with Adaptive off
     if (!on || !mode) return;
@@ -427,9 +452,7 @@ static void seed_fullscreen(const std::string& ov, bool on) {
         LOG("fullscreen: seed failed (%s)", ec.message().c_str());
         return;
     }
-    g_fullscreen_rule = ".app/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/fullscreen.dylib,PURPLISH_FS_PT=" +
-                        (mode == 1 ? std::to_string(w / 2) + "x" + std::to_string(h / 2) : std::string("0x0"));   // 0x0: apps stay stock until a live switch
-    set_exec_rule(g_fullscreen_rule, true);
+    set_exec_rule(kFullscreenRule + (mode == 1 ? std::to_string(w / 2) + "x" + std::to_string(h / 2) : std::string("0x0")), true);   // 0x0: apps stay stock until a live switch
     LOG("fullscreen: apps at %ux%u points%s", w / 2, h / 2, mode == 1 ? "" : " (when Adaptive)");
 }
 
@@ -441,6 +464,13 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     set_exec_rule(kJbmeRule, false);
     set_exec_rule(kJbmeSbRule, false);
     set_exec_rule(kCydiaUiRule, false);
+    set_exec_rule(kMisShimRule, false);
+    set_exec_rule(kStoreShimRule, false);
+    if (const ipsw::Firmware* f8 = ipsw::known_firmware(profile_name()); f8 && atoi(f8->version) >= 8) {
+        seed_mis_shim(pkg, ov);
+        NSString* ss = atoi(f8->version) <= 9 ? [NSBundle.mainBundle pathForResource:@"storeshim" ofType:@"guest"] : nil;
+        if (store_shim_seed(ov, ss ? ss.UTF8String : "")) set_exec_rule(kStoreShimRule, true);
+    }
     if (const ipsw::Firmware* fc = ipsw::known_firmware(profile_name()); fc && fc->version[0] >= '3' && fc->version[0] <= '6' &&
         fc->version[1] == '.')
         seed_cydia_ui(ov);

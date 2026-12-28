@@ -51,6 +51,34 @@ xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdl
 # fullscreen.dylib: apps fill a non-stock panel size (PURPLISH_SCREEN; see fullscreen.c)
 xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -dynamiclib \
   -install_name /usr/lib/purplish/fullscreen.dylib "$here/fullscreen.c" -L"$here" -lSystem -lobjc -Wl,-undefined,dynamic_lookup -o "$out/fullscreen.dylib"
+# misshim.dylib: iOS 8+ installd's signature check (see misshim.c). Fat arm64 (64-bit installd) + armv7.
+om=$(mktemp -d)
+sed 's/armv7-ios/arm64-ios/g' "$here/libSystem.tbd" > "$om/libSystem.tbd"
+cat > "$om/libmis.tbd" <<'TBD'
+--- !tapi-tbd
+tbd-version: 4
+targets: [ armv7-ios, arm64-ios ]
+install-name: /usr/lib/libmis.dylib
+exports:
+  - targets: [ armv7-ios, arm64-ios ]
+    symbols: [ _MISValidateSignatureAndCopyInfo ]
+...
+TBD
+xcrun -sdk iphoneos clang -target armv7-apple-ios8.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -fno-stack-protector -dynamiclib \
+  -Wl,-not_for_dyld_shared_cache -install_name /usr/lib/purplish/misshim.dylib "$here/misshim.c" -L"$here" -L"$om" -lSystem -lmis -o "$om/misshim.armv7.dylib"
+xcrun -sdk iphoneos clang -target arm64-apple-ios8.0 -isysroot /dev/null -nostdlib -O1 -w -fno-stack-protector -fno-stack-check \
+  -fno-builtin -dynamiclib -Wl,-not_for_dyld_shared_cache -install_name /usr/lib/purplish/misshim.dylib "$here/misshim.c" -L"$om" -lSystem -lmis \
+  -o "$om/misshim.arm64.dylib"
+lipo -create "$om/misshim.armv7.dylib" "$om/misshim.arm64.dylib" -output "$out/misshim.dylib"
+# storeshim.dylib: iOS 8 and 9 itunesstored takes our unsigned URL bag (see storeshim.c). Same slices.
+sed 's/armv7-ios/arm64-ios/g' "$here/libobjc.tbd" > "$om/libobjc.tbd"
+xcrun -sdk iphoneos clang -target armv7-apple-ios8.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -fno-stack-protector -dynamiclib \
+  -Wl,-not_for_dyld_shared_cache -install_name /usr/lib/purplish/storeshim.dylib "$here/storeshim.c" -L"$here" -lSystem -lobjc -o "$om/storeshim.armv7.dylib"
+xcrun -sdk iphoneos clang -target arm64-apple-ios8.0 -isysroot /dev/null -nostdlib -O1 -w -fno-stack-protector -fno-stack-check \
+  -fno-builtin -dynamiclib -Wl,-not_for_dyld_shared_cache -install_name /usr/lib/purplish/storeshim.dylib "$here/storeshim.c" -L"$om" -lSystem -lobjc \
+  -o "$om/storeshim.arm64.dylib"
+lipo -create "$om/storeshim.armv7.dylib" "$om/storeshim.arm64.dylib" -output "$out/storeshim.dylib"
+rm -r "$om"
 # jbme.dylib: JailbreakMe 3.0 in Safari on iOS 4.x (see jbme.c; 2.0 on iOS 3.1.x is jbme.armv6.dylib above): swaps the payload PDF for a host-side Cydia install
 xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -dynamiclib \
   -install_name /usr/lib/purplish/jbme.dylib "$here/jbme.c" -L"$here" -lSystem -lobjc -Wl,-undefined,dynamic_lookup -o "$out/jbme.dylib"

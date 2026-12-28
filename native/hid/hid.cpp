@@ -200,6 +200,9 @@ public:
             constexpr float kDeg = 57.29577951f;
             x *= kDeg, y *= kDeg, z *= kDeg;
         }
+        // Before 3.0 the driver reports the chip's own scale and x sign: SpringBoard 2.2.1 (0x44b4c) divides by 0.43,
+        // its orientation scores (0x44cd0) take x = +1 as landscape left, and UIAccelerometer negates x for apps.
+        if (which == Sensor::Accel && profile::pre3()) x *= -0.43f, y *= 0.43f, z *= 0.43f;
         run([this, which, x, y, z] {
             std::lock_guard<std::mutex> g(st_->m);
             broadcast(kindOf(which), encodeMotion(cfg_.clock(), which, x, y, z, cfg_.v6));

@@ -18,7 +18,7 @@ struct PurplishSimApp: App {
 
 /// Fake startup: no iOS package until Download is tapped (4 s build; PURPLISH_SIM_HAVE_ROOTFS=1 skips it), then
 /// JIT 2 s, memory 1 s, waits for the device to be picked, boot 2 s, then a placeholder screen.
-/// PURPLISH_SIM_PHASE=<n> pins the phase (screenshots).
+/// PURPLISH_SIM_PHASE=<n> pins the phase (screenshots). PURPLISH_SIM_FAIL_AFTER=<s>: iOS stops that long after Power On.
 final class MockBackend: EmulatorBackend {
     private var t0: Date? = ProcessInfo.processInfo.environment["PURPLISH_SIM_HAVE_ROOTFS"] == "1" ? Date() : nil
     private var buildT: Date?
@@ -45,10 +45,11 @@ final class MockBackend: EmulatorBackend {
     func setUpscale(mode: Int, stops: Float) {}
     func touch(phase: Int, x: Int, y: Int) { NSLog("touch %d %d,%d", phase, x, y) }   // 3D phone screen
     func openJITHelper() { print("open StikDebug") }
-    func start() { tapped = Date() }
+    private var isOff = false
+    func start() { tapped = Date(); isOff = false }
     func buildRootfs() { buildT = Date() }
     func eraseIOS() -> Bool { print("erase iOS"); return true }
-    func shutDown(force: Bool) -> Bool { NSLog("shut down%@", force ? " (force)" : ""); return true }
+    func shutDown(force: Bool) -> Bool { NSLog("shut down%@", force ? " (force)" : ""); isOff = true; return true }
     func eraseDevice() -> Bool { print("erase device"); return true }
     // Fake installs: each queued IPA takes 6 s once "iOS" runs.
     private var ipaQueue: [String] = []
@@ -97,6 +98,10 @@ final class MockBackend: EmulatorBackend {
         if buildT != nil && t < 7 { primeP = (t - 3) / 4; return (8, String(format: "First boot: setting up iOS (%.0f s left)", 7 - t), 1) }
         if buildT != nil && tapped == nil { tapped = Date() }   // a new install boots on after its first boot
         guard let tapped else { return (5, "Ready: pick the device to start iOS", 0) }
+        if isOff { return (9, "iOS is off", 0) }
+        if let s = ProcessInfo.processInfo.environment["PURPLISH_SIM_FAIL_AFTER"].flatMap(Double.init), Date().timeIntervalSince(tapped) >= s {
+            return (-1, "iOS stopped (mock). Quit Purplish and open it again.", 0)
+        }
         if Date().timeIntervalSince(tapped) < 2 { return (3, "ios_user_main ios-user --root …", 0) }
         return (4, "running", 1)
     }

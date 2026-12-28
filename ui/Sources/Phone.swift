@@ -44,6 +44,7 @@ struct RootView: View {
         .sheet(isPresented: PlatformInfo.windowChrome ? .constant(false) : $m.showSettings) {   // Mac: a Settings window
             StartNav(inSheet: true).environmentObject(m).sheetFrame().modifier(GlassSettingsSheet())
         }
+        .modifier(DeviceMenuPresenter())
     }
 }
 
@@ -257,7 +258,6 @@ enum HostDisplay {
 struct PhoneView: View {
     @EnvironmentObject var m: EmuModel
     @Environment(\.clearStage) private var clearStage
-    @State private var menuOpen = false
 
     /// Where things go, in full-screen points. One view tree for both modes, so the shared screen view is
     /// never re-hosted when Adaptive Screen flips: only frames move (and animate).
@@ -312,7 +312,7 @@ struct PhoneView: View {
                         HoldGlassButton(symbol: "plus", width: 22, label: "Volume Up") { m.backend.button(.volUp, down: $0) }
                     }
                     if !column { Spacer(minLength: 0) }
-                    if !PlatformInfo.windowChrome { CornerMenu(open: $menuOpen) }
+                    if !PlatformInfo.windowChrome { CornerMenu() }
                     if m.adaptive && !PlatformInfo.windowChrome {   // Mac: Sleep/Wake is in the toolbar
                         HoldGlassButton(symbol: "power", width: 22, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
                     }
@@ -358,7 +358,7 @@ struct PhoneView: View {
                 if keys && !PlatformInfo.windowChrome {
                     HoldGlassButton(symbol: "power", width: 22, label: "Sleep/Wake") { press(.power, $0) }
                 }
-                if !PlatformInfo.windowChrome { CornerMenu(open: $menuOpen, keys: place == .hidden) }
+                if !PlatformInfo.windowChrome { CornerMenu(keys: place == .hidden) }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
@@ -413,7 +413,7 @@ struct PhoneView: View {
     /// Adaptive: the iOS screen (device aspect) takes the full width, the Home button centred below it. No drawn body
     /// or side buttons (top bar: volume and Sleep/Wake buttons). Short host: the screen shrinks to fit.
     private func adaptiveLayout(W: CGFloat, H: CGFloat, ins: EdgeInsets, bar: Bool) -> Layout {
-        // Bottom-aligned: Home button just above the host's home indicator, screen just above it with a small gap.
+        // Bottom-aligned (unless Centre Screen): Home button just above the host's home indicator, screen just above it with a small gap.
         // below the top bar (volume, menu, Sleep/Wake: glass buttons ~36 pt tall), so it never covers the status bar
         // (side column host: the buttons are beside the screen, not above it; no top bar: they sit beside Home)
         let topGap = PlatformInfo.isMac ? ins.top + 18 : PhoneView.sideColumn(ins) || !bar ? max(ins.top, 8) + 8 : PhoneView.barTop(ins, adaptive: true) + 44
@@ -426,7 +426,10 @@ struct PhoneView: View {
         let r = px.height / px.width                    // 1.5 iPhone 4, 1.775 iPhone 5
         let sw = min(W - ins.leading - ins.trailing, (hy - home / 2 - gap - topGap) / r)
         let sh = sw * r
-        return Layout(sw: sw, sh: sh, sy: hy - home / 2 - gap - sh / 2, home: home, hy: hy)
+        // Centre Screen: middle of the display, but never over the top bar or the Home row.
+        let low = hy - home / 2 - gap - sh / 2
+        let sy = m.centreScreen && !PlatformInfo.isMac ? min(max(H / 2, topGap + sh / 2), low) : low
+        return Layout(sw: sw, sh: sh, sy: sy, home: home, hy: hy)
     }
 
     /// iPhone 4 at real size.
@@ -774,82 +777,163 @@ struct HoldGlassButton: View {
     }
 }
 
-/// Small button in the top-right corner. Opens an iOS 6 style black HUD: Install App, Purplish Settings.
-/// The side buttons and ring/silent switch live on the drawn phone only.
+/// Small button in the top-right corner. Opens DeviceMenuSheet.
 struct CornerMenu: View {
     @EnvironmentObject var m: EmuModel
-    @Binding var open: Bool          // kept for callers; the system menu tracks its own state
-    var keys = false                 // Buttons: Hidden: Sleep/Wake and volume as menu items (a tap, no hold)
-    @State private var picking = false
-
-    private func tap(_ b: HWButton) {
-        m.backend.button(b, down: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { m.backend.button(b, down: false) }
-    }
-
-    private var displayMode: Binding<DisplayMode> {
-        Binding(get: { m.displayMode }, set: { v in withAnimation(.easeInOut(duration: 0.35)) { m.displayMode = v } })
-    }
+    var keys = false                 // Buttons: Hidden: the sheet has Sleep/Wake and volume too (a tap, no hold)
 
     var body: some View {
-        Menu {
-            // Screen modes. Free and Real Size need the 3D model.
-            Picker("Display", selection: displayMode) {
-                ForEach(DisplayMode.allCases.filter { $0 == .adaptive || (Phone3DController.available && ($0 != .ar || DisplayMode.arAvailable)) }, id: \.self) { mode in
-                    Label(mode.title, systemImage: mode.symbol).tag(mode)
-                }
-            }
-            .pickerStyle(.inline)
-            // Shut Down: iOS shuts down itself (no slider). Force Shut Down: the host ends it at once, like pulling the battery.
-            if m.phase == .running {
-                Section {
-                    Button(role: .destructive) { _ = m.backend.shutDown(force: true) } label: {
-                        Label("Force Shut Down", systemImage: "bolt.slash")
-                    }
-                    Button { _ = m.backend.shutDown(force: false) } label: { Label("Shut Down", systemImage: "power") }
-                }
-            }
-            // Hardware keys: Buttons Hidden (Adaptive) has no others; the 3D model has no ring/silent switch to flip.
-            Section {
-                if keys {
-                    Button { tap(.power) } label: { Label("Sleep/Wake", systemImage: "power.circle") }
-                    Button { tap(.volUp) } label: { Label("Volume Up", systemImage: "speaker.plus") }
-                    Button { tap(.volDown) } label: { Label("Volume Down", systemImage: "speaker.minus") }
-                }
-                if Phone3DController.available && !m.adaptive {
-                    Button { m.toggleRinger() } label: {
-                        Label(m.silent ? "Ring" : "Silent", systemImage: m.silent ? "bell" : "bell.slash")
-                    }
-                }
-            }
-            Section {
-                Button { picking = true } label: {
-                    Label(m.installBusy ? "Installing App…" : "Install App…", systemImage: "square.and.arrow.down")
-                }
-                .disabled(!m.canInstall)
-                Button {
-                    m.tab = .settings; m.path = []
-                    m.showSettings = true
-                } label: { Label("Settings", systemImage: "gearshape") }
-            }
+        Button {
+            m.menuKeys = keys
+            m.showMenu = true
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .semibold))
                 .frame(width: 22, height: 22)
         }
-        .menuStyle(.button)
-        .menuIndicator(.hidden)
-        .menuOrder(.fixed)   // same order when it opens upward (beside Home) as from the top bar
         .circleAction()
         .tint(.white)
         .environment(\.colorScheme, .dark)
         .accessibilityLabel("Menu")
-        .fileImporter(isPresented: $picking, allowedContentTypes: ipaTypes, allowsMultipleSelection: false) { r in
-            if case .success(let urls) = r, let u = urls.first { m.installIPA(from: u) }
+    }
+}
+
+/// Presents the corner button's sheet, and what it leads to (the IPA picker, Settings, the install alert). On RootView,
+/// not on CornerMenu: a display mode change moves or replaces that button, which would drop a sheet it presented.
+struct DeviceMenuPresenter: ViewModifier {
+    @EnvironmentObject var m: EmuModel
+    @State private var next: DeviceMenuSheet.Next?   // opens once the menu sheet is gone: one sheet at a time
+    @State private var picking = false
+
+    func body(content: Content) -> some View {
+        if PlatformInfo.windowChrome {   // Mac: the toolbar and menu bar have all of it
+            content
+        } else {
+            content
+                .sheet(isPresented: $m.showMenu, onDismiss: openNext) {
+                    DeviceMenuSheet(next: $next).environmentObject(m)
+                }
+                .onChange(of: m.showPhone) { on in if !on { m.showMenu = false } }   // iOS ended: back to the picker
+                .fileImporter(isPresented: $picking, allowedContentTypes: ipaTypes, allowsMultipleSelection: false) { r in
+                    if case .success(let urls) = r, let u = urls.first { m.installIPA(from: u) }
+                }
+                .alert("Install App", isPresented: Binding(get: { m.installError != nil && m.showPhone && !m.showSettings && !m.showMenu },
+                                                           set: { if !$0 { m.installError = nil } })) {
+                    Button("OK", role: .cancel) {}
+                } message: { Text(m.installError ?? "") }
         }
-        .alert("Install App", isPresented: Binding(get: { m.installError != nil && !m.showSettings },
-                                                   set: { if !$0 { m.installError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: { Text(m.installError ?? "") }
+    }
+
+    private func openNext() {
+        switch next {
+        case .install: picking = true
+        case .settings:
+            m.tab = .settings; m.path = []
+            m.showSettings = true
+        case nil: break
+        }
+        next = nil
+    }
+}
+
+/// The running device's options as rows of round buttons: screen mode, hardware keys, then apps, power and settings.
+/// Volume and Ring/Silent leave the sheet open; everything else closes it.
+struct DeviceMenuSheet: View {
+    enum Next { case install, settings }
+
+    @EnvironmentObject var m: EmuModel
+    @Binding var next: Next?
+    @State private var height: CGFloat = 260
+
+    private var modes: [DisplayMode] {   // Free, Real Size and AR need the 3D model
+        DisplayMode.allCases.filter { $0 == .adaptive || (Phone3DController.available && ($0 != .ar || DisplayMode.arAvailable)) }
+    }
+    private var hasRinger: Bool { Phone3DController.available && !m.adaptive }   // no ring/silent switch to flip on the 3D model
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 22) {
+                row {
+                    ForEach(modes, id: \.self) { mode in
+                        MenuCircle(title: mode.title, symbol: mode.symbol, selected: m.displayMode == mode) {
+                            withAnimation(.easeInOut(duration: 0.35)) { m.displayMode = mode }
+                            m.showMenu = false
+                        }
+                    }
+                }
+                Divider()
+                if m.menuKeys {
+                    row {
+                        MenuCircle(title: "Sleep/Wake", symbol: "power.circle") { tap(.power); m.showMenu = false }
+                        MenuCircle(title: "Volume Down", symbol: "speaker.minus") { tap(.volDown) }
+                        MenuCircle(title: "Volume Up", symbol: "speaker.plus") { tap(.volUp) }
+                    }
+                }
+                row {
+                    if hasRinger {
+                        MenuCircle(title: "Silent", symbol: m.silent ? "bell.slash.fill" : "bell.slash", selected: m.silent) { m.toggleRinger() }
+                    }
+                    MenuCircle(title: m.installBusy ? "Installing…" : "Install App", symbol: "square.and.arrow.down") { go(.install) }
+                        .disabled(!m.canInstall)
+                    // Always here, whatever state iOS is in: the way back to the device picker.
+                    MenuCircle(title: "Shut Down", symbol: "power") { m.showMenu = false; m.shutDown() }
+                    MenuCircle(title: "Settings", symbol: "gearshape") { go(.settings) }
+                }
+            }
+            .frame(maxWidth: 460)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16).padding(.top, 32).padding(.bottom, 28)
+            .background(GeometryReader { g in
+                Color.clear.onAppear { height = g.size.height }.onChange(of: g.size.height) { height = $0 }
+            })
+        }
+        .presentationDetents([.height(height)])   // as tall as its rows; scrolls where the host is shorter
+        .presentationDragIndicator(.visible)
+        .blurredSheet()
+        .tint(.white)
+        .preferredColorScheme(.dark)
+    }
+
+    private func row<C: View>(@ViewBuilder _ c: () -> C) -> some View {
+        HStack(alignment: .top, spacing: 4, content: c)
+    }
+
+    private func go(_ n: Next) { next = n; m.showMenu = false }
+
+    private func tap(_ b: HWButton) {
+        Haptic.light()
+        m.backend.button(b, down: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { m.backend.button(b, down: false) }
+    }
+}
+
+/// A round button with its name under it. selected: filled white. Plain circles, not glass: the sheet is the glass.
+private struct MenuCircle: View {
+    let title: String
+    let symbol: String
+    var selected = false
+    let action: () -> Void
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(selected ? Color.black : Color.white)
+                    .frame(width: 58, height: 58)
+                    .background(Circle().fill(selected ? Color.white : Color.white.opacity(0.14)))
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(Color.white)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .opacity(enabled ? 1 : 0.4)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

@@ -119,6 +119,6 @@ std::unique_ptr<kern::iokit::UserClient> makeSensorClient(const std::shared_ptr<
 std::unique_ptr<kern::iokit::UserClient> makeMesaClient(const std::shared_ptr<Hid>& h);
 
 // Main build only (register.cpp, needs kern/iokit/registry.cpp): register both factories.
-void registerUserClients(std::shared_ptr<Hid> h, bool sensors = false, bool compass = false);   // sensors: accel + gyro; compass: magnetometer
+void registerUserClients(std::shared_ptr<Hid> h, bool gyro = false, bool compass = false);   // the accelerometer is always there
 
 }  // namespace hid

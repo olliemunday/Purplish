@@ -1,5 +1,6 @@
 // iOS 9.x (xnu-3248) syscall table: the iOS 8 table plus the xnu-3248 deltas. Numbers and arguments from
 // xnu-3248.60.10 (OS X 10.11) bsd/kern/syscalls.master, which iOS 9 shares.
+#include "kern/abi64.h"
 #include "kern/kernel.h"
 #include "kern/task.h"
 
@@ -53,16 +54,18 @@ Ret sys_connectx(Kernel& k, const uint32_t* a) {
 }
 
 // pselect(nd, in, ou, ex, const timespec* ts, const sigset_t* mask) -> select(nd, in, ou, ex, timeval*). The
-// signal mask is not swapped in for the wait (signals are delivered at syscall return either way).
+// signal mask is not swapped in for the wait (signals are delivered at syscall return either way). Both structs are
+// 16 bytes for a 64-bit task: with the 32-bit layout select read the microseconds from stale stack, EINVAL now and
+// then, and CFFileDescriptor (CFNetwork file: loads) never polled again.
 Ret sys_pselect(Kernel& k, const uint32_t* a) {
     uint32_t b[8] = {a[0], a[1], a[2], a[3], 0};
     if (a[4]) {
         int32_t ts[2];
-        if (!k.mem().read(a[4], ts, sizeof ts)) return Ret::fail(EFAULT);
+        if (!abi64::read_tvs(k.mem(), a[4], ts, 1)) return Ret::fail(EFAULT);
         if (ts[1] < 0 || ts[1] >= 1000000000) return Ret::fail(EINVAL);
         int32_t tv[2] = {ts[0], ts[1] / 1000};
         b[4] = scratch(k, 16);
-        if (!k.mem().write(b[4], tv, sizeof tv)) return Ret::fail(EFAULT);
+        if (!abi64::write_tvs(k.mem(), b[4], tv, 1)) return Ret::fail(EFAULT);
     }
     return call(k, 93, b);
 }

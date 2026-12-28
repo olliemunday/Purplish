@@ -69,7 +69,7 @@ list. Some are early bring-up.
 | iPhone 5 | 7.1.2, 9.3.5, 10.3.3 |
 | iPhone 5s | 7.0.1, 7.1.2, 8.0 (64-bit) |
 | iPhone 6 | 8.0 (64-bit) |
-| iPhone 6s | 9.3.5 (64-bit) |
+| iPhone 6s | 9.3.5, 10.3.3 (64-bit) |
 
 **iPod touch**
 

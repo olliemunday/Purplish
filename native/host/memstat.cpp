@@ -75,7 +75,7 @@ extern "C" void ios_user_host_headroom(long* va_free_mb, long* ram_avail_mb) {
         *va_free_mb = (long)((range - std::min<uint64_t>(i.virtual_size, range)) >> 20);
     }
     static const char* fake_ram = getenv("IOSUSER_JIT_BUDGET_MB");
-    if (fake_ram) *ram_avail_mb = atol(fake_ram) - (long)(i.phys_footprint >> 20);
+    if (fake_ram) *ram_avail_mb = std::max(atol(fake_ram) - (long)(i.phys_footprint >> 20), 0L);
 #if TARGET_OS_IPHONE
     else *ram_avail_mb = (long)(os_proc_available_memory() >> 20);
 #endif

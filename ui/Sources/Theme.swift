@@ -13,6 +13,17 @@ extension View {
         }
     }
 
+    /// A sheet that shows what is behind it: the system's glass on iOS 26, thin material before (iOS 16.0-16.3: solid).
+    @ViewBuilder func blurredSheet() -> some View {
+        if #available(iOS 26, macOS 26, *) {
+            self
+        } else if #available(iOS 16.4, macOS 13.3, *) {
+            presentationBackground(.ultraThinMaterial)
+        } else {
+            self
+        }
+    }
+
     /// The main action of a screen (Power On, Download iOS).
     @ViewBuilder func primaryAction() -> some View {
         if #available(iOS 26, macOS 26, *) {

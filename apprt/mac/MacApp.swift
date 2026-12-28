@@ -183,11 +183,8 @@ struct DeviceCommands: Commands {
             Button("Power On \(m.deviceName)") { m.start() }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(!m.device.hasOS || !(m.phase == .ready || m.phase == .off))
-            // As the corner menu: iOS shuts down itself, or the host ends it at once (pulling the battery).
-            Button("Shut Down") { _ = m.backend.shutDown(force: false) }.disabled(m.phase != .running)
-            Button("Force Shut Down") { _ = m.backend.shutDown(force: true) }
-                .keyboardShortcut("q", modifiers: [.command, .option, .shift])
-                .disabled(m.phase != .running)
+            // Whatever state iOS is in: the way back to the device picker (EmuModel.shutDown).
+            Button("Shut Down") { m.shutDown() }.disabled(!m.showPhone)
         }
     }
 

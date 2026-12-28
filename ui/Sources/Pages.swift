@@ -17,6 +17,7 @@ struct StartNav: View {
                     case .graphics: GraphicsPage()
                     case .jit: JITPage()
                     case .storage: StoragePage()
+                    case .about: AboutPage()
                     }
                 }
                 .toolbar {
@@ -67,6 +68,7 @@ struct SettingsPage: View {
             }
 
             Section {
+                NavigationLink(value: Route.about) { Label("About", systemImage: "info.circle") }
             } footer: {
                 Text(Self.versionText)
                     .font(.footnote)
@@ -824,6 +826,8 @@ struct InterfacePage: View {
                 Section("Adaptive") {
                     Toggle("Hide Buttons", isOn: Binding(get: { m.hideButtons },
                                                          set: { v in withAnimation(.easeInOut(duration: 0.3)) { m.hideButtons = v } }))
+                    Toggle("Centre Screen", isOn: Binding(get: { m.centreScreen },
+                                                          set: { v in withAnimation(.easeInOut(duration: 0.3)) { m.centreScreen = v } }))
                 }
             }
         }

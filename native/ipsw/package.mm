@@ -118,8 +118,8 @@ static const Firmware kFirmware[] = {
      "788e9d563c15933bbff63e9ca13853df7e63e81d8ae256c515e0cbedcc5032d8effc6154",
      "d3b702ca9bc1b02fd242a578881cb9b622300f5e0698126e1b4aa19b61dda4bc",
      "1c0426360a5dae04ff8d3f5004c5dd34"},
-    // iOS 10.3.3 on the iPhone 6s (iPhone8,1, n71ap), bring-up. The RootFS is APFS, which this library cannot read
-    // yet, so building a package from this row fails (use native/tools/apfs2root.py). No keys, as iPhone5,1 14G60: the RootFS
+    // iOS 10.3.3 on the iPhone 6s (iPhone8,1, n71ap), bring-up. The RootFS is APFS (apfs.cpp).
+    // No keys, as iPhone5,1 14G60: the RootFS
     // (058-75017-062.dmg) is not encrcdsa and DeviceTree.n71ap.im4p is plain. URL, size, SHA-1
     // (c5e6caabd61022ed5580301cd8fec3c6c4bb4abf) from api.ipsw.me/v4/ipsw/iPhone8,1/14G60. Needs GL.
     {"ios10.3.3", "iPhone8,1", "10.3.3", "14G60", "n71ap",

@@ -296,6 +296,10 @@ Ret sys_connect(Kernel& k, const uint32_t* a) {
     if (Ret rr; net::connect_hook(k, a[0], &sa, l, rr)) return rr;   // PF_SYSTEM kernel controls (net/)
     net::rewrite_connect(&sa, l);
 #ifdef __APPLE__
+    // Before the connect, as xnu unp_connect sets unp_peercred before the acceptor can see the socket. Noted
+    // after it, launchd could accept and ask LOCAL_PEERCRED first, got the host uid, closed the connection, and
+    // launchctl bootstrap died of SIGPIPE on its first launch_msg: no boot (iOS 7, rare).
+    if (sa.ss_family == AF_UNIX) note_peer(k, s);
     int r = hostio::connect(s, (sockaddr*)&sa, l);
     const int err = r < 0 ? errno : 0;
     net::log_connect(k.task().pid, &sa, l, r, err);
@@ -311,8 +315,8 @@ Ret sys_connect(Kernel& k, const uint32_t* a) {
     if (r < 0 && tracked) sock_peer_connect_failed(s);
     if (err == EAGAIN && sa.ss_family == AF_UNIX) err = ECONNREFUSED;   // xnu unp_connect: backlog full
     net::log_connect(k.task().pid, &gsa, gl, r, err);
-#endif
     if (r == 0 && sa.ss_family == AF_UNIX) note_peer(k, s);
+#endif
     if (k.trace || r < 0) fprintf(stderr, "[net] %d connect(family %d) -> %d %s\n", k.task().pid, sa.ss_family, r, r < 0 ? strerror(err) : "");
     return r < 0 ? Ret::fail(err) : Ret::ok(0);
 }
@@ -1008,7 +1012,7 @@ Ret sys_poll(Kernel& k, const uint32_t* a) {
 // ILP32, 44 bytes (0xc02c7398): the same fields with 4-byte pointers and no padding.
 // iOS 8 CFNetwork asks it on every freshly connected TCP socket (32-bit apt methods too: ENOTTY there made it
 // drop the connection, "POSIX: Socket is not connected"). Answered as tcp_getconninfo does: state flags,
-// outbound interface (en0), pending so_error (peeked), addresses, and struct tcp_info as CIAUX_TCP aux data.
+// outbound interface, pending so_error (peeked), addresses, and struct tcp_info as CIAUX_TCP aux data.
 bool conninfo_ioctl(Kernel& k, int hfd, uint32_t req, uint32_t arg, Ret& r) {
     const bool wide = req == 0xc0407398;
     if ((!wide && req != 0xc02c7398) || wide != k.mem().is64 || hfd < 0) return false;
@@ -1032,8 +1036,13 @@ bool conninfo_ioctl(Kernel& k, int hfd, uint32_t req, uint32_t arg, Ret& r) {
     to_guest(dst, dl);
     if (have_src) net::rewrite_local(&src, sl); else sl = 0;
     if (!connected) dl = 0;
+    // scir_ifindex: lo0 (1) for a loopback peer, else en0 (2). iOS 8 CFNetwork drops a connection whose addresses are
+    // not on that interface ("POSIX: Socket is not connected"): en0 for 127.0.0.1 broke every http://127.0.0.1 load.
+    bool loop = false;
+    if (dst.ss_family == AF_INET) loop = ntohl(((sockaddr_in*)&dst)->sin_addr.s_addr) >> 24 == 127;
+    else if (dst.ss_family == AF_INET6) loop = IN6_IS_ADDR_LOOPBACK(&((sockaddr_in6*)&dst)->sin6_addr);
     put32(4, connected ? 0x2 /* CIF_CONNECTED */ : 0);
-    put32(8, connected ? 2 : 0);   // en0
+    put32(8, !connected ? 0 : loop ? 1 : 2);
     put32(12, 0);
     auto addr_out = [&](int po, int lo, const sockaddr_storage& sa, socklen_t len) {
         uint32_t p = ptr(po), cap = u32(lo);

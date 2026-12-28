@@ -72,6 +72,8 @@
 #include "ipsw.h"   // native/ipsw: IPSW -> package
 #include "../shared/jb_boot.h"
 #include "../shared/jbme_install.h"
+#include "../shared/mis_shim.h"
+#include "../shared/store_shim.h"
 #include "../shared/ipa_server.h"   // apprt/shared: App Store-style IPA installs
 #include "../shared/store_server.h"   // apprt/shared: backend for the stock App Store app
 #ifdef PURPLISH_HAVE_GLES_SELFTEST
@@ -147,6 +149,8 @@ static void footprint(double* fp_mb, double* avail_mb) {
     task_vm_info_data_t ti; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
     *fp_mb = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&ti, &c) == KERN_SUCCESS ? ti.phys_footprint / 1048576.0 : -1;
     *avail_mb = os_proc_available_memory() / 1048576.0;
+    // Test: a smaller phone's memory limit (native/cpu/dual_map.cpp, the JIT governor's fake budget).
+    if (const char* b = getenv("IOSUSER_JIT_BUDGET_MB")) *avail_mb = atol(b) - *fp_mb;
 }
 
 // App log line: to run.log (stderr is dup'ed there) with a timestamp, and to the status label.
@@ -621,6 +625,16 @@ static void set_exec_rule(const std::string& rule, bool on) {
     if (v.empty()) unsetenv("IOSUSER_EXEC_ENV");
     else setenv("IOSUSER_EXEC_ENV", v.c_str(), 1);
 }
+// Drops every rule that starts with prefix (a rule whose tail can change after it was set).
+static void clear_exec_rules(const std::string& prefix) {
+    const char* cur = getenv("IOSUSER_EXEC_ENV");
+    for (std::string s = cur ? cur : ""; !s.empty();) {
+        size_t semi = s.find(';');
+        std::string part = s.substr(0, semi);
+        if (part.compare(0, prefix.size(), prefix) == 0) set_exec_rule(part, false);
+        s = semi == std::string::npos ? "" : s.substr(semi + 1);
+    }
+}
 static void set_app_compat_env(bool on) {
     set_exec_rule("/mobile/Applications/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/appcompat.dylib", on);
 }
@@ -693,12 +707,12 @@ static void seed_cydia_ui(const std::string& ov) {
 
 // PURPLISH_SCREEN=<w>x<h> test switch (purplish.env; native/profile/profile.cpp sizes the panel): fullscreen.dylib
 // (apprt/ios/guest/fullscreen.c) tells every app's UIKit the panel's point size, so apps fill it instead of the
-// 480-point letterbox. iOS 6 only. The rule carries the size, so the one set last boot is remembered to clear it.
+// 480-point letterbox. iOS 6 only.
 extern "C" int purplish_screen_mode(unsigned* w, unsigned* h);   // native/profile/profile.cpp
-static std::string g_fullscreen_rule;
+static const char* const kFullscreenRule = ".app/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/fullscreen.dylib,PURPLISH_FS_PT=";
 static void seed_fullscreen(const std::string& ov, bool on) {
-    if (!g_fullscreen_rule.empty()) set_exec_rule(g_fullscreen_rule, false);
-    g_fullscreen_rule.clear();
+    // Cleared by prefix: a live panel switch (native/main.cpp g_set_screen) rewrites the size at the end of the rule.
+    clear_exec_rules(kFullscreenRule);
     unsigned w = 0, h = 0;
     const int mode = purplish_screen_mode(&w, &h);   // 0 off, 1 custom panel now, 2 PURPLISH_SCREEN_ADAPTIVE with Adaptive off
     if (!on || !mode) return;
@@ -711,14 +725,26 @@ static void seed_fullscreen(const std::string& ov, bool on) {
         LOG("fullscreen: seed failed (%s)", ec.message().c_str());
         return;
     }
-    g_fullscreen_rule = ".app/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/fullscreen.dylib,PURPLISH_FS_PT=" +
-                        (mode == 1 ? std::to_string(w / 2) + "x" + std::to_string(h / 2) : std::string("0x0"));   // 0x0: apps stay stock until a live switch
-    set_exec_rule(g_fullscreen_rule, true);
+    set_exec_rule(kFullscreenRule + (mode == 1 ? std::to_string(w / 2) + "x" + std::to_string(h / 2) : std::string("0x0")), true);   // 0x0: apps stay stock until a live switch
     LOG("fullscreen: apps at %ux%u points%s", w / 2, h / 2, mode == 1 ? "" : " (when Adaptive)");
 }
 
+// iOS 8+: installd accepts decrypted IPAs (apprt/shared/mis_shim.h).
+static void seed_mis_shim(const std::string& pkg, const std::string& ov) {
+    std::string dylib = guest_resource(@"misshim");
+    std::error_code ec;
+    std::filesystem::create_directories(ov + "/usr/lib/purplish", ec);
+    if (dylib.empty() || !std::filesystem::copy_file(dylib, ov + "/usr/lib/purplish/misshim.dylib",
+                                                     std::filesystem::copy_options::overwrite_existing, ec) ||
+        !mis_shim_unrestrict_installd(pkg + "/rootfs", ov)) {
+        LOG("misshim: seed failed, installd will refuse IPAs");
+        return;
+    }
+    set_exec_rule(kMisShimRule, true);
+}
+
 static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
-    // App installs (appinstalld + the App Store path) are tested on iOS 3, 4, 5 and 6; other versions boot without them.
+    // App installs are tested on iOS 3 to 7 (App Store path), 8 and 9 (App Store path, storeshim) and 10 (LaunchServices); iPhone OS 1 boots without them here.
     // The per-app fixes (appcompat.dylib) are iOS 6 only.
     set_app_compat_env(false);   // seed_app_compat turns it back on (iOS 6)
     set_exec_rule(kTlsShimRule, false);
@@ -726,7 +752,10 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     set_exec_rule(kJbmeRule, false);
     set_exec_rule(kJbmeSbRule, false);
     set_exec_rule(kCydiaUiRule, false);
+    set_exec_rule(kMisShimRule, false);
+    set_exec_rule(kStoreShimRule, false);
     std::string om = os_major();
+    const bool ios8plus = atoi(om.c_str()) >= 8;
     if (om == "3" || om == "4" || om == "5" || om == "6") seed_cydia_ui(ov);
     // armv6 guest (iPod touch 2G, iPhone/3G): tlsshim and the iOS 4 jbme are armv7 only, so dyld would kill what they
     // are put in (iOS 3.1.x gets the armv6 jbme).
@@ -739,8 +768,12 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     if (is_ios6()) seed_tls_shim(ov);
     if (om == "7") { seed_tls_shim(ov, @"tlsshim-ios7"); set_exec_rule(kTlsShimAptRule, true); }   // fat arm64 (5s system apps) + armv7
     seed_fullscreen(ov, is_ios6());
-    if (om != "2"&& om != "3" && om != "4" && om != "5" && !is_ios6()) { LOG("iOS %s: app installs and app fixes are off (iOS 2-6 only for now)", om.c_str()); return false; }
+    if (om == "1") { LOG("iOS %s: app installs and app fixes are off (iOS 2 and up only)", om.c_str()); return false; }
     if (is_ios6()) seed_app_compat(ov);
+    if (ios8plus) {
+        seed_mis_shim(pkg, ov);
+        if (store_shim_seed(ov, om == "8" || om == "9" ? guest_resource(@"storeshim") : "")) set_exec_rule(kStoreShimRule, true);
+    }
     // armv6 guests: the armv6 builds (armv6fix.py). iPhone OS 1/2 always are.
     bool v6 = om == "1" || om == "2" || armv6;
     std::string inst = guest_resource(v6 ? @"appinstalld-armv6" : @"appinstalld"), wrap = guest_resource(v6 ? @"syslogd-wrap-armv6" : @"syslogd-wrap");
@@ -1989,6 +2022,18 @@ __attribute__((constructor(101))) static void early_ctor(void) {
     const char* h = getenv("HOME");
     stage_start(h);
     stage("ctor");
+    // Test memory budget (IOSUSER_JIT_BUDGET_MB=<MB> in Documents/purplish.env): the JIT governor starts with the pool,
+    // before main() reads that file.
+    if (h && !getenv("IOSUSER_JIT_BUDGET_MB"))
+        if (FILE* ef = fopen((std::string(h) + "/Documents/purplish.env").c_str(), "r")) {
+            char ln[256];
+            while (fgets(ln, sizeof ln, ef))
+                if (strncmp(ln, "IOSUSER_JIT_BUDGET_MB=", 22) == 0 && atol(ln + 22) > 0) {
+                    ln[strcspn(ln, "\r\n")] = 0;
+                    setenv("IOSUSER_JIT_BUDGET_MB", ln + 22, 1);
+                }
+            fclose(ef);
+        }
     // PURPLISH_PERF=1 -> the emulator's IOSUSER_PERF (read by perf.cpp's static initializer, after this one).
     // Off: drop a previous run's perf.log so run.sh does not fetch a stale one.
     // Launch env, else Documents/purplish.env (Settings > JIT > Performance Log): read here, before the JIT pool's

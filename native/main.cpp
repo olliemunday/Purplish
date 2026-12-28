@@ -140,9 +140,6 @@ extern "C" __attribute__((weak)) int ios_user_reboot_hook(int howto) {
 
 // ios_user_request_reboot: the host app restarts iOS (as launchd's reboot() would, minus the shutdown). False when
 // this run cannot (no --on-reboot warm, or not booted yet).
-// Accelerometer + gyro HID services: iOS 4 and later (iOS 6 first; the iPhone 4 has both since 4.0).
-static bool motion_sensors() { return atoi(profile::os().version) >= 4; }
-
 static std::function<void(int)> g_host_reboot;
 extern "C" bool ios_user_request_reboot(int howto) {
     if (!g_host_reboot) return false;
@@ -170,7 +167,7 @@ extern "C" void purplish_jit_pool_probe(const char* docs);   // cpu/dual_map.cpp
 extern "C" bool purplish_jit_pool_verify(bool reprepare);   // cpu/dual_map.cpp
 extern "C" bool purplish_jit_pool_setup_late(void);   // cpu/dual_map.cpp
 extern "C" const char* purplish_jit_mode(void);   // cpu/dual_map.cpp
-extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), bool (*kill)(int mode, uint64_t crit_since_ns));   // cpu/dual_map.cpp
+extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), int (*kill)(int mode, uint64_t crit_since_ns));   // cpu/dual_map.cpp
 extern "C" int ios_user_memory_pressure(const char* why) {
 #ifdef OAKNUT_DUAL_MAP
     purplish_jit_pool_trim();
@@ -308,7 +305,9 @@ static void gles_where(FILE* f) {
 static std::atomic<bool> g_vsync_caps{false};
 static std::string g_vsync_match;   // PURPLISH_VSYNC_APP_MATCH (test switch), written before g_vsync_caps is set
 static int vsync_cap_hz(const std::string& exe) {
+    // iOS 8 moved App Store apps into bundle containers.
     bool app = exe.find("/var/mobile/Applications/") != std::string::npos ||
+               exe.find("/var/mobile/Containers/Bundle/Application/") != std::string::npos ||
                (!g_vsync_match.empty() && exe.find(g_vsync_match) != std::string::npos);
     return app ? 60 : 0;
 }
@@ -791,9 +790,9 @@ int main(int argc, char** argv) {
         hc.touchPoints = profile::os().touch_points;
         hc.v6 = profile::os().hid_v6;
         hidDev = hid::Hid::create(hc);
-        // Also publishes CMHIDTouchscreen / CMHIDButtons, and on iOS 4+ CMHIDAccelerometer / CMHIDGyro
-        // (motion events use each version's IOHIDEvent layout; iOS 3 has no gyro and stays without).
-        hid::registerUserClients(hidDev, motion_sensors(), profile::os().version[0] == '6');
+        // Also publishes CMHIDTouchscreen / CMHIDButtons / CMHIDAccelerometer, and on iOS 4+ CMHIDGyro
+        // (motion events use each version's IOHIDEvent layout).
+        hid::registerUserClients(hidDev, atoi(profile::os().version) >= 4, profile::os().version[0] == '6');
 #ifdef PURPLISH_SEED_APPS   // T43: the App Store goes Home after a purchase
         seed_apps::set_home([hidDev] {
             hidDev->button(hid::Button::Home, true);
@@ -985,7 +984,7 @@ int main(int argc, char** argv) {
 
     kern::Kernel k(vfs, profile::os().table(), trace);
     // Experimental 120 Hz: App Store apps
-    // (/var/mobile/Applications) that draw with GL get 60 Hz vsync, so games that step once per frame keep their
+    // (vsync_cap_hz) that draw with GL get 60 Hz vsync, so games that step once per frame keep their
     // speed; backboardd, SpringBoard, stock and UIKit-only apps stay at 120. Test switch: PURPLISH_VSYNC_APP_MATCH=
     // <text> also caps GL users whose executable path holds it. The guard clears the hook before `k` goes away.
     // GL presents of the same apps are paced too (gles_pace).
@@ -1035,8 +1034,8 @@ int main(int argc, char** argv) {
     // The governor closes one suspended app per decision and waits for the footprint to fall (xnu memorystatus).
     purplish_jit_governor_hooks([](const char* why) { return s_pool_k->relieve_memory_pressure(why, 1); },
                                 [](int mode, uint64_t crit_since_ns) {
-                                    return mode == 0 ? s_pool_k->kill_for_code_pool(true)
-                                                     : s_pool_k->kill_for_memory(mode == 1, crit_since_ns);
+                                    return mode == 0 ? (int)s_pool_k->kill_for_code_pool(true)
+                                                     : s_pool_k->kill_for_memory((kern::Kernel::KillScope)(mode - 1), crit_since_ns);
                                 });
 #endif
     g_host_pressure = [](const char* why) { return s_pool_k->relieve_memory_pressure(why); };
@@ -1357,6 +1356,11 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ios-user: iOS %s: %zu tasks ended in %.2f s\n", (howto & 8) ? "powered off" : "restarting", k.tasks.size(),
                 since_start() - t0);
         fflush(stderr);
+        if (howto & 8) {   // off, maybe for long, or another iOS next: give back what only a running iOS needs
+            k.drop_cache_templates();
+            cpu::release_shared_code();
+            malloc_zone_pressure_relief(nullptr, 0);
+        }
         gfxDev->resetForBoot();   // the last boot's framebuffer and layers must not show on the next boot's first swap
         if (howto & 8) spinner_before_off();
         if (spinning.exchange(false)) {   // black until the next boot's first frame (the host may show its own page)
@@ -1517,7 +1521,7 @@ int main(int argc, char** argv) {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             double t = since_start();
-            if (motion_sensors() && ++intervalTick % 25 == 1) {   // guest ReportInterval -> hid (0.5 s poll)
+            if (++intervalTick % 25 == 1) {   // guest ReportInterval -> hid (0.5 s poll)
                 std::lock_guard<std::mutex> g(k.ipc.mu);
                 std::vector<kern::iokit::Entry*> st{k.registry->root()};
                 while (!st.empty()) {

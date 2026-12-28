@@ -12,6 +12,7 @@
 #include <mutex>
 #include <thread>
 #include <string>
+#include <utility>
 #include <vector>
 #include <cerrno>
 #include <cstdarg>
@@ -289,6 +290,8 @@ extern "C" void dynarmic_jit_space_stats64(size_t* sc, size_t* task, size_t* nta
 extern "C" void dynarmic_jit_pressure_stats(unsigned long long* reclaims, unsigned long long* reclaimed_bytes,
                                             unsigned long long* alloc_failures, unsigned long long* small_chunks,
                                             unsigned long long* bails);
+extern "C" size_t dynarmic_jit_chunk_floor();     // smallest chunk that fits the block this thread is translating (0: none)
+extern "C" void dynarmic_jit_set_chunk_cap(size_t bytes);   // largest chunk to ask for (0 = no limit)
 extern "C" void dynarmic_set_shared_cap(size_t bytes);    // A32 shared-cache space cap (0 = none)
 extern "C" unsigned long long dynarmic_jit_sc_overflow();  // shared-cache blocks put in task spaces past the cap
 extern "C" void dynarmic_jit_site_stats(unsigned long long* fills, unsigned long long* never, unsigned long long* unlinks, unsigned long long* relinks);
@@ -633,10 +636,10 @@ struct Pool {
                     if (top > bump && top - bump > largest) largest = top - bump;
                     fprintf(stderr, "[jit] pool @%.0f s: live %.1f MB, high-water %.1f MB of %zu MB, %zu free slices (largest free %.1f MB), far links %llu, "
                                     "chunk tails %.1f MB live (%.1f MB total); SC space %.1f MB (%llu blocks to task spaces), %zu task spaces %.1f MB; "
-                                    "reclaims %llu (%.1f MB), alloc failures %llu, smaller chunks %llu, CodeMemoryLow exits %llu; given back %.1f MB, refaulted %zu pages; governor level %d, refusals %llu\n",
+                                    "reclaims %llu (%.1f MB), alloc failures %llu, smaller chunks %llu, CodeMemoryLow exits %llu; given back %.1f MB, refaulted %zu pages; governor level %d, refusals %llu, let through: %llu thread starts, %llu reused, %llu small chunks, %llu overdue\n",
                             secs(), live / 1048576.0, hw() / 1048576.0, size >> 20, freed.size(), largest / 1048576.0, dynarmic_jit_far_links(),
                             tails / 1048576.0, dynarmic_jit_tail_waste() / 1048576.0, sc / 1048576.0, dynarmic_jit_sc_overflow(), nt, task / 1048576.0,
-                            rc, rb / 1048576.0, af, sm, bl, given_bytes / 1048576.0, refaulted, gov_level.load(), gov_refusals);
+                            rc, rb / 1048576.0, af, sm, bl, given_bytes / 1048576.0, refaulted, gov_level.load(), gov_refusals, gov_starts, gov_reused, gov_grows, gov_overdue);
                     unsigned long long sf = 0, sn = 0, su = 0, sr = 0;
                     dynarmic_jit_site_stats(&sf, &sn, &su, &sr);
                     if (sf | sn)
@@ -798,19 +801,59 @@ struct Pool {
                 live >> 20, size >> 20, secs(), hw() >> 20, freed.size());
     }
 
-    // JIT memory governor level (gov_loop): 0 green, 1 yellow, 2 red, 3 critical. In red and above, new code
-    // memory comes only from pages that are still resident (freed, not given back), so it costs no footprint;
+    // How short memory is (gov_loop, pool_level): 0 green, 1 yellow, 2 red, 3 critical. In red and above, live code may not
+    // grow past what it was when red began (red_live): code freed since then (reclaim, a task's end) can be used again,
+    // so new code costs no more footprint than at that moment. Resident free pages (not given back) are always fine;
     // below kBootFloor of live code the pool is never refused (iOS itself needs ~140 MB at Home).
     std::atomic<int> gov_level{0};
     // Set when red would end the run (no app left to close, purplish_jit_pool_relax): new code may take given-back
     // pages again until the governor leaves red. A little more footprint beats stopping iOS.
     std::atomic<bool> tight_off{false};
     static constexpr size_t kBootFloor = 160u << 20;
-    unsigned long long gov_refusals = 0;
+    // A new thread's (16-64 KB) or task's (256 KB) first chunk may take given-back pages in red when no resident hole
+    // fits: refused, the kernel kills the task after 10 s, launchd and SpringBoard too. Code growth stays held back.
+    static constexpr size_t kStartMax = 256u << 10;
+    static inline thread_local bool t_starting = false;   // purplish_jit_pool_starting
+    // Past red_live, growth goes one smallest chunk at a time: 64 KB, or what the block being translated needs
+    // (dynarmic AddChunk; a big block needs up to ~200 KB, and refused, the app froze for 30 s and was then closed).
+    // Free for the running app in red, for SpringBoard and backboardd in critical too (t_grow_level), and for a thread
+    // stuck for 1 s one chunk at any level (t_overdue). Everybody else shares kRedRoom per red spell: 64-bit guests'
+    // code spaces are never reclaimed, so without it each daemon waited that long for every 64 KB.
+    static constexpr size_t kGrowMax = 64u << 10;
+    static constexpr size_t kRedRoom = 8u << 20;
+    static constexpr size_t kRedChunk = 512u << 10;       // largest chunk asked for in red (governor -> dynarmic)
+    static inline thread_local int t_grow_level = 0;      // highest level allowed (purplish_jit_pool_growing)
+    static inline thread_local bool t_overdue = false;
+    size_t red_live = 0;
+    unsigned long long gov_refusals = 0, gov_starts = 0, gov_grows = 0, gov_reused = 0, gov_overdue = 0;
+    // Governor level change (mu held).
+    void set_level(int l) {
+        const int was = gov_level.load(std::memory_order_relaxed);
+        if (l >= 2 && was < 2) red_live = live;
+        if ((l >= 2) != (was >= 2)) dynarmic_jit_set_chunk_cap(l >= 2 ? kRedChunk : 0);
+        if (l < 2) tight_off.store(false, std::memory_order_relaxed);
+        gov_level.store(l, std::memory_order_relaxed);
+    }
+    // No resident hole fits `len` in red or critical: may the chunk take given-back pages?
+    bool may_grow(size_t len) {
+        const int l = gov_level.load(std::memory_order_relaxed);
+        if (t_starting && len <= kStartMax) { gov_starts++; return true; }
+        if (len <= kRedChunk && live + len <= red_live) { gov_reused++; return true; }
+        if (len > std::max(kGrowMax, dynarmic_jit_chunk_floor())) return false;
+        if (l <= t_grow_level || (l == 2 && live + len <= red_live + kRedRoom)) { gov_grows++; return true; }
+        if (t_overdue) { t_overdue = false; gov_overdue++; return true; }
+        return false;
+    }
     bool resident_range(size_t off, size_t len) const {
         if (given.empty()) return true;
         for (size_t p = off / kPg, e = (off + len) / kPg; p < e; p++) if (given[p]) return false;
         return true;
+    }
+
+    bool has_hole(size_t len) const {
+        if (bump + len <= top) return true;
+        for (auto& f : freed) if (f.len >= len) return true;
+        return false;
     }
 
     // Placement. Candidates: a place in each free slice (the end nearest `hint`) and the bump ends. Among those
@@ -820,10 +863,10 @@ struct Pool {
     // whose hint lies in the top region (a shared-cache space whose chunk was halved below 2 MB) may take the
     // top too, so shared-cache code stays together and away from per-task code.
     static constexpr size_t kReach = 120u << 20;
-    bool alloc(size_t len, size_t hint, size_t* out) {
+    bool alloc(size_t len, size_t hint, size_t* out, bool any_page = false) {
         size_t best_i = SIZE_MAX, best_off = 0, best_d = SIZE_MAX, best_len = SIZE_MAX;
         bool best_in = false;
-        const bool tight = gov_level.load(std::memory_order_relaxed) >= 2 && live >= kBootFloor &&
+        const bool tight = !any_page && gov_level.load(std::memory_order_relaxed) >= 2 && live >= kBootFloor &&
                            !tight_off.load(std::memory_order_relaxed);
         auto consider = [&](size_t i, size_t off, size_t slice_len) {
             if (tight && !resident_range(off, len)) return;   // would need new resident pages
@@ -854,7 +897,9 @@ struct Pool {
             if (!big) consider(SIZE_MAX - 1, bump, open);
         }
         if (best_i == SIZE_MAX) {
-            if (tight) gov_refusals++;
+            if (!tight) return false;
+            if (has_hole(len) && may_grow(len)) return alloc(len, hint, out, true);
+            gov_refusals++;
             return false;
         }
         if (best_i == SIZE_MAX - 2) {
@@ -910,20 +955,23 @@ Pool g_pool;
 // memory, GL and everything else) every 250 ms and acts in stages before jetsam would:
 //   yellow (< 1000 MB): free JIT pages go back at once (Pool::pressure); below 800 MB also the host pressure path
 //                      (relieve_memory_pressure: suspended guest apps are killed, the rest get the pressure note);
-//   red    (< 600 MB, left only above 800 MB): new code memory only from still-resident pages (Pool::alloc), the
-//                      normal reclaim / wait / kill path in dynarmic handles the rest;
-//   critical (< 300 MB; all four thresholds scale down with app budgets under ~6 GB, see gov_loop): kill a guest app now (suspended first, else the biggest installed one, frontmost too):
-//                      one guest app is cheaper than jetsam of the whole emulator.
+//   red    (< 600 MB, left only above 800 MB): suspended apps are closed;
+//   critical (< 300 MB; all thresholds scale down with app budgets under ~6 GB, see gov_loop): close a guest app now,
+//                      suspended first, then one in the background; the one on screen only below t_front (120 MB).
+//                      Live code stays near its size at that moment (Pool::may_grow), the normal reclaim / wait / kill
+//                      path in dynarmic handles the rest:
+//                      one guest app is cheaper than jetsam of the whole emulator. Polled every 50 ms.
 // Off Apple the same thresholds work on plat/meminfo.h's ram_available (MemAvailable, the cgroup limit, or the
 // front end's budget).
-// 0 from os_proc_available_memory means unknown: no limit. macOS (no jetsam): IOSUSER_JIT_BUDGET_MB=<n> fakes a
+// 0 from os_proc_available_memory before any other value means unknown: no limit. macOS (no jetsam): IOSUSER_JIT_BUDGET_MB=<n> fakes a
 // limit of n MB of phys_footprint, for tests. IOSUSER_JIT_GOVERNOR=0: off.
 extern "C" void ios_user_mem_line(char* buf, size_t n);   // host/memstat.cpp
 int (*g_gov_pressure)(const char*) = nullptr;   // host pressure path (native/main.cpp)
 // Kill hook (native/main.cpp), mode: 0 = JIT pool full, a suspended app (Kernel::kill_for_code_pool); memory
-// (Kernel::kill_for_memory): 1 = a suspended app, 2 = any app (a young one gets 3 s of critical from
-// max(its start, crit_since_ns)). crit_since_ns: steady-clock start of this critical spell.
-bool (*g_gov_kill)(int mode, uint64_t crit_since_ns) = nullptr;
+// (Kernel::kill_for_memory): 1 = a suspended app, 2 = or one running in the background, 3 = any app (a young one gets
+// 3 s of critical from max(its start, crit_since_ns)), 4 = any app, young or not. crit_since_ns: steady-clock start of
+// this critical spell. Returns the MB the app held (at least 1), 0: nothing closed.
+int (*g_gov_kill)(int mode, uint64_t crit_since_ns) = nullptr;
 
 double gov_footprint_mb() {
 #ifdef __APPLE__
@@ -939,7 +987,14 @@ double gov_footprint_mb() {
 long gov_avail_mb() {
     static const char* fake = getenv("IOSUSER_JIT_BUDGET_MB");
 #ifdef __APPLE__
-    if (fake) return atol(fake) - (long)gov_footprint_mb();
+    if (fake) {
+        const long a = atol(fake) - (long)gov_footprint_mb();
+        static bool over = false;
+        if (a <= 0 && !over)
+            fprintf(stderr, "[jitgov] OVER the test budget of %s MB by %ld MB: iOS would have killed the app here\n", fake, -a);
+        over = a <= 0;
+        return std::max(a, 1L);   // 0 would mean unknown: no limit
+    }
 #if TARGET_OS_IPHONE
     return (long)(os_proc_available_memory() >> 20);
 #else
@@ -958,14 +1013,19 @@ void gov_loop() {
     using clk = std::chrono::steady_clock;
     const char* names[] = {"green", "yellow", "red", "critical"};
     long prev = 0, max_drop = 0, prev_crit = 0;
-    int level = 0;
-    clk::time_point last_trim{}, next_pressure{}, next_kill{};
-    int crit_ticks = 0;   // consecutive ticks in critical
-    uint64_t crit_since = 0;   // steady-clock ns when this critical spell began
+    long lowest = 1L << 40, low_said = 1L << 40;
+    int level = 0, pool_level = 0;   // pool_level: what the pool is told (Pool::gov_level)
+    clk::time_point last_trim{}, next_pressure{}, next_kill{}, next_susp{};
+    uint64_t crit_since = 0;   // steady-clock ns when this critical spell began (0: not critical)
+    uint64_t front_since = 0;  // same, for available below t_front
     bool said_nothing = false;
     // Thresholds for an app budget of ~6 GB (8 GB phones). Smaller budgets (iPhone 8 Plus: ~2.1 GB) scale them
     // down by the same share, so a game using ~1.5 GB there is not held in red with a quarter of the budget free.
     long t_yellow = 1000, t_press = 800, t_red = 600, t_crit = 300;
+    // The app on screen goes only below this. Critical itself (background apps go, code memory is held back) starts
+    // well above: an app launch dips into it for a second or two and comes back (Cydia on a 2.1 GB budget: down to
+    // ~110 MB for a moment, then ~280), and closing the app being opened is no better than running out.
+    long t_front = 120;
     bool scaled = false;
     // RW alias drop (Pool::drop_alias): every drop_secs, and at once on entering yellow or worse.
 #ifdef __APPLE__
@@ -993,11 +1053,17 @@ void gov_loop() {
     unsigned long long seen_fail = 0;
     clk::time_point last_pool_kill{};
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        // Red and critical are watched closely, so that t_front can be low: at 250 ms a tick the footprint can fall past
+        // it unseen.
+        const int tick_ms = level >= 2 ? 50 : 250;
+        std::this_thread::sleep_for(std::chrono::milliseconds(tick_ms));
         if (g_gov_kill) {
             unsigned long long rc, rb, af, sm, bl;
             dynarmic_jit_pressure_stats(&rc, &rb, &af, &sm, &bl);
             const auto t = clk::now();
+            // Rationed, code memory is refused with room left: those failures do not mean a full pool, and the pressure
+            // path below closes suspended apps then.
+            if (pool_level >= 2) seen_fail = af;
             if (af > seen_fail && t - last_pool_kill > std::chrono::seconds(3)) {
                 seen_fail = af;
                 if (g_gov_kill(0, 0)) {
@@ -1006,12 +1072,14 @@ void gov_loop() {
                 }
             }
         }
-        const long a = gov_avail_mb();
-        if (a <= 0) { if (level) { level = 0; g_pool.gov_level.store(0); } prev = 0; continue; }
+        long a = gov_avail_mb();
+        // 0 = no limit known (macOS), or, once a limit was seen, nothing left of it: that is critical, not green.
+        if (a <= 0 && !scaled) continue;
+        a = std::max(a, 1L);
         // Largest drop in one tick: the margins below must stay well above it (game loads, GL allocations).
         if (prev && prev - a > max_drop) {
             max_drop = prev - a;
-            if (max_drop >= 32) fprintf(stderr, "[jitgov] largest drop so far: %ld MB in 250 ms (available %ld MB)\n", max_drop, a);
+            if (max_drop >= 32) fprintf(stderr, "[jitgov] largest drop so far: %ld MB in %d ms (available %ld MB)\n", max_drop, tick_ms, a);
         }
         prev = a;
         if (!scaled) {
@@ -1025,14 +1093,16 @@ void gov_loop() {
                 // governor acted. Red's floor stays low: red holds code memory back, which costs speed.
                 t_crit = std::max(t_crit, 200L); t_red = std::max(t_red, 260L);
                 t_press = std::max(t_press, 360L); t_yellow = std::max(t_yellow, 420L);
-                fprintf(stderr, "[jitgov] app budget %.0f MB: yellow < %ld, red < %ld (leave above %ld), critical < %ld MB\n",
-                        budget, t_yellow, t_red, t_press, t_crit);
+                t_front = std::max((long)(t_crit * 0.4), 80L);
+                fprintf(stderr, "[jitgov] app budget %.0f MB: yellow < %ld, red < %ld (leave above %ld), critical < %ld, app on screen < %ld MB\n",
+                        budget, t_yellow, t_red, t_press, t_crit, t_front);
             }
         }
         // Margins: the largest 250 ms drop seen on an iPhone 16 Pro (iOS 6 boot, Epic Citadel) was ~300 MB, so red
         // starts at twice that.
         int l = a < t_crit ? 3 : a < t_red ? 2 : a < t_yellow ? 1 : 0;
         if (level >= 2 && l < 2 && a < t_press) l = 2;   // hysteresis: leave red only above t_press
+        const int was = level;
         if (l != level) {
             size_t live, given;
             { std::lock_guard<std::mutex> g(g_pool.mu); live = g_pool.live; given = g_pool.given_bytes; }
@@ -1042,8 +1112,22 @@ void gov_loop() {
             ios_user_mem_line(mem, sizeof mem);
             fprintf(stderr, "[jitgov] %s\n", mem);
             level = l;
-            g_pool.gov_level.store(l, std::memory_order_relaxed);
-            if (l < 2) g_pool.tight_off.store(false, std::memory_order_relaxed);
+        }
+        // Code memory is rationed only while memory is short now: as in red below t_crit, as in critical once the app on
+        // screen itself is at risk (t_front). Not by `l`: red lasts until t_press, and a 2 GB phone sits between the two
+        // for good (325 MB free). There every daemon waited 5 s for each 64 KB: no keyboard (kbd), and an app that
+        // waited for a tool it had started was closed by SpringBoard's 20 s launch watchdog. All that for a few MB.
+        if (const int pl = a < t_front ? 3 : a < t_crit || (pool_level >= 2 && a < t_crit + 40) ? 2 : std::min(l, 1); pl != pool_level) {
+            std::lock_guard<std::mutex> g(g_pool.mu);
+            g_pool.set_level(pool_level = pl);
+        }
+        // The lowest point, for the log: on every way out of critical, and each 10 MB further down below t_front.
+        lowest = std::min(lowest, a);
+        if (lowest < low_said && ((was >= 3 && l < 3) || (a < t_front && lowest <= low_said - 10))) {
+            low_said = lowest;
+            char mem[512];
+            ios_user_mem_line(mem, sizeof mem);   // what holds it at the low point (the lines above are from before or after)
+            fprintf(stderr, "[jitgov] lowest available so far: %ld MB; %s\n", lowest, mem);
         }
         const auto now = clk::now();
         if (drop_on && (!txm_gate || g_alias_drop_probe.load(std::memory_order_relaxed) == 1) && (now - last_drop > std::chrono::seconds(drop_secs) || (l >= 1 && now - last_drop > std::chrono::seconds(2)))) {
@@ -1062,27 +1146,33 @@ void gov_loop() {
             const int killed = g_gov_pressure("JIT memory governor");
             next_pressure = now + std::chrono::seconds(killed > 0 ? 2 : 10);
         }
-        crit_ticks = l == 3 ? crit_ticks + 1 : 0;
-        if (crit_ticks == 1)
-            crit_since = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        // Really short (not just held in red): a suspended app goes each second, before the one on screen has to. The
+        // pressure path above looks only every 10 s when it found none.
+        if (l == 2 && a < t_red && g_gov_kill && now >= next_susp) {
+            next_susp = now + std::chrono::seconds(1);
+            if (g_gov_kill(1, 0)) fprintf(stderr, "[jitgov] red (available %ld MB): closed a suspended app\n", a);
+        }
+        const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        if (l != 3) crit_since = 0;
+        else if (!crit_since) crit_since = now_ns;
+        const long crit_ms = crit_since ? (long)((now_ns - crit_since) / 1000000) : 0;
+        if (l != 3 || a >= t_front) front_since = 0;
+        else if (!front_since) front_since = now_ns;
         if (l == 3 && g_gov_kill && now >= next_kill) {
-            // One victim per decision, then 1 s for its memory to come back. Suspended apps first. The app on
-            // screen only when critical held two ticks and available is not already rising (a kill or a purge in
-            // flight); one launched under 20 s ago gets 3 s of critical of its own first (Kernel::kill_for_memory).
-            bool killed = g_gov_kill(1, crit_since);
-            const bool rising = prev_crit && a > prev_crit;
-            const bool fg = !killed && crit_ticks >= 2 && !rising;
-            if (fg) killed = g_gov_kill(2, crit_since);
-            if (killed) {
-                next_kill = now + std::chrono::seconds(1);
-                fprintf(stderr, "[jitgov] critical (available %ld MB, %d ticks): killed a guest app\n", a, crit_ticks);
+            // One victim per decision, then 1 s for its memory to come back (a small helper's is no use: look again). Suspended apps first; after 250 ms of
+            // critical one that runs in the background. The app on screen (or one that may be) only below t_front for
+            // two ticks; one launched under 20 s ago gets 3 s of critical of its own first (Kernel::kill_for_memory),
+            // unless even half of t_front is gone. Not while available clearly rises (a kill or a purge in flight).
+            const bool rising = prev_crit && a > prev_crit + 4;
+            const bool front = front_since && now_ns - front_since >= 50000000ull;
+            const int mode = rising ? 1 : front ? (a < t_front / 2 ? 4 : 3) : crit_ms >= 250 ? 2 : 1;
+            if (const int mb = g_gov_kill(mode, crit_since)) {
+                next_kill = now + std::chrono::milliseconds(mb >= 20 || a >= t_front ? 1000 : 150);
+                fprintf(stderr, "[jitgov] critical (available %ld MB, for %ld ms): killed a guest app\n", a, crit_ms);
                 said_nothing = false;
-            } else if (fg) {
-                // Nothing, or only a young app inside its grace: look again in 500 ms (a new app's 3 s can end at
-                // any time). Said once per spell.
-                next_kill = now + std::chrono::milliseconds(500);
-                if (!said_nothing && crit_ticks >= 12) fprintf(stderr, "[jitgov] critical (available %ld MB): no guest app to kill now\n", a);
-                if (crit_ticks >= 12) said_nothing = true;
+            } else if (crit_ms >= 3000 && !said_nothing) {   // said once per spell
+                fprintf(stderr, "[jitgov] critical (available %ld MB): no guest app to kill now\n", a);
+                said_nothing = true;
             }
         }
         prev_crit = l == 3 ? a : 0;
@@ -1186,6 +1276,13 @@ extern "C" bool purplish_jit_pool_mem(size_t* live, size_t* resident, size_t* si
     *resident = g_pool.given_bytes < touched ? touched - g_pool.given_bytes : 0;
     return true;
 }
+
+// The calling thread is making a new guest thread's Jit (Pool::t_starting). Returns the old value, to restore.
+extern "C" bool purplish_jit_pool_starting(bool on) { return std::exchange(Pool::t_starting, on); }
+// The highest governor level in which the calling thread may take small chunks: its task's (GuestMem::grow_level).
+// overdue: it has waited 1 s for code memory and may take one at any level.
+extern "C" void purplish_jit_pool_growing(int level, bool overdue) { Pool::t_grow_level = level; Pool::t_overdue = overdue; }
+extern "C" int purplish_jit_pool_level(void) { return g_pool.gov_level.load(std::memory_order_relaxed); }
 
 // Last step before the run ends out of JIT cache (no app left to close): if the governor's red limit is what
 // refuses code memory (only resident pages), lift it until the governor leaves red. Returns true when lifted
@@ -1595,7 +1692,7 @@ extern "C" bool purplish_jit_pool_verify(bool) {
 #endif
 
 // The governor's hooks into the guest kernel (native/main.cpp, once the kernel is up).
-extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), bool (*kill)(int mode, uint64_t crit_since_ns)) {
+extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), int (*kill)(int mode, uint64_t crit_since_ns)) {
     g_gov_pressure = pressure;
     g_gov_kill = kill;
 }

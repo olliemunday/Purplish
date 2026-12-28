@@ -36,17 +36,17 @@ static std::string props(int page, int usage, const char* product, bool display 
     return x;
 }
 
-void registerUserClients(std::shared_ptr<Hid> h, bool sensors, bool compass) {
+void registerUserClients(std::shared_ptr<Hid> h, bool gyro, bool compass) {
     using kern::iokit::register_user_client;
     using kern::iokit::register_service;
     register_service(kTouchscreenClass, {kTouchscreenClass, "IOHIDEventService"}, props(0x0d, 0x0c, "Multitouch", true));
     register_service(kButtonsClass, {kButtonsClass, "IOHIDEventService"}, props(0x0c, 0x01, "Buttons"));
     register_user_client(kTouchscreenClass, [h](const std::string&, uint32_t) { return makeTouchscreenClient(h); });
     register_user_client(kButtonsClass, [h](const std::string&, uint32_t) { return makeButtonsClient(h); });
-    if (sensors) {   // iOS 4+ (SENSORS-PLAN.md); events come from Hid::motion
-        register_service(kAccelClass, {kAccelClass, "IOHIDEventService"}, props(0xff00, 3, "Accelerometer"));
+    register_service(kAccelClass, {kAccelClass, "IOHIDEventService"}, props(0xff00, 3, "Accelerometer"));   // SENSORS-PLAN.md; events: Hid::motion
+    register_user_client(kAccelClass, [h](const std::string&, uint32_t) { return makeSensorClient(h, Sensor::Accel); });
+    if (gyro) {   // iOS 4+
         register_service(kGyroClass, {kGyroClass, "IOHIDEventService"}, props(0xff00, 9, "Gyro"));
-        register_user_client(kAccelClass, [h](const std::string&, uint32_t) { return makeSensorClient(h, Sensor::Accel); });
         register_user_client(kGyroClass, [h](const std::string&, uint32_t) { return makeSensorClient(h, Sensor::Gyro); });
     }
     if (compass) {   // iOS 6 locationd: CLMagnetometer (0xFF00/10, event type 21), heading for Maps and Compass

@@ -64,14 +64,16 @@ bool extract_dmg(const std::string& dmg, const Keys& keys, const std::string& ou
         }
         std::vector<DmgPart> parts;
         DevPtr udif = cur ? open_udif(cur, &parts, &err) : nullptr;
-        if (!udif && cur && hfs_probe(*cur, 0)) { udif = cur; err.clear(); }   // a raw (read/write) image, no koly
+        auto is_fs = [](BlockDev& d, uint64_t at) { return hfs_probe(d, at) || apfs_probe(d, at); };
+        if (!udif && cur && is_fs(*cur, 0)) { udif = cur; err.clear(); }   // a raw (read/write) image, no koly
         if (udif) {
             uint64_t base = ~0ull;
-            if (hfs_probe(*udif, 0)) base = 0;
-            else for (auto& p : parts) if (hfs_probe(*udif, p.first_byte)) { base = p.first_byte; break; }
-            if (base == ~0ull) err = "no HFS+ volume found in the dmg (wrong key?)";
-            else ok = hfs_extract(udif, base, rootdir, outdir + "/rootfs.manifest.tsv", stats,
-                                  [&](uint64_t d, uint64_t t) { return !progress || progress("decrypt+extract", d, t); }, &err);
+            if (is_fs(*udif, 0)) base = 0;
+            else for (auto& p : parts) if (is_fs(*udif, p.first_byte)) { base = p.first_byte; break; }
+            auto step = [&](uint64_t d, uint64_t t) { return !progress || progress("decrypt+extract", d, t); };
+            if (base == ~0ull) err = "no HFS+ or APFS volume found in the dmg (wrong key?)";
+            else if (hfs_probe(*udif, base)) ok = hfs_extract(udif, base, rootdir, outdir + "/rootfs.manifest.tsv", stats, step, &err);
+            else ok = apfs_extract(udif, base, rootdir, outdir + "/rootfs.manifest.tsv", stats, step, &err);
         }
     }
     if (!ok && perr) *perr = err.empty() ? "extract failed" : err;

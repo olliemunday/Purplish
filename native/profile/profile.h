@@ -165,6 +165,8 @@ inline bool camera_plugin9() {
     const char* e = getenv("PURPLISH_CAM9");
     return !(e && !atoi(e)) && ((os().version[0] == '9' && os().version[1] == '.') || ios10plus()) && !strcmp(dev().id, "n71ap");
 }
+// The kernel's pages are 16 KB: A9 on (the iPhone 6s here). A7 and A8 kernels use 4 KB pages.
+inline bool kernel16k() { return !strcmp(dev().id, "n71ap"); }
 // 64-bit MIG layouts: iOS 6+ (commpage moved off 0x40000000) or Os::mig64.
 inline bool mig64() { return os().comm_base != 0x40000000 || os().mig64; }
 uint32_t ncpu();                 // dev().ncpu, or PURPLISH_NCPU (1..8) to override for tests

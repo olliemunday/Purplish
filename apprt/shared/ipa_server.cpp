@@ -907,7 +907,7 @@ void ipa_server_seed_prefs(const std::string& overlay, const std::string& base) 
 // it needs no per-device reverse-engineering. It does make other system frameworks run in internal-build mode (extra
 // logging/asserts); benign for the emulator. Call before iOS boots.
 // Not from iOS 8: there internal mode shows on screen (SpringBoard's raw INTERNAL_INSTALL_LEGAL_* lock screen text,
-// AppleBasebandManager's "Baseband Firmware Not Found" alert) and the store backend serves iOS 6 and older. An
+// AppleBasebandManager's "Baseband Firmware Not Found" alert) and the store backend serves iOS 6 and older (iOS 8 and 9 take the bag through storeshim.dylib, store_shim.h). An
 // overlay marked by an older build gets the mark taken off, and its MobileGestalt cache (which kept ReleaseType
 // Internal in CacheExtra) is dropped so it is rebuilt.
 void ipa_server_seed_internal_build(const std::string& overlay, const std::string& rootfs) {

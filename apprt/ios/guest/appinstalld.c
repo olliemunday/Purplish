@@ -105,14 +105,28 @@ static void pct_enc(const char* s, char* o, long n) {
     o[j] = 0;
 }
 // ctime of <app path>/Info.plist for an installed bundle id, or -1 (stat64 layout, armv7: st_ctimespec at 44).
+// iOS 8+ has no MobileInstallationLookup: LaunchServices says where it is, and itunesstored's placeholder app (a bundle
+// of its own, with an Info.plist) does not count.
+static void* msg0(void* o, const char* sel);
+static void* msg1(void* o, const char* sel, const void* a);
+static int ls_app_path(CFStringRef bid, char* path, long n) {
+    path[0] = 0;
+    void* pool = msg0(msg0(objc_getClass("NSAutoreleasePool"), "alloc"), "init");
+    void* p = msg1(objc_getClass("LSApplicationProxy"), "applicationProxyForIdentifier:", bid);
+    if (p && ((long)msg0(p, "isInstalled") & 0xff) && !((long)msg0(p, "isPlaceholder") & 0xff)) {
+        void* u = msg0(p, "bundleURL");
+        if (u) cfstr(msg0(u, "path"), path, n);
+    }
+    msg0(pool, "drain");
+    return path[0] != 0;
+}
 static long installed_ctime(CFStringRef bid) {
-    if (!mi_lookup) return -1;
-    CFTypeRef all = mi_lookup(0);
-    if (!all) return -1;
+    CFTypeRef all = mi_lookup ? mi_lookup(0) : 0;
+    if (mi_lookup && !all) return -1;
     long t = -1;
     char path[600];
-    CFTypeRef app = dget(all, bid);
-    if (app && cfstr(dget(app, k_path), path, 500)) {
+    CFTypeRef app = all ? dget(all, bid) : 0;
+    if (all ? app && cfstr(dget(app, k_path), path, 500) : ls_app_path(bid, path, 500)) {
         unsigned long l = strlen(path);
         snprintf(path + l, sizeof path - l, "/Info.plist");
         unsigned char st[160];
@@ -122,7 +136,7 @@ static long installed_ctime(CFStringRef bid) {
         if (st64 && st64(path, st) == 0) t = *(long*)(st + 44);
     }
     void (*rel)(CFTypeRef) = dlsym(cf, "CFRelease");
-    rel(all);
+    if (all) rel(all);
     return t;
 }
 
@@ -529,6 +543,50 @@ static int proc_pid(const char* comm) {
 }
 static int springboard_running(void) { return proc_pid("SpringBoard") != 0; }   // -1 (cannot tell): do not hold installs back
 
+// iOS 8+: MobileInstallationInstall is gone; installs go through LaunchServices (lsd -> installd), which also registers
+// the app, so SpringBoard shows its icon. On iOS 8 and 9 this is only the fallback: storeshim.dylib in itunesstored makes it
+// take our unsigned URL bag, so the App Store path works. Not on 10: the bag is refused there (the internal-build
+// mark that allows it shows on screen from iOS 8, see ipa_server_seed_internal_build), so no placeholder icon.
+// The bundle id for the options comes from the host server's manifest (empty without the server).
+static void manifest_bid(const char* name, char* out, long n) {
+    char base[200], url[1400], enc[1100];
+    out[0] = 0;
+    if (!read_small(DIRP "/server", base, sizeof base)) return;
+    for (char* p = base; *p; p++) if (*p == '\n' || *p == '\r') *p = 0;
+    if (!base[0]) return;
+    pct_enc(name, enc, sizeof enc);
+    snprintf(url, sizeof url, "%s/m/%s", base, enc);
+    CFTypeRef (*aget)(CFTypeRef, long) = dlsym(cf, "CFArrayGetValueAtIndex");
+    long (*acount)(CFTypeRef) = dlsym(cf, "CFArrayGetCount");
+    void* pool = msg0(msg0(objc_getClass("NSAutoreleasePool"), "alloc"), "init");
+    void* u = msg1(objc_getClass("NSURL"), "URLWithString:", mkstr(0, url, 0x08000100));
+    void* data = u ? msg1(objc_getClass("NSData"), "dataWithContentsOfURL:", u) : 0;
+    CFTypeRef root = data ? plist_any(0, data, 0, 0, 0) : 0;
+    CFTypeRef items = root ? dget(root, mkstr(0, "items", 0x08000100)) : 0;
+    CFTypeRef item = items && acount(items) > 0 ? aget(items, 0) : 0;
+    CFTypeRef meta = item ? dget(item, mkstr(0, "metadata", 0x08000100)) : 0;
+    if (meta) cfstr(dget(meta, mkstr(0, "bundle-identifier", 0x08000100)), out, n);
+    msg0(pool, "drain");
+}
+// 0 = installed; else last_err has the error.
+static int ls_install(CFStringRef path, const void* opts) {
+    void* pool = msg0(msg0(objc_getClass("NSAutoreleasePool"), "alloc"), "init");
+    void* ws = msg0(objc_getClass("LSApplicationWorkspace"), "defaultWorkspace");
+    void* url = msg1(objc_getClass("NSURL"), "fileURLWithPath:", path);
+    void* err = 0;
+    int ok = ws && url && (((int (*)(void*, void*, void*, const void*, void**))objc_msgSend)(
+        ws, sel_registerName("installApplication:withOptions:error:"), url, opts, &err) & 0xff);
+    if (!ok) {
+        // The reason is in userInfo ("Error" from installd); description shows both.
+        static char why[4000];   // CFStringGetCString gives nothing when the buffer is too small
+        if (err && cfstr(msg0(err, "description"), why, sizeof why)) snprintf(last_err, sizeof last_err, "%s", why);
+        else snprintf(last_err, sizeof last_err, "LaunchServices refused the install%s", err ? "" : " (no error)");
+        for (char* p = last_err; *p; p++) if (*p == '\n' || *p == '\t') *p = ' ';
+    }
+    msg0(pool, "drain");
+    return ok ? 0 : -1;
+}
+
 int main(void) {
     mkdir(DIRP, 0755); mkdir(DIRP "/inbox", 0777); mkdir(DIRP "/work", 0755);
     // One watcher per boot (launchd may restart syslogd). The host deletes the pid file at every start.
@@ -562,7 +620,8 @@ int main(void) {
     const void* vcb = cf ? dlsym(cf, "kCFTypeDictionaryValueCallBacks") : 0;
     int (*inst)(CFStringRef, CFDictionaryRef, void (*)(CFDictionaryRef, void*), void*) = mi ? dlsym(mi, "MobileInstallationInstall") : 0;
     mi_lookup = mi ? dlsym(mi, "MobileInstallationLookup") : 0;
-    if (!mkstr || !mkd || !rel || !dget || !sget || !nget || !typeid_of || !stid || !ntid || !inst) {
+    int ls = !inst && mi && dlsym(mi, "MobileInstallationInstallForLaunchServices");   // iOS 8+
+    if (!mkstr || !mkd || !rel || !dget || !sget || !nget || !typeid_of || !stid || !ntid || (!inst && !ls)) {
         put_status("failed", 0, "", "appinstalld: MobileInstallation not available");
         return 1;
     }
@@ -604,6 +663,7 @@ int main(void) {
     dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1);
     if (!dlopen("/System/Library/PrivateFrameworks/StoreServices.framework/StoreServices", 1))
         dlopen("/System/Library/PrivateFrameworks/iTunesStore.framework/iTunesStore", 1);
+    if (ls) dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", 1);
     put_status("idle", 0, "", "ready");
 
     for (;;) {
@@ -642,7 +702,9 @@ int main(void) {
         snprintf(to, sizeof to, DIRP "/work/%s", name);
         if (rename(from, to) != 0) { usleep(1000000); continue; }
         snprintf(cur, sizeof cur, "%s", name);
-        if (store_install(name)) { unlink(to); continue; }
+        if ((!ls || exists("/usr/lib/purplish/storeshim.dylib")) && store_install(name)) { unlink(to); continue; }
+        char bid[300] = "";
+        if (ls) manifest_bid(name, bid, sizeof bid);
         // Up to 3 tries, 15 s apart: a rare install failed once with IncorrectArchitecture (installd could not
         // read the staged binary) and the same IPA installed fine on the next try. A real mismatch (e.g. an
         // arm64-only app) just fails 3 times.
@@ -657,15 +719,15 @@ int main(void) {
             last_err[0] = 0;
             put_status("installing", 0, cur, "Starting");
             const void* keys[2]; const void* vals[2];
-            keys[0] = mkstr(0, "CFBundleIdentifier", 0x08000100); vals[0] = mkstr(0, "appinstalld", 0x08000100);
-            CFDictionaryRef opts = mkd(0, keys, vals, 1, kcb, vcb);
+            keys[0] = mkstr(0, "CFBundleIdentifier", 0x08000100); vals[0] = mkstr(0, bid[0] ? bid : "appinstalld", 0x08000100);
+            CFDictionaryRef opts = mkd(0, keys, vals, ls && !bid[0] ? 0 : 1, kcb, vcb);
             // installd may move the package into its staging dir: give it a hard link, keep the original for a retry.
             char try_path[420];
             snprintf(try_path, sizeof try_path, DIRP "/work/.try-%s", name);
             unlink(try_path);
             const char* use = link(to, try_path) == 0 ? try_path : to;
             CFStringRef path = mkstr(0, use, 0x08000100);
-            r = inst(path, opts, cb, 0);
+            r = ls ? ls_install(path, opts) : inst(path, opts, cb, 0);
             rel(path); rel(opts); rel(keys[0]); rel(vals[0]);
             unlink(try_path);
             if (r == 0) break;

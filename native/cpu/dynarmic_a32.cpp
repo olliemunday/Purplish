@@ -36,6 +36,8 @@
 #include "kern/stats.h"
 #include "host/perf.h"
 
+extern "C" void purplish_jit_pool_trim(void);   // dual_map.cpp
+
 namespace cpu {
 
 // Debug (IOSUSER_GIL=1): one guest thread executes JIT code at a time, switching every ~20000 instructions and at every
@@ -167,12 +169,19 @@ GuestServiceFn guest_service() { return g_guest_service; }
 
 // JIT code pool pressure (dynarmic address_space.cpp; the pool is cpu/dual_map.cpp).
 extern "C" size_t dynarmic_jit_reclaim(size_t want);
+extern "C" size_t dynarmic_jit_chunk_wanted();   // the size last refused to this thread
 #ifdef OAKNUT_DUAL_MAP
 extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t* size);   // cpu/dual_map.cpp
 extern "C" bool purplish_jit_pool_relax(void);                                            // cpu/dual_map.cpp
+extern "C" bool purplish_jit_pool_starting(bool on);                                      // cpu/dual_map.cpp
+extern "C" void purplish_jit_pool_growing(int level, bool overdue);                       // cpu/dual_map.cpp
+extern "C" int purplish_jit_pool_level(void);                                             // cpu/dual_map.cpp
 #else
 static bool purplish_jit_pool_usage(size_t*, size_t*, size_t*) { return false; }
 static bool purplish_jit_pool_relax() { return false; }
+static bool purplish_jit_pool_starting(bool) { return false; }
+static void purplish_jit_pool_growing(int, bool) {}
+static int purplish_jit_pool_level() { return 0; }
 #endif
 // The pool cannot supply code memory however long we wait (everything left is in use by running code):
 // a logged, controlled end of the run instead of an uncaught bad_alloc.
@@ -191,34 +200,32 @@ static PoolVictimFn g_pool_victim = nullptr;
 void set_pool_victim(PoolVictimFn fn) { g_pool_victim = fn; }
 // When the last JIT-cache kill happened (steady_clock ticks; 0 = never): one kill per window for all threads.
 static std::atomic<std::chrono::steady_clock::rep> g_last_pool_kill{0};
-// Waits for code memory: reclaim idle task spaces, back off. again() returns false once `limit` has
-// passed without code memory (the caller gives up). A zero limit (running thread): after 2 s kill a suspended
-// (background) guest app if there is one, after 30 s any app (the kernel picks the biggest), and wait again; with
-// no app left, lift the governor's red limit (given-back pages may be used) and wait once more; only then does the
-// run end.
-struct CodeMemoryWait {
-    std::chrono::steady_clock::time_point since{};
-    std::chrono::steady_clock::time_point next_bg_try{};
-    unsigned n = 0;
-    bool again(const char* what, std::chrono::seconds limit = std::chrono::seconds(0)) {
-        auto now = std::chrono::steady_clock::now();
-        if (n++ == 0) since = now;
-        else if (!limit.count() && g_pool_victim && now - since > std::chrono::seconds(2) &&
-                 now - since <= std::chrono::seconds(30) && now >= next_bg_try) {
-            next_bg_try = now + std::chrono::seconds(1);   // the kernel scan takes ipc.mu: at most once a second
-            const auto last = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_last_pool_kill.load()));
-            if (g_last_pool_kill.load() != 0 && last > since) {
-                since = last;   // another thread already killed a task during this wait
-            } else if (g_pool_victim(true)) {
-                g_last_pool_kill.store(now.time_since_epoch().count());
-                since = now;    // a background app went: give its code memory a fresh window
-            }
-        } else if (now - since > (limit.count() ? limit : std::chrono::seconds(30))) {
-            if (limit.count()) return false;
-            const auto last = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_last_pool_kill.load()));
-            if (g_last_pool_kill.load() != 0 && last > since) {
-                since = last;   // another thread already killed a task during this wait: give that a full window
-            } else if (g_pool_victim && g_pool_victim(false)) {
+static void log_stuck(const char* what, long s) {
+    fprintf(stderr, "[jit] %s stuck %ld s: no code memory (wants %zu KB, governor level %d)\n", what, s, dynarmic_jit_chunk_wanted() >> 10,
+            purplish_jit_pool_level());
+}
+bool CodeMemoryWait::again(const char* what, std::chrono::seconds limit) {
+    const auto now = clock::now();
+    const auto killed_at = [] { return clock::time_point(clock::duration(g_last_pool_kill.load())); };
+    const auto stuck_s = [&] { return (long)std::chrono::duration_cast<std::chrono::seconds>(now - since).count(); };
+    if (n++ == 0) since = now;
+    else if (!limit.count() && g_pool_victim && now - since > std::chrono::seconds(2) &&
+             now - since <= std::chrono::seconds(30) && now >= next_bg_try) {
+        next_bg_try = now + std::chrono::seconds(1);   // the kernel scan takes ipc.mu: at most once a second
+        if (g_last_pool_kill.load() != 0 && killed_at() > since) {
+            since = killed_at();   // another thread already killed a task during this wait
+        } else if (g_pool_victim(true)) {
+            log_stuck(what, stuck_s());
+            g_last_pool_kill.store(now.time_since_epoch().count());
+            since = now;    // a background app went: give its code memory a fresh window
+        }
+    } else if (now - since > (limit.count() ? limit : std::chrono::seconds(30))) {
+        if (limit.count()) return false;
+        if (g_last_pool_kill.load() != 0 && killed_at() > since) {
+            since = killed_at();   // another thread already killed a task during this wait: give that a full window
+        } else {
+            log_stuck(what, stuck_s());
+            if (g_pool_victim && g_pool_victim(false)) {
                 g_last_pool_kill.store(now.time_since_epoch().count());
                 since = now;
             } else if (purplish_jit_pool_relax()) {
@@ -227,23 +234,15 @@ struct CodeMemoryWait {
                 code_pool_exhausted(what);
             }
         }
-        uint64_t pt = perf::wait_begin(perf::kKeyLabel | perf::kLabelJitPool);   // [jank-thr] wait "jit_pool_wait"
-        dynarmic_jit_reclaim(16u << 20);
-        kern::yield::block_begin();
-        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(20u, 1u + n)));
-        kern::yield::block_end();
-        perf::wait_end(pt);
-        return true;
     }
-};
-
-void code_memory_wait(unsigned& n, int64_t& since_ticks, const char* what) {
-    CodeMemoryWait w;
-    w.n = n;
-    w.since = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(since_ticks));
-    w.again(what);
-    n = w.n;
-    since_ticks = w.since.time_since_epoch().count();
+    uint64_t pt = perf::wait_begin(perf::kKeyLabel | perf::kLabelJitPool);   // [jank-thr] wait "jit_pool_wait"
+    dynarmic_jit_reclaim(16u << 20);
+    kern::yield::block_begin();
+    std::this_thread::sleep_for(std::chrono::milliseconds(std::min(20u, 1u + n)));
+    kern::yield::block_end();
+    perf::wait_end(pt);
+    last = clock::now();
+    return true;
 }
 
 namespace {
@@ -293,6 +292,11 @@ public:
     std::optional<Callback> CompileStoreWords(bool, bool, CoprocReg, std::optional<uint8_t>) override { return std::nullopt; }
 };
 
+// The cross-task shared-cache space and the Jit that made it (built by the first 32-bit Cpu that needs it).
+std::mutex g_sc_mu;
+std::shared_ptr<A32::Jit::SharedSpace> g_sc_space;
+std::unique_ptr<A32::Jit> g_sc_jit;
+
 class DynarmicA32;
 thread_local DynarmicA32* g_cur = nullptr;   // the Cpu whose run() is executing on this host thread
 
@@ -303,6 +307,7 @@ std::mutex g_tasks_mu;
 std::map<const mem::GuestMem*, std::weak_ptr<TaskShared>> g_tasks;
 
 class DynarmicA32 final : public Cpu, public A32::UserCallbacks {
+    CpuCount count_;
 public:
     DynarmicA32(mem::GuestMem& m, bool trace, std::shared_ptr<ExclusiveMonitorHandle> mon, size_t slot)
         : mem_(m), trace_(trace), monitor_(std::move(mon)), slot_(slot), gslot_(alloc_gslot()) {
@@ -332,6 +337,7 @@ public:
         CodeMemoryWait wait;
         while (!stop_) {
             g_cur = this;
+            purplish_jit_pool_growing(mem_.grow_level.load(std::memory_order_relaxed), wait.overdue());   // each time: exec changes it
             if (sc_on_.load(std::memory_order_relaxed)) {
                 if (mem_.sc_private.load(std::memory_order_relaxed)) drop_shared_code();
                 else sync_sc_pages();
@@ -350,10 +356,10 @@ public:
             if (Has(hr, HaltReason::CodeMemoryLow)) {
                 // No code memory for the next block: out of Run() (so this task's space can be reclaimed
                 // once its other threads are idle too), wait, retry the same guest PC.
+                wait.at(jit_->Regs()[15]);
                 wait.again("running thread");
                 continue;
             }
-            wait.n = 0;
             // CacheInvalidation etc.: just continue.
         }
     }
@@ -689,6 +695,7 @@ static std::unique_ptr<A32::Jit> new_jit(A&&... a) {
     CodeMemoryWait wait;
     for (;;) {
         try {
+            struct Starting { bool was = purplish_jit_pool_starting(true); ~Starting() { purplish_jit_pool_starting(was); } } starting;
             auto j = std::make_unique<A32::Jit>(std::forward<A>(a)...);
             j->SetFpscr(default_fpscr());
             return j;
@@ -826,13 +833,12 @@ void DynarmicA32::setup(mem::GuestMem& m) {
     // Cross-task sharing: shared-cache code (identical in every task) is translated once, into one global space.
     static const bool sc_on = [] { const char* e = getenv("IOSUSER_JIT_SC"); return !e || atoi(e) != 0; }();
     if (use_pt && sc_on && g_sc_hi) {
-        static std::mutex sc_mu;
-        static std::shared_ptr<A32::Jit::SharedSpace> sc_space;
-        static std::unique_ptr<A32::Jit> sc_jit;
+        auto& sc_space = g_sc_space;
+        auto& sc_jit = g_sc_jit;
         static TaskShared sc_cb;
         static std::shared_ptr<Cp15> sc_cp15 = std::make_shared<Cp15>();
         static uint32_t sc_gen = 0;
-        std::lock_guard<std::mutex> g2(sc_mu);
+        std::lock_guard<std::mutex> g2(g_sc_mu);
         if (sc_space && sc_gen != g_sc_gen.load()) {
             // Another shared cache since this space was filled (firmware switch): its blocks are another build's code,
             // and its config holds the previous boot's page table. The previous boot's tasks are gone, so nothing runs
@@ -892,6 +898,27 @@ std::unique_ptr<Cpu> make_dynarmic_a32(mem::GuestMem& mem, bool trace, std::shar
         fprintf(stderr, "[jit] no code memory for a new thread (pool live %zu MB, high-water %zu MB of %zu MB)\n", live >> 20, hw >> 20, size >> 20);
         return nullptr;
     }
+}
+
+// iOS is off and may stay off: the cross-task code spaces (130 to 220 MB of code, plus their block tables) go now, not when
+// the next boot's first task comes. Only once every task's Cpu is gone (they link into these spaces).
+bool release_shared_code() {
+    for (int i = 0; CpuCount::live.load() > 0 && i < 300; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (int n = CpuCount::live.load(); n > 0) {
+        fprintf(stderr, "[jit] shared code spaces kept: %d guest CPUs still there\n", n);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> g(g_sc_mu);
+        g_sc_jit_stats.store(nullptr, std::memory_order_release);
+        g_sc_space.reset();
+        g_sc_jit.reset();
+    }
+    drop_shared_code64();
+#ifdef OAKNUT_DUAL_MAP
+    purplish_jit_pool_trim();
+#endif
+    return true;
 }
 
 }  // namespace cpu

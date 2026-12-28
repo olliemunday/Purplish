@@ -4,7 +4,7 @@ import Metal
 import os
 #endif
 
-enum Route: Hashable { case device, interface, graphics, jit, storage }
+enum Route: Hashable { case device, interface, graphics, jit, storage, about }
 
 /// How the running phone is shown. fit (default): real size when the whole body fits, else scaled down to fit, centred;
 /// real: the 3D model at real size, resting at the bottom (as the drawn phone was), bezels trimmed on a short host;
@@ -263,6 +263,8 @@ final class EmuModel: ObservableObject {
         didSet { UserDefaults.standard.set(startView.rawValue, forKey: "startView") }
     }
     @Published var showSettings = false    // startup page as a sheet over the phone
+    @Published var showMenu = false        // the corner button's sheet (DeviceMenuSheet), presented by RootView
+    @Published var menuKeys = false        // that sheet also has Sleep/Wake and volume (Buttons: Hidden)
     @Published var path: [Route] = []
     @Published var tab: Tab = .devices { didSet { if tab != oldValue { path = [] } } }
     /// The host waits for the JIT debugger forever (main.mm); after this long in the foreground the UI calls it an error.
@@ -328,6 +330,10 @@ final class EmuModel: ObservableObject {
     /// UserDefaults, applies at once.
     @Published var hideButtons: Bool = UserDefaults.standard.bool(forKey: "hideButtons") {
         didSet { UserDefaults.standard.set(hideButtons, forKey: "hideButtons") }
+    }
+    /// Settings > Interface > Centre Screen: Adaptive puts the screen mid-height, not down against the Home button.
+    @Published var centreScreen: Bool = UserDefaults.standard.bool(forKey: "centreScreen") {
+        didSet { UserDefaults.standard.set(centreScreen, forKey: "centreScreen") }
     }
     /// 3D view: the display's LCD pixel simulation (Phone3DController.lcdSim). UserDefaults, applies at once.
     @Published var lcdSim: Bool = Phone3DController.lcdSim {
@@ -536,6 +542,7 @@ final class EmuModel: ObservableObject {
                            DeviceColor(name: "Silver", model: "iphone6_silver", swatch: 0xe2e3e4, front: 0xf4f4f5),
                            DeviceColor(name: "Gold", model: "iphone6_gold", swatch: 0xe3ccb4, front: 0xf4f4f5)]),
         DeviceDef(id: "n71ap", name: "iPhone 6s", os: "9.3.5", model: "iphone6s_spacegray", profile: "ios9.3.5:n71ap", spec: .iphone6s,
+                  extraFirmwares: [FirmwareDef(os: "10.3.3", profile: "ios10.3.3:n71ap", beta: true)],
                   colors: [DeviceColor(name: "Space Gray", model: "iphone6s_spacegray", swatch: 0xb5b6bb, front: 0x0a0a0a),
                            DeviceColor(name: "Silver", model: "iphone6s_silver", swatch: 0xe1e2e3, front: 0xf4f4f5),
                            DeviceColor(name: "Gold", model: "iphone6s_gold", swatch: 0xe2cab2, front: 0xf4f4f5),
@@ -645,13 +652,16 @@ final class EmuModel: ObservableObject {
     /// An IPA is being copied in, handed to iOS, or installing: Install App is off until it is done or failed.
     @Published private(set) var installAdding = false
     var installBusy: Bool { installAdding || install.kind == .installing || install.kind == .waiting }
+    /// iPhone OS 1.x has no MobileInstallation (no third-party apps).
+    var installSupported: Bool { !osVersion.hasPrefix("1.") }
     /// One app at a time, and only while iOS runs (nothing queues).
-    var canInstall: Bool { phase == .running && !installBusy }
+    var canInstall: Bool { installSupported && phase == .running && !installBusy }
 
     /// File picked in Files: copy it into the app (off the main thread: IPAs can be large), then hand it to iOS.
     func installIPA(from url: URL) {
         guard canInstall else {
-            installError = phase != .running ? "Start iOS first, then install \(url.lastPathComponent)."
+            installError = !installSupported ? "iPhone OS \(osVersion) cannot install apps."
+                : phase != .running ? "Start iOS first, then install \(url.lastPathComponent)."
                 : "Another app is installing. Try \(url.lastPathComponent) again when it is done."
             return
         }
@@ -785,6 +795,7 @@ final class EmuModel: ObservableObject {
         }
         if ph != phase && (ph == .booting || ph == .failed) { rotation = 0 }   // every boot starts portrait
         if ph != phase { phase = ph }
+        if shutDownQueued { shutDown() }
         if ph == .installing || ph == .priming { restoring = true; restoreHeld = false }
         else if restoring && !restoreHeld && ph != .needRootfs && ph != .failed {
             // Done: show 100% before the phone comes up.
@@ -846,9 +857,39 @@ final class EmuModel: ObservableObject {
         }
     }
 
+    /// Low-memory notice (DevicePickerPanel): an iOS that needs more memory than iOS lets the app use here
+    /// (JitCache.fit), before the first Restore or Power On. Holds what to go on with once it is read. Asked once per
+    /// launch, or never again, for each iOS version.
+    enum LowRAMStep { case start, restore }
+    @Published var lowRAMNotice: LowRAMStep?
+    private var lowRAMSeen: Set<String> = []   // iOS versions accepted in this launch
+    private var lowRAMKey: String { "lowRAMNoticeOff." + osVersion }
+    private func askLowRAM(_ step: LowRAMStep) -> Bool {
+        guard JitCache.fit(firmware.profile) != .fine, !lowRAMSeen.contains(osVersion),
+              !UserDefaults.standard.bool(forKey: lowRAMKey) else { return false }
+        lowRAMNotice = step
+        return true
+    }
+    var lowRAMTitle: String { (JitCache.fit(firmware.profile) == .short ? "Not Enough" : "Low") + " Memory for iOS \(osVersion)" }
+    var lowRAMText: String {
+        (JitCache.fit(firmware.profile) == .short
+            ? "It may start, but most apps will close or not open. "
+            : "It will work, but it will be slow at times, and apps and games may freeze, close or not open. ")
+            + "This is a known limit of devices with \(JitCache.noticeRAM) GB of RAM or less and can't be fixed. "
+            + "iOS \(JitCache.bestMajor) and earlier run better on this device."
+    }
+    func acceptLowRAM(_ step: LowRAMStep, never: Bool) {
+        lowRAMSeen.insert(osVersion)
+        if never { UserDefaults.standard.set(true, forKey: lowRAMKey) }
+        switch step {
+        case .start: start()
+        case .restore: buildRootfs()
+        }
+    }
+
     /// Device picked in the startup list while .ready: boot iOS and show the phone (boot logo).
     func start() {
-        guard device.hasOS, phase == .ready || phase == .off else { return }
+        guard device.hasOS, phase == .ready || phase == .off, !askLowRAM(.start) else { return }
         phase = .booting
         eraseQueued = false   // a queued erase happens in this boot
         erased = false
@@ -856,9 +897,22 @@ final class EmuModel: ObservableObject {
         openPhone()
     }
 
+    /// Menu > Shut Down: always ends at the device picker. iOS up: it shuts itself down, and the host powers it off if it
+    /// is not down in 5 s (hung), or at once if launchd is gone. The .off phase then brings the picker (tick). Too early
+    /// in a boot for either: asked again until it takes. Emulator stopped (.failed): nothing to end, just the picker.
+    func shutDown() {
+        guard phase == .booting || phase == .running else {
+            shutDownQueued = false
+            withAnimation(.easeInOut(duration: 0.4)) { showPhone = false }
+            return
+        }
+        shutDownQueued = !(backend.shutDown(force: false) || backend.shutDown(force: true))
+    }
+    private var shutDownQueued = false
+
     /// Restore tapped while .needRootfs.
     func buildRootfs() {
-        guard device.hasOS, phase == .needRootfs else { return }
+        guard device.hasOS, phase == .needRootfs, !askLowRAM(.restore) else { return }
         showSettings = false      // the restore plays on the 3D phone
         rootfsProgress = 0
         phase = .installing
@@ -907,6 +961,57 @@ final class EmuModel: ObservableObject {
 enum JitCache {
     static let choices = [128, 192, 256, 384, 512, 768, 1024]
     static var ramGB: Int { Int((ProcessInfo.processInfo.physicalMemory + (512 << 20)) >> 30) }
+    /// iOS lets one app use about 2 GB here (devices with up to 4 GB: iPhone 8 .. SE 2, 11 Pro), and the emulated iOS
+    /// needs nearly all of it. IOSUSER_JIT_BUDGET_MB (test: a smaller limit) counts too.
+    static let lowMemory: Bool = {
+        #if os(iOS)
+        if let b = getenv("IOSUSER_JIT_BUDGET_MB").flatMap({ Int(String(cString: $0)) }), b > 0, b < 3000 { return true }
+        return ramGB <= 4
+        #else
+        return false
+        #endif
+    }()
+    /// Test: a smaller limit for the app (purplish.env).
+    private static let testLimitMB = getenv("IOSUSER_JIT_BUDGET_MB").flatMap { Int(String(cString: $0)) }.flatMap { $0 > 0 ? $0 : nil }
+    /// What iOS lets the app use in all (MB): 2098 on 4 GB phones, 3374 on 8 GB; it differs between models with the same
+    /// RAM, so it is read here. No limit reported: about what a device with this RAM gives.
+    static let appLimitMB: Int = {
+        #if os(iOS)
+        if let testLimitMB { return testLimitMB }
+        var i = task_vm_info_data_t()
+        var n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let ok = withUnsafeMutablePointer(to: &i) { p in
+            p.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) }
+        } == KERN_SUCCESS
+        let left = os_proc_available_memory()
+        return ok && left > 0 ? (left + Int(i.phys_footprint)) >> 20 : ramGB * 512
+        #else
+        return .max
+        #endif
+    }()
+    /// RAM the notice names; under a test limit, the RAM of a phone with that limit.
+    static var noticeRAM: Int { testLimitMB.map { $0 >= 2000 ? 4 : $0 >= 1500 ? 3 : 2 } ?? ramGB }
+
+    enum Fit { case fine, tight, short }   // tight: big games suffer; short: stock apps too
+    /// How an emulated iOS fits in the app's limit. MB needed on an iPhone, measured 2026-12-28 (Mac limit sweeps with
+    /// Temple Run 2 and Safari, Music, Phone, + 250 for the phone app, checked against phone logs). apps: Home and one
+    /// stock app; games: the game's peak + 200. iOS 5 and earlier need less than any supported device gives.
+    static func fit(_ profile: String, limit: Int = appLimitMB) -> Fit {
+        guard let r = profile.range(of: "ios"), let major = Int(profile[r.upperBound...].prefix { $0.isNumber }) else { return .fine }
+        let need: (apps: Int, games: Int)
+        switch major {
+        case ..<6: return .fine
+        case 6: need = (1100, 1450)
+        case 7: need = profile.hasSuffix(":n51ap") ? (1450, 1850) : (1250, 1650)   // arm64 : 32-bit
+        case 8: need = (1700, 2200)
+        case 9: need = (2000, 2450)
+        default: need = (2400, 2900)
+        }
+        return limit < need.apps ? .short : limit < need.games ? .tight : .fine
+    }
+    /// Newest major version that fits with room for games.
+    static var bestMajor: Int { (6...9).reversed().first { fit("ios\($0):n51ap") == .fine } ?? 5 }
+
     static var availableMB: Int {
         #if os(iOS)
         return Int(os_proc_available_memory() >> 20)

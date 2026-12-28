@@ -23,6 +23,10 @@
 #include "loader/macho.h"
 #include "kern/stats.h"
 #include "kern/hostio.h"
+#include "kern/file_abi.h"
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
 #include "host/perf.h"
 #include "plat/thread.h"
 #include "plat/clock.h"
@@ -143,9 +147,10 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
         // Page shifts (4 KB pages): iOS 9 libsyscall mach_init sets vm_page_size / vm_kernel_page_size from these
         // (zero gave vm_page_size 1, so _simple_salloc's buffers and every page-rounded size went wrong).
         *(g_commpage + 0x24) = 12;   // _COMM_PAGE_USER_PAGE_SHIFT_32
-        // 64-bit device (A7+ kernel): 16 KB pages for arm64 tasks and the kernel; its 32-bit tasks still see 4 KB.
+        // 64-bit device: 16 KB pages for arm64 tasks; its 32-bit tasks see 4 KB. The kernel's own pages are 16 KB from
+        // the A9 on only (A7/A8 kernels use 4 KB): 32-bit libmalloc sizes and checks its large blocks with this one.
         *(g_commpage + 0x25) = profile::dev().arm64 ? 14 : 12;   // _COMM_PAGE_USER_PAGE_SHIFT_64 (32-bit kernel: no 16 KB pages)
-        *(g_commpage + 0x37) = profile::dev().arm64 ? 14 : 12;   // _COMM_PAGE_KERNEL_PAGE_SHIFT
+        *(g_commpage + 0x37) = profile::kernel16k() ? 14 : 12;   // _COMM_PAGE_KERNEL_PAGE_SHIFT
     }
 
     struct sigaction sa{};
@@ -2204,6 +2209,23 @@ void Kernel::platform(uint32_t r3) {
     }
 }
 
+// The file as it is now, for a map that must not see later changes: an APFS clone (no data copied), already unlinked.
+// -1: not possible here (another file system, or not Apple: Android's f2fs has no clones).
+static int snapshot_fd(int fd, const std::string& dir) {
+#ifndef __APPLE__
+    (void)fd; (void)dir;
+    return -1;
+#else
+    static std::atomic<unsigned> seq{0};
+    if (dir.empty()) return -1;
+    const std::string p = dir + "/.purplish-map-" + std::to_string(getpid()) + "-" + std::to_string(seq++);
+    if (fclonefileat(fd, AT_FDCWD, p.c_str(), 0) != 0) return -1;
+    const int c = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    unlink(p.c_str());
+    return c;
+#endif
+}
+
 uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int gfd, int64_t off, int& err) {
     // gfd is a guest fd of t (-1 for anonymous).
     const uint32_t MAP_SHARED_ = 1, MAP_FIXED_ = 0x10, MAP_ANON_ = 0x1000;
@@ -2219,6 +2241,22 @@ uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, ui
     uint32_t alen = (uint32_t)(((uint64_t)len + pmask) & ~(uint64_t)pmask);
     uint32_t where;
     bool shared = (flags & MAP_SHARED_) != 0;
+    // A big read-only private map of a file is backed by the file, as on XNU: a copy cost its whole size (iOS 8
+    // ReportCrash maps both shared caches to name symbols, 850 MB; a 2 GB phone was out of memory at once, and the app
+    // on screen was closed for it; Cydia maps ~35 MB of package lists). A file that can be written to is mapped through a
+    // snapshot: cut short under its map it would take the whole emulator down with SIGBUS, not just the task. Small ones
+    // stay copies: cheap.
+    bool big_ro = false;
+    int snap = -1;
+    if (struct stat st; !anon && !shared && !(prot & 2) && !(flags & MAP_FIXED_) && alen >= (4u << 20) && fstat(fd, &st) == 0)
+        big_ro = S_ISREG(st.st_mode) && off >= 0 && (uint64_t)off + len <= (((uint64_t)st.st_size + 0x3fff) & ~0x3fffull);
+    if (big_ro) {
+        char fp[PATH_MAX], rp[PATH_MAX];
+        const size_t n = realpath(vfs.root.c_str(), rp) ? strlen(rp) : 0;
+        const bool image = n && fileabi::fd_path(fd, fp) == 0 && strncmp(fp, rp, n) == 0 && fp[n] == '/';   // read-only
+        if (!image) big_ro = (snap = snapshot_fd(fd, vfs.overlay)) >= 0;
+    }
+    struct Close { int fd; ~Close() { if (fd >= 0) close(fd); } } close_snap{snap};
     if (alen >= (64u << 20))
         fprintf(stderr, "[mm] pid %d %s: large mmap %u MB prot %u flags 0x%x fd %d off 0x%llx\n", t.pid, t.exe.c_str(), alen >> 20, prot, flags, gfd,
                 (unsigned long long)off);
@@ -2236,7 +2274,8 @@ uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, ui
             where = m.find_free_aligned(alen, t.mmap_hint);
             if (!where) { err = ENOMEM; return 0; }
         } else {
-            where = (addr && m.range_free(addr & ~mem::kPageMask, alen)) ? (addr & ~mem::kPageMask) : m.find_free(alen, t.mmap_hint);
+            where = (addr && m.range_free(addr & ~mem::kPageMask, alen)) ? (addr & ~mem::kPageMask)
+                    : big_ro ? m.find_free_aligned(alen, t.mmap_hint) : m.find_free(alen, t.mmap_hint);
             if (!where) { err = ENOMEM; return 0; }
         }
         // MAP_SHARED: really shared host pages (across fork, and between tasks mapping the same file).
@@ -2244,6 +2283,7 @@ uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, ui
         if (shared) done = anon ? m.map_shared_anon(where, alen, (uint8_t)(prot & 7)) : m.map_shared_file(where, alen, (uint8_t)(prot & 7), fd, off);
         if (shared && !done && (trace || alen >= (1u << 20))) fprintf(stderr, "[mm] pid %d %s: MAP_SHARED %u KB fd %d off 0x%llx at 0x%x: no host-shared mapping, private copy\n", t.pid, t.exe.c_str(), alen >> 10, gfd, (unsigned long long)off, where);
         if (done && stats::on && !anon) stats::fd_read(fd, off, alen, true);   // length only (upper bound)
+        if (big_ro) done = m.map_private_file(where, alen, (uint8_t)(prot & 7), snap >= 0 ? snap : fd, off);
         if (done) { invalidate(t, where, alen, Inval::Mmap); return where; }
         m.map(where, alen, (uint8_t)(prot & 7));
     }

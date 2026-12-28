@@ -55,6 +55,7 @@ cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/data/store/catalog.db" "$R/catalog.db"   # the App Store's catalog (tools/store)
 cp "$ROOT/ui/boot.jpeg" "$R/boot.jpeg"
 cp "$ROOT/ui/boot7.png" "$R/boot7.png"
+cp "$ROOT"/{THIRD_PARTY_NOTICES.md,LICENSE,native/gles/vendor/COPYING,art/icon-512.png} "$ROOT"/legal/*.txt "$R/"   # Settings > About
 cp "$ROOT/3d/iphone4_black/iphone4_black.usdz" "$R/iphone4_black.usdz"   # 3D phones (exported from 3d/<model>/<model>.blend or 3d/iphone4-4s, 3d/iphone5-5s)
 cp "$ROOT/3d/iphone4_white/iphone4_white.usdz" "$R/iphone4_white.usdz"
 cp "$ROOT/3d/iphone4s_black/iphone4s_black.usdz" "$R/iphone4s_black.usdz"
@@ -106,6 +107,8 @@ if command -v ldid >/dev/null && "$ROOT/apprt/ios/guest/build.sh" "$GUEST"; then
   cp "$GUEST/fullscreen.dylib" "$R/fullscreen.guest"            # PURPLISH_SCREEN apps full screen (iOS 6)
   cp "$GUEST/jbme.dylib" "$R/jbme.guest"
   cp "$GUEST/jbme.armv6.dylib" "$R/jbme-armv6.guest"            # JailbreakMe 2.0, iOS 3.1.x
+  cp "$GUEST/misshim.dylib" "$R/misshim.guest"                  # iOS 8+ installd signature check
+  cp "$GUEST/storeshim.dylib" "$R/storeshim.guest"              # iOS 8 itunesstored: App Store path installs
   cp "$GUEST/uicache" "$R/uicache.guest"                        # the iOS 8/9 jailbreak's (apprt/shared/jb_boot.h)
   cp "$GUEST/cydiaui.dylib" "$R/cydiaui.guest"                  # Cydia's pre-iOS 7 button, iOS 3-6
   if [ -f "$GUEST/tlsshim.dylib" ]; then cp "$GUEST/tlsshim.dylib" "$R/tlsshim.guest"; else rm -f "$R/tlsshim.guest"; fi

@@ -438,6 +438,17 @@ struct AccelClient : UserClient {
             const uint32_t* w = (const uint32_t*)sin;
             if (!transfer(w[6], w[7], sinSize >= 48 ? w[11] : 0)) rc = kIOReturnError;
         }
+        // 64-bit QuartzCore's IOSurfaceAcceleratorTransformSurface (8.0 12A365): selector 1, a 96-byte struct {w0
+        // source id, w1 destination id, w2-3 completion callout, w8-9 framebuffer and swap ids, w11 flags as in
+        // transformTables, rects from w12 (all zero seen: whole surfaces)}. On an iPhone 6 it turns a landscape 4"
+        // app's frame into the buffer the display scales; left undone that buffer stayed black (Minecraft PE).
+        if (sel == 1 && sin && sinSize == 96 && profile::ios8plus()) {
+            const uint32_t* t = (const uint32_t*)sin;
+            // 0x08 is a clockwise turn in this request (a 4|3 word drawn counter-clockwise came out upside down
+            // under the touches), and clockwise is what transfer() does without it. A pair it cannot copy stays the
+            // plain success it always was.
+            transfer(t[0], t[1], t[11] & ~8u);
+        }
         // iOS 9 (camera_plugin9): BlitSurface is selector 1, a 200-byte struct {w0 source id, w1 destination id,
         // w8 transform flags, w14/w16 source size in 16.16, w24/w25 destination size}. The camera preview turns each
         // 4:2:0 picture to portrait with it; no completion callout is asked for.

@@ -1,6 +1,8 @@
 // HFS+/HFSX reader: extracts a volume into a directory (files, symlinks, hard links, modes).
 // Read-only; no journal replay (restore images are clean). Resource forks and decmpfs are not extracted.
 #include "ipsw.h"
+#include "decmpfs.h"
+#include "hosttree.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -11,12 +13,8 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <zlib.h>
 #ifndef __APPLE__
-#include <cstdlib>
 #include <sys/statvfs.h>
-
-#include "kern/gattr.h"
 #endif
 
 namespace ipsw {
@@ -26,38 +24,6 @@ uint16_t be16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
 uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
 uint64_t be64(const uint8_t* p) { return ((uint64_t)be32(p) << 32) | be32(p + 4); }
 void setErr(std::string* e, const std::string& m) { if (e) *e = m; }
-
-// write() until all is out. Returns the errno of what stopped it (a full disk may first write less), or 0.
-int write_all(int fd, const uint8_t* p, size_t n) {
-    while (n) {
-        const ssize_t done = ::write(fd, p, n);
-        if (done < 0 && errno == EINTR) continue;
-        if (done <= 0) return done < 0 ? errno : ENOSPC;
-        p += done;
-        n -= (size_t)done;
-    }
-    return 0;
-}
-
-#ifndef __APPLE__
-// Rule 9 of the port plan: the owner can read and write every host file (and search every folder), and the image's
-// mode goes into the guest's attribute (kern/gattr.h) where the host mode can no longer say it. attr_store writes
-// nothing when the two agree, so only those entries carry one.
-// widened counts them: with any, the rootfs folder is marked so that the core reads its attributes.
-mode_t host_mode_keeping(const std::string& path, int fd, mode_t mode, bool dir, int* widened) {
-    if (kern::attr_needed({0, 0, (uint32_t)mode}, dir)) ++*widened;
-    kern::attr_store(path, fd, {0, 0, (uint32_t)mode}, dir, false);
-    return kern::host_mode((uint32_t)mode, dir);
-}
-// Android refuses link() to apps, so a hard link becomes a copy there. Linux does the same unless
-// IOSUSER_HARDLINKS=1, as the core does (kern/vfs.cpp): one tree on both.
-bool use_host_links() {
-    const char* e = getenv("IOSUSER_HARDLINKS");
-    return e && *e && *e != '0';
-}
-#else
-bool use_host_links() { return true; }
-#endif
 
 struct Ext { uint32_t start, count; };
 struct Fork { uint64_t logical = 0; uint32_t blocks = 0; std::vector<Ext> ext; };
@@ -155,55 +121,6 @@ struct Vol {
     }
 };
 
-
-// decmpfs: type 3 = zlib inline, 4 = zlib in resource fork (64 KiB blocks). Writes to fd. Returns false if unsupported.
-bool decmpfs_write(Vol& v, Fork& rsrc, const std::vector<uint8_t>& hdr, int fd, uint64_t* written, std::string* why) {
-    if (hdr.size() < 16 || hdr[0] != 'f' || hdr[1] != 'p' || hdr[2] != 'm' || hdr[3] != 'c') { *why = "bad decmpfs header"; return false; }
-    uint32_t type = hdr[4] | (hdr[5] << 8) | (hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
-    uint64_t usize = 0; for (int i = 7; i >= 0; --i) usize = (usize << 8) | hdr[8 + i];
-    const uint64_t start = *written;
-    auto out = [&](const uint8_t* p, size_t n) { if (n > usize - (*written - start)) { *why = "decmpfs data longer than the file"; return false; } if (const int e = write_all(fd, p, n)) { *why = std::string("write: ") + strerror(e); return false; } *written += n; return true; };
-    auto block = [&](const uint8_t* p, size_t n, size_t want, std::vector<uint8_t>& tmp) {
-        if (n && p[0] == 0xFF) return out(p + 1, n - 1);
-        tmp.resize(want);
-        uLongf dl = (uLongf)want;
-        if (uncompress(tmp.data(), &dl, p, (uLong)n) != Z_OK) { *why = "decmpfs zlib error"; return false; }
-        return out(tmp.data(), dl);
-    };
-    std::vector<uint8_t> tmp;
-    auto whole = [&] { if (*written - start == usize) return true; *why = "decmpfs data shorter than the file"; return false; };
-    if (type == 3) {
-        if (usize == 0) return true;
-        if (usize > (1u << 26)) { *why = "decmpfs size too large"; return false; }
-        return block(hdr.data() + 16, hdr.size() - 16, (size_t)usize, tmp) && whole();
-    }
-    if (type == 4) {
-        if (usize == 0) return true;
-        if (rsrc.logical > (1u << 29)) { *why = "decmpfs resource fork too large"; return false; }
-#ifndef __APPLE__   // the claimed length needs blocks behind it, and no more than usize bytes compress to
-        uint64_t have = 0;
-        for (auto& e : rsrc.ext) have += e.count;
-        if (rsrc.logical > have * v.bs || rsrc.logical > usize + usize / 8 + 65536) { *why = "bad decmpfs resource fork size"; return false; }
-#endif
-        std::vector<uint8_t> rf((size_t)rsrc.logical);
-        if (rf.size() < 0x108 || !v.read_fork(rsrc, 0, rf.data(), rf.size())) { *why = "decmpfs resource fork read"; return false; }
-        auto le32 = [&](size_t o) { return (uint32_t)rf[o] | (rf[o + 1] << 8) | (rf[o + 2] << 16) | ((uint32_t)rf[o + 3] << 24); };
-        uint32_t base = ((uint32_t)rf[0] << 24) | (rf[1] << 16) | (rf[2] << 8) | rf[3];   // data_offset (0x100)
-        if ((uint64_t)base + 8 > rf.size()) { *why = "bad decmpfs block table"; return false; }
-        uint32_t nblk = le32(base + 4);
-        if (nblk > usize / 65536 + 1 || (uint64_t)base + 8 + (uint64_t)nblk * 8 > rf.size()) { *why = "bad decmpfs block table"; return false; }
-        for (uint32_t i = 0; i < nblk; ++i) {
-            uint32_t off = le32(base + 8 + i * 8), len = le32(base + 12 + i * 8);
-            uint64_t o = (uint64_t)base + 4 + off;
-            if (o + len > rf.size()) { *why = "bad decmpfs block"; return false; }
-            size_t want = (size_t)std::min<uint64_t>(65536, usize - (uint64_t)i * 65536);
-            if (!block(&rf[o], len, want, tmp)) return false;
-        }
-        return whole();
-    }
-    *why = "unsupported decmpfs type " + std::to_string(type);
-    return false;
-}
 
 std::string join(const std::string& a, const std::string& b) { return a.empty() ? b : a + "/" + b; }
 // One path component from the image: it must name an object inside its folder.
@@ -464,7 +381,16 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
             auto di = decmp.find(s.id);
             std::string why = "no decmpfs attribute";
             uint64_t w = 0;
-            if (di == decmp.end() || !complete(s.rsrc, s.id, 0xFF) || !decmpfs_write(v, s.rsrc, di->second, fd, &w, &why)) {
+            std::vector<uint8_t> rf;
+            bool have = di != decmp.end() && complete(s.rsrc, s.id, 0xFF);
+            if (have && !decmpfs_fork_ok(s.rsrc.logical, di->second, &why)) have = false;
+#ifndef __APPLE__   // the claimed length needs blocks behind it
+            uint64_t blocks = 0;
+            for (auto& e : s.rsrc.ext) blocks += e.count;
+            if (have && s.rsrc.logical > blocks * v.bs) { have = false; why = "bad decmpfs resource fork size"; }
+#endif
+            if (have) { rf.resize((size_t)s.rsrc.logical); have = rf.empty() || v.read_fork(s.rsrc, 0, rf.data(), rf.size()); }
+            if (!have || !decmpfs_write(rf, di->second, fd, &w, &why)) {
                 good = false; if (!st->errors) setErr(err, it.rel + ": " + why); st->compressed_skipped++;
             } else { done += w; st->compressed++; if (cb && !cb(std::min(done, totalBytes), totalBytes)) { cancelled = true; good = false; setErr(err, "cancelled"); } }
             s.data.logical = 0;   // skip the plain-data loop

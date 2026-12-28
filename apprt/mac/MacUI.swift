@@ -9,12 +9,9 @@ import UniformTypeIdentifiers
 // panel. The one stage stays up throughout, so power on/off is the stage's own animation.
 
 enum MacActions {
-    /// Rotate: portrait <-> turned a quarter right (its top to the right). iOS 4 and later: the guest needs the
-    /// accelerometer to follow (native/main.cpp motion_sensors).
+    /// Rotate: portrait <-> turned a quarter right (its top to the right). The guest follows its accelerometer.
     static func canRotate(_ m: EmuModel) -> Bool {
-        let up = m.showPhone && (m.phase == .running || m.phase == .booting)
-        let os = Int(m.osVersion.split(separator: ".").first ?? "") ?? 0
-        return up && os >= 4
+        m.showPhone && (m.phase == .running || m.phase == .booting)
     }
     /// The quarter turn: not in Free (the phone is turned by hand there; roll is Best Fit's).
     static func canQuarterTurn(_ m: EmuModel) -> Bool { canRotate(m) && m.displayMode != .free }
@@ -73,7 +70,7 @@ struct MacSettingsView: View {
                 case .device: DeviceSettingsTab()
                 case .graphics: GraphicsSettingsTab()
                 case .storage: NavigationStack { StoragePage() }
-                case .about: AboutSettingsTab()
+                case .about: NavigationStack { AboutSettingsTab() }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -149,19 +146,9 @@ private struct AboutSettingsTab: View {
     @EnvironmentObject var m: EmuModel
     var body: some View {
         Form {
-            Section {
-                VStack(spacing: 6) {
-                    Image(nsImage: NSApp.applicationIconImage)   // the app icon (build.sh puts it in the bundle)
-                        .resizable().interpolation(.high)
-                        .frame(width: 96, height: 96)
-                    Text("Purplish").font(.title2.bold())
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-            }
-            Section {
-                LabeledContent("Version") { Text(SettingsPage.versionText.replacingOccurrences(of: "Purplish ", with: "")) }
-                if m.perfLog && !m.status.isEmpty {
+            Section { AboutHeader().padding(.vertical, 6) }
+            if m.perfLog && !m.status.isEmpty {
+                Section {
                     LabeledContent("Status") { Text(m.status).font(.system(.caption, design: .monospaced)).lineLimit(2) }
                 }
             }
@@ -177,6 +164,7 @@ private struct AboutSettingsTab: View {
                     }
                 }
             }
+            Section { LegalNoticesLink() }
         }
         .formStyle(.grouped)
     }
@@ -399,7 +387,7 @@ final class StageWindow: NSWindow {
               let c = e.charactersIgnoringModifiers?.lowercased(), c == "a" || c == "d" else { return false }
         if e.type == .keyUp { keysDown.remove(c) }
         else {
-            guard !settingsOpen, MacActions.canRotate(m) else { return false }   // iOS 4+: it has an accelerometer
+            guard !settingsOpen, MacActions.canRotate(m) else { return false }
             keysDown.insert(c)
         }
         tiltKeys = (keysDown.contains("a") ? 1 : 0) - (keysDown.contains("d") ? 1 : 0)
@@ -747,7 +735,7 @@ struct StageWindowView: View {
             Text(m.startupError?.title ?? (m.status.hasPrefix("iOS stopped") ? "iOS stopped" : "Could not start"))
                 .font(.headline)
             if let t = m.startupError?.text { Text(t).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center) }
-            Button("Shut Down") { _ = m.backend.shutDown(force: true) }
+            Button("Shut Down") { m.shutDown() }
                 .buttonStyle(.bordered)
         }
         .padding(16)
@@ -760,16 +748,12 @@ struct StageWindowView: View {
         // Every button stays while the bar is up, off (disabled) once iOS stops: at shut down iOS is off before the
         // phone goes, and dropping them shrank the capsule to the gear (it slid left) just as it faded.
         HStack(spacing: 2) {
+            // On even when iOS has stopped: the way back to the device picker.
+            Button { m.shutDown() } label: { Image(systemName: "power") }
+                .accessibilityLabel("Shut Down")
+                .modifier(BarItem(tip: "Shut Down", color: .red))
+                .disabled(!m.showPhone)
             Group {
-                // A plain button, not a Menu: a Menu's label draws monochrome (the red came out grey).
-                // Force Shut Down: right-click.
-                Button { _ = m.backend.shutDown(force: false) } label: { Image(systemName: "power") }
-                    .contextMenu {
-                        Button("Shut Down") { _ = m.backend.shutDown(force: false) }
-                        Button("Force Shut Down") { _ = m.backend.shutDown(force: true) }
-                    }
-                    .accessibilityLabel("Shut Down")
-                    .modifier(BarItem(tip: "Shut Down · right-click for Force Shut Down", color: .red))
                 // Home and Sleep/Wake: on the phone itself (and the Device menu, ⇧⌘H / ⌘L).
                 barButton("rotate.right", m.rotation == 0 ? "Rotate to Landscape (⌘→)" : "Rotate to Portrait (⌘→)") { MacActions.rotate(m) }
                     .disabled(!MacActions.canQuarterTurn(m))

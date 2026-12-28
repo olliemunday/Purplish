@@ -1,5 +1,8 @@
 #pragma once
+#include <atomic>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include "cpu/cpu.h"
@@ -38,9 +41,32 @@ constexpr uint32_t kSvcGuestService = 0x4751;
 // suspended_only false the run then ends (code_pool_exhausted).
 using PoolVictimFn = bool (*)(bool suspended_only);
 void set_pool_victim(PoolVictimFn fn);
-// One wait for code memory by a running thread (reclaim, back off; after 30 s the pool victim, as A32 does).
-// `n` counts waits since code memory was last there (reset it to 0 then), `since_ticks` is internal state.
-void code_memory_wait(unsigned& n, int64_t& since_ticks, const char* what);
+// Waits for code memory: reclaim idle task spaces, back off. again() returns false once `limit` has
+// passed without code memory (the caller gives up). A zero limit (running thread): after 2 s kill a suspended
+// (background) guest app if there is one, after 30 s any app (the kernel picks the biggest), and wait again; with
+// no app left, lift the governor's red limit (given-back pages may be used) and wait once more; only then does the
+// run end. A running thread keeps one for each run() call and says where it is stuck (at).
+struct CodeMemoryWait {
+    using clock = std::chrono::steady_clock;
+    clock::time_point since{}, last{}, next_bg_try{};
+    unsigned n = 0;
+    uint64_t pc = 0;
+    // No code memory for the block at guest PC `p`. Another PC than last time, or no wait for a second: the thread ran
+    // meanwhile, so this is a new wait. Without that a thread that got its memory each time still ended an app after 30 s.
+    void at(uint64_t p) {
+        if (n && (p != pc || clock::now() - last > std::chrono::seconds(1))) n = 0;
+        pc = p;
+    }
+    // Stuck for 1 s: the thread may take one small chunk in red and critical too (purplish_jit_pool_growing). A daemon
+    // that waited the full 30 s had the app on screen closed to free code memory for it; at 5 s a chunk, whatever
+    // waits for that daemon times out.
+    bool overdue() const {
+        if (!n) return false;
+        const auto now = clock::now();
+        return now - since > std::chrono::seconds(1) && now - last < std::chrono::seconds(1);
+    }
+    bool again(const char* what, std::chrono::seconds limit = std::chrono::seconds(0));
+};
 // Guest PCs in [lo,hi) hold identical code in every task (dyld shared cache): translate once, share (needs the dual-map JIT).
 void set_shared_code_range(uint32_t lo, uint32_t hi);
 // armv7 dyld's text: translated in the same cross-task space as the shared cache (kern/kernel.cpp load_image).
@@ -50,6 +76,12 @@ void set_shared_dyld_range(uint32_t lo, uint32_t hi);
 // previous cache at the same guest addresses: it is cleared before the next CPU uses it.
 void reset_shared_code();
 void drop_shared_code64();
+bool release_shared_code();   // power off: both cross-task code spaces and the pool's free pages go back now
+struct CpuCount {   // first member of each Cpu: guest CPUs alive
+    inline static std::atomic<int> live{0};
+    CpuCount() { live++; }
+    ~CpuCount() { live--; }
+};
 void reset_shared_code_all();   // Kernel ctor: drop every shared-cache range and code space of the previous boot
 
 }  // namespace cpu

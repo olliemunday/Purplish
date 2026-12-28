@@ -32,21 +32,23 @@ constexpr uint32_t kOrientationQuality = 2;
 // _IOHIDEventCreateKeyboardEvent 0x2e161f60): header 0x1c {u64 ts, u64 senderID, u32 options, u32 attribute
 // length, u32 count}, events after the attribute bytes; event base 0x10 {size, type, options, u8 depth, 3
 // reserved} (the timestamp is the header's). Digitizer 0x58, keyboard 0x18; fields as iOS 6, from the base.
+// Motion (accelerometer, gyro, compass) 0x28: IOKit's minimum-size table (11D257, 12A365). A 0x24 one is
+// rejected ("too small for the data of an event of type 13"), so the screen never rotated.
 struct Layout {
     uint32_t header, base, keyboard, digitizer, motion;
     bool v6, v7;
 };
 constexpr Layout kV4{0x18, 0x14, 0x1c, 0x5c, 0x28, false, false};
 constexpr Layout kV6{0x10, 0x20, 0x28, 0x68, 0x34, true, false};
-constexpr Layout kV7{0x1c, 0x10, 0x18, 0x58, 0x24, true, true};
+constexpr Layout kV7{0x1c, 0x10, 0x18, 0x58, 0x28, true, true};
 // iOS 7.0 (11A470a IOKit _IOHIDEventCreateWithBytes 0x182597aac, arm64): header 0x24 {u64 ts, u64, u64, u32
 // options, u32 attribute length, u32 count}; event base as 7.1.
-constexpr Layout kV70{0x24, 0x10, 0x18, 0x58, 0x24, true, true};
+constexpr Layout kV70{0x24, 0x10, 0x18, 0x58, 0x28, true, true};
 // iOS 8 (12A365 IOKit _IOHIDEventCreateDigitizerEvent 0x182e03a5c): digitizer 0x5c, one more word at the end;
 // twist and auxPressure trade places (+0x28/+0x2c), both 0 here. Header and other events as 7.1.
-constexpr Layout kV8{0x1c, 0x10, 0x18, 0x5c, 0x24, true, true};
+constexpr Layout kV8{0x1c, 0x10, 0x18, 0x5c, 0x28, true, true};
 // iOS 9 (13G36 IOKit _IOHIDEventCreateDigitizerEvent 0x20b42eac, minimum sizes at 0x20b7e8d0): digitizer 0x68,
-// fields as iOS 8 plus three words at the end (0 here); motion (accelerometer, gyro, compass) 0x28. Header as 7.1.
+// fields as iOS 8 plus three words at the end (0 here). Header as 7.1.
 constexpr Layout kV9{0x1c, 0x10, 0x18, 0x68, 0x28, true, true};
 // iOS 10 (14G60 IOKit _IOHIDEventCreateKeyboardEvent 0x1b073e12): keyboard 0x20, two more words, the second's low byte
 // the press count (set to 1 there). A 0x18 keyboard event reached backboardd but no button press did anything.

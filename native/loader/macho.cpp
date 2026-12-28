@@ -384,12 +384,27 @@ uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string
             return (uint32_t)a0;
         }
     }
+    // A cache whose mappings are not one straight run (iOS 3 to 5, armv7 iOS 7): each mapping from the file by itself, where
+    // the page table allows it (softmem). Reading it in cost iOS 7.1.2 on the iPhone 4 and 5 258 MB for the whole run.
+    struct stat cst{};
+#ifdef IOSUSER_SOFTMEM
+    const bool from_file = !getenv("IOSUSER_CACHE_ANON") && fstat(fd, &cst) == 0;
+#else
+    const bool from_file = false;
+#endif
     for (uint32_t i = 0; i < mc; i++) {
         const uint8_t* e = hdr + mo + 32 * i;
         uint64_t addr, sz, fo;
         memcpy(&addr, e, 8); memcpy(&sz, e + 8, 8); memcpy(&fo, e + 16, 8);
         uint32_t initprot = le32(e + 28);
         note_sc_text(addr, sz, initprot);
+        if (from_file && sz && addr + sz <= 0xffffffffull && fo + sz <= (uint64_t)cst.st_size &&
+            m.map_private_file((uint32_t)addr, (uint32_t)sz, mem::R | mem::W, fd, (int64_t)fo)) {
+            m.protect((uint32_t)addr, (uint32_t)sz, vmprot(initprot));
+            if (i == 0) base = (uint32_t)addr;
+            if (hi && addr + sz > *hi) *hi = (uint32_t)(addr + sz);
+            continue;
+        }
         if (!m.map((uint32_t)addr, (uint32_t)sz, vmprot(initprot))) { err = "map cache failed"; close(fd); return 0; }
         mem::GuestSpan buf(m, (uint32_t)addr, sz, false, true);
         ssize_t got = pread(fd, buf.data(), sz, (off_t)fo);
