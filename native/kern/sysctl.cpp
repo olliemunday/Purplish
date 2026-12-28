@@ -322,8 +322,11 @@ void build_tree(Node& root) {
     // iOS 6 launchctl (bootstrap and load) reads job plists from files only with it, otherwise only from the signed
     // xpcd cache, so the jobs packages put in /Library/LaunchDaemons (Cydia startup, OpenSSH's sshd) never load.
     // That folder is the sign: only jailbreak packages create it. IOSUSER_BOOTARGS sets the string outright.
+    // cc_fips_test alone sees fips_mode=0, Apple's switch to skip corecrypto's power-on self test: launchd waits for it
+    // before it starts any daemon, and it takes half a second of a 9.3.5 boot.
     lstr(kn, 200, "bootargs", []() -> std::string { return ""; }).get = [](Ctx& c, Out& o) {
         if (const char* b = getenv("IOSUSER_BOOTARGS")) { pack_str(o, b); return 0; }
+        if (c.k.task().exe == "/usr/libexec/cc_fips_test") { pack_str(o, "fips_mode=0"); return 0; }
         struct stat st;
         const std::string ld = c.k.vfs.resolve("/Library/LaunchDaemons");
         pack_str(o, !ld.empty() && stat(ld.c_str(), &st) == 0 && S_ISDIR(st.st_mode) ? "cs_enforcement_disable=1" : "");
