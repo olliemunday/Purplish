@@ -245,7 +245,7 @@ if [ $BUILD = 1 ]; then
     rm -f "$LOG"
     echo "  $((SECONDS - START)) s"
 fi
-ARGS=$(printf '%q ' env "BASE=$BASE" "GATE_PART=$PARTS" bash "$ROOT/tools/linux-gate.sh" --inside "$NAME")
+ARGS=$(printf '%q ' env "BASE=$BASE" "FIRMWARE=${FIRMWARE:-}" "GATE_PART=$PARTS" bash "$ROOT/tools/linux-gate.sh" --inside "$NAME")
 N=$(printf %q "$NAME")
 LIST="cd ~ && $ARGS && cat ~/gate/$N/failures > /tmp/gate-$N.failures && cat ~/gate/$N/skips > /tmp/gate-$N.skips"
 if [ "$(uname)" = Linux ]; then
