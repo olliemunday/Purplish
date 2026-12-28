@@ -20,7 +20,8 @@
 namespace kern {
 
 // iOS 9 GL override (main.cpp): dyld 360 takes a cache dylib's override only from a DYLD_VERSIONED_FRAMEWORK_PATH
-// directory holding a newer current_version. Set before launchd starts; every exec then carries the variable.
+// directory holding a newer current_version. Set before launchd starts; exec then adds the variable
+// for every program that may draw (proc.cpp wants_gl_override).
 inline const char* g_dyld_versioned_framework_path = nullptr;
 
 struct Ret {

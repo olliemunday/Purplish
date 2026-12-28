@@ -259,6 +259,21 @@ static std::string env_home(const std::vector<std::string>& env) {
     return "";
 }
 
+// iOS 9+ GL: which programs get DYLD_VERSIONED_FRAMEWORK_PATH, dyld's way to our OpenGLES (main.cpp). An overridden
+// cache dylib costs every process that links it its prebinding: dyld binds each image above it again (trie walks,
+// dirty pages) at every start; about 8% of the processor time of a 9.3.5 boot. Background daemons draw nothing, so
+// they keep the cached OpenGLES; anything with a user interface, and the daemons that render, gets ours.
+static bool wants_gl_override(const std::string& path) {
+    for (const char* b : {".app/", ".appex/", ".xpc/"})
+        if (path.find(b) != std::string::npos) return true;
+    const std::string name = path.substr(path.rfind('/') + 1);
+    for (const char* d : {"backboardd", "mediaserverd", "splashboardd"})
+        if (name == d) return true;
+    for (const char* d : {"/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/bin/", "/sbin/", "/System/Library/"})
+        if (path.rfind(d, 0) == 0) return false;
+    return true;
+}
+
 static void substrate_insert(Kernel& k, const std::string& parent_exe, std::vector<std::string>& env2) {
     // Jailbroken iOS 7-9: Cydia Substrate's untether hook (cynject SubstrateLauncher into launchd at boot, /usr/libexec/substrate)
     // makes launchd's posix_spawn add MobileSubstrate.dylib to every job. iOS 7 launchctl reads no launchd.conf and no
@@ -336,7 +351,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         for (auto& v : env2) set |= v.rfind("CA_ENABLE_MBX2D=", 0) == 0;
         if (!set) env2.push_back("CA_ENABLE_MBX2D=0");
     }
-    if (g_dyld_versioned_framework_path) {
+    if (g_dyld_versioned_framework_path && wants_gl_override(guest)) {
         bool set = false;
         for (auto& v : env2) set |= v.rfind("DYLD_VERSIONED_FRAMEWORK_PATH=", 0) == 0;
         if (!set) env2.push_back(std::string("DYLD_VERSIONED_FRAMEWORK_PATH=") + g_dyld_versioned_framework_path);

@@ -678,7 +678,8 @@ int main(int argc, char** argv) {
             // iOS 9 dyld (360) ignores the switch file: a cache dylib is overridden only by a copy in a
             // DYLD_VERSIONED_FRAMEWORK_PATH directory whose current_version is newer than the one at the dylib's own
             // path (read from disk when a file is there: the override above, version 1.0.0). So: a copy of the
-            // override with current_version 9999 in /System/Library/PurplishGL, and every exec gets the variable.
+            // override with current_version 9999 in /System/Library/PurplishGL, and proc.cpp sets the variable
+            // for every program that may draw (wants_gl_override).
             if (profile::ios9plus()) {
                 std::string vd = overlay;
                 for (const char* part : {"/System", "/Library", "/PurplishGL", "/OpenGLES.framework"}) { vd += part; mkdir(vd.c_str(), 0755); }
