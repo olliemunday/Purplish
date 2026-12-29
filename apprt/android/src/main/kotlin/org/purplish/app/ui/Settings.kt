@@ -36,7 +36,11 @@ fun SettingsScreen(model: AppModel, page: String) = when (page.substringBefore('
 @Composable
 private fun Start(model: AppModel) {
     val context = LocalContext.current
+    val running = model.catalog?.find(model.runningId)
     Page("Settings", onBack = model::pop) {
+        if (running != null) Section(running.title) {
+            Line("Files", onClick = { model.push("files:${running.id} /") }, opens = true)
+        }
         Section {
             Line("Interface", "Buttons and place of the screen", onClick = { model.push("settings:interface") }, opens = true)
             Divide()

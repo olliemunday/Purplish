@@ -25,6 +25,8 @@ interface Core {
     fun setActive(active: Boolean)
     /** Settings that apply at once, by app.h's names. */
     fun setOptions(options: Map<String, String>)
+    /** The files of the running iOS: words as in native/kern/guest_files.h, the answer in the file out. */
+    suspend fun files(words: List<String>, out: String)
     /** The "Location" switch; off until said. */
     fun setLocationAllowed(allowed: Boolean)
     /** Whether the core's process with this id ended because iOS restarted itself. */

@@ -199,18 +199,12 @@ public class ToolService extends Service {
 
     /** One command that answers with a JSON text. */
     private String ask(String... what) {
-        synchronized (ToolService.class) {
-            asking++;
-        }
         File out;
         synchronized (this) {
             out = new File(getCacheDir(), "answer-" + Process.myPid() + "-" + calls++);
         }
         try {
-            List<String> argv = command();
-            argv.addAll(List.of("--out", out.getPath()));
-            argv.addAll(List.of(what));
-            int rc = nativeCall(lib(), argv.toArray(new String[0]));
+            int rc = call(List.of("--out", out.getPath()), what);
             String answer = readText(out);
             if (answer != null) return answer.trim();
             return error("failed", "Something went wrong.", what[0] + ": exit " + rc);
@@ -219,6 +213,20 @@ public class ToolService extends Service {
             return error("failed", "Something went wrong.", e.toString());
         } finally {
             out.delete();
+        }
+    }
+
+    /** Runs the tool with these words, whole within the time this process is wanted. */
+    private int call(List<String> first, String... then) throws IOException, ErrnoException {
+        synchronized (ToolService.class) {
+            asking++;
+        }
+        try {
+            List<String> argv = command();
+            argv.addAll(first);
+            argv.addAll(List.of(then));
+            return nativeCall(lib(), argv.toArray(new String[0]));
+        } finally {
             synchronized (ToolService.class) {
                 asking--;
                 endUnwantedProcess();
@@ -747,6 +755,15 @@ public class ToolService extends Service {
         @Override
         public String deleteIpsw(String device) {
             return change("delete-ipsw", device);
+        }
+
+        @Override
+        public void files(String device, String[] words, String out) {
+            try {
+                call(List.of("--out", out, "files", device), words);
+            } catch (IOException | ErrnoException | UnsatisfiedLinkError e) {
+                Log.e(TAG, "files", e);   // no answer file says it
+            }
         }
 
         /** An erase or delete: refused for the iOS a job works on (a picked file not yet recognised: any). */

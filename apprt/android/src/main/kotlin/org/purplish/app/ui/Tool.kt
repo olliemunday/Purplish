@@ -23,6 +23,8 @@ interface Tool {
     suspend fun eraseUserData(device: String): Problem?
     suspend fun deleteIos(device: String): Problem?
     suspend fun deleteIpsw(device: String): Problem?
+    /** The files of an iOS that does not run: words as in native/kern/guest_files.h, the answer in the file out. */
+    suspend fun files(device: String, words: List<String>, out: String)
 }
 
 /** An error of the tool: message is a sentence for the person, detail is for the log. */

@@ -81,6 +81,9 @@ interface ITool {
     /** The kept or partial IPSW of one device goes. */
     String deleteIpsw(String device);
 
+    /** The files of an iOS that does not run: words as in native/kern/guest_files.h, the answer in a file. */
+    void files(String device, in String[] words, String answer);
+
     /** null listener: nobody is told any more. One listener. */
     void listen(IToolListener listener);
 }

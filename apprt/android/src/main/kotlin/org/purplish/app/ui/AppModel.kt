@@ -37,6 +37,11 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     val tool = backends.tool
     private val prefs = app.getSharedPreferences("ui", Context.MODE_PRIVATE)
 
+    // ---- Files: the process that runs an iOS has its files in hand; those of another are read by the tool
+    val files = FilesModel(app, viewModelScope) { id, words, out ->
+        if (runningId == id) core.files(words, out) else tool.files(id, words, out)
+    }
+
     // ---- Settings
     /** "smooth", or how sharp: "low", "medium", "high" */
     var sharpness by mutableStateOf(prefs.getString("sharpness", null) ?: "medium")

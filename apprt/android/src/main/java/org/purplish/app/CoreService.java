@@ -106,6 +106,7 @@ public class CoreService extends Service {
     private static native void nativeSetActive(boolean active);
     private static native void nativeInCall(boolean call);
     private static native void nativeSetOption(String name, String value);
+    private static native void nativeFiles(String root, String overlay, String[] words, String out);
     private static native void nativeTrimMemory(int level);
     private static native void nativeBattery(int percent, boolean charging, boolean external);
     private static native byte[] nativeStatus();   // UTF-8, as the two below
@@ -205,6 +206,11 @@ public class CoreService extends Service {
         }
 
         @Override
+        public void files(String[] words, String out) {
+            if (guestRoot != null) nativeFiles(guestRoot, guestOverlay, words, out);
+        }
+
+        @Override
         public boolean shutDown(boolean force) {
             return CoreService.this.shutDown(force);
         }
@@ -223,6 +229,8 @@ public class CoreService extends Service {
         getSharedPreferences(OPTIONS, MODE_PRIVATE).getAll().forEach((name, value) -> nativeSetOption(name, "" + value));
         resolvePrevious();
     }
+
+    private volatile String guestRoot, guestOverlay;   // of the iOS that runs
 
     private static final String OPTIONS = "core-options";   // this process alone reads and writes it
     private Sensors sensors;
@@ -462,6 +470,8 @@ public class CoreService extends Service {
             nativeSetActive(active);
         }
         boolean known = overlay != null && root != null;
+        guestOverlay = overlay;
+        guestRoot = known ? root : null;
         launched = true;
         rc = nativeStart(getApplicationInfo().nativeLibraryDir + "/libpurplish.so", argv.toArray(new String[0]),
                 known ? overlay : null, known ? new File(root).getParent() : null, known ? files.getPath() : null);

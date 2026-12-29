@@ -117,6 +117,10 @@ class RealCore(private val context: Context) : Core {
         }
     }
 
+    override suspend fun files(words: List<String>, out: String) {
+        withContext(Dispatchers.IO) { call { it.files(words.toTypedArray(), out) } }
+    }
+
     override suspend fun start(fw: String): Boolean {
         // A process that just died is bound again within moments.
         for (i in 0 until 50) {

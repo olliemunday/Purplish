@@ -214,6 +214,8 @@ class FakeTool(private val scenario: String, private val fileAnswer: String) : T
         return null
     }
 
+    override suspend fun files(device: String, words: List<String>, out: String) {}
+
     override suspend fun deleteIpsw(device: String): Problem? {
         devices = devices.map {
             if (it.id != device) it

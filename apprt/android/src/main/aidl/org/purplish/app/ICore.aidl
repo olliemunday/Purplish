@@ -44,4 +44,7 @@ interface ICore {
     /** Strings by name, as app.h's purplish_app_set_option has them. They apply at once, and the service keeps them for
      *  the runs it starts by itself (a restart of iOS while the app is closed). */
     void setOptions(in Bundle options);
+
+    /** The files of the iOS that runs here: words as in native/kern/guest_files.h, the answer in a file. */
+    void files(in String[] words, String answer);
 }

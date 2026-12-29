@@ -221,6 +221,10 @@ class RealTool(private val context: Context) : Tool {
     override suspend fun deleteIos(device: String): Problem? = problem { it.deleteIos(device) }
     override suspend fun deleteIpsw(device: String): Problem? = problem { it.deleteIpsw(device) }
 
+    override suspend fun files(device: String, words: List<String>, out: String) {
+        call { it.files(device, words.toTypedArray(), out) }
+    }
+
     private companion object {
         const val TAG = "purplish-ui"
     }

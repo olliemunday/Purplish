@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,6 +67,10 @@ static struct {
 
 // The app.h functions, or NULL while the library is not loaded: then the lock is held, for the caller to keep the
 // value and unlock.
+typedef int (*files_fn)(const char *root, const char *overlay, int argc, const char *const *argv, const char *out,
+                        bool live_only);   // native/kern/guest_files.h
+static files_fn g_files;   // written once, before g_loaded
+
 static int loaded_or_lock(void) {
     if (atomic_load(&g_loaded)) return 1;
     pthread_mutex_lock(&g_app_lock);
@@ -81,6 +86,8 @@ static void load_app(void *h) {
     if (!g_app.name) missing++, fprintf(stderr, "launcher: no purplish_app_" #name "\n");
     APP_FUNCTIONS(RESOLVE)
 #undef RESOLVE
+    g_files = (files_fn)dlsym(h, "purplish_files");
+    if (!g_files) fprintf(stderr, "launcher: no purplish_files\n");
     if (missing) return;   // not a core for this app: the UI's calls stay here
     pthread_mutex_lock(&g_app_lock);
     if (g_kept.active >= 0) g_app.set_active(g_kept.active);
@@ -306,6 +313,20 @@ JNI(void, nativeSetActive, jboolean active) {
         g_kept.active = active;
         pthread_mutex_unlock(&g_app_lock);
     }
+}
+
+// No answer file when the core is not loaded yet. The words are plain ASCII (percent-encoded).
+JNI(void, nativeFiles, jstring root, jstring overlay, jobjectArray words, jstring out) {
+    if (!atomic_load(&g_loaded) || !g_files) return;
+    struct start s;
+    if (dup_start(env, root, words, &s)) return;
+    char *over = dup_jstring(env, overlay), *to = dup_jstring(env, out);
+    if (over && to) g_files(s.lib, over, s.argc, (const char *const *)s.argv, to, true);
+    for (int i = 0; i < s.argc; i++) free(s.argv[i]);
+    free(s.argv);
+    free(s.lib);
+    free(over);
+    free(to);
 }
 
 JNI(void, nativeSetOption, jstring name, jstring value) {

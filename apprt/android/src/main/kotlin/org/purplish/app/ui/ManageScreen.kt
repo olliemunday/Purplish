@@ -52,6 +52,10 @@ fun ManageScreen(model: AppModel, id: String) {
             Line("Total", end = { Note(size(ios.totalBytes)) })
         }
 
+        if (built && !inJob) Section {
+            Line("Files", "Look at, add and change the files in this iOS", onClick = { model.push("files:$id /") }, opens = true)
+        }
+
         val canErase = ios.userData && !running && !inJob
         val canDelete = (ios.packageBytes > 0 || ios.state == Ios.BROKEN || ios.partialBytes > 0) && !running && !inJob
         val canIpsw = (ios.savedIpswBytes > 0 || ios.partialBytes > 0) && !inJob
