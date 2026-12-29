@@ -381,9 +381,9 @@ def to_srgb(c):
     return c * 12.92 if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
 
 
-def gray22_byte(v):
-    """CGColor(gray:) is gamma 2.2 gray; drawn into an sRGB bitmap it becomes this byte."""
-    return to_srgb(v ** 2.2) * 255
+def cg_gray(v):
+    """CGColor(gray:) in linear light: Apple's Generic Gray, measured (gamma 1.8 with a linear toe)."""
+    return max(v / 16, v ** 1.8)
 
 
 def glyph_png(rules):
@@ -398,7 +398,7 @@ def glyph_png(rules):
 
     side, stroke = rules['glyphSide'] * n, rules['glyphStroke'] * n
     cover = inside(side / 2, rules['glyphCorner'] * side) - inside(side / 2 - stroke, rules['glyphInnerCorner'] * side)
-    bg, fg = gray22_byte(0.02), gray22_byte(0.78)
+    bg, fg = to_srgb(cg_gray(0.02)) * 255, to_srgb(cg_gray(0.78)) * 255   # 4 and 209, as CoreGraphics draws it
     v = np.round(bg + (fg - bg) * np.clip(cover, 0, 1)).astype(np.uint8)
     return png(n, n, np.repeat(v[:, :, None], 3, axis=2))
 
@@ -457,6 +457,13 @@ def write_glb(path, doc, blob, extra_images):
         o = views[v].get('byteOffset', 0)
         return blob[o:o + views[v]['byteLength']]
 
+    # Tangents only where there is a normal map. The exporter adds them to every mesh with UVs, and where
+    # the UVs are degenerate (most of the 2G, the Home button's wall) they lie along the normal; Filament
+    # packs tangent and normal together, so a bad tangent spoils the normal.
+    for m in doc['meshes']:
+        for p in m['primitives']:
+            if 'normalTexture' not in doc['materials'][p['material']]:
+                p['attributes'].pop('TANGENT', None)
     used_acc = []
     for m in doc['meshes']:
         for p in m['primitives']:
@@ -643,7 +650,7 @@ class Materials:
                         pbr['baseColorFactor'] = [k, k, k, 1]
         # The replacement Home button's materials.
         if model in rules['fits']:
-            wall = round(0.01 ** 2.2, 8)
+            wall = round(cg_gray(0.01), 8)
             for p in hb:
                 m = doc['materials'][p['material']]
                 dish = m['name'].startswith('home_dish')

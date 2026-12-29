@@ -366,6 +366,15 @@ def check(model, usdz, path):
         if not replaced and triangles != count:
             say('%s: %d triangles, the usdz has %d' % (name, triangles, count))
 
+        # Tangents: none without a normal map, and sound ones with it.
+        for p in prims:
+            normal_mapped = 'material' in p and 'normalTexture' in doc['materials'][p['material']]
+            if 'TANGENT' in p['attributes']:
+                if not normal_mapped:
+                    say('%s: tangents on a material without a normal map' % name)
+                elif bad_tangents(glb, p):
+                    say('%s: tangents that are not unit length and square to the normal' % name)
+
         # Materials.
         used = [(p, doc['materials'][p['material']] if 'material' in p else None) for p in prims]
         if any(m is None for _, m in used):
@@ -400,6 +409,23 @@ def check(model, usdz, path):
         if off > 0.005:
             say('model bounding box is %.2f%% off the usdz' % (off * 100))
     return errors
+
+
+def bad_tangents(glb, primitive):
+    """How many corners of triangles with an area have a tangent unfit to go with the normal."""
+    attributes = primitive['attributes']
+    p, n, t = (glb.accessor(attributes[k]) for k in ('POSITION', 'NORMAL', 'TANGENT'))
+    index = [i[0] for i in glb.accessor(primitive['indices'])]
+    bad = 0
+    for k in range(0, len(index), 3):
+        a, b, c = (p[i] for i in index[k:k + 3])
+        e, f = [b[j] - a[j] for j in range(3)], [c[j] - a[j] for j in range(3)]
+        if math.hypot(e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]) <= 1e-9:
+            continue
+        for i in index[k:k + 3]:
+            square = abs(sum(t[i][j] * n[i][j] for j in range(3))) <= 0.02
+            bad += not (square and abs(math.hypot(*t[i][:3]) - 1) <= 0.01 and abs(t[i][3]) == 1)
+    return bad
 
 
 def check_material(node, source, prim, mesh, m, usd, archive, texture_image, say):
