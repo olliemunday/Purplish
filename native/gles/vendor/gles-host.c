@@ -8121,6 +8121,9 @@ static char *gles_es2_fetch_glsl(const char *src)
     static const char ext[] = "#extension GL_APPLE_shader_framebuffer_fetch";
     GString *out = g_string_new(src);
     const char *at = strstr(out->str, ext);
+#ifdef GLES_HOST_EGL
+    if (!at && !gles_fetch_capabilities()) at = strstr(out->str, "#extension GL_EXT_shader_framebuffer_fetch");
+#endif
 
     if (at) {
         size_t start = at - out->str;
@@ -8841,6 +8844,46 @@ static GHashTable *gles_uloc_map(uint32_t program, bool create)
     return m;
 }
 
+#ifdef GLES_HOST_EGL
+/*
+ * Uniform arrays set at once. A compiler may trim an array to the elements its shader reads, and GL ignores the
+ * values past the end. The Android emulator's driver refuses the whole call for an array trimmed to one element
+ * (GL_INVALID_OPERATION), so a blur of CoreAnimation's (9.x) kept its weights at 0. So no more values are handed on
+ * than the program has from `loc` on; the answers are kept until a link.
+ */
+static struct { const void *group; uint32_t program; GLint loc, left; } gles_uniform_ends[64];
+static GLsizei gles_uniform_count(GLint loc, GLsizei count)
+{
+    if (count <= 1 || loc < 0) return count;
+    const void *group = gh.group ? (const void *)gh.group : GUINT_TO_POINTER(gles_cur_ctx);
+    unsigned at = (gh.program * 31u + (unsigned)loc) % G_N_ELEMENTS(gles_uniform_ends);
+    if (!gles_uniform_ends[at].left || gles_uniform_ends[at].group != group ||
+        gles_uniform_ends[at].program != gh.program || gles_uniform_ends[at].loc != loc) {
+        GLint program = 0, n = 0, left = G_MAXINT;      /* no such uniform: the driver's to judge */
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        if (program) glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &n);
+        for (GLint i = 0; i < n; i++) {
+            char name[256] = "";
+            GLint size = 0;
+            GLenum type;
+            glGetActiveUniform(program, i, sizeof(name), NULL, &size, &type, name);
+            if (!strchr(name, '[')) continue;
+            GLint base = glGetUniformLocation(program, name);
+            if (base >= 0 && loc >= base && loc - base < size) { left = size - (loc - base); break; }
+        }
+        gles_uniform_ends[at].group = group;
+        gles_uniform_ends[at].program = gh.program;
+        gles_uniform_ends[at].loc = loc;
+        gles_uniform_ends[at].left = left;
+    }
+    return MIN(count, gles_uniform_ends[at].left);
+}
+static void gles_uniform_forget(void) { memset(gles_uniform_ends, 0, sizeof(gles_uniform_ends)); }
+#else
+#define gles_uniform_count(loc, count) (count)
+#define gles_uniform_forget() ((void)0)
+#endif
+
 /* Keys and values are location + 1, so location 0 and -1 both fit. */
 static GLint gles_uloc_host(uint32_t program, GLint loc)
 {
@@ -9005,6 +9048,7 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         if (glIsProgram(a[0])) { gles_fetch_forget(a[0]); glDeleteProgram(a[0]); }
         else glDeleteShader(a[0]);
         g_hash_table_remove(*t, GUINT_TO_POINTER(ga[0]));
+        gles_uniform_forget();
         if (*gles_uloc_table()) g_hash_table_remove(*gles_uloc_table(), GUINT_TO_POINTER(ga[0]));
         break;
     }
@@ -9064,6 +9108,7 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
     case 598: glAttachShader(a[0], a[1]); break;
     case 599: {
         GLint ok = 0;
+        gles_uniform_forget();
         if (*gles_uloc_table()) {   /* a fresh link: the guest queries anew */
             g_hash_table_remove(*gles_uloc_table(), GUINT_TO_POINTER(ga[0]));
         }
@@ -9101,24 +9146,26 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         unsigned n = vec_n[(slot - 610) % 4];
         /* count * n in 64 bits: the host reads count elements of what was fetched */
         if (!(v = gles_es2_fetch(cpu, a[2], (uint64_t)a[1] * n))) { *r = -1; break; }
+        GLsizei count = gles_uniform_count(a[0], a[1]);
         switch (slot) {
-        case 610: glUniform1fv(a[0], a[1], v); break;
-        case 611: glUniform2fv(a[0], a[1], v); break;
-        case 612: glUniform3fv(a[0], a[1], v); break;
-        case 613: glUniform4fv(a[0], a[1], v); break;
-        case 614: glUniform1iv(a[0], a[1], v); break;
-        case 615: glUniform2iv(a[0], a[1], v); break;
-        case 616: glUniform3iv(a[0], a[1], v); break;
-        case 617: glUniform4iv(a[0], a[1], v); break;
+        case 610: glUniform1fv(a[0], count, v); break;
+        case 611: glUniform2fv(a[0], count, v); break;
+        case 612: glUniform3fv(a[0], count, v); break;
+        case 613: glUniform4fv(a[0], count, v); break;
+        case 614: glUniform1iv(a[0], count, v); break;
+        case 615: glUniform2iv(a[0], count, v); break;
+        case 616: glUniform3iv(a[0], count, v); break;
+        case 617: glUniform4iv(a[0], count, v); break;
         }
         break;
     }
     case 618 ... 620: {                         /* location, count, transpose, value* */
         unsigned n = slot == 618 ? 4 : slot == 619 ? 9 : 16;
         if (!(v = gles_es2_fetch(cpu, a[3], (uint64_t)a[1] * n))) { *r = -1; break; }
-        if (slot == 618) glUniformMatrix2fv(a[0], a[1], a[2], v);
-        if (slot == 619) glUniformMatrix3fv(a[0], a[1], a[2], v);
-        if (slot == 620) glUniformMatrix4fv(a[0], a[1], a[2], v);
+        GLsizei count = gles_uniform_count(a[0], a[1]);
+        if (slot == 618) glUniformMatrix2fv(a[0], count, a[2], v);
+        if (slot == 619) glUniformMatrix3fv(a[0], count, a[2], v);
+        if (slot == 620) glUniformMatrix4fv(a[0], count, a[2], v);
         break;
     }
     case 625: case 632: {                       /* program, name */
@@ -9294,6 +9341,14 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
 
     /* ---- engine-level operations (not framework dispatch slots) ---- */
     case GLES_OP_CAPABILITIES:
+#ifdef GLES_HOST_EGL
+        /* A driver without framebuffer fetch: gles_es2_fetch_glsl gives it. Without the capability CoreAnimation 7+
+         * samples the texture it draws into, with a glFlush between, which only a tile GPU of Apple's allows. */
+        if (gles_host_fetch && !gles_fetch_capabilities()) {
+            return 1u | (gles_a6 ? GLES_CAP_MAP_BUFFER | GLES_CAP_FENCE_FINISH : 0) |
+                   (gles_a6 || gles_host_native_dispatch ? GLES_CAP_NATIVE_DISPATCH : 0);
+        }
+#endif
         if (!gles_a6 && gles_host_native_dispatch) return (gles_host_fetch ? gles_fetch_capabilities() : 0) | GLES_CAP_NATIVE_DISPATCH;
         return gles_a6 ? gles_fetch_capabilities() | GLES_CAP_MAP_BUFFER | GLES_CAP_NATIVE_DISPATCH |
                                  GLES_CAP_FENCE_FINISH
