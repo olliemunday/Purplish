@@ -141,6 +141,7 @@ std::atomic<bool> g_assoc{false};
 // clamped), so it sits at the RSSI bounds' max (-30 dBm) and all versions draw full bars.
 constexpr int32_t kRssiMax = -30;
 std::atomic<bool> g_user_join{false};   // a SET ASSOCIATE has been seen (iOS 4/6/9 join flow)
+std::atomic<int64_t> g_link_t0{0}, g_link_last{0};   // link-up repeats (ioctl80211), ms: first poll, last post
 bool associated() { return !config().known_network || g_assoc.load(); }
 
 // The entitlements dictionary as IOKit XML (<dict>...</dict>, what IOCFUnserialize reads), or "".
@@ -303,6 +304,10 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
                 uint32_t down = 1;
                 memcpy(ev + 16, &down, 4);
                 post_kev(1, 6, 1, 4, ev, sizeof ev);    // LINK_CHANGED: down
+                // Not always a join: iOS 6 wifid also resets the radio when Setup ends, twice, then adopts the network it
+                // polls. No link-up followed once the 2 minutes below were over, and the bars stayed at 1: start them again.
+                g_link_last = 0;
+                g_link_t0 = 0;
             } else {
                 g_user_join = true;
                 post_kev(1, 6, 1, 2, ev, 16);           // SSID_CHANGED
@@ -327,17 +332,16 @@ kern::Ret ioctl80211(kern::Kernel& k, const char* ifname, bool get, uint32_t a) 
     // en0 is associated from boot here, so no link event ever came and the bars sat at the 1-bar
     // floor. Post one link-up at the first current-network poll, as the driver does on association.
     // The one-shot post is lost when wifid is not yet taking events (iOS 7/9 showed no Wi-Fi icon until some later poll
-    // ended up doing it), so repeat it, at most every 3 s, for the first 2 minutes after the first poll. A link-up
-    // event repeated while up is what a roaming driver posts anyway. Types: current network (103/201), scan list
-    // (11), RSSI (16).
+    // ended up doing it), so repeat it, at most every 3 s, for the first 2 minutes after the first poll, or the first
+    // after a link-down. A link-up event repeated while up is what a roaming driver posts anyway. Types: current
+    // network (103/201), scan list (11), RSSI (16).
     if (!config().known_network && (type == 103 || type == 201 || type == 11 || type == 16)) {
         using clk = std::chrono::steady_clock;
-        static std::atomic<int64_t> t0{0}, last{0};
         const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(clk::now().time_since_epoch()).count();
         int64_t z = 0;
-        t0.compare_exchange_strong(z, now);
-        if (now - t0.load() < 120000 && now - last.load() >= 3000) {
-            last = now;
+        g_link_t0.compare_exchange_strong(z, now);
+        if (now - g_link_t0.load() < 120000 && now - g_link_last.load() >= 3000) {
+            g_link_last = now;
             uint8_t ev[48] = {'e', 'n', '0'};
             int32_t down = 0, rssi = kRssiMax;
             memcpy(ev + 16, &down, 4);
