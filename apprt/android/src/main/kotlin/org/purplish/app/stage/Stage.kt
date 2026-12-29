@@ -37,6 +37,7 @@ import com.google.android.filament.gltfio.FilamentAsset
 import com.google.android.filament.gltfio.Gltfio
 import com.google.android.filament.gltfio.ResourceLoader
 import com.google.android.filament.gltfio.UbershaderProvider
+import java.lang.ref.Reference
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
@@ -106,8 +107,9 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         black.setImage(engine, 0, Texture.PixelBufferDescriptor(ByteBuffer.allocateDirect(4), Texture.Format.RGBA,
             Texture.Type.UBYTE))
 
-        grading = ColorGrading.Builder().toneMapper(ToneMapper.Linear()).dimensions(64)
-            .format(ColorGrading.LutFormat.FLOAT).build(engine)
+        grading = ToneMapper.Linear().held { tone ->
+            ColorGrading.Builder().held { it.toneMapper(tone).dimensions(64).format(ColorGrading.LutFormat.FLOAT).build(engine) }
+        }
         view.colorGrading = grading
         view.antiAliasing = View.AntiAliasing.NONE   // it would blur the guest's text
         view.multiSampleAntiAliasingOptions = View.MultiSampleAntiAliasingOptions().apply { enabled = true; sampleCount = 4 }
@@ -119,6 +121,10 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         renderer.clearOptions = Renderer.ClearOptions().apply { clear = true; clearColor = doubleArrayOf(0.0, 0.0, 0.0, 1.0) }
     }
 
+    /** Filament's builders and tone mappers free their native half when the garbage collector finds them unused, which it
+     *  may while native code still works with it: these stay until [use] is done. */
+    private inline fun <B : Any, T> B.held(use: (B) -> T): T = try { use(this) } finally { Reference.reachabilityFence(this) }
+
     private fun asset(name: String): ByteBuffer = context.assets.open(name).use {
         val b = it.readBytes()
         ByteBuffer.allocateDirect(b.size).order(ByteOrder.nativeOrder()).put(b).flip() as ByteBuffer
@@ -126,7 +132,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
 
     private fun material(name: String): Material {
         val b = asset("3d/$name.filamat")
-        return Material.Builder().payload(b, b.remaining()).build(engine)
+        return Material.Builder().held { it.payload(b, b.remaining()).build(engine) }
     }
 
     /** A cube map from cmgen's KTX file, and the light from all around, which is written in it as text. */
