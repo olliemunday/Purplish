@@ -213,9 +213,12 @@ void purplish_app_trim_memory(int level) {
     }).detach();
 }
 
+extern "C" void purplish_touch_id_known(bool known);   // bio/mesa.cpp
+
 void purplish_app_set_option(const char* name, const char* value) {
     const std::string n = name ? name : "", v = value ? value : "";
     if (n == "monitor") g_monitor = v == "1";
+    if (n == "finger") purplish_touch_id_known(v != "0");
     if (n != "upscale") return;
     std::lock_guard<std::mutex> life(g_life);
     if (v == "smooth") g_sharp = false;

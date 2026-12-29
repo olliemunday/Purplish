@@ -281,7 +281,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         redraw()
     }
 
-    /** Neighbours stand so far away that none is seen while the row is at rest, on a phone; a tablet has the room. */
+    /** On a phone the neighbours stand so far away that none is seen while the row is at rest. */
     private fun side(m: Slot, p: Place, way: Int): Slot {
         val w = m.place.body.width()
         val gap = maxOf(0.1f * w, if (width < 600 * dp) (width - w) / 2 + 8 * dp else 0f)
@@ -290,7 +290,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
 
     // ---- the picker's row
 
-    private val dp = context.resources.displayMetrics.density
+    private val dp: Float get() = context.resources.displayMetrics.density   // a foldable can have two
     private val slide = Tween(0f)     // pixels, of the whole row
     private var swiping = false
     private var startOfSwipe = 0f
@@ -536,7 +536,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
     private fun seen(s: Slot): Boolean {
         val x = s.place.body.centerX() + s.shift + slide.value
         val half = s.place.body.width() * 0.6f
-        return mode == Mode.PICKER && slide.value != 0f && x + half > 0 && x - half < width
+        return mode == Mode.PICKER && (slide.value != 0f || width >= 600 * dp) && x + half > 0 && x - half < width
     }
 
     // ---- places on the phone

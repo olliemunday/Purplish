@@ -125,6 +125,11 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         prefs.edit().putString("ios.${kind.boards[0]}", ios.id).apply()
     }
 
+    /** Touch ID: the finger on Home is one that iOS knows. */
+    var fingerKnown by mutableStateOf(prefs.getBoolean("fingerKnown", true))
+        private set
+    fun fingerKnown(on: Boolean) { fingerKnown = on; keep("fingerKnown", on); sendOptions() }
+
     private fun keep(name: String, on: Boolean) = prefs.edit().putBoolean(name, on).apply()
     fun hideButtons(on: Boolean) { hideButtons = on; keep("hideButtons", on) }
     fun centreScreen(on: Boolean) { centreScreen = on; keep("centreScreen", on) }
@@ -141,7 +146,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         sharpness(if (on) prefs.getString("sharpnessBefore", null) ?: "medium" else "smooth")
     }
     private fun sendOptions() = core.setOptions(mapOf("upscale" to sharpness, "fps" to (if (showFps) "1" else "0"),
-        "monitor" to (if (showMonitor) "1" else "0")))
+        "monitor" to (if (showMonitor) "1" else "0"), "finger" to (if (fingerKnown) "1" else "0")))
 
     // ---- where the person is: "list", "all", "add:<id>", "file:<uri>", "job", "manage:<id>", "phone:<id>", "settings:<page>"
 

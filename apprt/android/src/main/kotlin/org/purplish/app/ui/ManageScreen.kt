@@ -56,6 +56,11 @@ fun ManageScreen(model: AppModel, id: String) {
             Line("Files", "Look at, add and change the files in this iOS", onClick = { model.push("files:$id /") }, opens = true)
         }
 
+        if (built && ios.board == "n51ap") Section(footer = "Home reads a finger while iOS waits for one, to add it or to unlock. " +
+            "Off: it is a finger iOS does not know.") {
+            SwitchLine("Enrolled Finger", model.fingerKnown, { model.fingerKnown(it) })
+        }
+
         val canErase = ios.userData && !running && !inJob
         val canDelete = (ios.packageBytes > 0 || ios.state == Ios.BROKEN || ios.partialBytes > 0) && !running && !inJob
         val canIpsw = (ios.savedIpswBytes > 0 || ios.partialBytes > 0) && !inJob

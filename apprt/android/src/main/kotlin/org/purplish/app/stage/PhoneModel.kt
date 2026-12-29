@@ -12,13 +12,14 @@ import com.google.android.filament.gltfio.FilamentAsset
  */
 class PhoneModel(engine: Engine, val name: String, val asset: FilamentAsset, val lcd: MaterialInstance,
                  glass: MaterialInstance) {
-    /** A part that moves: its node, where that is at rest, how far it goes (both in its parent's space). */
+    /** A part that moves: its node, where that is at rest, how far it goes (both in its parent's space). The node's
+     *  instance is asked for each time: Filament gives instances new numbers as models come and go. */
     inner class Part(private val node: Int, private val rest: FloatArray, private val way: FloatArray, val box: Box3) {
         val travel = Tween(0f)
         fun place() {
             val m = rest.copyOf()
             for (i in 0..2) m[12 + i] += way[i] * travel.value
-            transforms.setTransform(node, m)
+            transforms.setTransform(transforms.getInstance(node), m)
         }
     }
 
@@ -70,7 +71,7 @@ class PhoneModel(engine: Engine, val name: String, val asset: FilamentAsset, val
         val way = FloatArray(4)
         Matrix.invertM(inverse, 0, transforms.getWorldTransform(transforms.getInstance(parent), null as FloatArray?), 0)
         Matrix.multiplyMV(way, 0, inverse, 0, floatArrayOf(x, y, z, 0f), 0)
-        return Part(at, transforms.getTransform(at, null as FloatArray?), way, boxOf(node))
+        return Part(node, transforms.getTransform(at, null as FloatArray?), way, boxOf(node))
     }
 
     private fun boxOf(node: Int): Box3 {

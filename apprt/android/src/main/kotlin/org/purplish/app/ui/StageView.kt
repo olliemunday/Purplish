@@ -21,7 +21,7 @@ import kotlin.math.hypot
 @SuppressLint("ViewConstructor")
 class StageView(context: Context, private val core: Core, private val press: (Int, Boolean) -> Unit) : SurfaceView(context) {
     val stage = Stage(context)
-    private val dp = resources.displayMetrics.density
+    private val dp: Float get() = resources.displayMetrics.density
     private val fingers = Fingers(core)
     private var guestWidth = 0
     private var guestHeight = 0
