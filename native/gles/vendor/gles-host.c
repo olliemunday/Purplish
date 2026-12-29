@@ -449,6 +449,15 @@ typedef struct {
     /* An open glMapBuffer: the guest memory the shim gave it, its length and access. Zero map_va: unmapped. */
     uint32_t map_va, map_size, map_access, map_offset;
     bool map_range;
+#ifdef GLES_HOST_EGL
+    /* The driver's copy (gles_buffer_host), for the ES 2.0 contexts of `owner`. [stale_lo, stale_hi) is what
+     * changed here since; `used` the bytes draws have fetched from this buffer in that time. */
+    struct GLESGroup *owner;
+    GLuint host;
+    size_t host_size, stale_lo, stale_hi;
+    uint64_t used;
+    struct GLESIndexSpan *spans;    /* the vertices some index lists in it reach (gles_index_span) */
+#endif
 } GLESBuffer;
 
 typedef struct {
@@ -568,7 +577,7 @@ typedef struct {
 } GLESNames;
 #endif
 
-typedef struct {
+typedef struct GLESGroup {
 #if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_ANGLE)
     CGLContextObj root;
 #endif
@@ -578,6 +587,7 @@ typedef struct {
     uint32_t next_buffer_name;
 #ifdef GLES_HOST_EGL
     GLESNames tex_names[2], rb_names[2];    /* per API (ES 1.1, ES 2.0): the host shares only within one */
+    GArray *dead_buffers;                   /* host names of deleted buffers, for a context that can delete them */
 #endif
     GHashTable *glsl;           /* guest shader/program id -> host id */
     uint32_t glsl_next;
@@ -5033,12 +5043,60 @@ static float gles_f(uint32_t bits)
  * this is a corrupt size, and g_malloc aborts QEMU rather than failing. */
 #define GLES_MAX_BUFFER_BYTES ((size_t)64 * 1024 * 1024)
 
+#ifdef GLES_HOST_EGL
+/*
+ * Buffer objects in the driver. The bridge keeps a buffer's bytes (GLESBuffer.data) and used to hand every draw's
+ * vertices and indices over from there, which the driver copies each time: on a Pixel 8a a quarter of Epic Citadel's
+ * GL time, for a castle that never changes. An ES 2.0 draw whose arrays and indices all lie in buffer objects uses
+ * the driver's own copies instead. A buffer goes there once draws have fetched as many bytes from it as the copy
+ * takes, so data drawn once and replaced stays on the old path. PURPLISH_GL_VBO=0 turns it off, 2 compares
+ * the driver's copy with the bridge's before each draw (slow).
+ */
+#define GLES_BUFFER_HOST_MAX (128u << 20)    /* bytes of driver copies, all buffers together */
+static uint64_t gles_buffer_host_bytes;
+
+typedef struct GLESIndexSpan {
+    uint32_t offset, count, isz, lo, hi;
+} GLESIndexSpan;
+#define GLES_INDEX_SPANS 32
+
+static void gles_buffer_host_drop(GLESBuffer *b)
+{
+    if (!b->host) return;
+    if (b->owner) {
+        if (!b->owner->dead_buffers) b->owner->dead_buffers = g_array_new(false, false, sizeof(GLuint));
+        g_array_append_val(b->owner->dead_buffers, b->host);
+    }
+    gles_buffer_host_bytes -= b->host_size;
+    b->host = 0;
+    b->host_size = 0;
+}
+
+/* Bytes [off, off + n) of the buffer are new (after any change of its size). */
+static void gles_buffer_changed(GLESBuffer *b, size_t off, size_t n)
+{
+    if (b->stale_lo >= b->stale_hi) {
+        b->stale_lo = off;
+        b->stale_hi = off + n;
+    } else {
+        b->stale_lo = MIN(b->stale_lo, off);
+        b->stale_hi = MAX(b->stale_hi, off + n);
+    }
+    b->used = 0;
+    if (b->spans) memset(b->spans, 0, GLES_INDEX_SPANS * sizeof *b->spans);
+}
+#endif
+
 static void gles_buffer_destroy(gpointer p)
 {
     GLESBuffer *b = p;
 
     if (b && !--b->refs) {
         gles_buffer_bytes -= b->size;
+#ifdef GLES_HOST_EGL
+        gles_buffer_host_drop(b);
+        g_free(b->spans);
+#endif
         g_free(b->data);
         g_free(b);
     }
@@ -8646,8 +8704,173 @@ static bool gles_es2_emit_vertices(uint32_t count)
 }
 #endif
 
+#ifdef GLES_HOST_EGL
+/* What the driver's copy of `b` lacks, in bytes. */
+static size_t gles_buffer_host_stale(const GLESBuffer *b)
+{
+    if (!b->host || b->host_size != b->size) return b->size;
+    return b->stale_lo < b->stale_hi ? b->stale_hi - b->stale_lo : 0;
+}
+
+/* May a draw that takes `bytes` from `b` use the driver's copy: it is there, or it pays to make it now. */
+static bool gles_buffer_host_ready(GLESBuffer *b, uint64_t bytes)
+{
+    size_t stale = gles_buffer_host_stale(b);
+
+    if (!stale) return b->size != 0;
+    b->used += bytes;
+    return b->used >= stale && (!b->owner || b->owner == gh.group) &&
+           gles_buffer_host_bytes - b->host_size + b->size <= GLES_BUFFER_HOST_MAX;
+}
+
+/* PURPLISH_GL_VBO=2: is the driver's copy, bound to `target`, the buffer? Totals at draws 1, 2, 4, 8... */
+static void gles_buffer_host_check(const GLESBuffer *b, GLenum target)
+{
+    static uint64_t checks, bad;
+    const void *have = glMapBufferRange(target, 0, b->size, GL_MAP_READ_BIT);
+    bool same = have && !memcmp(have, b->data, b->size);
+
+    if (have) glUnmapBuffer(target);
+    if (!same) bad++;
+    checks++;
+    if (!(checks & (checks - 1)) || (!same && bad < 20)) {
+        fprintf(stderr, "[gles-vbo] %" PRIu64 " checked, %" PRIu64 " differ%s, %" PRIu64 " KiB in the driver\n", checks, bad,
+                have ? "" : " (no map)", gles_buffer_host_bytes >> 10);
+    }
+}
+
+/* The driver's copy, brought up to date and bound to `target`. */
+static void gles_buffer_host_bind(GLESBuffer *b, GLenum target)
+{
+    size_t stale = gles_buffer_host_stale(b);
+
+    if (!b->host) {
+        glGenBuffers(1, &b->host);
+        b->owner = gh.group;
+    }
+    glBindBuffer(target, b->host);
+    if (stale == b->size) {
+        glBufferData(target, b->size, b->data, GL_STATIC_DRAW);
+        gles_buffer_host_bytes += b->size - b->host_size;
+        b->host_size = b->size;
+    } else if (stale) {
+        glBufferSubData(target, b->stale_lo, stale, b->data + b->stale_lo);
+    }
+    b->stale_lo = b->stale_hi = 0;
+}
+
+/* The lowest and highest vertex an index list in a buffer names, kept until the buffer changes. */
+static const GLESIndexSpan *gles_index_span(GLESBuffer *b, uint32_t offset, uint32_t count, uint32_t isz)
+{
+    if (!b->spans) b->spans = g_new0(GLESIndexSpan, GLES_INDEX_SPANS);
+    GLESIndexSpan *s = &b->spans[(offset / isz * 2654435761u ^ count * 40503u) >> 7 & (GLES_INDEX_SPANS - 1)];
+    if (s->count == count && s->offset == offset && s->isz == isz) return s;
+    const uint8_t *idx = b->data + offset;
+    uint32_t lo = UINT32_MAX, hi = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t v = isz == 1 ? idx[i] : lduw_le_p(idx + i * 2);
+        lo = MIN(lo, v);
+        hi = MAX(hi, v);
+    }
+    *s = (GLESIndexSpan){ offset, count, isz, lo, hi };
+    return s;
+}
+
+static int gles_vbo_mode = -1;
+
+/* The draw, from the driver's buffers. 1 = drawn, 0 = not for this path (nothing done), -1 = a fault is pending. */
+static int gles_es2_draw_host(CPUState *cpu, bool elements, const uint32_t *a)
+{
+    uint32_t mode = a[0], first, nverts, count, isz = 0, use = 0;
+
+    if (gles_vbo_mode < 0) {
+        const char *e = getenv("PURPLISH_GL_VBO");
+        gles_vbo_mode = e ? atoi(e) : 1;
+    }
+    if (gles_vbo_mode <= 0 || !gh.group) return 0;
+    if (elements) {
+        uint32_t offset = a[3];
+        count = a[1];
+        if (!gh.element_buffer || (a[2] != GL_UNSIGNED_BYTE && a[2] != GL_UNSIGNED_SHORT)) return 0;
+        isz = a[2] == GL_UNSIGNED_BYTE ? 1 : 2;
+        if (!count || offset % isz || !gles_range_ok(offset, (size_t)count * isz, gh.element_buffer->size)) return 0;
+        const GLESIndexSpan *span = gles_index_span(gh.element_buffer, offset, count, isz);
+        first = span->lo;
+        nverts = span->hi - span->lo + 1;
+    } else {
+        first = a[1];
+        count = nverts = a[2];
+        if ((int32_t)first < 0 || (int32_t)count <= 0) return 0;
+    }
+    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
+        const GLESArray *at = &gh.attr[i];
+        uint32_t tsz = gles_type_size(at->type), esz = tsz * at->size;
+        uint64_t off, need;
+        if (!at->enabled || (!at->ptr && !at->vbo)) continue;
+        if (!at->vbo || !esz || at->type == GLES_FIXED || at->ptr % tsz || at->stride % tsz ||
+            !gles_array_range(at->ptr, at->stride ? at->stride : esz, esz, first, nverts, at->vbo->size, &off, &need)) {
+            return 0;
+        }
+        use |= 1u << i;
+    }
+    if (!use) return 0;
+    /* Every buffer is asked, so that all of them count this draw. */
+    bool ready = !elements || gles_buffer_host_ready(gh.element_buffer, (uint64_t)count * isz);
+    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
+        const GLESArray *at = &gh.attr[i];
+        bool seen = !(use & (1u << i));
+        for (unsigned k = 0; k < i && !seen; k++) seen = (use & (1u << k)) && gh.attr[k].vbo == at->vbo;
+        if (!seen && !gles_buffer_host_ready(at->vbo, (uint64_t)(at->stride ? at->stride :
+                                             gles_type_size(at->type) * at->size) * nverts)) {
+            ready = false;
+        }
+    }
+    if (!ready) return 0;
+    if (!gles_refresh_surfaces(cpu)) return -1;
+    if (gh.group->dead_buffers && gh.group->dead_buffers->len) {
+        glDeleteBuffers(gh.group->dead_buffers->len, (const GLuint *)gh.group->dead_buffers->data);
+        g_array_set_size(gh.group->dead_buffers, 0);
+    }
+    if (gh.fetch_sampler >= 0) {
+        gles_es2_fetch_refresh(gh.fetch_sampler, gh.fetch_size, &gh.fetch_tex, gh.fetch_tex_size);
+    }
+    const GLESBuffer *bound = NULL;
+    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
+        if (!(use & (1u << i))) continue;
+        const GLESArray *at = &gh.attr[i];
+        if (at->vbo != bound) {
+            gles_buffer_host_bind(at->vbo, GL_ARRAY_BUFFER);
+            if (gles_vbo_mode > 1) gles_buffer_host_check(at->vbo, GL_ARRAY_BUFFER);
+        }
+        bound = at->vbo;
+        glVertexAttribPointer(i, at->size, at->type, gh.attr_normalized[i], at->stride, (const void *)(uintptr_t)at->ptr);
+        glEnableVertexAttribArray(i);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);       /* the rest of the bridge draws from memory */
+    if (elements) {
+        gles_buffer_host_bind(gh.element_buffer, GL_ELEMENT_ARRAY_BUFFER);
+        if (gles_vbo_mode > 1) gles_buffer_host_check(gh.element_buffer, GL_ELEMENT_ARRAY_BUFFER);
+        glDrawElements(mode, count, a[2], (const void *)(uintptr_t)a[3]);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    } else {
+        glDrawArrays(mode, first, count);
+    }
+    gles_check_draw(elements ? "glDrawElements(ES2, host buffers)" : "glDrawArrays(ES2, host buffers)", mode, count);
+    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
+        if (use & (1u << i)) glDisableVertexAttribArray(i);
+    }
+    gh.draws++;
+    gles_note_primitive(mode);
+    return 1;
+}
+#endif
+
 static int64_t gles_es2_draw(CPUState *cpu, bool elements, const uint32_t *a)
 {
+#ifdef GLES_HOST_EGL
+    int done = gles_es2_draw_host(cpu, elements, a);
+    if (done) return done < 0 ? -1 : 0;
+#endif
     uint32_t mode = a[0], count, nverts, first = 0, isz = 0, i, bound = 0;
     const uint8_t *idx = NULL;
 
@@ -10282,6 +10505,10 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         b->size = n;
         b->usage = a[3];
         b->map_va = b->map_size = 0;        /* new storage ends a mapping */
+#ifdef GLES_HOST_EGL
+        b->stale_lo = b->stale_hi = 0;      /* offsets in the old storage, maybe past this one's end */
+        gles_buffer_changed(b, 0, n);
+#endif
         /* A NULL data pointer means "allocate, contents undefined" -- the
          * alloc-then-glBufferSubData idiom. Zero it so an app that draws
          * before filling gets degenerate geometry rather than whatever the
@@ -10319,6 +10546,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             }
             return -1;
         }
+#ifdef GLES_HOST_EGL
+        gles_buffer_changed(b, off, n);
+#endif
         if (!a[3] ||
             gles_guest_rw(cpu, a[3], b->data + off, n, 0) != 0) {
             if (!gles_guest_fault_pending() && gles_refuse("guest-read:glBufferSubData")) {
@@ -10423,6 +10653,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             return gles_reject(GL_INVALID_VALUE);
         }
         /* The flush offset is relative to the mapping, not the buffer. */
+#ifdef GLES_HOST_EGL
+        gles_buffer_changed(b, b->map_offset + off, n);
+#endif
         if (n && gles_guest_rw(cpu, b->map_va + off,
                               b->data + b->map_offset + off, n, 0) != 0) {
             return -1;
@@ -10447,6 +10680,11 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             }
             return -1;                          /* reissued after the fault, or GL_FALSE */
         }
+#ifdef GLES_HOST_EGL
+        if (b->map_offset <= b->size && b->map_size <= b->size - b->map_offset) {
+            gles_buffer_changed(b, b->map_offset, b->map_size);
+        }
+#endif
         b->map_va = b->map_size = 0;
         return 1;
     }
@@ -11858,6 +12096,9 @@ static void gles_group_unref(GLESGroup *group)
     if (!group || --group->refs) return;
     if (group->root) CGLReleaseContext(group->root);
     g_hash_table_destroy(group->buffers);
+#ifdef GLES_HOST_EGL
+    if (group->dead_buffers) g_array_free(group->dead_buffers, true);   /* the names went with the host's group */
+#endif
     g_hash_table_destroy(group->surfaces);
     g_hash_table_destroy(group->rb_sized);
     g_hash_table_destroy(group->pvrtc);

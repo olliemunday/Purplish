@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds "GL Bench" (es2) or "GL1 Bench" (es1): an iOS app that draws as a game does, five loads of 5 s each, again
+# Builds "GL Bench" (es2) or "GL1 Bench" (es1): an iOS app that draws as a game does, five loads (es2: six) of 5 s each, again
 # and again. For each it logs a GLBENCH line (core.log): frames per second, ms a frame in GL calls and in the present
 # (which waits for the next frame), and the longest frame. No iOS SDK needed.
 #   tools/glbench/ipa.sh <es1|es2> <out.ipa>

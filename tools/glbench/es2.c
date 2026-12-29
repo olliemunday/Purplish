@@ -1,4 +1,4 @@
-/* GL Bench: an iOS app that draws as a 2D or 3D game does, in five loads one after the other, and logs for each the
+/* GL Bench: an iOS app that draws as a 2D or 3D game does, in six loads one after the other, and logs for each the
  * frames per second, the time a frame's GL calls take and the time its present takes. Everything is looked up at
  * run time (no iOS SDK). ES 2. */
 typedef struct objc_object *id;
@@ -42,7 +42,7 @@ static void *gl, *sys;
     X(void, glTexImage2D, u32, int, int, int, int, int, u32, u32, const void *) \
     X(void, glTexSubImage2D, u32, int, int, int, int, int, u32, u32, const void *) \
     X(void, glGenBuffers, int, u32 *) X(void, glBindBuffer, u32, u32) \
-    X(void, glBufferData, u32, int, const void *, u32) X(void, glBufferSubData, u32, int, int, const void *) \
+    X(void, glDeleteBuffers, int, const u32 *) X(void, glBufferData, u32, int, const void *, u32) X(void, glBufferSubData, u32, int, int, const void *) \
     X(void, glVertexAttribPointer, u32, int, u32, unsigned char, int, const void *) \
     X(void, glEnableVertexAttribArray, u32) X(void, glDrawArrays, u32, int, int) \
     X(void, glDrawElements, u32, int, u32, const void *) X(void, glEnable, u32) X(void, glBlendFunc, u32, u32) \
@@ -131,18 +131,20 @@ static void bench(id ctx) {
     glViewport(0, 0, w, h);
 
     static const char *names[] = { "500 sprites, buffers", "500 sprites, client arrays", "one batch of 2000, new vertices",
-                                   "40 meshes of 8192 triangles", "100 sprites, 4 texture uploads" };
+                                   "40 meshes of 8192 triangles", "100 sprites, 4 texture uploads",
+                                   "20 meshes, buffers changing in part and in size" };
     float m[16] = { 0 }, c[4] = { 1, 1, 1, 0.8f };
     m[10] = m[15] = 1;
-    for (;;) for (int load = 0; load < 5; load++) {
+    for (;;) for (int load = 0; load < 6; load++) {
         u64 calls = 0, present = 0, worst = 0, start = now_abs(), last = start;
         int frames = 0;
         void *pool = objc_autoreleasePoolPush();
         while ((now_abs() - start) * g_ns < 5e9) {
             u64 t0 = now_abs();
             glClear(0x4000);
-            int draws = load < 2 ? 500 : load == 4 ? 100 : load == 3 ? 40 : 1;
-            glBindBuffer(0x8892, load == 1 ? 0 : vbo[load == 3 ? 1 : load == 2 ? 2 : 0]);
+            int draws = load < 2 ? 500 : load == 4 ? 100 : load == 3 ? 40 : load == 5 ? 20 : 1;
+            int rows = 64;
+            glBindBuffer(0x8892, load == 1 ? 0 : vbo[load == 3 || load == 5 ? 1 : load == 2 ? 2 : 0]);
             if (load != 1) pointers(0);
             if (load == 2) {
                 for (int i = 0; i < 2000; i++) {
@@ -161,17 +163,34 @@ static void bench(id ctx) {
                 glBindTexture(0x0DE1, tex[t]);
                 glTexSubImage2D(0x0DE1, 0, 0, 0, 256, 256, 0x1908, 0x1401, pixels);
             }
+            if (load == 5) {
+                /* one row of vertices and one of indices move each frame; every 16 frames the buffer changes its size,
+                 * every 64 both are made anew */
+                int row = frames % 65, back = frames / 65 & 1;
+                for (int x = 0; x < 65; x++) grid[(row * 65 + x) * 4 + 1] = row / 32.f - 1 + (back ? 0 : 0.01f);
+                if (frames % 64 == 63) {
+                    glDeleteBuffers(1, vbo + 1); glDeleteBuffers(1, vbo + 3);
+                    glGenBuffers(1, vbo + 1); glGenBuffers(1, vbo + 3);
+                    glBindBuffer(0x8892, vbo[1]); glBindBuffer(0x8893, vbo[3]);
+                    glBufferData(0x8893, sizeof grid_i, grid_i, 0x88E4);
+                    pointers(0);
+                }
+                rows = frames / 16 & 1 ? 32 : 64;
+                if (frames % 16 == 0 || frames % 64 == 63) glBufferData(0x8892, (rows + 1) * 65 * 16, grid, 0x88E8);
+                else if (row <= rows) glBufferSubData(0x8892, row * 65 * 16, 65 * 16, grid + row * 65 * 4);
+                glBufferSubData(0x8893, row % 64 * 64 * 12, 64 * 12, grid_i + row % 64 * 64 * 6);
+            }
             for (int d = 0; d < draws; d++) {
                 glUseProgram(prog);
                 glBindTexture(0x0DE1, tex[d & 7]);
                 if (load != 2) {
-                    m[0] = load == 3 ? 0.2f : 0.08f; m[5] = load == 3 ? 0.15f : 0.06f;
+                    m[0] = load == 3 || load == 5 ? 0.2f : 0.08f; m[5] = load == 3 || load == 5 ? 0.15f : 0.06f;
                     m[12] = frac(d * 0.618f + frames * 0.004f) * 2 - 1; m[13] = frac(d * 0.414f) * 2 - 1;
                 }
                 glUniformMatrix4fv(um, 1, 0, m);
                 glUniform4fv(uc, 1, c);
                 if (load == 1) pointers(quad);
-                if (load == 3) glDrawElements(4, 64 * 64 * 6, 0x1403, 0);
+                if (load == 3 || load == 5) glDrawElements(4, rows * 64 * 6, 0x1403, 0);
                 else if (load == 2) glDrawArrays(4, 0, 12000);
                 else glDrawArrays(5, 0, 4);
             }
@@ -184,6 +203,7 @@ static void bench(id ctx) {
             last = t2;
             frames++;
         }
+        if (load == 5) glBufferData(0x8892, sizeof grid, grid, 0x88E4);     /* whole again for the meshes */
         double sec = (now_abs() - start) * g_ns / 1e9;
         log(fmt, names[load], frames / sec, calls * g_ns / 1e6 / frames, present * g_ns / 1e6 / frames,
             worst * g_ns / 1e6, glGetError());
