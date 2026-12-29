@@ -62,8 +62,6 @@ Device from_row(const ipsw::Firmware& f) {
     d.ipsw_size = f.size;
     for (const auto& h : kSha1)
         if (d.filename == h.filename) d.sha1 = h.sha1;
-    // Its APFS image can be read now (ipsw/apfs.cpp), but no boot of it off Apple works yet.
-    if (d.id == "ios10.3.3:n71ap") d.unbuildable = "This version cannot be built on this device yet.";
     // The OS's first row keeps the plain name; other boards add theirs (apprt/ios/main.mm pkg_dir_for).
     d.package = "ios" + ipsw::package_os_tag(&f) + "-ipsw";
     if (&f != ipsw::known_firmware(f.profile)) d.package += "-" + d.board;

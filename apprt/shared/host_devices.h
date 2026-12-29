@@ -15,7 +15,7 @@ struct Device {
     std::string url, filename;    // Apple's (or the archive's) IPSW
     uint64_t ipsw_size = 0;
     std::string sha1;          // of Apple's file, where the firmware table's comments record it; else empty
-    std::string unbuildable;   // why this build of Purplish cannot make a package of it; else empty
+    std::string unbuildable;   // why this build of Purplish cannot make a package of it; else empty (none now)
     std::string package;   // folder under the state folder, as the Mac and iPhone apps name it: "ios6-ipsw-n41ap"
 };
 
