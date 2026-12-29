@@ -1,9 +1,10 @@
 // The guest's screen in the app's window (plat/android/app.h): a thread of its own uploads the newest frame to a
-// GLES texture and draws it with EGL, only when a frame came or the window changed, and turns AChoreographer's
-// callbacks into the guest's vsync (purplish_host_vsync, as the iPhone app's display link does). With no window, or
-// while the app is not active, it sleeps: the guest keeps its own timing (gfx/clcd.cpp's watchdog).
+// GLES texture and draws it with EGL, only when a frame came or the window changed. A second thread turns
+// AChoreographer's callbacks into the guest's vsync (purplish_host_vsync, as the iPhone app's display link does): an
+// upload or a swap that waits for the GPU must not make the guest's ticks late. With no window, or while the app is
+// not active, both sleep: the guest keeps its own timing (gfx/clcd.cpp's watchdog).
 // PURPLISH_SCREEN_LOG=<s> (or setprop debug.purplish.screen_log): a line every s seconds or later, while there is
-// a window, with frames, draws, ticks and the thread's CPU time.
+// a window, with frames, draws, ticks, how late these came and the thread's CPU time.
 // PURPLISH_SCREEN_LOSE=<n> (or debug.purplish.screen_lose): a test: after every n-th draw the EGL context is
 // dropped, as if it had been lost.
 // Pixels are 0xXXRRGGBB words (B,G,R,x in memory): uploaded as RGBA, swapped in the shader.
@@ -16,6 +17,7 @@
 #include <sys/system_properties.h>
 #include <time.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -28,6 +30,7 @@
 #include "host/display.h"
 #include "host/sensors_android.h"
 #include "host/upscale_gl.h"
+#include "kern/qos.h"
 #include "plat/android/screen.h"
 #include "plat/android/screen_logic.h"
 
@@ -58,9 +61,10 @@ public:
         log_ns_ = (int64_t)(setting("PURPLISH_SCREEN_LOG", "debug.purplish.screen_log") * 1e9);
         lose_every_ = (uint64_t)setting("PURPLISH_SCREEN_LOSE", "debug.purplish.screen_lose");
         thread_ = std::thread([this] { loop(); });
+        tick_thread_ = std::thread([this] { tick_loop(); });
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [this] { return looper_ != nullptr; });
+            cv_.wait(lk, [this] { return looper_ != nullptr && tick_looper_ != nullptr; });
         }
         purplish_app::attach(this, cb, w, h);
     }
@@ -73,7 +77,12 @@ public:
         cv_.notify_all();
         ALooper_wake(looper_);
         thread_.join();
+        ticking_ = false;
+        tick_quit_ = true;
+        ALooper_wake(tick_looper_);
+        tick_thread_.join();
         ALooper_release(looper_);
+        ALooper_release(tick_looper_);
         if (pending_) ANativeWindow_release(pending_);
     }
 
@@ -173,24 +182,55 @@ private:
     static void on_frame(int64_t t, void* data) {
         Screen* s = static_cast<Screen*>(data);
         s->posted_ = false;
-        if (!s->showing_) return;
+        if (!s->ticking_) return;
+        s->post();
         s->callbacks_++;
         if (!s->pacer_.tick(t, purplish_vsync_hz())) return;
         const int64_t now = mono_ns(), late = now - t;   // the frame time and steady_clock are both CLOCK_MONOTONIC
         purplish_host_vsync((uint64_t)(late > 0 && late < 100000000 ? t : now));
         s->ticks_++;
+        if (late > 0) s->late_sum_ += late;
+        if (late > s->late_worst_) s->late_worst_ = late;
+    }
+    // On the tick thread, which owns posted_.
+    void post() {
+        if (posted_) return;
+        AChoreographer_postFrameCallback64(AChoreographer_getInstance(), &Screen::on_frame, this);
+        posted_ = true;
+    }
+    void tick_loop() {
+        pthread_setname_np(pthread_self(), "tick");
+        kern::qos::host_thread_ui("tick");
+        ALooper* looper = ALooper_prepare(0);
+        ALooper_acquire(looper);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            tick_looper_ = looper;
+        }
+        cv_.notify_all();
+        while (!tick_quit_) {
+            if (ticking_) post();
+            ALooper_pollOnce(-1, nullptr, nullptr, nullptr);
+        }
+    }
+    void show(bool on) {
+        showing_ = on;
+        if (ticking_.exchange(on) != on && on) ALooper_wake(tick_looper_);
     }
 
     void loop() {
         pthread_setname_np(pthread_self(), "screen");
         ALooper* looper = ALooper_prepare(0);
         ALooper_acquire(looper);
-        AChoreographer* choreographer = AChoreographer_getInstance();
         {
             std::lock_guard<std::mutex> lk(mu_);
             looper_ = looper;
         }
         cv_.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [this] { return tick_looper_ != nullptr; });
+        }
         bool active = true;
         int redraw = 0;   // draws owed although no new frame came
         for (;;) {
@@ -215,19 +255,15 @@ private:
                     // twice after a change: a resized window hands out the new size only after a swap
                     if (swap || now_active != active) redraw = 2;
                     active = now_active;
-                    showing_ = window_ != nullptr && active;
+                    show(window_ != nullptr && active);
                     lk.lock();
                     done_ = taking;
                     cv_.notify_all();
                     continue;
                 }
             }
-            showing_ = window_ != nullptr && active;
+            show(window_ != nullptr && active);
             if (showing_) {
-                if (!posted_) {
-                    AChoreographer_postFrameCallback64(choreographer, &Screen::on_frame, this);
-                    posted_ = true;
-                }
                 const bool fresh = dirty_.exchange(false);
                 if (fresh || redraw > 0) {
                     if (redraw > 0) redraw--;
@@ -399,9 +435,12 @@ private:
         logged_ = now;
         timespec cpu{};
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu);
-        fprintf(stderr, "[screen] t %.1f: frames %llu, uploads %llu, shown %llu, callbacks %llu, ticks %llu, cpu %.3f s\n",
+        fprintf(stderr, "[screen] t %.1f: frames %llu, uploads %llu, shown %llu, callbacks %llu, ticks %llu, cpu %.3f s, "
+                "ticks late by %.2f ms, at worst %.2f\n",
                 now / 1e9, (unsigned long long)presented_, (unsigned long long)uploads_, (unsigned long long)shown_,
-                (unsigned long long)callbacks_, (unsigned long long)ticks_, cpu.tv_sec + cpu.tv_nsec / 1e9);
+                (unsigned long long)callbacks_, (unsigned long long)ticks_, cpu.tv_sec + cpu.tv_nsec / 1e9,
+                late_sum_.exchange(0) / 1e6 / (double)std::max<uint64_t>(1, ticks_ - logged_ticks_), late_worst_.exchange(0) / 1e6);
+        logged_ticks_ = ticks_;
     }
 
     // frames: frame_mu_
@@ -437,10 +476,16 @@ private:
     GLint tex_format_ = GL_RGBA;
     int tex_w_ = 0, tex_h_ = 0, drawn_w_ = 0, drawn_h_ = 0, retries_ = 0;
     unsigned errors_ = 0;
-    uint64_t uploaded_ = 0, uploads_ = 0, callbacks_ = 0, ticks_ = 0, lose_every_ = 0;
+    uint64_t uploaded_ = 0, uploads_ = 0, lose_every_ = 0;
+    std::atomic<uint64_t> callbacks_{0}, ticks_{0};
+    uint64_t logged_ticks_ = 0;
+    std::atomic<int64_t> late_sum_{0}, late_worst_{0};   // ns, since the last log line
+    std::atomic<bool> ticking_{false}, tick_quit_{false};
+    std::thread tick_thread_;
+    ALooper* tick_looper_ = nullptr;
     int64_t log_ns_ = 0, logged_ = 0;
-    bool posted_ = false;
-    purplish_app::Pacer pacer_;
+    bool posted_ = false;           // tick thread
+    purplish_app::Pacer pacer_;     // tick thread
 };
 
 }  // namespace

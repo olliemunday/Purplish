@@ -200,6 +200,10 @@ void note_exe(Task& t) {
 }
 
 void note_swap() {
+#ifdef __ANDROID__
+    static thread_local const bool raised = (host_thread_ui("compositor"), true);
+    (void)raised;
+#endif
     if (!raise_on()) return;
     Thread* th = Kernel::current();
     if (th && th->task) pick(*th->task, "swap");
@@ -247,6 +251,10 @@ void birth(Thread& th) {
     if (n.fetch_add(1, std::memory_order_relaxed) < 50 || rc)
         fprintf(stderr, "[qos-birth] t=%.3f pid=%d exe=%s tid=%llu inherited user-interactive -> default rc=%d\n", perf::t_s(),
                 th.task ? th.task->pid : -1, th.task ? base(th.task->exe) : "?", (unsigned long long)th.tid, rc);
+#elif defined(__ANDROID__)
+    (void)th;
+    // A thread inherits its maker's priority: only the raised one itself was meant.
+    if (getpriority(PRIO_PROCESS, 0) < 0) setpriority(PRIO_PROCESS, 0, 0);
 #else
     (void)th;
 #endif
@@ -256,6 +264,11 @@ void host_thread_ui(const char* who) {
 #ifdef __APPLE__
     if (!raise_on()) return;
     int rc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    fprintf(stderr, "[qos-raise] t=%.3f host thread %s rc=%d\n", perf::t_s(), who, rc);
+#elif defined(__ANDROID__)
+    // Short, late-sensitive work: what a tick of the screen starts. -8 is Android's own "urgent display".
+    if (env_int("PURPLISH_QOS_RAISE", "IOSUSER_QOS_RAISE", 1) == 0) return;
+    const int rc = setpriority(PRIO_PROCESS, 0, -8);
     fprintf(stderr, "[qos-raise] t=%.3f host thread %s rc=%d\n", perf::t_s(), who, rc);
 #else
     (void)who;
