@@ -13,6 +13,8 @@
 namespace kern { class Vfs; }
 // The running kernel's Vfs (native/main.cpp), nullptr when it stops; waits for a file manager call in progress.
 void guestfs_set_live(const kern::Vfs* v);
+// Whether the running kernel is that of this iOS and has its Vfs already.
+bool guestfs_is_live(const char* root, const char* overlay);
 extern "C" {
 #endif
 

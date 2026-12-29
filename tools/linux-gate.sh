@@ -197,7 +197,7 @@ inside() {
     local N=$ROOT/native
     case " $PARTS " in *" port "*)
         clang++ -std=c++20 -O1 -I"$N" -I"$N/plat/linux/compat" "$N/tools/guestfs/guestfs_test.cpp" "$N/kern/guestfs.cpp" \
-            "$N/kern/vfs.cpp" "$N/profile/profile.cpp" "$B/libpurplish_plat.a" "$B/libpurplish_mbedtls.a" -lpthread -lz \
+            "$N/kern/guest_files.cpp" "$N/kern/vfs.cpp" "$N/profile/profile.cpp" "$B/libpurplish_plat.a" "$B/libpurplish_mbedtls.a" -lpthread -lz \
             -o "$B/guestfs_test" > "$W/logs/guestfs-build.log" 2>&1 || fail "build: guestfs_test ($W/logs/guestfs-build.log)"
         port_tests ;;
     esac

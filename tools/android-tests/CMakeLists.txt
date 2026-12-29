@@ -135,7 +135,7 @@ if (TARGET jit_fastmem_test AND EXISTS "${_patch}")
 endif()
 
 if (EXISTS "${N}/tools/guestfs/guestfs_test.cpp" AND EXISTS "${N}/plat/tests/names_test.cpp")
-    add_executable(guestfs_test EXCLUDE_FROM_ALL "${N}/tools/guestfs/guestfs_test.cpp" "${N}/kern/guestfs.cpp"
+    add_executable(guestfs_test EXCLUDE_FROM_ALL "${N}/tools/guestfs/guestfs_test.cpp" "${N}/kern/guestfs.cpp" "${N}/kern/guest_files.cpp"
         "${N}/kern/vfs.cpp")
     target_include_directories(guestfs_test PRIVATE "${N}")
     target_link_libraries(guestfs_test PRIVATE purplish_plat)

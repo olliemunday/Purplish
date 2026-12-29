@@ -375,6 +375,13 @@ void guestfs_set_live(const kern::Vfs* v) {
     g_live = v;
 }
 
+bool guestfs_is_live(const char* root, const char* overlay) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    std::unique_ptr<Vfs> own;
+    int err;
+    return g_live && open_vfs(root, overlay, own, err) == g_live;
+}
+
 extern "C" int purplish_fs_list(const char* root, const char* overlay, const char* dir, char** out, size_t* len) {
     if (!dir || !out || !len) return EINVAL;
     *out = nullptr;
