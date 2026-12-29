@@ -11,6 +11,10 @@
  * (before the bridge's lock, so the wait does not hold up the game), by the bridge's own reads of surface memory, and
  * in gfx/ by a surface's lock, the display's swap and the scaler.
  *
+ * While the display can draw a frame from the GPU (gfx/gpu_frame.h) the read-back waits until such a reader comes, and
+ * is dropped when a new frame for the same memory comes first. PURPLISH_GL_KEEP=0: always read back; 2: the display
+ * compares its picture with a read-back.
+ *
  * The worker takes no lock but its own and the surface table's (when it gives the hold back), so waiting for it is
  * allowed anywhere except under gfx::Gfx::mu.
  *
@@ -34,7 +38,18 @@ typedef struct GLESPresentJob {
     void (*unhold)(void *hold);
     uint8_t *check;                 /* malloc'ed, or NULL: the same frame read the old way, bottom row first; compared */
     const void *owner;              /* the presenting task */
+    void *slot;                     /* gles_egl_frame_slot's for `texture`, or NULL: read back at once */
 } GLESPresentJob;
+
+/* May frames stay on the GPU now? */
+bool gles_egl_frames_kept(void);
+/* A texture of the current context as a place for frames (NULL: the host cannot share it); whether a frame in it is
+ * still wanted; and the texture is about to be deleted. */
+void *gles_egl_frame_slot(uint32_t texture);
+bool gles_egl_frame_slot_busy(void *slot);
+void gles_egl_frame_slot_drop(void *slot);
+/* The memory at `pixels` is about to get other contents, all of it: a frame kept for it is dropped. */
+void gles_egl_frame_overwritten(const uint8_t *pixels);
 
 /* The current context's work so far, then the job. False: not taken (nothing changed), present by readback. */
 bool gles_egl_present_later(const GLESPresentJob *job);

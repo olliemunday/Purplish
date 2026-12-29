@@ -39,6 +39,7 @@
 #include "cpu/dynarmic_a32.h"
 #include "cpu/gl_hold.h"
 #include "gfx/gfx.h"
+#include "gfx/gpu_frame.h"
 #include "bio/mesa.h"
 #include "hid/hid.h"
 #include "host/display.h"
@@ -912,6 +913,7 @@ int main(int argc, char** argv) {
                 gm.killed = &th->task->exiting;
                 g_gles->writeback(gm, address);
             };
+        if (gc.sync_surface && gles_frames_never) gles_frames_never();
 #endif
         gc.width = pdev.screen_w;
         gc.height = pdev.screen_h;
@@ -930,6 +932,11 @@ int main(int argc, char** argv) {
                     fprintf(stderr, "[jit] pool at first frame: live %.1f MB, high-water %.1f MB of %zu MB\n", live / 1048576.0, hw / 1048576.0, sz >> 20);
 #endif
             }
+        };
+        gc.present_frame = [disp, &first_frame, &spinning](const std::shared_ptr<gfx::GpuFrame>& f) {
+            if (!first_frame.load(std::memory_order_relaxed) || !disp->presentFrame(f)) return false;
+            spinning.store(false, std::memory_order_relaxed);
+            return true;
         };
         gfxDev = std::make_shared<gfx::Gfx>(gc);
 #ifdef IOS_USER_GLES

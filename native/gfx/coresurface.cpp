@@ -452,7 +452,8 @@ struct CoreSurfaceClient : UserClient {
             }
             case 2: case 4: {  // lock / lockPlane {id, options, x}
                 if (stInSize < 12) return kIOReturnBadArgument;
-                settle_presents();
+                // Our guest GL library's own mark (gles/guest/it-gles/mbxshim.c): about to present over the whole surface.
+                if (get32(in + 4) != 0x40000000u) settle_presents();
                 std::lock_guard<std::mutex> lk(g->mu);
                 auto s = g->find(get32(in));
                 if (!s) return kIOReturnNotFound;

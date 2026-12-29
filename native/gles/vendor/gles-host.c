@@ -671,12 +671,14 @@ typedef struct {
     void *wb_ios;               /* the entry the last copy went to */
 #ifdef GLES_HOST_EGL
     /* Presents finished by the worker (egl_present.h): textures the frames are handed over in, and the number of
-     * the present each is busy with. */
+     * the present each is busy with. Two do, unless frames stay on the GPU: then each is busy until the display and
+     * the surfaces (an app's three drawables, the display's two) are done with it (`slot`). */
     struct {
         GLuint tex, fbo;
         uint32_t w, h;
         uint64_t busy;
-    } later[2];
+        void *slot;
+    } later[6];
     unsigned later_next;
     bool later_broken;
     struct GLESHostArrays *arrays;  /* GLES_HOST_ARRAYS of them, made at the first use (gles_host_arrays) */
@@ -4769,8 +4771,36 @@ static bool gles_present_later(CPUState *cpu, GLESSurface *dst, uint32_t stride,
     }
     if (!mode || !dst->hold || gh.later_broken || !gles_egl_current_es3()) return false;
 
-    i = gh.later_next++ % ARRAY_SIZE(gh.later);
-    if (!gles_egl_present_done(gh.later[i].busy)) gles_egl_presents_settle();
+    const bool keep = gles_egl_frames_kept();
+    if (!keep) {
+        i = gh.later_next++ % 2;
+        if (!gles_egl_present_done(gh.later[i].busy)) gles_egl_presents_settle();
+        /* The display still shows it: another place. */
+        for (unsigned k = 0; k < ARRAY_SIZE(gh.later) && gles_egl_frame_slot_busy(gh.later[i].slot); k++) i = k;
+        if (gles_egl_frame_slot_busy(gh.later[i].slot)) return false;
+        if (!gles_egl_present_done(gh.later[i].busy)) gles_egl_presents_settle();
+    } else {
+        /* A free one of this size; else an empty place; else any free one. */
+        const unsigned n = ARRAY_SIZE(gh.later);
+        unsigned best = n;
+
+        for (int pass = 0; pass < 2 && best == n; pass++) {
+            int rank = 3;
+
+            if (pass) gles_egl_presents_settle();
+            for (unsigned k = 0; k < n; k++) {
+                const int r = !gh.later[k].tex ? 1 : gh.later[k].w == rw && gh.later[k].h == rh ? 0 : 2;
+
+                if (r >= rank || gles_egl_frame_slot_busy(gh.later[k].slot) || !gles_egl_present_done(gh.later[k].busy)) {
+                    continue;
+                }
+                rank = r;
+                best = k;
+            }
+        }
+        if (best == n) return false;
+        i = best;
+    }
     gles_texture_begin();           /* the guest's own errors stay its own */
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
@@ -4780,6 +4810,8 @@ static bool gles_present_later(CPUState *cpu, GLESSurface *dst, uint32_t stride,
 
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
         if (gh.later[i].tex) {
+            gles_egl_frame_slot_drop(gh.later[i].slot);
+            gh.later[i].slot = NULL;
             glDeleteTextures(1, &gh.later[i].tex);
             glDeleteFramebuffersEXT(1, &gh.later[i].fbo);
         }
@@ -4804,6 +4836,7 @@ static bool gles_present_later(CPUState *cpu, GLESSurface *dst, uint32_t stride,
         }
     }
 
+    if (keep && !gh.later[i].slot) gh.later[i].slot = gles_egl_frame_slot(gh.later[i].tex);
     scissor = glIsEnabled(GL_SCISSOR_TEST);
     glGetBooleanv(GL_COLOR_WRITEMASK, mask);
     if (scissor) glDisable(GL_SCISSOR_TEST);
@@ -4817,7 +4850,7 @@ static bool gles_present_later(CPUState *cpu, GLESSurface *dst, uint32_t stride,
 
     GLESPresentJob job = {
         .texture = gh.later[i].tex, .width = rw, .height = rh, .pixels = dst->host, .stride = stride,
-        .hold = dst->hold, .unhold = dst->unhold, .owner = cpu->opaque,
+        .hold = dst->hold, .unhold = dst->unhold, .owner = cpu->opaque, .slot = keep ? gh.later[i].slot : NULL,
     };
     if (!error && mode == 2 && (job.check = malloc((size_t)rw * rh * 4))) {
         if (!gles_read_pixels(0, 0, rw, rh, GL_BGRA, GLES_BGRA_READ_TYPE, 4, 1, job.check, (size_t)rw * rh * 4)) {
@@ -5052,6 +5085,7 @@ static int gles_present_to_surface(CPUState *cpu, const GLESSurface *dst, uint32
             gles_report_progress();
             return 0;
         }
+        gles_presents_settle();     /* a frame kept for this memory would be read back over what is written below */
 #endif
 
         /* Same as the panel present above: read the drawable, not whichever
@@ -12408,9 +12442,10 @@ static void gles_context_free(GLESHost *state)
 #ifdef GLES_HOST_EGL
         gles_host_arrays_drop(state->arrays);
         g_free(state->arrays);
+        gles_egl_presents_settle();     /* frames kept in these textures too */
         for (unsigned i = 0; i < ARRAY_SIZE(state->later); i++) {
             if (!state->later[i].tex) continue;
-            if (!gles_egl_present_done(state->later[i].busy)) gles_egl_presents_settle();
+            gles_egl_frame_slot_drop(state->later[i].slot);
             glDeleteFramebuffersEXT(1, &state->later[i].fbo);
             glDeleteTextures(1, &state->later[i].tex);
         }

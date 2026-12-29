@@ -36,6 +36,13 @@ void (*gles_pace_hook)(uint32_t base, uint32_t w, uint32_t h) = nullptr;
 uint64_t gles_present_frames = 0;
 // Around a present's wait for the GPU (1 before, 0 after): the thread sleeps there on the device, so guest yields must
 // not count it as running (kern/yield.h; kern/mach.cpp sets it, weak copy there).
+#ifdef GLES_HOST_EGL
+enum : uint32_t {
+#define GLES_FN(n, f, id, argc, fl) GLES_ID_##n = id,
+#include "hw/arm/guest-services/gles-names.h"
+#undef GLES_FN
+};
+#endif
 void (*gles_wait_hook)(int begin) = nullptr;
 }
 
@@ -141,7 +148,11 @@ bool Host::handle_call(const GuestMemory& mem, uint32_t guest_call) {
     switch (number) {
     case kCallGles: {
 #ifdef GLES_HOST_EGL
-        gles_ios_settle_for(mem.opaque);   // another task's present may still be on its way into memory (egl_present.h)
+        // Another task's present may still be on its way into memory (egl_present.h). The render server makes these two
+        // calls for every frame of a full-screen game, and they read no surface.
+        uint32_t fn;
+        memcpy(&fn, q + 4, 4);
+        if (fn != GLES_ID_glFinish && fn != GLES_ID_glGetError) gles_ios_settle_for(mem.opaque);
 #endif
         if (auto* ph = gles_present_hook) {
             uint32_t op;

@@ -21,14 +21,17 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include "host/display.h"
 #include "host/sensors_android.h"
+#include "gfx/gpu_frame.h"
 #include "host/upscale_gl.h"
 #include "kern/qos.h"
 #include "plat/android/screen.h"
@@ -93,6 +96,7 @@ public:
             cv_frame_.wait(lk, [this] { return reading_ < 0; });
             w_ = w, h_ = h;
             for (auto& f : frames_) f.assign((size_t)w * h, 0);
+            kept_ = nullptr;
             seq_++;
         }
         lit_ = false;
@@ -107,6 +111,7 @@ public:
             else
                 for (int y = 0; y < h_; y++) memcpy(to + (size_t)y * w_, px + (size_t)y * stride, (size_t)w_ * 4);
             latest_ = i;
+            kept_ = nullptr;
             seq_++;
             if (!lit_.load(std::memory_order_relaxed))
                 for (uint32_t p : frames_[i])
@@ -119,13 +124,26 @@ public:
         dirty_ = true;
         if (showing_.load()) ALooper_wake(looper_);
     }
+    // A frame the guest's GL host still has on the GPU: the screen thread draws it into the texture where it would
+    // upload the pixels.
+    bool presentFrame(const std::shared_ptr<gfx::GpuFrame>& f) override {
+        if (!takes_) return false;
+        std::shared_ptr<gfx::GpuFrame> old;   // goes after the lock
+        {
+            std::lock_guard<std::mutex> lk(frame_mu_);
+            if ((int)f->width != w_ || (int)f->height != h_) return false;
+            old = std::exchange(kept_, f);
+            seq_++;
+        }
+        presented_++;
+        dirty_ = true;
+        ALooper_wake(looper_);
+        return true;
+    }
     bool savePNG(const std::string& path) override {
         std::vector<uint32_t> px;
         int w, h;
-        {
-            std::lock_guard<std::mutex> lk(frame_mu_);
-            px = frames_[latest_], w = w_, h = h_;
-        }
+        if (!newest(px, w, h)) return false;
         return write_png(path, px.data(), w, h);
     }
     void run() override {
@@ -142,9 +160,8 @@ public:
     uint64_t framesPresented() const override { return presented_; }
     uint64_t framesShown() const override { return shown_; }
     bool latestFrame(std::vector<uint32_t>& out) override {
-        std::lock_guard<std::mutex> lk(frame_mu_);
-        out = frames_[latest_];
-        return true;
+        int w, h;
+        return newest(out, w, h);
     }
     void motionWanted(int sensor, uint32_t us) override { sensors_android::motion_wanted(sensor, us); }
 
@@ -172,6 +189,18 @@ public:
     }
 
 private:
+    bool newest(std::vector<uint32_t>& out, int& w, int& h) {
+        std::shared_ptr<gfx::GpuFrame> f;
+        {
+            std::lock_guard<std::mutex> lk(frame_mu_);
+            f = kept_, w = w_, h = h_;
+            if (!f) out = frames_[latest_];
+        }
+        if (!f) return true;
+        out.assign((size_t)w * h, 0);
+        return f->read(out.data());
+    }
+
     // Hands the thread what changed and waits until it has taken it.
     void sync(std::unique_lock<std::mutex>& lk) {
         const uint64_t want = ++asked_;
@@ -215,6 +244,7 @@ private:
     }
     void show(bool on) {
         showing_ = on;
+        take_frames(on);
         if (ticking_.exchange(on) != on && on) ALooper_wake(tick_looper_);
     }
 
@@ -287,6 +317,7 @@ private:
     }
     // The context and everything named in it. Not eglTerminate: the display is the guest's GL host's too.
     void drop_egl() {
+        release_drawn(0);
         drop_surface();
         if (context_ != EGL_NO_CONTEXT) {
             eglMakeCurrent(dpy_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -295,6 +326,8 @@ private:
         context_ = EGL_NO_CONTEXT;
         tex_ = program_ = 0;
         upscale_.lost();
+        frame_program_ = frame_fbo_ = frame_tex_ = 0;
+        can_take_ = -1;
         tex_w_ = tex_h_ = 0;
         uploaded_ = 0;
     }
@@ -335,7 +368,7 @@ private:
     bool make_program() {
         static const char* const vs = "attribute vec2 p; varying vec2 v;\n"
             "void main() { v = vec2(p.x, -p.y) * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }\n";
-        static const char* const fs = "precision mediump float; varying vec2 v; uniform sampler2D t;\n"
+        static const char* const fs = "precision highp float; varying vec2 v; uniform sampler2D t;\n"
             "void main() { gl_FragColor = vec4(texture2D(t, v).bgr, 1.0); }\n";
         const GLuint p = glCreateProgram();
         for (auto [type, source] : {std::pair{GL_VERTEX_SHADER, vs}, std::pair{GL_FRAGMENT_SHADER, fs}}) {
@@ -361,12 +394,145 @@ private:
         glEnableVertexAttribArray(0);
         return true;
     }
+    // Whether frames may stay on the GPU: only while this thread draws them, after a first picture with something in it
+    // (the app waits for that, and only pixels tell), and with what drawing them needs.
+    void take_frames(bool on) {
+        if (!gles_frames_wanted) return;
+        takes_ = on && lit_ && can_take_ == 1 && (tex_format_ == GL_RGBA || srgb_control_);
+        gles_frames_wanted(takes_);
+    }
+    // In the screen's context. An sRGB texture (the plain filter's) must take the stored values as they are.
+    bool make_frame_program() {
+        target_ = (Target)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+        wait_ = (Wait)eglGetProcAddress("eglWaitSyncKHR");
+        const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+        srgb_control_ = ext && strstr(ext, "GL_EXT_sRGB_write_control");
+        sync_ = (Sync)eglGetProcAddress("eglCreateSyncKHR");
+        free_sync_ = (FreeSync)eglGetProcAddress("eglDestroySyncKHR");
+        client_wait_ = (ClientWait)eglGetProcAddress("eglClientWaitSyncKHR");
+        if (!es3_ || !target_ || !wait_ || !sync_ || !free_sync_ || !client_wait_ || !ext || !strstr(ext, "GL_OES_EGL_image")) return false;
+        static const char* const vs = "#version 300 es\n"
+            "void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n";
+        // how: turned, from the bottom, from the right (gfx/turn.h); size: the shown picture's.
+        static const char* const fs = "#version 300 es\nprecision highp float; precision highp int; precision highp sampler2D;\n"
+            "uniform sampler2D t; uniform ivec3 how; uniform ivec2 size; out vec4 o;\n"
+            "void main() { ivec2 d = ivec2(gl_FragCoord.xy);\n"
+            "  if (how.x != 0) d = ivec2(how.z != 0 ? size.y - 1 - d.y : d.y, how.y != 0 ? size.x - 1 - d.x : d.x);\n"
+            "  o = texelFetch(t, d, 0).bgra; }\n";
+        const GLuint p = glCreateProgram();
+        for (auto [type, source] : {std::pair{GL_VERTEX_SHADER, vs}, std::pair{GL_FRAGMENT_SHADER, fs}}) {
+            const GLuint s = glCreateShader((GLenum)type);
+            glShaderSource(s, 1, &source, nullptr);
+            glCompileShader(s);
+            glAttachShader(p, s);
+            glDeleteShader(s);
+        }
+        glLinkProgram(p);
+        GLint ok = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            glDeleteProgram(p);
+            return false;
+        }
+        frame_program_ = p;
+        how_ = glGetUniformLocation(p, "how"), size_ = glGetUniformLocation(p, "size");
+        glGenFramebuffers(1, &frame_fbo_);
+        glGenTextures(1, &frame_tex_);
+        glBindTexture(GL_TEXTURE_2D, frame_tex_);
+        for (auto [name, value] : {std::pair{GL_TEXTURE_MIN_FILTER, GL_NEAREST}, std::pair{GL_TEXTURE_MAG_FILTER, GL_NEAREST},
+                                   std::pair{GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE},
+                                   std::pair{GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE}})
+            glTexParameteri(GL_TEXTURE_2D, (GLenum)name, value);
+        glBindTexture(GL_TEXTURE_2D, tex_);
+        return true;
+    }
+    // f into tex_, which is bound. False: not possible.
+    bool draw_frame(const std::shared_ptr<gfx::GpuFrame>& frame, int w, int h) {
+        const gfx::GpuFrame& f = *frame;
+        constexpr GLenum kFramebufferSrgb = 0x8DB9;
+        const bool srgb = tex_format_ != GL_RGBA;
+        if (!frame_program_ || (srgb && !srgb_control_)) return false;
+        if (w != tex_w_ || h != tex_h_) {
+            glTexImage2D(GL_TEXTURE_2D, 0, tex_format_, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            tex_w_ = w, tex_h_ = h;
+        }
+        wait_(dpy_, f.sync, 0);   // the GPU's, not this thread's
+        glBindFramebuffer(GL_FRAMEBUFFER, frame_fbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_, 0);
+        glBindTexture(GL_TEXTURE_2D, frame_tex_);
+        target_(GL_TEXTURE_2D, f.image);
+        const bool ok = glGetError() == GL_NO_ERROR && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        if (ok) {
+            const GLenum all = GL_COLOR_ATTACHMENT0;
+            if (srgb) glDisable(kFramebufferSrgb);
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &all);
+            glDisableVertexAttribArray(0);
+            glUseProgram(frame_program_);
+            glUniform3i(how_, f.turned, f.from_bottom, f.from_right);
+            glUniform2i(size_, w, h);
+            glViewport(0, 0, w, h);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            if (check_) check_frame(f, w, h);
+            if (srgb) glEnable(kFramebufferSrgb);
+            // The game draws into the picture again once nobody holds it: not before the GPU has read it here.
+            if (void* s = sync_(dpy_, 0x30F9 /* EGL_SYNC_FENCE_KHR */, nullptr)) drawn_.push_back({frame, s});
+            else glFinish();
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, tex_);
+        return ok;
+    }
+    // Lets go of the frames the GPU has drawn; waits when more than `most` are left.
+    void release_drawn(size_t most) {
+        while (!drawn_.empty()) {
+            auto& [frame, s] = drawn_.front();
+            if (drawn_.size() <= most && client_wait_(dpy_, s, 0, 0) == 0x30F5 /* EGL_TIMEOUT_EXPIRED_KHR */) return;
+            if (drawn_.size() > most) client_wait_(dpy_, s, 1 /* flush */, 1000000000ull);
+            frame->done->store(true, std::memory_order_release);
+            free_sync_(dpy_, s);
+            drawn_.pop_front();
+        }
+    }
+    // PURPLISH_GL_KEEP=2: the drawn picture against the frame read back.
+    void check_frame(const gfx::GpuFrame& f, int w, int h) {
+        std::vector<uint32_t> got((size_t)w * h), want((size_t)w * h);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, got.data());
+        if (!f.read(want.data())) return;
+        size_t bad = 0;
+        for (size_t i = 0; i < got.size(); i++) bad += got[i] != want[i];
+        checked_++, checked_bad_ += bad != 0;
+        if (bad ? checked_bad_ <= 16 : !(checked_ & (checked_ - 1)))
+            fprintf(stderr, "[screen] check: frame %llu, %zu of %zu pixels differ; %llu frames differ so far\n",
+                    (unsigned long long)checked_, bad, got.size(), (unsigned long long)checked_bad_);
+    }
     void upload() {
         int i, w, h;
         uint64_t seq;
+        std::shared_ptr<gfx::GpuFrame> f;
+        release_drawn(2);
         {
             std::lock_guard<std::mutex> lk(frame_mu_);
             if (seq_ == uploaded_) return;
+            if ((f = kept_)) seq = seq_, w = w_, h = h_;
+        }
+        if (f) {
+            if (draw_frame(f, w, h)) {
+                uploaded_ = seq;
+                kept_drawn_++;
+                return;
+            }
+            // Not expected: the pixels instead, and no more such frames.
+            if (can_take_ == 1) fprintf(stderr, "[screen] a frame on the GPU could not be drawn (0x%x)\n", glGetError());
+            can_take_ = 0;
+            take_frames(false);
+            std::vector<uint32_t> px;
+            if (newest(px, w, h)) {
+                std::unique_lock<std::mutex> lk(frame_mu_);
+                if (kept_ == f) frames_[latest_] = std::move(px), kept_ = nullptr;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(frame_mu_);
             i = reading_ = latest_;
             seq = seq_, w = w_, h = h_;
         }
@@ -389,15 +555,16 @@ private:
         EGLint w = 0, h = 0;
         eglQuerySurface(dpy_, surface_, EGL_WIDTH, &w);
         eglQuerySurface(dpy_, surface_, EGL_HEIGHT, &h);
-        const bool scale = es3_ && upscale_.ready();
         int from_w, from_h;
         {
             std::lock_guard<std::mutex> lk(frame_mu_);
             from_w = w_, from_h = h_;
         }
+        const bool scale = (w != from_w || h != from_h) && es3_ && upscale_.ready();   // the 3D view asks for 1:1
         const bool sharp = host::UpscaleGl::wants_sharp(sharp_, from_w, from_h, w, h);
         const GLint format = scale ? host::UpscaleGl::format(sharp) : GL_RGBA;
         if (format != tex_format_) tex_format_ = format, tex_w_ = tex_h_ = 0, uploaded_ = 0;   // the picture again
+        if (can_take_ < 0) can_take_ = make_frame_program();
         glBindTexture(GL_TEXTURE_2D, tex_);
         upload();
         static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
@@ -435,9 +602,9 @@ private:
         logged_ = now;
         timespec cpu{};
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu);
-        fprintf(stderr, "[screen] t %.1f: frames %llu, uploads %llu, shown %llu, callbacks %llu, ticks %llu, cpu %.3f s, "
+        fprintf(stderr, "[screen] t %.1f: frames %llu, uploads %llu, from the GPU %llu, shown %llu, callbacks %llu, ticks %llu, cpu %.3f s, "
                 "ticks late by %.2f ms, at worst %.2f\n",
-                now / 1e9, (unsigned long long)presented_, (unsigned long long)uploads_, (unsigned long long)shown_,
+                now / 1e9, (unsigned long long)presented_, (unsigned long long)uploads_, (unsigned long long)kept_drawn_, (unsigned long long)shown_,
                 (unsigned long long)callbacks_, (unsigned long long)ticks_, cpu.tv_sec + cpu.tv_nsec / 1e9,
                 late_sum_.exchange(0) / 1e6 / (double)std::max<uint64_t>(1, ticks_ - logged_ticks_), late_worst_.exchange(0) / 1e6);
         logged_ticks_ = ticks_;
@@ -449,9 +616,10 @@ private:
     int w_, h_;
     std::vector<uint32_t> frames_[2];
     int latest_ = 0, reading_ = -1;
+    std::shared_ptr<gfx::GpuFrame> kept_;   // the newest frame, when it is on the GPU: frames_ has an older one
     uint64_t seq_ = 1;
     std::atomic<uint64_t> presented_{0}, shown_{0};
-    std::atomic<bool> lit_{false}, dirty_{false}, showing_{false};
+    std::atomic<bool> lit_{false}, dirty_{false}, showing_{false}, takes_{false};
     std::atomic<bool> sharp_{true};
     std::atomic<float> stops_{0.2f};
 
@@ -472,6 +640,23 @@ private:
     EGLSurface surface_ = EGL_NO_SURFACE;
     GLuint program_ = 0, tex_ = 0;
     host::UpscaleGl upscale_;
+    using Target = void (*)(GLenum, void*);
+    using Wait = EGLint (*)(EGLDisplay, void*, EGLint);
+    Target target_ = nullptr;
+    Wait wait_ = nullptr;
+    using Sync = void* (*)(EGLDisplay, EGLenum, const EGLint*);
+    using FreeSync = EGLBoolean (*)(EGLDisplay, void*);
+    using ClientWait = EGLint (*)(EGLDisplay, void*, EGLint, uint64_t);
+    Sync sync_ = nullptr;
+    FreeSync free_sync_ = nullptr;
+    ClientWait client_wait_ = nullptr;
+    std::deque<std::pair<std::shared_ptr<gfx::GpuFrame>, void*>> drawn_;   // frames the GPU may still read, with the fence after
+    GLuint frame_program_ = 0, frame_fbo_ = 0, frame_tex_ = 0;
+    GLint how_ = -1, size_ = -1;
+    bool srgb_control_ = false;
+    int can_take_ = -1;   // -1: not known yet in this context
+    const bool check_ = [] { const char* e = getenv("PURPLISH_GL_KEEP"); return e && atoi(e) == 2; }();
+    uint64_t kept_drawn_ = 0, checked_ = 0, checked_bad_ = 0;
     bool es3_ = false;
     GLint tex_format_ = GL_RGBA;
     int tex_w_ = 0, tex_h_ = 0, drawn_w_ = 0, drawn_h_ = 0, retries_ = 0;

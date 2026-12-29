@@ -23,6 +23,7 @@
 #include "plat/clock.h"
 #include "plat/thread.h"
 #include "gfx.h"
+#include "gpu_frame.h"
 #ifdef __APPLE__
 #define SURF_UNVIEW(p, n) munmap(p, n)
 #else
@@ -723,7 +724,8 @@ uint32_t paceSerial(const Surface& s) {
 }
 
 void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
-    settle_presents();
+    // Before the compose otherwise, which may not need the pixels (gpu_frame.h).
+    if (cfg.sync_surface || !cfg.present_frame) settle_presents();
     perf::swap_begin();
 #ifndef IOS_USER_COOPERATIVE
     kern::qos::note_swap();   // R5b: the composing task (backboardd / SpringBoard) goes user-interactive
@@ -870,6 +872,24 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
         }
         if (!why) directPx = reinterpret_cast<const uint32_t*>(direct.hostBase() + direct.offset);
     }
+    if (directPx && !kVerify && cfg.present_frame && gles_frame_at) {
+        if (auto f = gles_frame_at(reinterpret_cast<const uint8_t*>(directPx), cfg.width, cfg.height)) {
+            bool taken;
+            if (timed) perf::swap_composed();
+            {
+                std::lock_guard<std::mutex> lk(screenMu);
+                taken = cfg.present_frame(f);
+                if (taken) frames++;
+            }
+            if (taken) {
+                if (perf::on) { perf::pace_note(2, (uint32_t)(cur[0].id & 0xffffff)); perf::pace_swap_slow(paceSerial(direct)); }
+                if (timed) perf::swap_presented();
+                ++nDirect;
+                return;
+            }
+        }
+    }
+    settle_presents();
     if (directPx && !kVerify) {
         if (perf::on) { perf::pace_note(2, (uint32_t)(cur[0].id & 0xffffff)); perf::pace_swap_slow(paceSerial(direct)); }
         if (timed) perf::swap_composed();

@@ -1926,9 +1926,15 @@ static int GLESPresentView(void *gc, void *view)
         long long r;
 
         /* CoreSurface is already mapped by createBuffer until destroyBuffer.
-         * Keep IOSurface's existing per-frame lock contract. */
+         * Keep IOSurface's existing per-frame lock contract.
+         * ios-user: 0x40000000 is our own mark, no lock option of IOSurface's.
+         * The present below replaces every pixel, so a frame that is still on
+         * the GPU need not be read back for this lock (native/gfx/gpu_frame.h,
+         * native/gfx/coresurface.cpp). The prebuilt armv6 and
+         * armv7 slices have the same change made in place: the immediate of the
+         * mov r1 before each of these two calls. */
         if (!surface_is_core && p_IOSurfaceLock) {
-            p_IOSurfaceLock(v->ref, 0, &lockseed);
+            p_IOSurfaceLock(v->ref, 0x40000000, &lockseed);
         }
         /* Re-read the base each frame: CA is entitled to move or reallocate a
          * surface between frames, and caching it would write into whatever now
@@ -1941,7 +1947,7 @@ static int GLESPresentView(void *gc, void *view)
                A(v->base, v->stride, v->width,
                  v->height, v->format));
         if (!surface_is_core && p_IOSurfaceUnlock) {
-            p_IOSurfaceUnlock(v->ref, 0, &lockseed);
+            p_IOSurfaceUnlock(v->ref, 0x40000000, &lockseed);
         }
         if (r != 0) {
             return 0;
