@@ -31,7 +31,7 @@ TESTS="alias_test guest_mem_test jit_test jitmem_test meminfo_test file_abi_test
 plist_file_test plist_test servers_test install_queue_test net_test sock_abi_test xattr_test names_test siri_test apptapp_test pty_test
 thread_test ipsw_test h264_test aac_test services_test crypto_test errno_test hostinfo_test http_test
 gles_regex_test gles_scenes gles_pvrtc gles_surface_hold gles_keep host_logic_test host_out_test sdl_demo
-camera_host_test host_in_test api_input_test overlay_import"
+camera_host_test host_in_test api_input_test overlay_import gfx_turn"
 
 # --- inside Linux ---------------------------------------------------------------------------------------------
 fail() { echo "FAIL $1" >> "$W/failures"; echo "  FAIL $1"; }
@@ -81,6 +81,7 @@ port_tests() {
     par install-queue 120 ./install_queue_test
     par http 200 python3 "$ROOT/native/plat/tests/http_test_server.py" "$B/http_test"
     par xattr 200 ./xattr_test @T@ 4 4 4000
+    par gfx_turn 60 ./gfx_turn
     par names 120 ./names_test @T@ 10 10
     par names_hl 120 env IOSUSER_HARDLINKS=1 ./names_test @T@ 10 10
     par siri 200 ./siri_test "$D"

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "gfx.h"
+#include "turn.h"
 #include "host/perf.h"
 #include "profile/profile.h"
 
@@ -47,24 +48,6 @@ void packedSlow(const uint8_t* sp, uint32_t sw, uint32_t sh, uint32_t sbpr, uint
     }
 }
 
-// 90 degrees clockwise, dst[y][x] = src[sh-1-x][y], in 32x32 tiles with a fixed element size (the
-// memcpy compiles to one load/store; rows need not be aligned).
-template <size_t E>
-void rotateTiled(const uint8_t* sp, uint32_t sh, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr) {
-    constexpr uint32_t T = 32;
-    for (uint32_t y0 = 0; y0 < dh; y0 += T) {
-        uint32_t y1 = y0 + T < dh ? y0 + T : dh;
-        for (uint32_t x0 = 0; x0 < dw; x0 += T) {
-            uint32_t x1 = x0 + T < dw ? x0 + T : dw;
-            for (uint32_t y = y0; y < y1; y++) {
-                uint8_t* drow = dp + (size_t)y * dbpr;
-                const uint8_t* scol = sp + (size_t)y * E;
-                for (uint32_t x = x0; x < x1; x++) memcpy(drow + (size_t)x * E, scol + (size_t)(sh - 1 - x) * sbpr, E);
-            }
-        }
-    }
-}
-
 template <size_t E>
 void scaleFixed(const uint8_t* sp, uint32_t sw, uint32_t sh, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr) {
     for (uint32_t y = 0; y < dh; y++) {
@@ -82,10 +65,10 @@ void packedFast(const uint8_t* sp, uint32_t sw, uint32_t sh, uint32_t sbpr, uint
                 uint32_t sb, uint32_t db, bool rot) {
     if (sb == db) {
         switch (db) {
-        case 1: return rot ? rotateTiled<1>(sp, sh, sbpr, dp, dw, dh, dbpr) : scaleFixed<1>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
-        case 2: return rot ? rotateTiled<2>(sp, sh, sbpr, dp, dw, dh, dbpr) : scaleFixed<2>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
-        case 4: return rot ? rotateTiled<4>(sp, sh, sbpr, dp, dw, dh, dbpr) : scaleFixed<4>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
-        case 8: return rot ? rotateTiled<8>(sp, sh, sbpr, dp, dw, dh, dbpr) : scaleFixed<8>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
+        case 1: return rot ? turn::quarter<1>(sp, sbpr, dp, dw, dh, dbpr, true, false) : scaleFixed<1>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
+        case 2: return rot ? turn::quarter<2>(sp, sbpr, dp, dw, dh, dbpr, true, false) : scaleFixed<2>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
+        case 4: return rot ? turn::quarter<4>(sp, sbpr, dp, dw, dh, dbpr, true, false) : scaleFixed<4>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
+        case 8: return rot ? turn::quarter<8>(sp, sbpr, dp, dw, dh, dbpr, true, false) : scaleFixed<8>(sp, sw, sh, sbpr, dp, dw, dh, dbpr);
         default: break;
         }
     }
@@ -148,6 +131,18 @@ void mappedTiled(const uint8_t* sp, uint32_t sbpr, uint8_t* dp, uint32_t dw, uin
 
 void mappedCopy(const uint8_t* sp, uint32_t sbpr, uint8_t* dp, uint32_t dw, uint32_t dh, uint32_t dbpr, uint32_t e, bool rot,
                 const uint32_t* fromX, const uint32_t* fromY) {
+    // Turned at its own size, the tables are plain runs up or down.
+    const bool bottom = fromX[0] > fromX[dw - 1], right = fromY[0] > fromY[dh - 1];
+    if (scalerFast() && rot && dw > 1 && dh > 1 && (bottom ? fromX[0] - fromX[dw - 1] : fromX[dw - 1] - fromX[0]) == dw - 1 &&
+        (right ? fromY[0] - fromY[dh - 1] : fromY[dh - 1] - fromY[0]) == dh - 1) {
+        switch (e) {
+        case 1: return turn::quarter<1>(sp, sbpr, dp, dw, dh, dbpr, bottom, right);
+        case 2: return turn::quarter<2>(sp, sbpr, dp, dw, dh, dbpr, bottom, right);
+        case 4: return turn::quarter<4>(sp, sbpr, dp, dw, dh, dbpr, bottom, right);
+        case 8: return turn::quarter<8>(sp, sbpr, dp, dw, dh, dbpr, bottom, right);
+        default: break;
+        }
+    }
     switch (e) {
     case 1: return mappedTiled<1>(sp, sbpr, dp, dw, dh, dbpr, rot, fromX, fromY);
     case 2: return mappedTiled<2>(sp, sbpr, dp, dw, dh, dbpr, rot, fromX, fromY);
