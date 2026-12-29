@@ -33,6 +33,17 @@ void linux_invalid() {
     check(change1(kq2, kq, EVFILT_READ, EV_ADD) == 0, "kq inside kq2");
     check(change1(kq, kq2, EVFILT_READ, EV_ADD) == EINVAL, "a loop of kqueues: EINVAL");
     check(change1(kq, 1, EVFILT_TIMER, EV_ADD, NOTE_SECONDS | NOTE_USECONDS, 1) == EINVAL, "two timer units: EINVAL");
+    {   // filt_timervalidate: an absolute time is unsigned, so "now + INT64_MAX ns" (iOS 10 libdispatch) is far ahead, not past
+        struct timeval now;
+        gettimeofday(&now, nullptr);
+        const uint64_t at = (uint64_t)INT64_MAX + (uint64_t)now.tv_sec * 1000000000ull;
+        const int tq = kqueue();
+        struct kevent ev;
+        const struct timespec wait = {0, 50000000};
+        check(change1(tq, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_ABSOLUTE | NOTE_NSECONDS, (int64_t)at) == 0 &&
+                  kevent(tq, nullptr, 0, &ev, 1, &wait) == 0, "absolute time past INT64_MAX: does not fire");
+        close(tq);
+    }
     check(change1(kq, p[0], EVFILT_VNODE, EV_ADD, NOTE_WRITE) == EINVAL, "vnode on a pipe: EINVAL");
     check(change1(kq, getpid(), EVFILT_PROC, EV_ADD, 0x80000000u) == EINVAL,
           "EVFILT_PROC: EINVAL (ours, not Darwin: kern/ keeps proc knotes itself)");

@@ -524,7 +524,9 @@ int set_timer(Knote& kn) {
     else if (units == NOTE_NSECONDS) mul = 1;
     else if (units != 0 && units != NOTE_MACHTIME) return EINVAL;
     const bool absolute = kn.sfflags & NOTE_ABSOLUTE;
-    const uint64_t data = kn.sdata > 0 ? (uint64_t)kn.sdata : 0;
+    // An absolute time is unsigned (xnu filt_timervalidate). iOS 10 libdispatch asks for "now + INT64_MAX ns" for a timer
+    // that never fires: read as negative it was in the past, fired at once and was armed again, for ever, in every task.
+    const uint64_t data = absolute || kn.sdata > 0 ? (uint64_t)kn.sdata : 0;
     const __uint128_t wide = units == NOTE_MACHTIME ? (__uint128_t)data * plat::kTickNumer / plat::kTickDenom
                                                     : (__uint128_t)data * mul;
     const uint64_t cap = (uint64_t)INT64_MAX / 2;
