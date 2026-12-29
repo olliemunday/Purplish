@@ -2,6 +2,7 @@ package org.purplish.app.ui
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.os.SystemClock
 import android.view.WindowInsets as AndroidInsets
 import android.view.WindowInsetsController
 import androidx.activity.compose.BackHandler
@@ -46,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -55,7 +57,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,11 +65,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
@@ -76,16 +77,19 @@ import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val Around = Color(0xFF0B0B0D)
 private val Edge = Color(0xFF26262B)
@@ -181,7 +185,8 @@ fun PhoneScreen(model: AppModel, id: String) {
             val sw = (gw * scale).roundToInt()
             val sh = (gh * scale).roundToInt()
             val x = if (side) (w - sw - beside) / 2 else (w - sw) / 2
-            val y = if (side) (h - sh) / 2 else (h - sh - below) / 2
+            // Centre Screen: iOS in the middle, as far as the keys leave room; else iOS and keys together.
+            val y = if (side) (h - sh) / 2 else if (model.centreScreen) min((h - sh) / 2, h - sh - below) else (h - sh - below) / 2
             val width = with(density) { sw.toDp() }
             val height = with(density) { sh.toDp() }
 
@@ -190,6 +195,7 @@ fun PhoneScreen(model: AppModel, id: String) {
                     AndroidView({ surface }, Modifier.fillMaxSize())
                 }
                 if (page !is PhonePage.Live) Cover(model, page)
+                else if (status != null && (model.showFps || model.showMonitor)) Badge(model, status)
             }
             // A hairline where the guest's black would run into the background.
             Box(Modifier.offset { IntOffset(x - 1, y - 1) }
@@ -203,19 +209,19 @@ fun PhoneScreen(model: AppModel, id: String) {
                 Column(Modifier.offset { IntOffset(x + sw, 0) }.size(88.dp, room),
                     Arrangement.spacedBy(gap, Alignment.CenterVertically), Alignment.CenterHorizontally) {
                     MenuKey { menu = true }
-                    SleepKey(model)
+                    if (!model.hideButtons) SleepKey(model)
                     HomeKey(model, if (room < 360.dp) 56.dp else 64.dp)
-                    Rocker(model, upright = true)
+                    if (!model.hideButtons) Rocker(model, upright = true)
                 }
             } else {
                 val bar = if (maxWidth < 480.dp) maxWidth else maxOf(width, 360.dp).coerceAtMost(480.dp)
                 val left = with(density) { ((w - bar.roundToPx()) / 2).coerceAtLeast(0) }
                 Row(Modifier.offset { IntOffset(left, y + sh) }.size(bar, 88.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f), Alignment.Center) { Rocker(model, upright = false) }
+                    Box(Modifier.weight(1f), Alignment.Center) { if (!model.hideButtons) Rocker(model, upright = false) }
                     HomeKey(model, 64.dp)
                     Row(Modifier.weight(1f), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
-                        SleepKey(model)
+                        if (!model.hideButtons) SleepKey(model)
                         MenuKey { menu = true }
                     }
                 }
@@ -290,6 +296,33 @@ private fun Cover(model: AppModel, page: PhonePage) {
  * A key of the phone's case: down and up are sent as the finger does them, so that a double press and a hold are the
  * guest's to tell. TalkBack presses it, or holds it.
  */
+/** Settings > Graphics > Debug: rates over the time between two statuses, which come each second then. */
+@Composable
+private fun Badge(model: AppModel, status: Status) {
+    class Seen(val at: Long, val gl: Long, val frames: Long, val pid: Int)
+    var seen by remember { mutableStateOf<Seen?>(null) }
+    var rates by remember { mutableStateOf(0 to 0) }
+    LaunchedEffect(status) {
+        val now = Seen(SystemClock.elapsedRealtime(), status.gl, status.frames, status.pid)
+        val last = seen
+        if (last != null && last.pid == now.pid) {
+            val ms = now.at - last.at
+            if (ms < 700) return@LaunchedEffect   // a status between two of them
+            rates = ((now.gl - last.gl) * 1000f / ms).roundToInt() to ((now.frames - last.frames) * 1000f / ms).roundToInt()
+        }
+        seen = now
+    }
+    val lines = buildList {
+        if (model.showFps) add("GL ${rates.first}  Screen ${rates.second}")
+        if (model.showMonitor) {
+            add("Memory ${status.memory shr 20} MB")
+            add("JIT ${status.jitUsed shr 20}" + (if (status.jitSize > 0) " / ${status.jitSize shr 20}" else "") + " MB")
+        }
+    }
+    Text(lines.joinToString("\n"), Modifier.padding(8.dp).background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+        .padding(horizontal = 8.dp, vertical = 4.dp), color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+}
+
 @Composable
 private fun HardKey(model: AppModel, button: Int, label: String, modifier: Modifier, twice: Boolean = false,
                     content: @Composable (down: Boolean) -> Unit) {
@@ -403,6 +436,13 @@ private fun PhoneMenu(model: AppModel, page: PhonePage, close: () -> Unit, onIns
                       onShutDown: () -> Unit, onForce: () -> Unit, onList: () -> Unit) {
     Scrim(close, Alignment.BottomCenter) {
         Panel("Menu") {
+            if (model.hideButtons && page is PhonePage.Live) {
+                Row(Modifier.fillMaxWidth().padding(16.dp), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
+                    Rocker(model, upright = false)
+                    SleepKey(model)
+                }
+                Divide()
+            }
             SwitchLine("Silent", model.silent, { model.toggleSilent() }, "The switch on the side")
             Divide()
             if (model.hasGps) {
@@ -419,6 +459,8 @@ private fun PhoneMenu(model: AppModel, page: PhonePage, close: () -> Unit, onIns
                 Line("Force Shut Down", onClick = onForce, titleColor = MaterialTheme.colorScheme.error)
                 Divide()
             }
+            Line("Settings", onClick = { close(); model.push("settings") })
+            Divide()
             Line("Back to List", if (page is PhonePage.Ended) "" else "iOS keeps running", onClick = onList)
         }
     }

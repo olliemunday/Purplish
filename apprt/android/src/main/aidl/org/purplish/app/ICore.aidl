@@ -40,4 +40,8 @@ interface ICore {
     /** Whether iOS may use this device's location: off until a client says so, and nothing asks Android for a
      *  place while it is off. The permission is the client's to ask for. */
     void setLocationAllowed(boolean allowed);
+
+    /** Strings by name, as app.h's purplish_app_set_option has them. They apply at once, and the service keeps them for
+     *  the runs it starts by itself (a restart of iOS while the app is closed). */
+    void setOptions(in Bundle options);
 }

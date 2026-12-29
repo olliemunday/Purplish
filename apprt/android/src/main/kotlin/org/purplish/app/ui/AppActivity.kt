@@ -69,6 +69,7 @@ class AppActivity : ComponentActivity() {
                     "job" -> JobScreen(model)
                     "manage" -> ManageScreen(model, arg)
                     "phone" -> PhoneScreen(model, arg)
+                    "settings" -> SettingsScreen(model, arg)
                     else -> ListScreen(model)
                 }
             }

@@ -23,6 +23,8 @@ interface Core {
     fun touches(ids: LongArray, phases: IntArray, xy: IntArray)
     fun button(button: Int, down: Boolean)
     fun setActive(active: Boolean)
+    /** Settings that apply at once, by app.h's names. */
+    fun setOptions(options: Map<String, String>)
     /** The "Location" switch; off until said. */
     fun setLocationAllowed(allowed: Boolean)
     /** Whether the core's process with this id ended because iOS restarted itself. */
@@ -63,6 +65,10 @@ data class Status(
     /** true from a restart asked in iOS until the core of the next boot starts */
     val restarting: Boolean = false,
     val install: Install = Install(),
+    /** counts since the start of the run: GL frames iOS has drawn, pictures it has shown */
+    val gl: Long = 0, val frames: Long = 0,
+    /** bytes; 0 unless the option "monitor" is on */
+    val memory: Long = 0, val jitUsed: Long = 0, val jitSize: Long = 0,
 ) {
     /** The queue of apps being installed, counts of this run (purplish_app_install_status). */
     data class Install(val waiting: Int = 0, val now: String = "", val done: Int = 0, val failed: Int = 0,
@@ -81,7 +87,8 @@ data class Status(
             return Status(o.optString("phase", "ended"), o.optInt("width"), o.optInt("height"), o.optBoolean("lit"),
                 o.optInt("wanted"), o.optString("error"), o.optString("fw"), o.optBoolean("running"),
                 o.optInt("pid"), o.optString("exit"), o.optBoolean("exitAsked"),
-                o.optBoolean("restarting"), install)
+                o.optBoolean("restarting"), install, o.optLong("gl"), o.optLong("frames"),
+                o.optLong("memory"), o.optLong("jitUsed"), o.optLong("jitSize"))
         }
     }
 }

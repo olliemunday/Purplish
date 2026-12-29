@@ -37,7 +37,38 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     val tool = backends.tool
     private val prefs = app.getSharedPreferences("ui", Context.MODE_PRIVATE)
 
-    // ---- where the person is: "list", "add:<id>", "file:<uri>", "job", "manage:<id>", "phone:<id>"
+    // ---- Settings
+    /** "smooth", or how sharp: "low", "medium", "high" */
+    var sharpness by mutableStateOf(prefs.getString("sharpness", null) ?: "medium")
+        private set
+    var hideButtons by mutableStateOf(prefs.getBoolean("hideButtons", false))
+        private set
+    var centreScreen by mutableStateOf(prefs.getBoolean("centreScreen", false))
+        private set
+    var showFps by mutableStateOf(prefs.getBoolean("showFps", false))
+        private set
+    var showMonitor by mutableStateOf(prefs.getBoolean("showMonitor", false))
+        private set
+
+    private fun keep(name: String, on: Boolean) = prefs.edit().putBoolean(name, on).apply()
+    fun hideButtons(on: Boolean) { hideButtons = on; keep("hideButtons", on) }
+    fun centreScreen(on: Boolean) { centreScreen = on; keep("centreScreen", on) }
+    fun showFps(on: Boolean) { showFps = on; keep("showFps", on); sendOptions() }
+    fun showMonitor(on: Boolean) { showMonitor = on; keep("showMonitor", on); sendOptions() }
+    fun sharpness(to: String) {
+        sharpness = to
+        prefs.edit().putString("sharpness", to).apply()
+        sendOptions()
+    }
+    /** Sharp again is as sharp as it was. */
+    fun sharpen(on: Boolean) {
+        if (!on && sharpness != "smooth") prefs.edit().putString("sharpnessBefore", sharpness).apply()
+        sharpness(if (on) prefs.getString("sharpnessBefore", null) ?: "medium" else "smooth")
+    }
+    private fun sendOptions() = core.setOptions(mapOf("upscale" to sharpness, "fps" to (if (showFps) "1" else "0"),
+        "monitor" to (if (showMonitor) "1" else "0")))
+
+    // ---- where the person is: "list", "add:<id>", "file:<uri>", "job", "manage:<id>", "phone:<id>", "settings:<page>"
 
     var stack by mutableStateOf<List<String>>(saved.get<ArrayList<String>>(STACK) ?: listOf("list"))
         private set
@@ -480,6 +511,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     init {
         val fresh = saved.get<ArrayList<String>>(STACK) == null
         core.setLocationAllowed(location)
+        sendOptions()
         viewModelScope.launch {
             core.status.collect {
                 heard(it)

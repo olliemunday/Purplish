@@ -62,6 +62,10 @@ fun ListScreen(model: AppModel) {
             Note("No iOS yet. Choose a version below to download it, or add an IPSW file you already have.", Modifier.padding(start = 8.dp, end = 8.dp, bottom = 24.dp))
         }
 
+        Section {
+            Line("Settings", onClick = { model.push("settings") }, opens = true)
+        }
+
         val shown = mine.map { it.id }.toSet()
         val others = catalog.devices.filter { it.id !in shown }.sortedWith(byVersion).groupBy { it.name }
             .toList().sortedBy { (name, _) -> catalog.devices.indexOfFirst { it.name == name } }

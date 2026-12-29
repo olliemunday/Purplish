@@ -132,6 +132,8 @@ class FakeCore(private val scenario: String, private val tool: FakeTool) : Core 
         draw()
     }
 
+    override fun setOptions(options: Map<String, String>) = say("setOptions $options")
+
     override fun setActive(active: Boolean) {
         say("setActive $active")
         if (active) draw()

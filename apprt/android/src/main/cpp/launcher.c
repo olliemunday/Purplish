@@ -48,7 +48,7 @@ struct start {
 
 #define APP_FUNCTIONS(X) \
     X(set_window) X(touches) X(button) X(motion) X(battery) X(location) X(location_clear) X(rotation) X(wanted) X(set_active) \
-    X(in_call) X(trim_memory) X(status) X(before_boot) X(install_ipa) X(install_status) X(shut_down)
+    X(in_call) X(set_option) X(trim_memory) X(status) X(before_boot) X(install_ipa) X(install_status) X(shut_down)
 #define DECLARE(name) __typeof__(&purplish_app_##name) name;
 static struct { APP_FUNCTIONS(DECLARE) } g_app;   // written once, before g_loaded
 #undef DECLARE
@@ -61,6 +61,7 @@ static struct {
     int has_battery, percent, charging, external;
     int location;   // 0: not said, 1: a place, 2: cleared
     double place[6];
+    struct { char name[16], value[16]; } options[8];   // the latest of each name; name "": free
 } g_kept = {.active = -1};
 
 // The app.h functions, or NULL while the library is not loaded: then the lock is held, for the caller to keep the
@@ -83,6 +84,8 @@ static void load_app(void *h) {
     if (missing) return;   // not a core for this app: the UI's calls stay here
     pthread_mutex_lock(&g_app_lock);
     if (g_kept.active >= 0) g_app.set_active(g_kept.active);
+    for (int i = 0; i < 8; i++)
+        if (g_kept.options[i].name[0]) g_app.set_option(g_kept.options[i].name, g_kept.options[i].value);
     if (g_kept.window) {
         g_app.set_window(g_kept.window);
         ANativeWindow_release(g_kept.window);   // the core has its own reference
@@ -303,6 +306,24 @@ JNI(void, nativeSetActive, jboolean active) {
         g_kept.active = active;
         pthread_mutex_unlock(&g_app_lock);
     }
+}
+
+JNI(void, nativeSetOption, jstring name, jstring value) {
+    char n[16] = "", v[16] = "";
+    if ((*env)->GetStringUTFLength(env, name) >= 16 || (*env)->GetStringUTFLength(env, value) >= 16) return;
+    (*env)->GetStringUTFRegion(env, name, 0, (*env)->GetStringLength(env, name), n);
+    (*env)->GetStringUTFRegion(env, value, 0, (*env)->GetStringLength(env, value), v);
+    if (loaded_or_lock()) {
+        g_app.set_option(n, v);
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (g_kept.options[i].name[0] && strcmp(g_kept.options[i].name, n)) continue;
+        strcpy(g_kept.options[i].name, n);
+        strcpy(g_kept.options[i].value, v);
+        break;
+    }
+    pthread_mutex_unlock(&g_app_lock);
 }
 
 // Only sent once the core is up: CoreService looks again four times a second.

@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
@@ -27,6 +28,7 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -103,6 +105,7 @@ public class CoreService extends Service {
     private static native void nativeButton(int button, boolean down);
     private static native void nativeSetActive(boolean active);
     private static native void nativeInCall(boolean call);
+    private static native void nativeSetOption(String name, String value);
     private static native void nativeTrimMemory(int level);
     private static native void nativeBattery(int percent, boolean charging, boolean external);
     private static native byte[] nativeStatus();   // UTF-8, as the two below
@@ -177,6 +180,20 @@ public class CoreService extends Service {
         }
 
         @Override
+        public void setOptions(Bundle options) {
+            SharedPreferences.Editor kept = getSharedPreferences(OPTIONS, MODE_PRIVATE).edit();
+            for (String name : options.keySet()) {
+                String value = options.getString(name);
+                if (value == null) continue;
+                kept.putString(name, value);
+                if (name.equals("fps")) showsFps = value.equals("1");
+                if (name.equals("monitor")) showsMemory = value.equals("1");
+                nativeSetOption(name, value);
+            }
+            kept.apply();
+        }
+
+        @Override
         public void setLocationAllowed(boolean allowed) {
             locationAllowed = allowed;
             if (!allowed) followSensors(0);   // the next status brings back what else is wanted
@@ -203,9 +220,11 @@ public class CoreService extends Service {
             public void locationClear() { nativeLocationClear(); }
             public void rotation(int quarterTurns) { nativeRotation(quarterTurns); }
         });
+        getSharedPreferences(OPTIONS, MODE_PRIVATE).getAll().forEach((name, value) -> nativeSetOption(name, "" + value));
         resolvePrevious();
     }
 
+    private static final String OPTIONS = "core-options";   // this process alone reads and writes it
     private Sensors sensors;
     /** The person's "Location" switch. iOS keeps its GPS open from boot, so "wanted" alone does not say it. */
     private volatile boolean locationAllowed;
@@ -595,6 +614,8 @@ public class CoreService extends Service {
     }
 
     private final Runnable statusPoll = this::sendStatus;
+    private volatile boolean showsFps, showsMemory;   // the counts are on the screen: a status each second
+    private long countsSent;   // the status thread's own
 
     private void pushStatus() {
         synchronized (ui) {
@@ -620,6 +641,11 @@ public class CoreService extends Service {
         synchronized (ui) {
             send = to == listener && !key.equals(sentKey);
             if (send) sentKey = key;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if ((showsFps || showsMemory) && active && now - countsSent >= 1000) {
+            send = true;
+            countsSent = now;
         }
         if (send)
             try {

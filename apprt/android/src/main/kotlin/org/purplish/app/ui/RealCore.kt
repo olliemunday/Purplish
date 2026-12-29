@@ -41,6 +41,7 @@ class RealCore(private val context: Context) : Core {
     private var surface: Surface? = null
     private var clients = 0
     private var locationAllowed = false
+    private var options = emptyMap<String, String>()
     private var front = 0   // activities that are started
     override val deaths = MutableStateFlow(0)
 
@@ -59,6 +60,7 @@ class RealCore(private val context: Context) : Core {
                 it.setSurface(surface)
                 it.setActive(front > 0)
                 it.setLocationAllowed(locationAllowed)
+                send(it)
                 state.value = Status.of(it.status())
             }
         }
@@ -155,6 +157,13 @@ class RealCore(private val context: Context) : Core {
     override fun restarted(pid: Int): Boolean = context.getSystemService(ActivityManager::class.java)
         .getHistoricalProcessExitReasons(context.packageName, pid, 1)
         .any { it.reason == ApplicationExitInfo.REASON_EXIT_SELF && it.status == 3 }
+
+    private fun send(core: ICore) = core.setOptions(Bundle().apply { options.forEach { (n, v) -> putString(n, v) } })
+
+    override fun setOptions(options: Map<String, String>) {
+        this.options = this.options + options
+        call { send(it) }
+    }
 
     override fun setActive(active: Boolean) {
         front = (front + if (active) 1 else -1).coerceAtLeast(0)
