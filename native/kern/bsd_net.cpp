@@ -1007,6 +1007,25 @@ Ret sys_poll(Kernel& k, const uint32_t* a) {
 
 }  // namespace
 
+#ifndef __APPLE__
+// The head of Darwin's struct tcp_info, which every version has the same, from Linux's. The rest (counters that moved
+// about between versions) stays 0.
+static bool darwin_tcp_info(int hfd, uint8_t* out) {
+    struct tcp_info ti{};
+    socklen_t l = sizeof ti;
+    if (hostio::getsockopt(hfd, IPPROTO_TCP, TCP_INFO, &ti, &l) < 0) return false;
+    //                              -  ESTAB SYN_SENT SYN_RECV FIN_WAIT1 FIN_WAIT2 TIME_WAIT CLOSE CLOSE_WAIT LAST_ACK LISTEN CLOSING
+    static const uint8_t kState[] = {0, 4,    2,       3,       6,        9,        10,       0,    5,         8,       1,     7};
+    out[0] = ti.tcpi_state < sizeof kState ? kState[ti.tcpi_state] : 0;
+    out[1] = ti.tcpi_options & 7;   // timestamps, SACK, window scaling: the same bits
+    out[2] = ti.tcpi_snd_wscale;
+    out[3] = ti.tcpi_rcv_wscale;
+    const uint32_t v[] = {ti.tcpi_rto / 1000, ti.tcpi_snd_mss, ti.tcpi_rcv_mss, ti.tcpi_rtt / 1000, ti.tcpi_rtt / 1000, ti.tcpi_rttvar / 1000};
+    memcpy(out + 8, v, sizeof v);
+    return true;
+}
+#endif
+
 // SIOCGCONNINFO _IOWR('s', 152, struct so_cinforeq) (xnu-2782 sys/socket.h). LP64, 64 bytes (0xc0407398):
 // {u32 cid, flags, ifindex; i32 error; u64 src; u32 src_len; u64 dst; u32 dst_len; u32 aux_type; u64 aux_data; u32 aux_len}.
 // ILP32, 44 bytes (0xc02c7398): the same fields with 4-byte pointers and no padding.
@@ -1032,15 +1051,15 @@ bool conninfo_ioctl(Kernel& k, int hfd, uint32_t req, uint32_t arg, Ret& r) {
     socklen_t sl = sizeof src, dl = sizeof dst;
     bool have_src = hostio::getsockname(hfd, (sockaddr*)&src, &sl) == 0;
     bool connected = hostio::getpeername(hfd, (sockaddr*)&dst, &dl) == 0;
-    to_guest(src, sl);
-    to_guest(dst, dl);
-    if (have_src) net::rewrite_local(&src, sl); else sl = 0;
-    if (!connected) dl = 0;
     // scir_ifindex: lo0 (1) for a loopback peer, else en0 (2). iOS 8 CFNetwork drops a connection whose addresses are
     // not on that interface ("POSIX: Socket is not connected"): en0 for 127.0.0.1 broke every http://127.0.0.1 load.
     bool loop = false;
     if (dst.ss_family == AF_INET) loop = ntohl(((sockaddr_in*)&dst)->sin_addr.s_addr) >> 24 == 127;
     else if (dst.ss_family == AF_INET6) loop = IN6_IS_ADDR_LOOPBACK(&((sockaddr_in6*)&dst)->sin6_addr);
+    to_guest(src, sl);   // after the look at the family: the guest's layout is not the host's on Linux
+    to_guest(dst, dl);
+    if (have_src) net::rewrite_local(&src, sl); else sl = 0;
+    if (!connected) dl = 0;
     put32(4, connected ? 0x2 /* CIF_CONNECTED */ : 0);
     put32(8, !connected ? 0 : loop ? 1 : 2);
     put32(12, 0);
@@ -1059,7 +1078,7 @@ bool conninfo_ioctl(Kernel& k, int hfd, uint32_t req, uint32_t arg, Ret& r) {
 #ifdef __APPLE__
         if (hostio::getsockopt(hfd, IPPROTO_TCP, 0x200 /* TCP_INFO */, ti, &tl) < 0) tl = 0;
 #else
-        tl = 0;   // struct tcp_info differs entirely: no aux data, the rest of the answer stands
+        tl = darwin_tcp_info(hfd, ti) ? sizeof ti : 0;
 #endif
         al = std::min<uint32_t>(al, tl);
         if (al) k.mem().write(ap, ti, al);
