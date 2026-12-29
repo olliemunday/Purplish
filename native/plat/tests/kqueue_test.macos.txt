@@ -123,6 +123,19 @@
   data: 0
   peer shutdown(WR): 1 {s SOCK ADD|CLEAR ff=0x2 ud=1}
   again: 0
+== EVFILT_SOCK of a connection
+  before connect: 0
+  connected: 1 {c SOCK ADD|CLEAR ff=0x800 ud=1}
+  connected, once only: 0
+  data: 0
+  added when connected: 1 {c SOCK ADD|CLEAR ff=0x800 ud=2}
+  asked again for more: 0
+  peer closed: 0
+  peer closed, more flags: 1 {c SOCK ADD|CLEAR ff=0x802 ud=2}
+  both ends closed: 1 {c SOCK ADD|CLEAR ff=0x1800 ud=1}
+  both ends closed, more flags: 1 {c SOCK ADD|CLEAR ff=0x1806 ud=2}
+  refused: 1 {c SOCK ADD|CLEAR|EOF ff=0x1001 ud=3}
+  refused, once only: 0
 == regular file
   10 bytes, offset 0: 1 {f READ ADD ff=0x0 data=10 ud=1}
   offset 4: 1 {f READ ADD ff=0x0 data=6 ud=1}

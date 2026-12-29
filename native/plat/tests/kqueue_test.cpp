@@ -713,6 +713,51 @@ void test_evfilt_sock() {
     xclose(kq);
 }
 
+// What libsystem_network (iOS 7+) asks of a socket it connects: 0x1839.
+const uint32_t kConnNotes = NOTE_CONNRESET | 0x8 /*TIMEOUT*/ | 0x10 /*NOSRCADDR*/ | 0x20 /*IFDENIED*/ | 0x800 /*CONNECTED*/ | 0x1000 /*DISCONNECTED*/;
+
+void test_sock_connect() {
+    section("EVFILT_SOCK of a connection");
+    int kq = new_kq();
+    struct sockaddr_in a;
+    int l = tcp_listener(&a);
+    int c = name(socket(AF_INET, SOCK_STREAM, 0), "c");
+    fcntl(c, F_SETFL, O_NONBLOCK);
+    C(kq, c, EVFILT_SOCK, EV_ADD | EV_CLEAR, kConnNotes, 0, 1);
+    W(kq, "before connect", 40, kNone);
+    if (connect(c, (struct sockaddr*)&a, sizeof a) && errno != EINPROGRESS) perror("connect");
+    W(kq, "connected", 500, kNone);
+    W(kq, "connected, once only", 40, kNone);
+    int s = name(accept(l, nullptr, nullptr), "s");
+    put(s, "data");
+    W(kq, "data", 40, kNone);
+    int kq2 = new_kq();
+    C(kq2, c, EVFILT_SOCK, EV_ADD | EV_CLEAR, kConnNotes, 0, 2);
+    W(kq2, "added when connected", 40, kNone);
+    C(kq2, c, EVFILT_SOCK, EV_ADD | EV_CLEAR, kConnNotes | NOTE_READCLOSED | NOTE_WRITECLOSED, 0, 2);
+    W(kq2, "asked again for more", 40, kNone);
+    xclose(s);
+    msleep(30);
+    W(kq, "peer closed", 40, kNone);
+    W(kq2, "peer closed, more flags", 40, kNone);
+    shutdown(c, SHUT_WR);
+    msleep(30);
+    W(kq, "both ends closed", 40, kNone);
+    W(kq2, "both ends closed, more flags", 40, kNone);
+    xclose(c);
+    xclose(l);   // nobody listens there now
+
+    c = name(socket(AF_INET, SOCK_STREAM, 0), "c");
+    fcntl(c, F_SETFL, O_NONBLOCK);
+    C(kq, c, EVFILT_SOCK, EV_ADD | EV_CLEAR, kConnNotes, 0, 3);
+    connect(c, (struct sockaddr*)&a, sizeof a);
+    W(kq, "refused", 500, kNone);
+    W(kq, "refused, once only", 40, kNone);
+    xclose(c);
+    xclose(kq2);
+    xclose(kq);
+}
+
 // --- files, devices, fifos, ttys ---------------------------------------------------------------
 
 void test_regular_file() {
@@ -1581,6 +1626,7 @@ void common_log() {
     test_tcp();
     test_dgram_unix_listen();
     test_evfilt_sock();
+    test_sock_connect();
     test_regular_file();
     test_fifo();
     test_tty();

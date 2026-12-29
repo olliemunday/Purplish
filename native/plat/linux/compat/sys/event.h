@@ -124,3 +124,7 @@ int plat_kqueue_so_error(int fd);
 #define NOTE_CONNRESET 0x1
 #define NOTE_READCLOSED 0x2
 #define NOTE_WRITECLOSED 0x4
+#define NOTE_TIMEOUT 0x8
+#define NOTE_NOSRCADDR 0x10
+#define NOTE_CONNECTED 0x800
+#define NOTE_DISCONNECTED 0x1000

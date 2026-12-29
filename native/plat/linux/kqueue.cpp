@@ -114,6 +114,8 @@ struct Knote {
     // EV_CLEAR read knote on a pipe: what was left at the last look
     int left = 0;
     bool uncounted = false;   // a unix listener
+    // EVFILT_SOCK: what the last look found, and all that was ever delivered
+    uint32_t sock_now = 0, sock_told = 0;
     // EVFILT_TIMER
     int tfd = -1;
     uint64_t expired = 0;
@@ -238,7 +240,7 @@ uint32_t wanted_events(const Knote& kn) {
     switch (kn.key.filter) {
     case EVFILT_READ: ev = EPOLLIN | (kn.kind == Kind::Fd ? (uint32_t)EPOLLRDHUP : 0u); break;
     case EVFILT_WRITE: ev = EPOLLOUT | EPOLLRDHUP; break;   // RDHUP: tells a closed peer from a socket never connected
-    case EVFILT_SOCK: ev = EPOLLRDHUP; break;
+    case EVFILT_SOCK: ev = EPOLLRDHUP | (kn.sfflags & NOTE_CONNECTED ? (uint32_t)EPOLLOUT : 0u); break;
     default: ev = EPOLLIN; break;   // timer
     }
     const bool lowat = kn.kind == Kind::Fd && (kn.sfflags & NOTE_LOWAT) && kn.key.filter != EVFILT_SOCK;
@@ -639,7 +641,8 @@ int create(KQ& kq, const Key& key, const struct kevent& c) {
             // A socket that epoll calls ready and we do not (never connected, below NOTE_LOWAT) would
             // leave the kqueue readable until the next kevent(): look once now.
             if (kn.enabled && kn.fdtype == Fd::Socket) {
-                pollfd p{(int)kn.key.ident, (short)(kn.key.filter == EVFILT_WRITE ? POLLOUT | POLLRDHUP : POLLIN | POLLRDHUP), 0};
+                pollfd p{(int)kn.key.ident, 0, 0};
+                p.events = (short)(kn.key.filter == EVFILT_WRITE ? POLLOUT | POLLRDHUP : kn.key.filter == EVFILT_SOCK ? wanted_events(kn) & (POLLOUT | POLLRDHUP) : POLLIN | POLLRDHUP);
                 struct kevent ev{};
                 if (poll(&p, 1, 0) == 1 && !fd_ready(kn, (uint16_t)p.revents, ev)) {
                     count_pending(kq);
@@ -824,11 +827,30 @@ bool fd_ready(Knote& kn, uint32_t re, struct kevent& ev) {
     const int64_t low = (kn.sfflags & NOTE_LOWAT) ? std::max<int64_t>(kn.sdata, 1) : 0;
 
     if (kn.key.filter == EVFILT_SOCK) {
+        // The answers are macOS's (tests/kqueue_test.cpp). libsystem_network (iOS 7+) learns from CONNECTED that its
+        // connect() is done: without it no NSURLConnection of iOS 9 got past that.
         uint32_t hint = 0;
-        if (socket_error(fd, re) == ECONNRESET) hint |= NOTE_CONNRESET;
+        const int e = socket_error(fd, re);
+        if (e == ECONNRESET || e == ECONNREFUSED) hint |= NOTE_CONNRESET;
+        if (e == ETIMEDOUT) hint |= NOTE_TIMEOUT;
+        if (e == EADDRNOTAVAIL) hint |= NOTE_NOSRCADDR;
         if (rdhup) hint |= NOTE_READCLOSED;
-        if (hup) hint |= NOTE_WRITECLOSED;
-        ev.fflags = hint & kn.sfflags;
+        if (hup) hint |= NOTE_WRITECLOSED | NOTE_DISCONNECTED;
+        else if (kn.sfflags & NOTE_CONNECTED) {
+            tcp_info ti{};
+            socklen_t l = sizeof ti;
+            sockaddr_storage peer;
+            socklen_t pl = sizeof peer;
+            if (!getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &l)
+                    ? ti.tcpi_state != TCP_CLOSE && ti.tcpi_state != TCP_SYN_SENT && ti.tcpi_state != TCP_LISTEN
+                    : !getpeername(fd, (sockaddr*)&peer, &pl))
+                hint |= NOTE_CONNECTED;
+        }
+        kn.sock_now = hint & kn.sfflags;
+        if (kn.clear() && !(kn.sock_now & ~kn.sock_told)) return false;   // EV_CLEAR: only news, then the whole state
+        ev.fflags = (kn.sock_now | (kn.clear() ? kn.sock_told : 0)) & kn.sfflags;
+        ev.data = 1;
+        if (e) ev.flags |= EV_EOF;
         return ev.fflags != 0;
     }
 
@@ -1059,6 +1081,7 @@ int scan(KQ& kq, struct kevent* out, int max) {
             continue;
         }
         out[n++] = ev;
+        kn.sock_told |= kn.sock_now;
         if (pipe_clear_read(kn)) kn.left = (int)ev.data;
         // Linux does not say how many connections wait on a unix listener, so `data` is 1 there. A
         // caller that accepts `data` times must be told again while more wait: level from now on.
