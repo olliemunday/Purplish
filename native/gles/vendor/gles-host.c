@@ -454,6 +454,7 @@ typedef struct {
      * changed here since; `used` the bytes draws have fetched from this buffer in that time. */
     struct GLESGroup *owner;
     GLuint host;
+    uint32_t host_serial;           /* names `host` for good: the driver gives a deleted buffer's name out again */
     size_t host_size, stale_lo, stale_hi;
     uint64_t used;
     struct GLESIndexSpan *spans;    /* the vertices some index lists in it reach (gles_index_span) */
@@ -594,6 +595,7 @@ typedef struct GLESGroup {
 #ifdef GLES_HOST_EGL
     GLESNames tex_names[2], rb_names[2];    /* per API (ES 1.1, ES 2.0): the host shares only within one */
     GArray *dead_buffers;                   /* host names of deleted buffers, for a context that can delete them */
+    uint32_t dead_gen;                      /* counts the times some were deleted (gles_host_arrays) */
 #endif
     GHashTable *glsl;           /* guest shader/program id -> host id */
     uint32_t glsl_next;
@@ -677,6 +679,8 @@ typedef struct {
     } later[2];
     unsigned later_next;
     bool later_broken;
+    struct GLESHostArrays *arrays;  /* GLES_HOST_ARRAYS of them, made at the first use (gles_host_arrays) */
+    uint32_t arrays_gen;
 #endif
     uint32_t wb_stride;
     uint64_t wb_clock;
@@ -8863,13 +8867,17 @@ static void gles_buffer_host_check(const GLESBuffer *b, GLenum target)
     }
 }
 
-/* The driver's copy, brought up to date and bound to `target`. */
-static void gles_buffer_host_bind(GLESBuffer *b, GLenum target)
+/* The driver's copy, brought up to date; that takes a binding of its own, no array's. */
+static void gles_buffer_host_update(GLESBuffer *b)
 {
+    const GLenum target = GL_COPY_WRITE_BUFFER;
     size_t stale = gles_buffer_host_stale(b);
 
+    if (!stale) return;
     if (!b->host) {
+        static uint32_t serial;
         glGenBuffers(1, &b->host);
+        b->host_serial = ++serial;
         b->owner = gh.group;
     }
     glBindBuffer(target, b->host);
@@ -8880,7 +8888,89 @@ static void gles_buffer_host_bind(GLESBuffer *b, GLenum target)
     } else if (stale) {
         glBufferSubData(target, b->stale_lo, stale, b->data + b->stale_lo);
     }
+    glBindBuffer(target, 0);
     b->stale_lo = b->stale_hi = 0;
+}
+
+/*
+ * Vertex layouts kept in the driver. A draw from its buffers names, per array, a buffer, an offset and a format;
+ * telling the driver all that again for every draw made it check it all again, and it is the same from frame to frame.
+ * So each layout seen gets a vertex array object, found by its contents, and a draw binds that. Object 0, which the
+ * rest of the bridge draws with, is left alone. A layout holds its buffers alive in the driver: all go when the group
+ * deletes any buffer, and an entry whose place another layout takes is written over. PURPLISH_GL_VAO=0: one object,
+ * told everything at each draw.
+ */
+#define GLES_HOST_ARRAYS 1024u      /* a power of two */
+typedef struct GLESHostArray {
+    uint32_t serial, ptr, stride;
+    uint16_t type;
+    uint8_t size, normalized;
+} GLESHostArray;
+typedef struct GLESHostArrays {
+    GLuint vao;
+    uint32_t enabled;               /* in the object */
+    uint32_t use, elements;         /* the key: which arrays, the index buffer's serial (0: none), `at` of those in use */
+    GLESHostArray at[GLES_MAX_ATTRIBS];
+} GLESHostArrays;
+
+static void gles_host_arrays_drop(GLESHostArrays *all)
+{
+    if (!all) return;
+    for (unsigned i = 0; i < GLES_HOST_ARRAYS; i++) {
+        if (all[i].vao) glDeleteVertexArrays(1, &all[i].vao);
+    }
+    memset(all, 0, GLES_HOST_ARRAYS * sizeof *all);
+}
+
+/* Binds the layout of the arrays in `use`, whose buffers are all in the driver. */
+static void gles_host_arrays_bind(uint32_t use, const GLESBuffer *elements)
+{
+    GLESHostArray key[GLES_MAX_ATTRIBS];
+    uint32_t serial = elements ? elements->host_serial : 0, h = use * 2654435761u ^ serial;
+    unsigned n = 0;
+
+    for (uint32_t left = use; left; left &= left - 1) {
+        unsigned i = __builtin_ctz(left);
+        const GLESArray *at = &gh.attr[i];
+        key[n] = (GLESHostArray){ at->vbo->host_serial, at->ptr, at->stride, at->type, at->size, gh.attr_normalized[i] };
+        h = (h ^ key[n].serial) * 2654435761u;
+        h = (h ^ (h >> 15) ^ key[n].ptr) * 2654435761u;
+        h = (h ^ (h >> 15) ^ key[n].stride ^ (uint32_t)at->type << 8 ^ (uint32_t)at->size << 24) * 2654435761u;
+        n++;
+    }
+    if (gh.arrays_gen != gh.group->dead_gen) {
+        gles_host_arrays_drop(gh.arrays);
+        gh.arrays_gen = gh.group->dead_gen;
+    }
+    if (!gh.arrays) gh.arrays = g_new0(GLESHostArrays, GLES_HOST_ARRAYS);
+    GLESHostArrays *e = &gh.arrays[(h ^ h >> 16) & (GLES_HOST_ARRAYS - 1)];
+    static int keep = -1;
+    if (keep < 0) {
+        const char *v = getenv("PURPLISH_GL_VAO");
+        keep = !v || atoi(v) != 0;
+    }
+    if (!keep) e = gh.arrays;
+    else if (e->vao && e->use == use && e->elements == serial && !memcmp(e->at, key, n * sizeof *key)) {
+        glBindVertexArray(e->vao);
+        return;
+    }
+    if (!e->vao) glGenVertexArrays(1, &e->vao);
+    glBindVertexArray(e->vao);
+    n = 0;
+    for (uint32_t left = use; left; left &= left - 1) {
+        unsigned i = __builtin_ctz(left);
+        const GLESArray *at = &gh.attr[i];
+        if (!n || at->vbo->host_serial != key[n - 1].serial) glBindBuffer(GL_ARRAY_BUFFER, at->vbo->host);
+        n++;
+        glVertexAttribPointer(i, at->size, at->type, gh.attr_normalized[i], at->stride, (const void *)(uintptr_t)at->ptr);
+        if (!(e->enabled & 1u << i)) glEnableVertexAttribArray(i);
+    }
+    for (uint32_t left = e->enabled & ~use; left; left &= left - 1) glDisableVertexAttribArray(__builtin_ctz(left));
+    glBindBuffer(GL_ARRAY_BUFFER, 0);       /* no part of the object */
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elements ? elements->host : 0);
+    e->enabled = e->use = use;
+    e->elements = serial;
+    memcpy(e->at, key, n * sizeof *key);
 }
 
 /* The lowest and highest vertex an index list in a buffer names, kept until the buffer changes. */
@@ -8898,6 +8988,45 @@ static const GLESIndexSpan *gles_index_span(GLESBuffer *b, uint32_t offset, uint
     }
     *s = (GLESIndexSpan){ offset, count, isz, lo, hi };
     return s;
+}
+
+/* PURPLISH_GL_VBO=2: what the bound layout names in the driver is what the guest set, and the buffers match. */
+static void gles_host_arrays_check(uint32_t use, bool elements)
+{
+    static uint64_t checks, bad;
+    bool ok = true;
+    GLint v = 0;
+
+    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
+        const GLESArray *at = &gh.attr[i];
+        void *ptr = NULL;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &v);
+        ok &= !!v == !!(use & 1u << i);
+        if (!(use & 1u << i)) continue;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &v);
+        ok &= (GLuint)v == at->vbo->host;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_SIZE, &v);
+        ok &= (uint32_t)v == at->size;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_TYPE, &v);
+        ok &= (uint32_t)v == at->type;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &v);
+        ok &= (uint32_t)v == at->stride;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &v);
+        ok &= !!v == gh.attr_normalized[i];
+        glGetVertexAttribPointerv(i, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+        ok &= (uint32_t)(uintptr_t)ptr == at->ptr;
+        glBindBuffer(GL_COPY_READ_BUFFER, at->vbo->host);
+        gles_buffer_host_check(at->vbo, GL_COPY_READ_BUFFER);
+    }
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &v);
+    ok &= (GLuint)v == (elements ? gh.element_buffer->host : 0);
+    if (elements) gles_buffer_host_check(gh.element_buffer, GL_ELEMENT_ARRAY_BUFFER);
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    checks++;
+    if (!ok) bad++;
+    if (!(checks & (checks - 1)) || (!ok && bad < 20)) {
+        fprintf(stderr, "[gles-vbo] layouts: %" PRIu64 " checked, %" PRIu64 " wrong\n", checks, bad);
+    }
 }
 
 static int gles_vbo_mode = -1;
@@ -8954,35 +9083,19 @@ static int gles_es2_draw_host(CPUState *cpu, bool elements, const uint32_t *a)
     if (gh.group->dead_buffers && gh.group->dead_buffers->len) {
         glDeleteBuffers(gh.group->dead_buffers->len, (const GLuint *)gh.group->dead_buffers->data);
         g_array_set_size(gh.group->dead_buffers, 0);
+        gh.group->dead_gen++;
     }
     if (gh.fetch_sampler >= 0) {
         gles_es2_fetch_refresh(gh.fetch_sampler, gh.fetch_size, &gh.fetch_tex, gh.fetch_tex_size);
     }
-    const GLESBuffer *bound = NULL;
-    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
-        if (!(use & (1u << i))) continue;
-        const GLESArray *at = &gh.attr[i];
-        if (at->vbo != bound) {
-            gles_buffer_host_bind(at->vbo, GL_ARRAY_BUFFER);
-            if (gles_vbo_mode > 1) gles_buffer_host_check(at->vbo, GL_ARRAY_BUFFER);
-        }
-        bound = at->vbo;
-        glVertexAttribPointer(i, at->size, at->type, gh.attr_normalized[i], at->stride, (const void *)(uintptr_t)at->ptr);
-        glEnableVertexAttribArray(i);
-    }
-    glBindBuffer(GL_ARRAY_BUFFER, 0);       /* the rest of the bridge draws from memory */
-    if (elements) {
-        gles_buffer_host_bind(gh.element_buffer, GL_ELEMENT_ARRAY_BUFFER);
-        if (gles_vbo_mode > 1) gles_buffer_host_check(gh.element_buffer, GL_ELEMENT_ARRAY_BUFFER);
-        glDrawElements(mode, count, a[2], (const void *)(uintptr_t)a[3]);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-    } else {
-        glDrawArrays(mode, first, count);
-    }
+    for (uint32_t left = use; left; left &= left - 1) gles_buffer_host_update(gh.attr[__builtin_ctz(left)].vbo);
+    if (elements) gles_buffer_host_update(gh.element_buffer);
+    gles_host_arrays_bind(use, elements ? gh.element_buffer : NULL);
+    if (gles_vbo_mode > 1) gles_host_arrays_check(use, elements);
+    if (elements) glDrawElements(mode, count, a[2], (const void *)(uintptr_t)a[3]);
+    else glDrawArrays(mode, first, count);
     gles_check_draw(elements ? "glDrawElements(ES2, host buffers)" : "glDrawArrays(ES2, host buffers)", mode, count);
-    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
-        if (use & (1u << i)) glDisableVertexAttribArray(i);
-    }
+    glBindVertexArray(0);
     gh.draws++;
     gles_note_primitive(mode);
     return 1;
@@ -12293,6 +12406,8 @@ static void gles_context_free(GLESHost *state)
         gles_eagl2_release(state->drawable_ios);    /* after its texture, above */
 #endif
 #ifdef GLES_HOST_EGL
+        gles_host_arrays_drop(state->arrays);
+        g_free(state->arrays);
         for (unsigned i = 0; i < ARRAY_SIZE(state->later); i++) {
             if (!state->later[i].tex) continue;
             if (!gles_egl_present_done(state->later[i].busy)) gles_egl_presents_settle();
