@@ -1,5 +1,6 @@
 // gles::Host: the qemu_call_t trap for ios-user. What qemu-ios's machine code does in
 // ipad1_qemu_call for the three GL call numbers. GPL-2.0-or-later (vendor/COPYING).
+#include "../../plat/frame_hint.h"
 #include "../gles_host.h"
 
 #include <atomic>
@@ -141,6 +142,15 @@ bool Host::handle_call(const GuestMemory& mem, uint32_t guest_call) {
             if (op == 0x1000 || op == 0x1001) ph();   // GLES_OP_PRESENT / GLES_OP_PRESENT_SURFACE
         }
         CPUState cpu{mem.opaque, mem.rw, mem.translate, mem.hold, mem.unhold};
+#ifdef __ANDROID__
+        uint32_t first;
+        memcpy(&first, q + 4, 4);
+        if (first == 0x1000 || first == 0x1001) {
+            plat::FrameHint hint;
+            retval = gles_ios_call(&cpu, q + 4);
+            if (retval == 0) hint.done();
+        } else
+#endif
         retval = gles_ios_call(&cpu, q + 4);
         {
             uint32_t op;

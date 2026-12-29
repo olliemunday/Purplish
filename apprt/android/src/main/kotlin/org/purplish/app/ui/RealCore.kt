@@ -89,7 +89,7 @@ class RealCore(private val context: Context) : Core {
 
     private fun bind() {
         if (bound) return
-        bound = context.bindService(Intent(context, CoreService::class.java), connection, Context.BIND_AUTO_CREATE)
+        bound = context.bindService(Intent(context, CoreService::class.java), connection, CoreService.BIND_FLAGS)
     }
 
     private fun unbind() {

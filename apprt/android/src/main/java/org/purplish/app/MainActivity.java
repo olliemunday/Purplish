@@ -209,7 +209,8 @@ public class MainActivity extends Activity implements FrameView.Core {
 
     private void bind() {
         // Kept while stopped: Android takes the Surface after onStop, and the core has to be told.
-        if (!bound) bound = bindService(new Intent(this, CoreService.class), connection, BIND_AUTO_CREATE);
+        if (!bound) bound = bindService(new Intent(this, CoreService.class), connection,
+                CoreService.BIND_FLAGS);
     }
 
     private void unbind() {

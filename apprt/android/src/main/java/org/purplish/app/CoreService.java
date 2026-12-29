@@ -75,6 +75,11 @@ import java.util.concurrent.TimeUnit;
  *   javacheck      seconds after the start to make the Java runtime take faults (see javaCheck)
  */
 public class CoreService extends Service {
+    /** How a screen binds this service. BIND_IMPORTANT puts the core's process in the scheduling group of the
+     *  screen's own ("top app") while that is in front: without it Android keeps the process off the fastest
+     *  core and at low clocks (Pixel 8a: Epic Citadel at 19 fps with that core idle). */
+    public static final int BIND_FLAGS = BIND_AUTO_CREATE | BIND_IMPORTANT;
+
     static final String TAG = "purplish";
     private static final String ACTION_START = "org.purplish.app.START";
     private static final String ACTION_SHUT_DOWN = "org.purplish.app.SHUT_DOWN";   // the notification's button
