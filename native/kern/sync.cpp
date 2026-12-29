@@ -12,6 +12,10 @@
 #include "kern/kernel.h"
 #include "kern/timerq.h"
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
 namespace kern {
 
 using namespace ipc;
@@ -59,8 +63,26 @@ static void sem_signal(Kernel& k, Semaphore* s, bool all) {
 }
 
 // Returns KERN_SUCCESS, KERN_OPERATION_TIMED_OUT or KERN_ABORTED.
+// Linux lets a thread's timers run 50 us late, to wake the CPU less often; a device's end on time. A thread that
+// naps for a few milliseconds at a time (a game waiting for its next frame) gets them on time, from its first such
+// nap on; all others keep the allowance.
+static inline void exact_naps(Clock::duration left) {
+#ifdef __linux__
+    static thread_local bool set = false;
+    if (set || left > std::chrono::milliseconds(4)) return;
+    set = true;
+    prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0);
+#else
+    (void)left;
+#endif
+}
+
 static int32_t sem_wait(Kernel& k, Task& t, Semaphore* s, std::unique_lock<std::mutex>& lk, bool timed, Clock::time_point deadline) {
-    if (timed && s->count <= 0 && deadline <= Clock::now()) return KERN_OPERATION_TIMED_OUT;
+    if (timed && s->count <= 0) {
+        const auto left = deadline - Clock::now();
+        if (left <= Clock::duration::zero()) return KERN_OPERATION_TIMED_OUT;
+        exact_naps(left);
+    }
 #ifdef IOS_USER_COOPERATIVE
     // A parked waiter stays counted (semaphore_signal_all adds it); a restart does not count it
     // again; the thread dying or leaving for another call undoes it (RestartState).
