@@ -1,5 +1,6 @@
 package org.purplish.app.ui
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -118,9 +119,12 @@ fun Picker(model: AppModel, view: StageView) {
         if (late && !view.ready) CircularProgressIndicator(Modifier.align(Alignment.Center).size(24.dp), strokeWidth = 2.dp)
 
         val catalog = model.catalog
-        Surface(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.safeDrawing).padding(12.dp)
-            .widthIn(max = 420.dp).fillMaxWidth().onSizeChanged { panelHeight = it.height },
-            shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+        val job = model.job
+        Column(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.safeDrawing).padding(12.dp)
+            .widthIn(max = 420.dp).fillMaxWidth().onSizeChanged { panelHeight = it.height }) {
+          // One that is not this device's: a file not recognised yet, or the person has gone on to another.
+          if ((job.active || job.state == Job.FAILED) && job.device != kinds.getOrNull(at)?.let(model::iosOf)?.id) JobBanner(model)
+          Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
             Column(Modifier.heightIn(min = 208.dp).padding(16.dp, 12.dp, 16.dp, 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 val kind = kinds.getOrNull(at + heading) ?: kinds.getOrNull(at)
@@ -151,6 +155,7 @@ fun Picker(model: AppModel, view: StageView) {
                 Spacer(Modifier.height(8.dp))
                 Action(model, ios)
             }
+          }
         }
     }
 }
@@ -245,7 +250,8 @@ private fun Lean(stage: Stage) {
     DisposableEffect(stage) {
         val sensors = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
         val gyro = sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-        stage.sway(gyro == null)
+        val still = !ValueAnimator.areAnimatorsEnabled()   // "Remove animations" in Android's settings
+        stage.sway(gyro == null && !still)
         val listen = object : SensorEventListener {
             private var last = 0L
             private var x = 0f
@@ -260,7 +266,7 @@ private fun Lean(stage: Stage) {
                 stage.lean(x, y)
             }
         }
-        if (gyro != null) sensors.registerListener(listen, gyro, SensorManager.SENSOR_DELAY_GAME)
+        if (gyro != null && !still) sensors.registerListener(listen, gyro, SensorManager.SENSOR_DELAY_GAME)
         onDispose {
             sensors.unregisterListener(listen)
             stage.sway(false)

@@ -66,8 +66,18 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         private set
     var lcd by mutableStateOf(prefs.getBoolean("lcd", true))
         private set
-    /** This device could not do the 3D view since the app came up. */
-    var stageFailed by mutableStateOf(false)
+    /**
+     * The 3D view does not work on this device: it could not be made, or the app died twice before it showed anything (a
+     * fault in a graphics driver takes the whole process along). Then the first screen is the list, and iOS is flat.
+     */
+    var stageFailed by mutableStateOf(prefs.getInt("stageTries", 0) >= 2)
+    fun stageBegins() { prefs.edit().putInt("stageTries", prefs.getInt("stageTries", 0) + 1).commit() }   // now: see above
+    /** It has shown something, or was left in good order. */
+    fun stageWorks() { if (prefs.getInt("stageTries", 0) != 0) prefs.edit().putInt("stageTries", 0).apply() }
+    fun tryStageAgain() {
+        stageWorks()
+        stageFailed = false
+    }
 
     fun display(to: String) { display = to; prefs.edit().putString("display", to).apply() }
     fun lcd(on: Boolean) { lcd = on; keep("lcd", on) }
@@ -650,6 +660,8 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         viewModelScope.launch {
             var last = ""
             tool.job.collect {
+                // Another device's iOS is on its way now: that is the one to look at.
+                if (it.active && it.device != job.device) catalog?.find(it.device)?.let(::pick)
                 job = it
                 val key = "${it.state} ${it.stage} ${it.device}"
                 if (key != last) refresh()   // the list's states follow the job's

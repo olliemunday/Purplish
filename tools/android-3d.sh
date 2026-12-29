@@ -26,7 +26,8 @@ for a in filament-android gltfio-android; do
     unzip -qoj "$F/$a-1.82.0.aar" 'jni/arm64-v8a/*.so' -d "$libs"
 done
 for m in $(sed -n 's|^cp "\$ROOT/3d/[^"]*/\([^/"]*\)\.usdz".*|\1|p' "$ROOT/apprt/mac/build.sh"); do
-    [ -f "$MODELS/$m.glb" ] || OUT="$MODELS" "$ROOT/tools/models/export-glb.sh" "$m" >&2
+    from=$(ls "$ROOT"/3d/*/"$m.usdz")
+    [ "$MODELS/$m.glb" -nt "$from" ] || OUT="$MODELS" "$ROOT/tools/models/export-glb.sh" "$m" >&2
     cp "$MODELS/$m.glb" "$to/models/"
 done
 for m in "$ROOT"/apprt/android/src/main/3d/*.mat; do

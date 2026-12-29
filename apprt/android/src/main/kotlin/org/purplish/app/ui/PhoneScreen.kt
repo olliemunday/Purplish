@@ -454,8 +454,10 @@ private fun PhoneMenu(model: AppModel, page: PhonePage, close: () -> Unit, onIns
                 }
                 Divide()
             }
-            Displays(model)
-            Divide()
+            if (!model.stageFailed) {
+                Displays(model)
+                Divide()
+            }
             SwitchLine("Silent", model.silent, { model.toggleSilent() }, "The switch on the side")
             Divide()
             if (model.hasGps) {

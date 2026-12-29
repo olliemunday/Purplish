@@ -141,6 +141,7 @@ class AppActivity : ComponentActivity() {
     override fun onStop() {
         model.releaseButtons()
         model.core.setActive(false)
+        model.stageWorks()
         super.onStop()
     }
 

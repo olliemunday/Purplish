@@ -28,7 +28,6 @@ class StageView(context: Context, private val core: Core, private val press: (In
     private var surface: android.view.Surface? = null
 
     init {
-        stage.onFirstFrame = { ready = true }
         stage.enter()
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO   // Phone3D.kt has a place for each part
     }
@@ -67,7 +66,6 @@ class StageView(context: Context, private val core: Core, private val press: (In
     var moved = 0
     /** The first phone is there to see. */
     var ready by mutableStateOf(false)
-        private set
 
     fun show(mode: Stage.Mode, place: Stage.Place, left: Stage.Place? = null, right: Stage.Place? = null) {
         stage.show(mode, place, left, right, moved)

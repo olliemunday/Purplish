@@ -111,9 +111,13 @@ fun rememberStage(model: AppModel): StageView? {
     val context = LocalContext.current
     val view = remember {
         try {
-            StageView(context, model.core, model::press)
+            model.stageBegins()
+            StageView(context, model.core, model::press).also { v ->
+                v.stage.onFirstFrame = { v.ready = true; model.stageWorks() }
+            }
         } catch (e: Throwable) {   // no OpenGL ES 3 to speak of, or a library that does not load
             Log.e("PurplishStage", "no 3D view", e)
+            model.stageWorks()   // the app goes on: nothing to count
             null
         }
     }
@@ -156,10 +160,15 @@ fun StagePhone(model: AppModel, view: StageView, kind: PhoneKind, page: PhonePag
         Box(at(RectF(body.centerX() - home, homeY - home, body.centerX() + home, homeY + home))
             .keyFor(model, Core.HOME, "Home", twice = true))
         var keys by remember { mutableStateOf<List<Triple<Int, String, RectF>>>(emptyList()) }
-        LaunchedEffect(body, look) {
-            delay(800)   // where they are once the phone has come to rest
-            keys = listOf(Core.POWER to "Sleep/Wake", Core.VOLUME_UP to "Volume up", Core.VOLUME_DOWN to "Volume down")
-                .mapNotNull { (b, name) -> view.stage.keyBounds(b)?.let { Triple(b, name, it) } }
+        LaunchedEffect(body, look, view.ready) {
+            for (i in 1..12) {   // until the phone has come to rest
+                delay(400)
+                val now = listOf(Core.POWER to "Sleep/Wake", Core.VOLUME_UP to "Volume up", Core.VOLUME_DOWN to "Volume down")
+                    .mapNotNull { (b, name) -> view.stage.keyBounds(b)?.let { Triple(b, name, it) } }
+                if (now == keys && view.ready) break
+                keys = now
+            }
+            Log.d("PurplishStage", "screen ${view.stage.screenBounds()?.toShortString()}, its place for TalkBack ${screen.toShortString()}")
         }
         for ((button, name, r) in keys) {
             val less = with(density) { 12.dp.toPx() }

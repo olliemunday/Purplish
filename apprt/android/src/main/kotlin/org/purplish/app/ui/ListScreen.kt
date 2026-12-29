@@ -124,7 +124,7 @@ private fun Installed(model: AppModel, ios: Ios, running: String) {
 }
 
 @Composable
-private fun JobBanner(model: AppModel) {
+fun JobBanner(model: AppModel) {
     val job = model.job
     val what = if (job.version.isEmpty()) "iOS" else "iOS ${job.version}"
     Section {

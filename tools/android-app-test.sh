@@ -3,12 +3,13 @@
 # pick an IPSW in the system's picker, build, Start, Setup, Shut Down, Start, touch, two fingers, Home, lock,
 # volume, sound, no Location switch for an iPod, the camera, Install App, background, rotation, the core dying.
 #
-#   tools/android-app-test.sh <30|36|36-16k> [--apk <release apk>] [--ipsw <iPod4,1 6.1.6 file>] [--keep]
+#   tools/android-app-test.sh <30|36|36-16k> [--apk <release apk>] [--ipsw <iPod4,1 6.1.6 file>] [--keep] [--flat]
 #
 # The app's data on that emulator is cleared, so it has an AVD of its own (purplish-apptest-<kind>). Nothing is
 # downloaded: the emulator's network is off, the download button is never pressed, and PURPLISH_URL_PREFIX points
 # the tool at a closed local port.
 # The guest boots run under tools/bootlock.sh. The pictures and logs stay in OUT; look at them.
+# --flat runs all of it with the flat view (Settings > Interface > Adaptive) and not the phone in 3D.
 # --phase build stops when iOS is built, before anything boots (with --keep, to go on by hand).
 #
 # Env: PORT (default 5660), AVD, OUT (default ~/Developer/ios-android-apptest), and tools/android-device.sh's
@@ -21,15 +22,16 @@ SELF=$ROOT/tools/android-app-test.sh
 PKG=org.purplish.app
 DATA=/data/data/$PKG
 NAME=iPod4,1_6.1.6_10B500_Restore.ipsw
-usage() { sed -n '2,15p' "$SELF" >&2; exit 2; }
+usage() { sed -n '2,16p' "$SELF" >&2; exit 2; }
 
-KIND= APK= IPSW= KEEP=0 PHASE=
+KIND= APK= IPSW= KEEP=0 PHASE= FLAT=0
 while [ $# -gt 0 ]; do
     case $1 in
     30 | 36 | 36-16k) KIND=$1 ;;
     --apk) APK=${2:?}; shift ;;
     --ipsw) IPSW=${2:?}; shift ;;
     --keep) KEEP=1 ;;
+    --flat) FLAT=1 ;;
     --phase) PHASE=${2:?}; shift ;;
     *) usage ;;
     esac
@@ -326,7 +328,7 @@ boot_checks() {
     sleep 3
     open_by_tap 396 124; open_by_tap 320 182; open_by_tap 80 210   # Photos, Camera Roll, the picture
     sleep 3; shot photo
-    two 450 1000 630 1200 200 650 880 1550; sleep 3; shot pinched
+    two "$(sx 267)" "$(sy 420)" "$(sx 373)" "$(sy 540)" "$(sx 119)" "$(sy 215)" "$(sx 521)" "$(sy 745)"; sleep 3; shot pinched
     changed_by "two fingers: a pinch zooms the screenshot just taken" photo pinched 20
 
     # An iPod touch has no GPS: its menu has no Location switch.
@@ -412,6 +414,10 @@ shot 01-first-run
 tap Continue
 result "the devices are there to pick from" wait_for 'Download iOS 6.*' 30
 shot 01-picker
+if [ $FLAT = 1 ]; then
+    tap Settings && tap Interface && tap Adaptive || fail "the flat view is chosen in Settings"
+    sh_ input keyevent BACK; sleep 1; sh_ input keyevent BACK; sleep 1
+fi
 tap 'All iOS Versions'
 result "the list is read from the tool" wait_for 'Add from IPSW File' 30
 result "nothing is installed yet" wait_for 'No iOS yet.*' 5

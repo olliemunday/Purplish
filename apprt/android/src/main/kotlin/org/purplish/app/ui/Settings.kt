@@ -73,7 +73,9 @@ val displays = listOf("fit" to "Best Fit", "real" to "Real Size", "free" to "Fre
 @Composable
 private fun Interface(model: AppModel) {
     Page("Interface", onBack = model::pop) {
-        Section("Phone", when (model.display) {
+        if (model.stageFailed) Section(footer = "The 3D view did not start on this device, so the flat one is used.") {
+            Line("Try the 3D View Again", onClick = model::tryStageAgain)
+        } else Section("Phone", when (model.display) {
             "fit" -> "The whole phone in 3D, never bigger than the real one."
             "real" -> "The phone in 3D at its real size. What does not fit runs off the top."
             "free" -> "The phone in 3D, to turn with a finger and zoom with two."
