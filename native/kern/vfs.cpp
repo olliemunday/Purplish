@@ -873,6 +873,21 @@ void Vfs::forget_suid(const std::string& h) const {
     if (lstat(h.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1) note_mode(h, -1, 0);
 }
 
+// HFS+ and APFS never give a removed file's number to a new file; ext4 and f2fs do so at once. An iOS cache that asks
+// "same number, same second?" would then take a file replaced twice within a second for the old one. The last removed
+// small files are kept open: a number stays taken as long as somebody has the file. Caller holds ln_mu.
+static void keep_number(const std::string& h) {
+    static int held[128];   // 0 = none yet
+    static size_t at = 0;
+    const int fd = open(h.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size > 256 * 1024) { close(fd); return; }
+    int& slot = held[at++ % (sizeof held / sizeof held[0])];
+    if (slot > 0) close(slot);
+    slot = fd;
+}
+
 // The path of a name, not of the file behind it: what unlink and rename act on. resolve() follows a
 // stand-in, and by now another thread may have changed which names are stand-ins, so it is rebuilt.
 std::string Vfs::ln_name_path(const std::string& canon, const std::string& host) const {
@@ -886,7 +901,7 @@ int Vfs::unlink_file(const std::string& canon, const std::string& host) const {
     const std::string name = ln_name_path(canon, host);
     const bool linked = ln.count(canon) != 0;
     if (linked && !ln_release_locked(canon)) return errno;   // one name of several: the file stays under another
-    if (!linked) forget_suid(name);
+    if (!linked) { forget_suid(name); keep_number(name); }
     if (unlink(name.c_str()) != 0 && !(linked && errno == ENOENT)) return errno;
     plat::xattr_sidecar_removed(name.c_str());
     if (linked) { ln_drop(canon); ln_save(); }
@@ -911,7 +926,7 @@ int Vfs::rename_file(const std::string& from, const std::string& to, std::string
     const auto names = moves(ln, from, to);   // linked names at or under `from`: a directory takes them along
     const bool replaced = ln.count(to) != 0;
     if (replaced && !ln_release_locked(to)) return errno;
-    if (!replaced) forget_suid(to_host);
+    if (!replaced) { forget_suid(to_host); keep_number(to_host); }
     if (!names.empty()) {
         // Both the old and the new names are listed before the host renames, so a kill on either side of it
         // leaves the file reachable. `to` leaves the file it named first: one name, one file.

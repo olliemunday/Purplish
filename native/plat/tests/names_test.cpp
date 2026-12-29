@@ -262,6 +262,22 @@ static void threads(const std::string& dir, int seconds) {
     CK(bad == 0);
 }
 
+// A file replaced or made anew gets a number that no recently removed file had (HFS+ and APFS never reuse one).
+static void numbers() {
+    std::vector<ino_t> seen;
+    int again = 0;
+    for (int i = 0; i < 60; i++) {
+        write_file("/num.new", "x");
+        if (i % 3 == 2) CK(unlink_g("/num") == 0);
+        CK(rename_g("/num.new", "/num") == 0);
+        struct stat st {};
+        CK(stat(host("/num").c_str(), &st) == 0);
+        for (ino_t n : seen) again += n == st.st_ino;
+        seen.push_back(st.st_ino);
+    }
+    CK(again == 0);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { puts("usage: names_test DIR [kill-seconds] [thread-seconds]"); return 2; }
     char real[4096];   // as main.cpp does: an app's /data/user/0 is a link, and /proc/self/fd answers with its target
@@ -277,6 +293,7 @@ int main(int argc, char** argv) {
     basics(dir, fallback);
     unicode(dir);
     file_manager(dir);
+    numbers();
     if (argc > 2 && atoi(argv[2])) kills(dir, atoi(argv[2]));
     if (argc > 3 && atoi(argv[3])) threads(dir, atoi(argv[3]));
     printf("%d checks, %d failed\n", checks, failed);
