@@ -29,6 +29,7 @@ void *gles_egl_get_current(void);       /* this thread's, not retained */
 void gles_egl_release_thread(void);     /* before a thread that used GL exits (eglReleaseThread); also run at thread exit */
 void gles_egl_release(void *obj);       /* a context or a sharegroup */
 bool gles_egl_current_es1(void);        /* this thread's context is an ES 1.1 one */
+bool gles_egl_current_es3(void);        /* it is an ES 3 one, also an ES 1.1 guest's under the layer */
 /* This thread's context takes BGRA texels into GL_RGBA storage (APPLE_texture_format_BGRA8888, tried, not only
  * listed). When not, the bridge swaps red and blue itself on upload. */
 bool gles_egl_bgra_in_rgba(void);

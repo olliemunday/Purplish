@@ -51,6 +51,7 @@
 
 #include "../../cpu/gl_hold.h"
 #include "egl_ctx.h"
+#include "egl_present.h"
 #include "es1_gl.h"
 
 #ifndef EGL_PLATFORM_SURFACELESS_MESA
@@ -83,6 +84,11 @@ struct Group {
     Thread* holder = nullptr;       // has one of the group's contexts current (under g_hold_mu)
     std::atomic<int> refs{1};
     EGLContext root = EGL_NO_CONTEXT;
+    struct Worker {   // the presents' context (egl_present.h), made at the first one; current only on their thread
+        EGLContext ctx = EGL_NO_CONTEXT;
+        EGLSurface surface = EGL_NO_SURFACE;
+    } worker;
+    bool worker_tried = false;
     bool es2 = false;               // the guest's API
     bool es3 = false;               // the host context's version: also an ES1 guest's under the layer
     es1_share* share1 = nullptr;    // the layer's
@@ -232,6 +238,11 @@ Thread::~Thread() {
 
 void group_unref(Group* g) {
     if (--g->refs) return;
+    if (g->worker.ctx != EGL_NO_CONTEXT) {
+        gles_egl_presents_forget(&g->worker);
+        eglDestroyContext(display().dpy, g->worker.ctx);
+        if (g->worker.surface != EGL_NO_SURFACE) eglDestroySurface(display().dpy, g->worker.surface);
+    }
     eglDestroyContext(display().dpy, g->root);
     if (g->share1) es1_share_free(g->share1);
     delete g;
@@ -482,6 +493,34 @@ bool gles_egl_set_current(void* ctx) {
     }
     return true;
 }
+
+bool gles_egl_worker_current(void* worker) {
+    auto* k = static_cast<Group::Worker*>(worker);
+    if (k) return eglMakeCurrent(display().dpy, k->surface, k->surface, k->ctx);
+    return eglMakeCurrent(display().dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
+
+void* gles_egl_worker_context(void) {
+    Context* c = t_thread.current;
+    Display& d = display();
+    if (!c || !c->group->es3) return nullptr;
+    Group* g = c->group;
+    if (!g->worker_tried) {
+        g->worker_tried = true;
+        EGLConfig config;
+        const EGLint attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE}, size[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+        if (choose_config(d, true, &config)) {
+            if (!d.surfaceless) g->worker.surface = eglCreatePbufferSurface(d.dpy, config, size);
+            if (d.surfaceless || g->worker.surface != EGL_NO_SURFACE)
+                g->worker.ctx = eglCreateContext(d.dpy, config, g->root, attribs);
+        }
+        if (g->worker.ctx == EGL_NO_CONTEXT)
+            fprintf(stderr, "[gles-egl] no context to finish presents with: 0x%x\n", eglGetError());
+    }
+    return g->worker.ctx != EGL_NO_CONTEXT ? &g->worker : nullptr;
+}
+
+bool gles_egl_current_es3(void) { return t_thread.current && t_thread.current->group->es3; }
 
 void* gles_egl_get_current(void) {
     return t_thread.used && eglGetCurrentContext() != EGL_NO_CONTEXT ? t_thread.current : nullptr;

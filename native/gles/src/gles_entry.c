@@ -37,6 +37,17 @@ static __thread int gles_mu_depth;
 void gles_host_thread_release(void);   /* vendor/gles-host-eagl2.c.inc */
 #endif
 
+extern void (*gles_wait_hook)(int begin);   /* src/host.cpp */
+
+/* Waiting for the lock: a sleep of the calling guest thread, so that others' yields do not wait for it. */
+static void gles_mu_block(void)
+{
+    void (*hook)(int) = gles_wait_hook;
+    if (hook) hook(1);
+    pthread_mutex_lock(&gles_mu);
+    if (hook) hook(0);
+}
+
 static void gles_mu_take(void)
 {
     if (gles_mu_prof < 0) {
@@ -47,14 +58,14 @@ static void gles_mu_take(void)
     if (pthread_mutex_trylock(&gles_mu) == 0) return;
     gles_host_thread_release();   /* the lock's owner may be waiting for the context this thread keeps (egl_ctx.cpp) */
 #endif
+    if (pthread_mutex_trylock(&gles_mu) == 0) return;
     if (!gles_mu_prof) {
-        pthread_mutex_lock(&gles_mu);
+        gles_mu_block();
         return;
     }
-    if (pthread_mutex_trylock(&gles_mu) == 0) return;
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
-    pthread_mutex_lock(&gles_mu);
+    gles_mu_block();
     clock_gettime(CLOCK_MONOTONIC, &b);
     gles_mu_wait_ns += (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ull + (uint64_t)b.tv_nsec - (uint64_t)a.tv_nsec;
     gles_mu_wait_n++;

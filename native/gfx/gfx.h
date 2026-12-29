@@ -17,6 +17,15 @@
 #include "mem/guest_mem.h"   // ios-web: surfaces are MemObject frames (UserClientHost::map_object)
 #endif
 
+// GL bridge on an EGL host (native/gles/src/egl_present.h): until the presents made so far are in their surfaces'
+// memory. Before the host reads such memory or lets a guest read it, and not under Gfx::mu. Weak: absent elsewhere.
+#if defined(IOS_USER_GLES) && !defined(__APPLE__)
+extern "C" void gles_ios_settle(void) __attribute__((weak));
+static inline void settle_presents() { if (gles_ios_settle) gles_ios_settle(); }
+#else
+static inline void settle_presents() {}
+#endif
+
 namespace gfx {
 
 // iPhone OS 1.x/2.x backlight: SpringBoard sets DisplayBrightnessFactor 0 on its HID services when it turns the

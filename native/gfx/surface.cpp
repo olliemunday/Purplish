@@ -723,6 +723,7 @@ uint32_t paceSerial(const Surface& s) {
 }
 
 void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
+    settle_presents();
     perf::swap_begin();
 #ifndef IOS_USER_COOPERATIVE
     kern::qos::note_swap();   // R5b: the composing task (backboardd / SpringBoard) goes user-interactive

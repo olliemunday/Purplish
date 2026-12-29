@@ -76,7 +76,7 @@
  * IOSurface lock, the glReadPixels, the row copy into guest memory, and how many took the IOSurface
  * path (FAST) or the readback (SLOW). gles_mu_wait_*: time callers waited to take gles_mu. */
 enum { GP_CALL, GP_WB, GP_WB_READ, GP_SWAP, GP_WB_COPY, GP_UP, GP_CHG, GP_FLUSH, GP_FIN, GP_IOS_WB, GP_IOS_CONV, GP_LOCK, GP_HIT, GP_ROT, GP_MISS,
-       GP_PRES, GP_PRES_FIN, GP_PRES_LOCK, GP_PRES_READ, GP_PRES_COPY, GP_PRES_FAST, GP_PRES_SLOW, GP_N };
+       GP_PRES, GP_PRES_FIN, GP_PRES_LOCK, GP_PRES_READ, GP_PRES_COPY, GP_PRES_FAST, GP_PRES_SLOW, GP_PRES_LATER, GP_N };
 static int gp_on = -1;
 static uint64_t gp_ns[GP_N], gp_cnt[GP_N], gp_wb_px, gp_up_px;
 static uint64_t gp_slot_ns[8192], gp_slot_n[8192];
@@ -546,6 +546,12 @@ static uint64_t gles_check_epoch = 1;
  * every cover at every draw: half of backboardd's composite thread). */
 static int gles_recheck_on = -1;
 static inline void gles_epoch_bump(void) { __atomic_add_fetch(&gles_check_epoch, 1, __ATOMIC_RELAXED); }
+#ifdef GLES_HOST_EGL
+#include "../src/egl_present.h"
+static inline void gles_presents_settle(void) { gles_egl_presents_settle(); }
+#else
+static inline void gles_presents_settle(void) {}
+#endif
 void gles_ios_surface_written(void) { gles_epoch_bump(); }
 #define GLES_SURFACE_SNAP_BYTES 36
 QEMU_BUILD_BUG_ON(offsetof(GLESSurface, dirty) >= GLES_SURFACE_SNAP_BYTES ||
@@ -661,6 +667,17 @@ typedef struct {
      * GPU and read out of the IOSurface instead of by glReadPixels. */
     struct { void *ios; GLuint tex, fbo; uint32_t w, h, stride; uint64_t used; } wb[4];
     void *wb_ios;               /* the entry the last copy went to */
+#ifdef GLES_HOST_EGL
+    /* Presents finished by the worker (egl_present.h): textures the frames are handed over in, and the number of
+     * the present each is busy with. */
+    struct {
+        GLuint tex, fbo;
+        uint32_t w, h;
+        uint64_t busy;
+    } later[2];
+    unsigned later_next;
+    bool later_broken;
+#endif
     uint32_t wb_stride;
     uint64_t wb_clock;
     bool wb_broken;
@@ -4088,7 +4105,7 @@ bool gles_mu_drop_for_wait(void);
 void gles_mu_retake(bool dropped);
 extern void (*gles_wait_hook)(int begin);   /* src/host.cpp */
 
-/* glFinish of a present: a sleep of the calling guest thread. */
+/* glFinish of a present, or the guest's own: a sleep of the calling guest thread. */
 static void gles_finish_wait(void)
 {
     void (*hook)(int) = gles_wait_hook;
@@ -4727,6 +4744,100 @@ static void gles_present_verify(uint32_t w, uint32_t h)
 static int gles_present_staged(CPUState *cpu, const GLESSurface *dst, uint32_t stride, uint32_t rw, uint32_t rh);
 #endif
 
+static void gles_texture_begin(void);
+#ifdef GLES_HOST_EGL
+/*
+ * A present whose wait for the GPU and read-back are left to the worker (egl_present.h): the drawable is copied on
+ * the GPU, turned the surface's way up, into a texture that goes there with the hold on the surface's memory. False:
+ * not done, the caller reads back. PURPLISH_GL_LATER: 0 off, 2 reads back as well and compares.
+ */
+static bool gles_present_later(CPUState *cpu, GLESSurface *dst, uint32_t stride, uint32_t rw, uint32_t rh)
+{
+    static int mode = -1;
+    GLint read, draw;
+    GLboolean scissor, mask[4];
+    GLenum error;
+    unsigned i;
+
+    if (mode < 0) {
+        const char *e = getenv("PURPLISH_GL_LATER");
+        mode = getenv("IT_GLES_DUMP_DIR") ? 0 : e ? atoi(e) : 1;
+    }
+    if (!mode || !dst->hold || gh.later_broken || !gles_egl_current_es3()) return false;
+
+    i = gh.later_next++ % ARRAY_SIZE(gh.later);
+    if (!gles_egl_present_done(gh.later[i].busy)) gles_egl_presents_settle();
+    gles_texture_begin();           /* the guest's own errors stay its own */
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    if (gh.later[i].w != rw || gh.later[i].h != rh) {
+        GLint bound;
+        GLenum status;
+
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+        if (gh.later[i].tex) {
+            glDeleteTextures(1, &gh.later[i].tex);
+            glDeleteFramebuffersEXT(1, &gh.later[i].fbo);
+        }
+        gh.later[i].tex = gles_private_name(glIsTexture);
+        glBindTexture(GL_TEXTURE_2D, gh.later[i].tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, rw, rh);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindTexture(GL_TEXTURE_2D, bound);
+        gh.later[i].fbo = gles_private_name(glIsFramebufferEXT);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gh.later[i].fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gh.later[i].tex, 0);
+        status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+        gh.later[i].w = rw;
+        gh.later[i].h = rh;
+        error = glGetError();
+        if (error || status != GL_FRAMEBUFFER_COMPLETE) {
+            fprintf(stderr, "[gles-present] no texture for %ux%u frames (0x%x, 0x%x); presents wait\n", rw, rh, error, status);
+            gh.later_broken = true;
+            return false;
+        }
+    }
+
+    scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    if (scissor) glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, gh.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gh.later[i].fbo);
+    glBlitFramebuffer(0, 0, rw, rh, 0, rh, rw, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    error = glGetError();
+    glColorMask(mask[0], mask[1], mask[2], mask[3]);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+
+    GLESPresentJob job = {
+        .texture = gh.later[i].tex, .width = rw, .height = rh, .pixels = dst->host, .stride = stride,
+        .hold = dst->hold, .unhold = dst->unhold, .owner = cpu->opaque,
+    };
+    if (!error && mode == 2 && (job.check = malloc((size_t)rw * rh * 4))) {
+        if (!gles_read_pixels(0, 0, rw, rh, GL_BGRA, GLES_BGRA_READ_TYPE, 4, 1, job.check, (size_t)rw * rh * 4)) {
+            free(job.check);
+            job.check = NULL;
+        }
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+    if (error || !gles_egl_present_later(&job)) {
+        free(job.check);
+        if (gles_refuse("present:later")) {
+            fprintf(stderr, "[gles-present] %ux%u: copy failed (0x%x); presents wait\n", rw, rh, error);
+        }
+        gh.later_broken = true;
+        return false;
+    }
+    gh.later[i].busy = gles_egl_presents_taken();
+    dst->hold = NULL;               /* the worker's now */
+    if (gp_on > 0) gp_cnt[GP_PRES_LATER]++;
+    return true;
+}
+#endif
+
 /* A row of a present into the drawable's memory: through the hold the call took, else the caller's mapping. */
 static int gles_present_row(CPUState *cpu, const GLESSurface *dst, uint32_t va, const void *src, size_t len)
 {
@@ -4925,6 +5036,17 @@ static int gles_present_to_surface(CPUState *cpu, const GLESSurface *dst, uint32
                 gles_report_progress();
                 return 0;
             }
+        }
+#endif
+
+#ifdef GLES_HOST_EGL
+        if (bpp == 4 && bgra && !gles_swizzle && gles_present_later(cpu, (GLESSurface *)dst, stride, rw, rh)) {
+            gh.presents++;
+            gles_frame_end();
+            gles_note_scene();
+            gles_note_frame_gap();
+            gles_report_progress();
+            return 0;
         }
 #endif
 
@@ -6298,6 +6420,7 @@ static bool gles_surface_read(CPUState *cpu, uint32_t base, uint32_t stride,
                               unsigned rows, unsigned rowbytes, uint8_t *dst)
 {
     if (!gles_surface_range(base, stride, rows, rowbytes)) return false;
+    gles_presents_settle();
     for (unsigned row = 0; row < rows; row++) {
         if (gles_guest_rw(cpu, base + row * stride,
                                 dst + (size_t)row * rowbytes, rowbytes, 0)) {
@@ -6345,6 +6468,7 @@ static bool gles_surface_nv12(unsigned w, unsigned h, uint32_t format,
 static bool gles_surface_plane(CPUState *cpu, const GLESSurface *s, uint32_t va, uint32_t stride,
                                unsigned rows, unsigned rowbytes, uint8_t *dst)
 {
+    gles_presents_settle();
     if (!s->hold) return gles_surface_read(cpu, va, stride, rows, rowbytes, dst);
     for (unsigned row = 0; row < rows; row++) {
         memcpy(dst + (size_t)row * rowbytes, s->host + (va - s->base) + (size_t)row * stride, rowbytes);
@@ -11490,7 +11614,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
     }
 
     case GLES_SLOT_FINISH:
-        glFinish();
+        gles_finish_wait();
         return gles_sync_surface(cpu) ? -1 : gles_surface_flush(cpu, 0);
 
     case GLES_SLOT_FLUSH: {
@@ -12168,6 +12292,14 @@ static void gles_context_free(GLESHost *state)
         }
         gles_eagl2_release(state->drawable_ios);    /* after its texture, above */
 #endif
+#ifdef GLES_HOST_EGL
+        for (unsigned i = 0; i < ARRAY_SIZE(state->later); i++) {
+            if (!state->later[i].tex) continue;
+            if (!gles_egl_present_done(state->later[i].busy)) gles_egl_presents_settle();
+            glDeleteFramebuffersEXT(1, &state->later[i].fbo);
+            glDeleteTextures(1, &state->later[i].tex);
+        }
+#endif
         glDeleteRenderbuffersEXT(1, &state->depth);
         CGLSetCurrentContext(NULL);
         CGLReleaseContext(state->cgl);
@@ -12476,15 +12608,20 @@ int64_t gles_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t argc
                 gp_slot_ns[best] = 0;
                 if (used >= sizeof top) break;
             }
+            uint64_t later_work = 0, later_wait = 0;
+#ifdef GLES_HOST_EGL
+            gles_egl_presents_stats(&later_work, &later_wait);
+#endif
 #define GPF(k) gp_ns[k] / 1e6, (unsigned long long)gp_cnt[k]
             fprintf(stderr, "[glprof] t=%.3f call=%.1f/%llu wb=%.1f/%llu read=%.1f/%llu swap=%.1f/%llu copy=%.1f/%llu "
                     "up=%.1f/%llu chg=%.1f/%llu flush=%.1f/%llu fin=%.1f/%llu ios_wb=%.1f/%llu stage=%.1f/%llu lock=%.1f/%llu bind_hit=%llu shadow_hit=%llu miss=%llu wb_mpx=%.2f up_mpx=%.2f "
-                    "pres=%.1f/%llu pres_fin=%.1f/%llu pres_lock=%.1f/%llu pres_read=%.1f/%llu pres_copy=%.1f/%llu pres_fast=%llu pres_slow=%llu mu=%.1f/%llu top=%s\n",
+                    "pres=%.1f/%llu pres_fin=%.1f/%llu pres_lock=%.1f/%llu pres_read=%.1f/%llu pres_copy=%.1f/%llu pres_fast=%llu pres_slow=%llu pres_later=%llu later_work=%.1f later_wait=%.1f mu=%.1f/%llu top=%s\n",
                     gp_t(), GPF(GP_CALL), GPF(GP_WB), GPF(GP_WB_READ), GPF(GP_SWAP), GPF(GP_WB_COPY), GPF(GP_UP), GPF(GP_CHG),
                     GPF(GP_FLUSH), GPF(GP_FIN), GPF(GP_IOS_WB), GPF(GP_IOS_CONV), GPF(GP_LOCK), (unsigned long long)gp_cnt[GP_HIT],
                     (unsigned long long)gp_cnt[GP_ROT], (unsigned long long)gp_cnt[GP_MISS], gp_wb_px / 1e6, gp_up_px / 1e6,
                     GPF(GP_PRES), GPF(GP_PRES_FIN), GPF(GP_PRES_LOCK), GPF(GP_PRES_READ), GPF(GP_PRES_COPY),
                     (unsigned long long)gp_cnt[GP_PRES_FAST], (unsigned long long)gp_cnt[GP_PRES_SLOW],
+                    (unsigned long long)gp_cnt[GP_PRES_LATER], later_work / 1e6, later_wait / 1e6,
                     gles_mu_wait_ns / 1e6, (unsigned long long)gles_mu_wait_n, top);
 #undef GPF
             {

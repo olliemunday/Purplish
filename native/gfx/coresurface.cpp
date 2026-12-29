@@ -326,6 +326,7 @@ struct CoreSurfaceClient : UserClient {
             }
             case 2: {  // lock{id, options} -> info
                 if (stInSize < 8) return kIOReturnBadArgument;
+                settle_presents();
                 std::lock_guard<std::mutex> lk(g->mu);   // held as in the v3+ lock path (infoOut)
                 auto s = g->find(get32(in));
                 if (!s) return kIOReturnNotFound;
@@ -451,6 +452,7 @@ struct CoreSurfaceClient : UserClient {
             }
             case 2: case 4: {  // lock / lockPlane {id, options, x}
                 if (stInSize < 12) return kIOReturnBadArgument;
+                settle_presents();
                 std::lock_guard<std::mutex> lk(g->mu);
                 auto s = g->find(get32(in));
                 if (!s) return kIOReturnNotFound;

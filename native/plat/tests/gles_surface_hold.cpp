@@ -18,6 +18,18 @@
 #include "hw/arm/guest-services/gles.h"  // GLES_ID_*, GLES_OP_*, surface FourCCs
 #include "mem/guest_mem.h"
 
+// On an EGL host a present comes back before its frame is in the surface; readers of the memory wait here
+// (gles/src/egl_present.h).
+#ifndef __APPLE__
+extern "C" void gles_ios_settle(void) __attribute__((weak));
+extern "C" uint64_t gles_egl_presents_taken(void) __attribute__((weak));
+static void settle() { if (gles_ios_settle) gles_ios_settle(); }
+static int64_t finished_later() { return gles_egl_presents_taken ? (int64_t)gles_egl_presents_taken() : -1; }
+#else
+static void settle() {}
+static int64_t finished_later() { return -1; }
+#endif
+
 // What surface.cpp calls outside the surfaces: nothing is presented or paced here.
 namespace gfx { void set_vsync_hz(double) {} }
 namespace kern::qos {
@@ -355,7 +367,59 @@ int main() {
         gl(GLES_ID_glClearColor, {F(0), F(0), F(1), F(1)});
         gl(GLES_ID_glClear, {COLOR_BUFFER_BIT});
         int64_t r = gl(GLES_OP_PRESENT_SURFACE, {drawable.va, kSide * 4, kSide, kSide, GLES_SURFACE_BGRA32});
+        settle();
         check("present: the frame reaches the drawable", r == 0 && pixel(drawable) == kBlue, pixel(drawable));
+
+        // Frames one after another into two surfaces, the lower half of each another colour (a scissored clear,
+        // whose scissor stays on): every frame whole and the right way up in its own surface.
+        Surf other = create(151, kRed);
+        gl(GLES_ID_glScissor, {0, 0, kSide, kSide / 2});   // GL's lower half
+        int64_t bad = 0, error = 0;
+        for (int i = 0; i < 40; i++) {
+            Surf& to = i & 1 ? other : drawable;
+            gl(GLES_ID_glDisable, {0x0C11 /* SCISSOR_TEST */});
+            gl(GLES_ID_glClearColor, {F(i & 2 ? 1 : 0), F(0), F(i & 2 ? 0 : 1), F(1)});
+            gl(GLES_ID_glClear, {COLOR_BUFFER_BIT});
+            gl(GLES_ID_glEnable, {0x0C11});
+            gl(GLES_ID_glClearColor, {F(0), F(1), F(0), F(1)});
+            gl(GLES_ID_glClear, {COLOR_BUFFER_BIT});
+            if (i & 4) gl(GLES_ID_glColorMask, {0, uint32_t(i & 1), 0, 0});   // what a game leaves behind is not the frame's
+            if (i == 10) gl(GLES_ID_glEnable, {0xdead});            // nor is an error of its own the present's
+            r |= gl(GLES_OP_PRESENT_SURFACE, {to.va, kSide * 4, kSide, kSide, GLES_SURFACE_BGRA32});
+            gl(GLES_ID_glColorMask, {1, 1, 1, 1});
+            if (i == 11) error = gl(GLES_ID_glGetError, {});
+            if (i % 5) continue;   // the others: the next frame comes while this one is on its way
+            settle();
+            const uint32_t top = i & 2 ? kRed : kBlue;
+            for (uint32_t y = 0; y < kSide; y++)
+                for (uint32_t x = 0; x < kSide; x++) {
+                    uint32_t px = 0;
+                    g_mem->read(to.va + (y * kSide + x) * 4, &px, 4);
+                    bad += px != (y < kSide / 2 ? top : kGreen);
+                }
+        }
+        check("present: frames in a row, each whole and upright", r == 0 && bad == 0, (uint32_t)bad);
+        check("present: the guest's own GL error stays for it", error == 0x0500 /* INVALID_ENUM */, (uint32_t)error);
+        check("present: none of them kept the caller waiting", finished_later() < 0 || finished_later() == 41, (uint32_t)finished_later());
+        gl(GLES_ID_glDisable, {0x0C11});
+
+        // A layer without alpha (RGB565): whatever alpha is drawn, the surface gets 255.
+        gl(GLES_OP_DRAWABLE_STORAGE, {kSide, kSide, 0x8D62});
+        gl(GLES_ID_glClearColor, {F(0), F(1), F(0), F(0)});
+        gl(GLES_ID_glClear, {COLOR_BUFFER_BIT});
+        r = gl(GLES_OP_PRESENT_SURFACE, {drawable.va, kSide * 4, kSide, kSide, GLES_SURFACE_BGRA32});
+        settle();
+        check("present: a drawable without alpha gives 255", r == 0 && pixel(drawable) == kGreen, pixel(drawable));
+        gl(GLES_OP_DRAWABLE_STORAGE, {kSide, kSide, 0x8058 /* RGBA8 */});
+
+        // The surface goes while a frame for it is on its way: that writes to the memory it holds, no one else's.
+        gl(GLES_ID_glClearColor, {F(0), F(0), F(1), F(1)});
+        gl(GLES_ID_glClear, {COLOR_BUFFER_BIT});
+        gl(GLES_OP_PRESENT_SURFACE, {other.va, kSide * 4, kSide, kSide, GLES_SURFACE_BGRA32});
+        std::weak_ptr<void> gone = release(other);
+        settle();
+        for (int i = 0; i < 200 && !gone.expired(); i++) usleep(1000);
+        check("present: a surface released meanwhile is freed after it", gone.expired());
         release(drawable);
     }
     {   // the reference goes with a rebind, a detach and a delete, however often it was bound

@@ -431,6 +431,7 @@ struct AccelClient : UserClient {
     }
     int externalMethod(uint32_t sel, const uint64_t* in, uint32_t nin, const void* sin, size_t sinSize, uint64_t* out, uint32_t* nout,
                        void* sout, size_t* soutSize) override {
+        settle_presents();
         int rc = kIOReturnSuccess;
         if (sel == 6 && *nout >= 1) { out[0] = 1; *nout = 1; }
         else *nout = 0;

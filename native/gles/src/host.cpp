@@ -1,6 +1,7 @@
 // gles::Host: the qemu_call_t trap for ios-user. What qemu-ios's machine code does in
 // ipad1_qemu_call for the three GL call numbers. GPL-2.0-or-later (vendor/COPYING).
 #include "../../plat/frame_hint.h"
+#include "egl_present.h"
 #include "../gles_host.h"
 
 #include <atomic>
@@ -139,6 +140,9 @@ bool Host::handle_call(const GuestMemory& mem, uint32_t guest_call) {
     int64_t retval = 0, error = 0;
     switch (number) {
     case kCallGles: {
+#ifdef GLES_HOST_EGL
+        gles_ios_settle_for(mem.opaque);   // another task's present may still be on its way into memory (egl_present.h)
+#endif
         if (auto* ph = gles_present_hook) {
             uint32_t op;
             memcpy(&op, q + 4, 4);
