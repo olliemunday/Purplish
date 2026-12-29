@@ -49,6 +49,8 @@ struct Status {
     uint64_t presented = 0;           // pictures put in the app's window
     uint32_t wanted = 0;
     std::string error;
+    uint64_t gl = 0;                  // guest GL frames presented (Show FPS)
+    uint64_t memory = 0, jit_used = 0, jit_size = 0;   // bytes, while the app watches them (Performance Monitor)
 };
 
 // The whole object and its NUL, or nothing: returns the length, or the size needed if n is too small.
@@ -62,12 +64,13 @@ inline size_t status_json(const Status& s, char* buf, size_t n) {
             e += u;
         } else e += (char)c;
     }
-    char head[192];
+    char head[320];
     snprintf(head, sizeof head,
              "{\"phase\":\"%s\",\"width\":%d,\"height\":%d,\"lit\":%s,\"frames\":%llu,\"presented\":%llu,"
-             "\"wanted\":%u,\"error\":\"",
+             "\"wanted\":%u,\"gl\":%llu,\"memory\":%llu,\"jitUsed\":%llu,\"jitSize\":%llu,\"error\":\"",
              s.phase, s.width, s.height, s.lit ? "true" : "false", (unsigned long long)s.frames,
-             (unsigned long long)s.presented, s.wanted);
+             (unsigned long long)s.presented, s.wanted, (unsigned long long)s.gl, (unsigned long long)s.memory,
+             (unsigned long long)s.jit_used, (unsigned long long)s.jit_size);
     const std::string all = head + e + "\"}";
     if (all.size() < n) {
         std::memcpy(buf, all.c_str(), all.size() + 1);

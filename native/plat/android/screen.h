@@ -13,6 +13,7 @@ public:
     // Both return when done: the old window is out of use, or no GL call follows.
     virtual void set_window(ANativeWindow* window) = 0;   // takes a reference of its own; NULL: none
     virtual void set_active(bool active) = 0;
+    virtual void set_upscale(bool sharp, float stops) = 0;   // stops: 0 is the sharpest
     virtual void stats(bool& lit, uint64_t& frames, uint64_t& shown) = 0;
 
 protected:

@@ -62,7 +62,7 @@ Licence text: `legal/dynarmic.txt`
 - Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
 - Source: https://github.com/GPUOpen-Effects/FidelityFX-FSR
 
-Sharp upscaling is a Metal port of its EASU and RCAS shaders.
+Sharp upscaling is a port of its EASU and RCAS shaders, to Metal and to OpenGL ES.
 
 Licence text: `legal/AMD-FSR.txt`
 

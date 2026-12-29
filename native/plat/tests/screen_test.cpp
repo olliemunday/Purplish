@@ -60,11 +60,11 @@ int main() {
     {
         purplish_app::Status s;
         s.phase = "running", s.width = 640, s.height = 1136, s.lit = true, s.frames = 123, s.presented = 120;
-        s.wanted = 1;
+        s.wanted = 1, s.gl = 7, s.memory = 3000000000, s.jit_used = 5, s.jit_size = 6;
         const std::string want =
             "{\"phase\":\"running\",\"width\":640,\"height\":1136,\"lit\":true,\"frames\":123,\"presented\":120,"
-            "\"wanted\":1,\"error\":\"\"}";
-        char buf[256];
+            "\"wanted\":1,\"gl\":7,\"memory\":3000000000,\"jitUsed\":5,\"jitSize\":6,\"error\":\"\"}";
+        char buf[400];
         CHECK(purplish_app::status_json(s, buf, sizeof buf) == want.size() && buf == want, "status: %s", buf);
         CHECK(purplish_app::status_json(s, buf, want.size() + 1) == want.size() && buf == want, "exact fit");
         CHECK(purplish_app::status_json(s, buf, want.size()) == want.size() + 1 && !buf[0], "one short: nothing");

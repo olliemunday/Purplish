@@ -11,6 +11,7 @@
     purplish_app_wanted;
     purplish_app_set_active;
     purplish_app_in_call;
+    purplish_app_set_option;
     purplish_app_trim_memory;
     purplish_app_status;
     purplish_app_before_boot;

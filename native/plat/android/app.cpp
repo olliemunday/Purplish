@@ -3,6 +3,7 @@
 #include "plat/android/app.h"
 
 #include <android/native_window.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -23,6 +24,8 @@ extern "C" void gles_host_set_app_active(int active);   // gles/src/host.cpp: th
 extern "C" int ios_user_memory_pressure(const char* why);   // main.cpp
 // Sound out and the microphone (audio/, T71): pause while the app is not active, carry on after. Defined there.
 extern "C" void purplish_audio_set_active(bool active) __attribute__((weak));
+extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t* size) __attribute__((weak));
+extern "C" uint64_t gles_present_frames __attribute__((weak));
 
 namespace {
 
@@ -32,6 +35,9 @@ std::mutex g_life, g_mu;
 ANativeWindow* g_window;                  // g_life
 bool g_active = true;                     // g_life
 bool g_in_call = false;                   // g_life
+bool g_sharp = true;                      // g_life
+float g_stops = 0.2f;                     // g_life
+std::atomic<bool> g_monitor{false};
 bool g_stopping;                          // g_life: iOS is shutting down, its GL calls have to return
 uint32_t g_actives;                       // g_life: counts set_active, to drop a late gate that is out of date
 purplish_app::Renderer* g_renderer;       // written under both, read under either
@@ -59,6 +65,7 @@ void attach(Renderer* r, const host::DisplayCallbacks& cb, int width, int height
         ringer = g_ringer, percent = g_percent, charging = g_charging, external = g_external;
     }
     r->set_active(g_active);
+    r->set_upscale(g_sharp, g_stops);
     r->set_window(g_window);
     if (ringer >= 0 && cb.button) cb.button(host::Button::Ringer, ringer != 0);
     if (percent >= 0 && cb.battery) cb.battery(percent, charging, external);
@@ -206,6 +213,19 @@ void purplish_app_trim_memory(int level) {
     }).detach();
 }
 
+void purplish_app_set_option(const char* name, const char* value) {
+    const std::string n = name ? name : "", v = value ? value : "";
+    if (n == "monitor") g_monitor = v == "1";
+    if (n != "upscale") return;
+    std::lock_guard<std::mutex> life(g_life);
+    if (v == "smooth") g_sharp = false;
+    else if (v == "low") g_sharp = true, g_stops = 1.0f;
+    else if (v == "medium") g_sharp = true, g_stops = 0.2f;
+    else if (v == "high") g_sharp = true, g_stops = 0.0f;
+    else return;
+    if (g_renderer) g_renderer->set_upscale(g_sharp, g_stops);
+}
+
 size_t purplish_app_status(char* buf, size_t n) {
     purplish_app::Status s;
     {
@@ -216,6 +236,16 @@ size_t purplish_app_status(char* buf, size_t n) {
         s.phase = g_ended ? "ended" : !g_attached ? "starting" : s.lit ? "running" : "booting";
     }
     s.wanted = purplish_app_wanted();
+    if (&gles_present_frames) s.gl = __atomic_load_n(&gles_present_frames, __ATOMIC_RELAXED);
+    if (g_monitor) {
+        if (FILE* f = fopen("/proc/self/statm", "re")) {
+            unsigned long long all = 0, here = 0;
+            if (fscanf(f, "%llu %llu", &all, &here) == 2) s.memory = here * (unsigned long long)sysconf(_SC_PAGESIZE);
+            fclose(f);
+        }
+        size_t live = 0, high = 0, size = 0;
+        if (purplish_jit_pool_usage && purplish_jit_pool_usage(&live, &high, &size)) s.jit_used = live, s.jit_size = size;
+    }
     return purplish_app::status_json(s, buf, n);
 }
 

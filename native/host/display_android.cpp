@@ -8,7 +8,7 @@
 // dropped, as if it had been lost.
 // Pixels are 0xXXRRGGBB words (B,G,R,x in memory): uploaded as RGBA, swapped in the shader.
 #include <EGL/egl.h>
-#include <GLES2/gl2.h>
+#include <GLES3/gl3.h>
 #include <android/choreographer.h>
 #include <android/looper.h>
 #include <android/native_window.h>
@@ -27,6 +27,7 @@
 
 #include "host/display.h"
 #include "host/sensors_android.h"
+#include "host/upscale_gl.h"
 #include "plat/android/screen.h"
 #include "plat/android/screen_logic.h"
 
@@ -155,6 +156,11 @@ public:
     void stats(bool& lit, uint64_t& frames, uint64_t& shown) override {
         lit = lit_, frames = presented_, shown = shown_;
     }
+    void set_upscale(bool sharp, float stops) override {
+        stops_ = stops, sharp_ = sharp;
+        dirty_ = true;
+        if (showing_.load()) ALooper_wake(looper_);
+    }
 
 private:
     // Hands the thread what changed and waits until it has taken it.
@@ -252,6 +258,7 @@ private:
         }
         context_ = EGL_NO_CONTEXT;
         tex_ = program_ = 0;
+        upscale_.lost();
         tex_w_ = tex_h_ = 0;
         uploaded_ = 0;
     }
@@ -271,8 +278,12 @@ private:
             dpy_ = d;
         }
         if (context_ == EGL_NO_CONTEXT) {
-            const EGLint es2[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-            context_ = eglCreateContext(dpy_, config_, EGL_NO_CONTEXT, es2);
+            for (EGLint version : {3, 2}) {
+                const EGLint es[] = {EGL_CONTEXT_CLIENT_VERSION, version, EGL_NONE};
+                context_ = eglCreateContext(dpy_, config_, EGL_NO_CONTEXT, es);
+                es3_ = version == 3;
+                if (context_ != EGL_NO_CONTEXT) break;
+            }
             if (context_ == EGL_NO_CONTEXT) return fail("no context");
         }
         if (surface_ == EGL_NO_SURFACE) {
@@ -324,7 +335,7 @@ private:
             seq = seq_, w = w_, h = h_;
         }
         if (w != tex_w_ || h != tex_h_) {
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, frames_[i].data());
+            glTexImage2D(GL_TEXTURE_2D, 0, tex_format_, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, frames_[i].data());
             tex_w_ = w, tex_h_ = h;
         } else {
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, frames_[i].data());
@@ -339,14 +350,31 @@ private:
     }
     void draw() {
         if (!ensure_egl()) return;   // tried again with the next frame or window
-        upload();
         EGLint w = 0, h = 0;
         eglQuerySurface(dpy_, surface_, EGL_WIDTH, &w);
         eglQuerySurface(dpy_, surface_, EGL_HEIGHT, &h);
+        const bool scale = es3_ && upscale_.ready();
+        int from_w, from_h;
+        {
+            std::lock_guard<std::mutex> lk(frame_mu_);
+            from_w = w_, from_h = h_;
+        }
+        const bool sharp = host::UpscaleGl::wants_sharp(sharp_, from_w, from_h, w, h);
+        const GLint format = scale ? host::UpscaleGl::format(sharp) : GL_RGBA;
+        if (format != tex_format_) tex_format_ = format, tex_w_ = tex_h_ = 0, uploaded_ = 0;   // the picture again
+        glBindTexture(GL_TEXTURE_2D, tex_);
+        upload();
         static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
-        glViewport(0, 0, w, h);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (scale) {
+            glDisableVertexAttribArray(0);
+            upscale_.draw(tex_, tex_w_, tex_h_, w, h, sharp, stops_);
+        } else {
+            glUseProgram(program_);
+            glViewport(0, 0, w, h);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
         if (!eglSwapBuffers(dpy_, surface_)) {
             fail("eglSwapBuffers");   // a lost context, or the window's surface is gone: made anew
             if (++retries_ <= 3) dirty_ = true, ALooper_wake(looper_);
@@ -385,6 +413,8 @@ private:
     uint64_t seq_ = 1;
     std::atomic<uint64_t> presented_{0}, shown_{0};
     std::atomic<bool> lit_{false}, dirty_{false}, showing_{false};
+    std::atomic<bool> sharp_{true};
+    std::atomic<float> stops_{0.2f};
 
     // the app's side: mu_
     std::mutex mu_;
@@ -402,6 +432,9 @@ private:
     EGLContext context_ = EGL_NO_CONTEXT;
     EGLSurface surface_ = EGL_NO_SURFACE;
     GLuint program_ = 0, tex_ = 0;
+    host::UpscaleGl upscale_;
+    bool es3_ = false;
+    GLint tex_format_ = GL_RGBA;
     int tex_w_ = 0, tex_h_ = 0, drawn_w_ = 0, drawn_h_ = 0, retries_ = 0;
     unsigned errors_ = 0;
     uint64_t uploaded_ = 0, uploads_ = 0, callbacks_ = 0, ticks_ = 0, lose_every_ = 0;

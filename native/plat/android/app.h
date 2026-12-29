@@ -41,6 +41,10 @@ PURPLISH_APP uint32_t purplish_app_wanted(void);
 PURPLISH_APP void purplish_app_set_active(bool active);
 // true: a phone call rings or runs. Sound out and the microphone are paused then too; the picture goes on.
 PURPLISH_APP void purplish_app_in_call(bool call);
+// A setting that applies at once, at any time; an unknown name or value is ignored.
+//   upscale: smooth, low, medium or high (the last three: FSR, by sharpness). At the start: medium.
+//   monitor: 1 to have memory, jitUsed and jitSize in the status, else 0.
+PURPLISH_APP void purplish_app_set_option(const char* name, const char* value);
 PURPLISH_APP void purplish_app_trim_memory(int level);   // ComponentCallbacks2's level
 
 // One JSON object, always whole: {"phase":"starting|booting|running|ended","width":640,"height":1136,"lit":true,
