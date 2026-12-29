@@ -36,10 +36,11 @@ fun SettingsScreen(model: AppModel, page: String) = when (page.substringBefore('
 @Composable
 private fun Start(model: AppModel) {
     val context = LocalContext.current
-    val running = model.catalog?.find(model.runningId)
+    // The device this is about: the running one, else the one the first screen shows.
+    val ios = model.catalog?.find(model.runningId) ?: model.pickedKind?.let(model::iosOf)
     Page("Settings", onBack = model::pop) {
-        if (running != null) Section(running.title) {
-            Line("Files", onClick = { model.push("files:${running.id} /") }, opens = true)
+        if (ios != null && (ios.onPhone || ios.id == model.runningId)) Section {
+            Line("${ios.name} ${ios.version} Settings", "Files, storage, erase", onClick = { model.push("manage:${ios.id}") }, opens = true)
         }
         Section {
             Line("Interface", "How the phone is shown, buttons", onClick = { model.push("settings:interface") }, opens = true)
@@ -114,9 +115,10 @@ private fun Graphics(model: AppModel) {
 @Composable
 private fun Storage(model: AppModel) {
     val catalog = model.catalog
+    val pick = rememberPicker(model::picked)
     val mine = catalog?.devices.orEmpty().filter { it.totalBytes > 0 }.sortedByDescending { it.totalBytes }
     Page("Storage", onBack = model::pop) {
-        if (mine.isEmpty()) Note("No iOS is installed.", Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+        if (mine.isEmpty()) Note("No iOS is installed.", Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp))
         else {
             Section(footer = if (catalog == null) "" else "${size(catalog.freeBytes)} free on this device") {
                 Line("Total", end = { Note(size(mine.sumOf { it.totalBytes })) })
@@ -128,6 +130,9 @@ private fun Storage(model: AppModel) {
                         end = { Note(size(ios.totalBytes)) })
                 }
             }
+        }
+        Section(footer = "An IPSW file you already have. Purplish finds out which device it is for.") {
+            Line("Add from IPSW File", onClick = pick, opens = true)
         }
     }
 }

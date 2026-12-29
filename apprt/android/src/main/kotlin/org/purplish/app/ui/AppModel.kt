@@ -148,7 +148,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     private fun sendOptions() = core.setOptions(mapOf("upscale" to sharpness, "fps" to (if (showFps) "1" else "0"),
         "monitor" to (if (showMonitor) "1" else "0"), "finger" to (if (fingerKnown) "1" else "0")))
 
-    // ---- where the person is: "list", "all", "add:<id>", "file:<uri>", "job", "manage:<id>", "phone:<id>", "settings:<page>"
+    // ---- where the person is: "list", "add:<id>", "file:<uri>", "job", "manage:<id>", "phone:<id>", "settings:<page>"
 
     var stack by mutableStateOf<List<String>>(saved.get<ArrayList<String>>(STACK) ?: listOf("list"))
         private set

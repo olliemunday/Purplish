@@ -9,9 +9,8 @@ import android.hardware.SensorManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,25 +22,21 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -61,29 +56,37 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import org.purplish.app.stage.PhoneKind
 import org.purplish.app.stage.Stage
-import kotlinx.coroutines.delay
 
 /**
- * The first screen: the devices in a row, one in the middle to look at, and under it what can be done with it
- * (DevicePickerPanel in ui/Sources/Phone3D.swift). All iOS versions as a list are behind the button beside Settings.
+ * The first screen: the devices in a row that goes round, one in the middle to look at, and under it what can be done
+ * with it (DevicePickerPanel in ui/Sources/Phone3D.swift: the same rows, sizes and gaps).
  */
 @Composable
 fun Picker(model: AppModel, view: StageView) {
     val kinds = model.kinds
     val at = kinds.indexOf(model.pickedKind)
     var heading by remember { mutableIntStateOf(0) }   // the device a swipe is about to stop at, from the picked one
-    var panelHeight by remember { mutableIntStateOf(0) }
+    // The panel with nothing to say: a note makes it taller, and the phone is not to move for that.
+    var panelHeight by remember(LocalDensity.current) { mutableIntStateOf(0) }
+    var bannerHeight by remember { mutableIntStateOf(0) }
     val room = rememberRoom()
+    fun kindAt(i: Int): PhoneKind? = if (at < 0 || kinds.isEmpty()) null else kinds[(at + i).mod(kinds.size)]
 
     Lean(view.stage)
     DisposableEffect(view) {
@@ -96,14 +99,15 @@ fun Picker(model: AppModel, view: StageView) {
         }
     }
     fun move(way: Int) {
-        val to = kinds.getOrNull(at + way) ?: return
+        val to = kindAt(way) ?: return
         heading = 0
         view.moved = way
         model.pick(to)
     }
     if (at >= 0) {
-        val row = listOf(at, at - 1, at + 1).map { i ->
-            kinds.getOrNull(i)?.let { Stage.Place(it.spec, model.lookOf(it).model, room.picker(it.spec, panelHeight)) }
+        val sides = kinds.size > 2
+        val row = listOf(kindAt(0), if (sides) kindAt(-1) else null, if (sides) kindAt(1) else null).map { kind ->
+            kind?.let { Stage.Place(it.spec, model.lookOf(it).model, room.picker(it.spec, panelHeight + bannerHeight)) }
         }
         SideEffect {
             view.onPick = ::move
@@ -120,69 +124,83 @@ fun Picker(model: AppModel, view: StageView) {
 
         val catalog = model.catalog
         val job = model.job
-        Column(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.safeDrawing).padding(12.dp)
-            .widthIn(max = 420.dp).fillMaxWidth().onSizeChanged { panelHeight = it.height }) {
-          // One that is not this device's: a file not recognised yet, or the person has gone on to another.
-          if ((job.active || job.state == Job.FAILED) && job.device != kinds.getOrNull(at)?.let(model::iosOf)?.id) JobBanner(model)
-          Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-            Column(Modifier.heightIn(min = 208.dp).padding(16.dp, 12.dp, 16.dp, 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally) {
-                val kind = kinds.getOrNull(at + heading) ?: kinds.getOrNull(at)
+        Column(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(start = 16.dp, end = 16.dp, bottom = StageRoom.PANEL_GAP.dp).widthIn(max = 420.dp).fillMaxWidth()) {
+            // One that is not this device's: a file not recognised yet, or the person has gone on to another.
+            val banner = (job.active || job.state == Job.FAILED) && job.device != kindAt(0)?.let(model::iosOf)?.id
+            if (banner) Box(Modifier.onSizeChanged { bannerHeight = it.height }) { JobBanner(model) }
+            else SideEffect { bannerHeight = 0 }
+            Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                val kind = kindAt(heading)
                 val ios = kind?.let(model::iosOf)
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    if (ios != null) Versions(model, kind, ios)
-                    Spacer(Modifier.weight(1f))
-                    IconButton({ model.push("all") }) { Icon(Icons.AutoMirrored.Filled.List, "All iOS Versions") }
-                    IconButton({ model.push("settings") }) { Icon(Icons.Filled.Settings, "Settings") }
-                }
-                if (kind == null || ios == null) {
-                    Spacer(Modifier.weight(1f, fill = false).height(24.dp))
-                    Note(if (catalog == null && model.listFailed) "The list of iOS versions cannot be read. Restart Purplish."
-                         else "Reading the list")
-                    return@Column
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton({ move(-1) }, enabled = at > 0) {
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous device")
+                Column(Modifier.fillMaxWidth().onSizeChanged {
+                    if (ios != null) panelHeight = if (panelHeight == 0) it.height else minOf(panelHeight, it.height)
+                }.padding(start = 14.dp, top = 12.dp, end = 14.dp, bottom = 14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    // The version, the colours and the cog are one line. Many colours sit between the two, few in the middle.
+                    val many = kind != null && kind.looks.size > 4
+                    Box(Modifier.fillMaxWidth().height(36.dp)) {
+                        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+                            if (ios != null) Versions(model, kind, ios)
+                            Box(Modifier.weight(1f), Alignment.Center) { if (many && heading == 0) Colours(model, kind!!) }
+                            Cog { model.push("settings") }
+                        }
+                        if (kind != null && !many && heading == 0) Box(Modifier.align(Alignment.Center)) { Colours(model, kind) }
                     }
-                    Text(ios.name, Modifier.weight(1f).semantics { heading(); liveRegion = LiveRegionMode.Polite },
-                        style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
-                    IconButton({ move(1) }, enabled = at < kinds.lastIndex) {
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next device")
+                    if (kind == null || ios == null) {
+                        Note(if (catalog == null && model.listFailed) "The list of iOS versions cannot be read. Restart Purplish."
+                             else "Reading the list", Modifier.padding(vertical = 24.dp))
+                        return@Column
                     }
+                    Text(ios.name, Modifier.padding(top = 6.dp).semantics {
+                        heading()
+                        liveRegion = LiveRegionMode.Polite
+                        customActions = listOf(CustomAccessibilityAction("Next device") { move(1); true },
+                            CustomAccessibilityAction("Previous device") { move(-1); true })
+                    }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                    Word(model, ios)
+                    Spacer(Modifier.height(12.dp))
+                    Action(model, ios)
                 }
-                Box(Modifier.fillMaxWidth().heightIn(min = 40.dp), Alignment.Center) { Under(model, kind, ios) }
-                Spacer(Modifier.height(8.dp))
-                Action(model, ios)
             }
-          }
         }
     }
 }
 
-/** The colours of a device; or, when something is up with its iOS, a word on that. */
+private val chip = Color.White.copy(alpha = 0.12f)
+
 @Composable
-private fun Under(model: AppModel, kind: PhoneKind, ios: Ios) {
+private fun Cog(onClick: () -> Unit) = Box(Modifier.size(36.dp).clip(CircleShape).background(chip)
+    .clickable(role = Role.Button, onClick = onClick), Alignment.Center) {
+    Icon(Icons.Filled.Settings, "Settings", Modifier.size(20.dp))
+}
+
+/** What the person needs to know before the next step; mostly nothing. */
+@Composable
+private fun Word(model: AppModel, ios: Ios) {
     val job = model.job
+    val bad = ios.state == Ios.BROKEN || job.state == Job.FAILED && job.device == ios.id
     val word = when {
         job.active && job.device == ios.id -> jobLine(job)
         job.state == Job.FAILED && job.device == ios.id -> job.message
         ios.state == Ios.BROKEN -> "This copy is damaged. Delete it, then add it again."
         !ios.onPhone && !ios.buildable -> ios.why
-        else -> ""
+        else -> return
     }
-    if (word.isNotEmpty()) {
-        Text(word, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
-            color = if (ios.state == Ios.BROKEN || job.state == Job.FAILED) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.onSurfaceVariant)
-        return
-    }
+    Text(word, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
+        maxLines = 3, overflow = TextOverflow.Ellipsis,
+        color = if (bad) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+/** The colours of a device, for one that has more than one: the metal, and in it the front. */
+@Composable
+private fun Colours(model: AppModel, kind: PhoneKind) {
     if (kind.looks.size < 2) return
     val now = model.lookOf(kind)
     Row {
-        for (look in kind.looks) Box(Modifier.size(40.dp).selectable(look === now, role = Role.RadioButton) { model.look(kind, look) }
+        for (look in kind.looks) Box(Modifier.width(if (kind.looks.size > 4) 29.dp else 36.dp).height(36.dp)
+            .selectable(look === now, remember { MutableInteractionSource() }, null, role = Role.RadioButton) { model.look(kind, look) }
             .semantics { contentDescription = look.name }, Alignment.Center) {
-            Box(Modifier.size(26.dp).border(1.5.dp, if (look === now) Color.White else Color.Transparent, CircleShape).padding(4.dp)
+            Box(Modifier.size(24.dp).border(1.5.dp, if (look === now) Color.White else Color.Transparent, CircleShape).padding(3.dp)
                 .clip(CircleShape).background(Color(0xFF000000 or look.metal))
                 .border(0.5.dp, Color.White.copy(alpha = 0.25f), CircleShape), Alignment.Center) {
                 Box(Modifier.size(7.dp).clip(CircleShape).background(Color(0xFF000000 or look.front)))
@@ -196,11 +214,11 @@ private fun Under(model: AppModel, kind: PhoneKind, ios: Ios) {
 private fun Versions(model: AppModel, kind: PhoneKind, ios: Ios) {
     var open by remember { mutableStateOf(false) }
     Box {
-        Row(Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(24.dp)).clickable(role = Role.DropdownList) { open = true }
+        Row(Modifier.height(36.dp).clip(CircleShape).background(chip).clickable(role = Role.DropdownList) { open = true }
             .semantics(mergeDescendants = true) { contentDescription = "iOS version ${ios.version}" }
-            .padding(start = 12.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("iOS ${ios.version}", style = MaterialTheme.typography.titleMedium)
-            Icon(Icons.Filled.ArrowDropDown, null)
+            .padding(start = 14.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(ios.version, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.padding(start = 2.dp).size(18.dp))
         }
         DropdownMenu(open, { open = false }) {
             for (v in model.versionsOf(kind)) DropdownMenuItem({
@@ -215,11 +233,6 @@ private fun Versions(model: AppModel, kind: PhoneKind, ios: Ios) {
                     })
                 }
             }, { open = false; model.pick(v) }, trailingIcon = if (v.id == ios.id) ({ Icon(Icons.Filled.Check, "Selected") }) else null)
-            if (ios.onPhone) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                DropdownMenuItem({ Text("Manage iOS ${ios.version}", style = MaterialTheme.typography.bodyLarge) },
-                    { open = false; model.push("manage:${ios.id}") })
-            }
         }
     }
 }
@@ -229,17 +242,18 @@ private fun Versions(model: AppModel, kind: PhoneKind, ios: Ios) {
 private fun Action(model: AppModel, ios: Ios) {
     val job = model.job
     when {
-        job.active && job.device == ios.id -> Column(Modifier.fillMaxWidth()) {
-            FilledTonalButton({ model.push("job") }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Show Progress") }
-            LinearProgressIndicator({ job.fraction }, Modifier.fillMaxWidth().padding(top = 4.dp), gapSize = 0.dp, drawStopIndicator = {})
+        job.active && job.device == ios.id -> Box(Modifier.fillMaxWidth(), Alignment.BottomCenter) {
+            FilledTonalButton({ model.push("job") }, Modifier.fillMaxWidth().heightIn(min = 50.dp)) { Text("Show Progress") }
+            LinearProgressIndicator({ job.fraction }, Modifier.fillMaxWidth().padding(28.dp, 0.dp, 28.dp, 7.dp).height(3.dp),
+                gapSize = 0.dp, drawStopIndicator = {})
         }
         ios.state == Ios.RUNNING || ios.id == model.runningId -> MainButton("Show", { model.boot(ios.id) })
-        ios.state == Ios.READY -> MainButton("Start", { model.boot(ios.id) })
+        ios.state == Ios.READY -> MainButton("Power On", { model.boot(ios.id) })
         ios.state == Ios.BROKEN -> MainButton("Manage", { model.push("manage:${ios.id}") })
         ios.state == Ios.DOWNLOADED -> MainButton("Build iOS ${ios.version}", { model.download(ios.id) })
         ios.state == Ios.PARTIAL || ios.partialBytes > 0 -> MainButton("Resume Download", { model.download(ios.id) })
         ios.onPhone -> MainButton("Manage", { model.push("manage:${ios.id}") })
-        else -> MainButton("Download iOS ${ios.version}", { model.push("add:${ios.id}") }, enabled = ios.buildable)
+        else -> MainButton("Restore iOS ${ios.version}", { model.push("add:${ios.id}") }, enabled = ios.buildable)
     }
 }
 

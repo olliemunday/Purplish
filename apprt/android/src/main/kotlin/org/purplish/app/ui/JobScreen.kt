@@ -93,7 +93,7 @@ fun JobScreen(model: AppModel) {
                     OtherButton("Dismiss", model::dismissJob)
                 }
                 Job.DONE -> {
-                    MainButton("Start", {
+                    MainButton("Power On", {
                         val id = job.device
                         model.dismissJob()
                         model.home()

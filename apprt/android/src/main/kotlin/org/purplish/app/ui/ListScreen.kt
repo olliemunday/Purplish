@@ -32,12 +32,12 @@ fun rememberPicker(onPicked: (android.net.Uri) -> Unit): () -> Unit {
 }
 
 @Composable
-fun ListScreen(model: AppModel, onBack: (() -> Unit)? = null) {
+fun ListScreen(model: AppModel) {
     val pick = rememberPicker(model::picked)
     val catalog = model.catalog
     // Once there is something to start, adding is the second thing this screen is for.
     val first = catalog == null || catalog.devices.none { it.onPhone }
-    Page(if (onBack == null) "Purplish" else "All iOS Versions", onBack, bottom = {
+    Page("Purplish", null, bottom = {
         if (first) MainButton("Add from IPSW File", pick) else OtherButton("Add from IPSW File", pick)
     }) {
         if (catalog == null) {
@@ -62,7 +62,7 @@ fun ListScreen(model: AppModel, onBack: (() -> Unit)? = null) {
             Note("No iOS yet. Choose a version below to download it, or add an IPSW file you already have.", Modifier.padding(start = 8.dp, end = 8.dp, bottom = 24.dp))
         }
 
-        if (onBack == null) Section {
+        Section {
             Line("Settings", onClick = { model.push("settings") }, opens = true)
         }
 
@@ -111,7 +111,7 @@ private fun Installed(model: AppModel, ios: Ios, running: String) {
             onClick = manage, clickLabel = "Manage",
             end = { Button({ model.boot(ios.id) }, small) { Text("Show") } })
         ios.state == Ios.READY -> Line(ios.name, "iOS ${ios.version} · ${size(ios.totalBytes)}", onClick = manage,
-            clickLabel = "Manage", end = { Button({ model.boot(ios.id) }, small) { Text("Start") } })
+            clickLabel = "Manage", end = { Button({ model.boot(ios.id) }, small) { Text("Power On") } })
         ios.state == Ios.BROKEN -> Line(ios.name, "iOS ${ios.version} · Damaged. Delete it and add it again.",
             onClick = manage, clickLabel = "Manage", opens = true, secondColor = MaterialTheme.colorScheme.error)
         ios.state == Ios.DOWNLOADED -> Line(ios.name, "iOS ${ios.version} · Downloaded, not built", onClick = manage,

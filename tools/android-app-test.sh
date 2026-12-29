@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # android-app-test.sh: the release app used the way a person uses it, on one emulator, a PASS or FAIL line per check:
-# pick an IPSW in the system's picker, build, Start, Setup, Shut Down, Start, touch, two fingers, Home, lock,
+# pick an IPSW in the system's picker, build, Power On, Setup, Shut Down, Power On, touch, two fingers, Home, lock,
 # volume, sound, no Location switch for an iPod, the camera, Install App, background, rotation, the core dying.
 #
 #   tools/android-app-test.sh <30|36|36-16k> [--apk <release apk>] [--ipsw <iPod4,1 6.1.6 file>] [--keep] [--flat]
@@ -272,7 +272,7 @@ install_checks() {
 
 # ---- the checks that need a running guest (under tools/bootlock.sh)
 start_guest() {   # start_guest <what>
-    tap Start 15 || die "$1: there is a Start button"
+    tap 'Power On' 15 || die "$1: there is a Power On button"
     tap 'Allow|ALLOW' 2 >/dev/null 2>&1
     wait_for 'iOS screen' 30 && find_guest || die "$1: the phone screen opens"
     wait_lit boot 600 || die "$1: iOS shows a picture" "see $SHOTS/boot.png"
@@ -281,7 +281,7 @@ start_guest() {   # start_guest <what>
 }
 shut_down() {   # shut_down <what>
     tap Menu && tap 'Shut Down'
-    result "$1: Shut Down goes back to the list" wait_for 'Start' 90
+    result "$1: Shut Down goes back to the list" wait_for 'Power On' 90
 }
 # A fresh iOS starts in its Setup. The checks that need a Home screen skip it the way the other tests do, by
 # writing its "done" file into the guest's data, which needs adb root.
@@ -371,7 +371,7 @@ boot_checks() {
     result "the core dies: the app says so" wait_for 'iOS stopped unexpectedly' 30
     shot died
     tap 'Back to List'
-    result "the core dies: back to the list" wait_for 'Start' 30
+    result "the core dies: back to the list" wait_for 'Power On' 30
 }
 
 if [ "$PHASE" = boot ]; then
@@ -412,16 +412,16 @@ sh_ "mkdir -p $DATA/files/state && echo PURPLISH_URL_PREFIX=http://127.0.0.1:9/ 
     die "downloads are pointed away from Apple" "not an image that allows adb root?"
 shot 01-first-run
 tap Continue
-result "the devices are there to pick from" wait_for 'Download iOS 6.*' 30
+result "the devices are there to pick from" wait_for 'Restore iOS 6.*' 30
 shot 01-picker
 if [ $FLAT = 1 ]; then
     tap Settings && tap Interface && tap Adaptive || fail "the flat view is chosen in Settings"
     sh_ input keyevent BACK; sleep 1; sh_ input keyevent BACK; sleep 1
 fi
-tap 'All iOS Versions'
-result "the list is read from the tool" wait_for 'Add from IPSW File' 30
-result "nothing is installed yet" wait_for 'No iOS yet.*' 5
-shot 02-list
+tap Settings && tap Storage
+result "a file can be added in Settings > Storage" wait_for 'Add from IPSW File' 30
+result "nothing is installed yet" wait_for 'No iOS is installed.*' 5
+shot 02-storage
 
 size=$(wc -c <"$IPSW" | tr -d ' ')
 [ "$(sh_ stat -c %s "/sdcard/Download/$NAME" 2>/dev/null)" = "$size" ] || A push "$IPSW" "/sdcard/Download/$NAME" >/dev/null ||

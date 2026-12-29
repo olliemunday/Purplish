@@ -158,7 +158,7 @@ fun SwitchLine(title: String, checked: Boolean, onChange: (Boolean) -> Unit, sec
 /** The main thing a screen is for. */
 @Composable
 fun MainButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
-    Button(onClick, modifier.fillMaxWidth().heightIn(min = 52.dp), enabled = enabled,
+    Button(onClick, modifier.fillMaxWidth().heightIn(min = 50.dp), enabled = enabled,
         contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp)) {
         Text(text, textAlign = TextAlign.Center)
     }
@@ -166,7 +166,7 @@ fun MainButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier,
 
 @Composable
 fun OtherButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    OutlinedButton(onClick, modifier.fillMaxWidth().heightIn(min = 52.dp),
+    OutlinedButton(onClick, modifier.fillMaxWidth().heightIn(min = 50.dp),
         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
         contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp)) {

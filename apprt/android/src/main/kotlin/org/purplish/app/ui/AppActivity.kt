@@ -110,7 +110,6 @@ class AppActivity : ComponentActivity() {
                     "phone" -> PhoneScreen(model, arg, stage)
                     "settings" -> SettingsScreen(model, arg)
                     "files" -> FilesScreen(model, arg)
-                    "all" -> ListScreen(model, model::pop)
                     else -> if (stage != null) Picker(model, stage) else ListScreen(model)
                 }
             }

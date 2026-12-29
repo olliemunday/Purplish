@@ -75,12 +75,17 @@ class StageRoom(val width: Float, val height: Float, val top: Float, val bottom:
     /** The picker: over its panel, which is this high. */
     fun picker(spec: PhoneSpec, panel: Int): RectF {
         val head = top + 12 * dp
-        val foot = height - bottom - 24 * dp - panel
+        val foot = height - max(bottom, 0f) - PANEL_GAP * dp - panel - 12 * dp
         val h = max(120 * dp, min((foot - head) * 0.92f, (safe - 72 * dp) * spec.bodyH / spec.bodyW))
         val w = h * spec.bodyW / spec.bodyH
         val x = left + (safe - w) / 2
         val y = (head + foot - h) / 2
         return RectF(x, y, x + w, y + h)
+    }
+
+    companion object {
+        /** dp under the picker's panel: a swipe up from the edge does not begin on its button. */
+        const val PANEL_GAP = 8
     }
 
     fun free(spec: PhoneSpec): RectF {

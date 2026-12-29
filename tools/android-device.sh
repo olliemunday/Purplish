@@ -88,11 +88,11 @@ make_avd() {   # make_avd <30|36|36-16k> <name>
     ini_set "$ini" hw.ramSize 5120
     ini_set "$ini" hw.cpu.ncore 6
     ini_set "$ini" disk.dataPartition.size 16G
-    ini_set "$ini" hw.lcd.width 720
-    ini_set "$ini" hw.lcd.height 1280
-    ini_set "$ini" hw.lcd.density 320
-    ini_set "$ini" skin.name 720x1280
-    ini_set "$ini" skin.path 720x1280
+    ini_set "$ini" hw.lcd.width 1080
+    ini_set "$ini" hw.lcd.height 2400
+    ini_set "$ini" hw.lcd.density 420
+    ini_set "$ini" skin.name 1080x2400
+    ini_set "$ini" skin.path 1080x2400
     ini_set "$ini" vm.heapSize 512
     ini_set "$ini" hw.keyboard yes
     ini_set "$ini" showDeviceFrame no

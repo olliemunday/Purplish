@@ -101,7 +101,7 @@ fun FileScreen(model: AppModel, uri: Uri) {
         Column {
             when {
                 answer == null -> OtherButton("Cancel", model::pop)
-                found?.ready == true -> MainButton("Start", { model.home(); model.boot(found.device) })
+                found?.ready == true -> MainButton("Power On", { model.home(); model.boot(found.device) })
                 found != null -> MainButton("Add iOS ${found.version}", { model.buildFile(uri) }, enabled = !short)
                 problem?.code == "cannot-tell" -> {
                     MainButton("Continue", { model.buildFile(uri) })
