@@ -560,6 +560,14 @@ typedef struct {
     unsigned pvrtc_mode;
 } GLESPVRTC;
 
+#ifdef GLES_HOST_EGL
+/* The names of one kind of object the guest has generated and not deleted (gles_names_gen). */
+typedef struct {
+    GHashTable *taken;
+    uint32_t low;               /* none below this is free; 0 = nothing generated yet */
+} GLESNames;
+#endif
+
 typedef struct {
 #if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_ANGLE)
     CGLContextObj root;
@@ -568,6 +576,9 @@ typedef struct {
     GHashTable *buffers, *surfaces, *rb_sized, *pvrtc;
     GHashTable *charged;        /* gles_charge_key -> bytes, the group's named objects */
     uint32_t next_buffer_name;
+#ifdef GLES_HOST_EGL
+    GLESNames tex_names[2], rb_names[2];    /* per API (ES 1.1, ES 2.0): the host shares only within one */
+#endif
     GHashTable *glsl;           /* guest shader/program id -> host id */
     uint32_t glsl_next;
     GHashTable *uloc;           /* guest program id -> uniform location map */
@@ -699,6 +710,10 @@ typedef struct {
      * VBOs never allocates it. The two bindings are resolved pointers rather
      * than names, because that is what the draw path wants. */
     GHashTable *buffers;
+#ifdef GLES_HOST_EGL
+    GLESNames fb_names;                     /* framebuffers are a context's own */
+    GLESNames own_tex_names, own_rb_names;  /* without a group */
+#endif
     uint32_t next_buffer_name;
     GLESBuffer *array_buffer;
     /* GL_TEXTURE_CROP_RECT_OES per texture name (int[4]), for glDrawTex*OES. */
@@ -1567,6 +1582,52 @@ static bool gles_guest_names(GLuint *ids, uint32_t n)
     }
     return ok;
 }
+
+#ifdef GLES_HOST_EGL
+/*
+ * glGenTextures, glGenRenderbuffers and glGenFramebuffers for the guest, without the driver. Mali hands out the
+ * name after the highest in use, so once the bridge has bound a private name the guest's next one lies in the
+ * private range too, and every bind of it is refused: iOS drew nothing. The lowest free name, as on the device;
+ * the host creates the object at its first bind, as for a private name. `in_use` finds the objects the guest
+ * bound without generating a name.
+ */
+static void gles_names_gen(GLESNames *names, GLboolean (*in_use)(GLuint), uint32_t n, GLuint *ids)
+{
+    if (!names->taken) names->taken = g_hash_table_new(g_direct_hash, g_direct_equal);
+    for (uint32_t i = 0; i < n; i++) {
+        GLuint name = names->low ? names->low : 1;
+        while (g_hash_table_contains(names->taken, GUINT_TO_POINTER(name)) || in_use(name)) name++;
+        g_hash_table_add(names->taken, GUINT_TO_POINTER(name));
+        names->low = name + 1;
+        ids[i] = name;
+    }
+}
+
+static void gles_names_deleted(GLESNames *names, uint32_t n, const GLuint *ids)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if (!ids[i]) continue;
+        if (names->taken) g_hash_table_remove(names->taken, GUINT_TO_POINTER(ids[i]));
+        if (ids[i] < names->low) names->low = ids[i];
+    }
+}
+
+static void gles_names_free(GLESNames *names)
+{
+    if (names->taken) g_hash_table_destroy(names->taken);
+    names->taken = NULL;
+}
+
+static GLESNames *gles_tex_names(void)
+{
+    return gh.group ? &gh.group->tex_names[gh.api_version == 2] : &gh.own_tex_names;
+}
+
+static GLESNames *gles_rb_names(void)
+{
+    return gh.group ? &gh.group->rb_names[gh.api_version == 2] : &gh.own_rb_names;
+}
+#endif
 
 static bool gles_is_drawable(uint32_t name)
 {
@@ -8147,7 +8208,11 @@ static void gles_es2_fetch_refresh(GLint sampler, GLint size, GLuint *tex, GLint
     glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
     glActiveTexture(GL_TEXTURE0 + unit);
     if (!*tex) {
+#ifdef GLES_HOST_EGL
+        *tex = gles_private_name(glIsTexture);   /* the driver does not know the names gles_names_gen gave out */
+#else
         glGenTextures(1, tex);
+#endif
     }
     glBindTexture(GL_TEXTURE_2D, *tex);
     GLint w = view[0] + view[2], h = view[1] + view[3];
@@ -9699,7 +9764,11 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             return -1;
         }
         ids = g_new0(GLuint, n ? n : 1);
+#ifdef GLES_HOST_EGL
+        gles_names_gen(gles_tex_names(), glIsTexture, n, ids);
+#else
         glGenTextures(n, ids);
+#endif
         gles_guest_rw(cpu, a[1], (uint8_t *)ids, n * sizeof(GLuint), 1);
         return 0;
     }
@@ -10115,6 +10184,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         }
         gles_charge_forget_textures(ids, n);
         glDeleteTextures(n, ids);
+#ifdef GLES_HOST_EGL
+        gles_names_deleted(gles_tex_names(), n, ids);
+#endif
         return 0;
     }
 
@@ -11332,11 +11404,19 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             return -1;
         }
         ids = g_new0(GLuint, n ? n : 1);
+#ifdef GLES_HOST_EGL
+        if (slot == GLES_SLOT_GEN_RENDERBUFFERS) {
+            gles_names_gen(gles_rb_names(), glIsRenderbufferEXT, n, ids);
+        } else {
+            gles_names_gen(&gh.fb_names, glIsFramebufferEXT, n, ids);
+        }
+#else
         if (slot == GLES_SLOT_GEN_RENDERBUFFERS) {
             glGenRenderbuffersEXT(n, ids);
         } else {
             glGenFramebuffersEXT(n, ids);
         }
+#endif
         if (a[1] && n) {
             gles_guest_rw(cpu, a[1], (uint8_t *)ids,
                                 n * sizeof(GLuint), 1);
@@ -11600,6 +11680,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
                 }
             }
             glDeleteRenderbuffersEXT(n, ids);
+#ifdef GLES_HOST_EGL
+            gles_names_deleted(gles_rb_names(), n, ids);
+#endif
         } else {
             for (i = 0; i < n; i++) {
                 /* The name stops meaning the drawable, and the host object of
@@ -11622,6 +11705,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
                 }
             }
             glDeleteFramebuffersEXT(n, ids);
+#ifdef GLES_HOST_EGL
+            gles_names_deleted(&gh.fb_names, n, ids);
+#endif
         }
         return 0;
     }
@@ -11766,6 +11852,12 @@ static void gles_group_unref(GLESGroup *group)
     g_hash_table_destroy(group->rb_sized);
     g_hash_table_destroy(group->pvrtc);
     gles_charge_free(group->charged);
+#ifdef GLES_HOST_EGL
+    for (unsigned i = 0; i < 2; i++) {
+        gles_names_free(&group->tex_names[i]);
+        gles_names_free(&group->rb_names[i]);
+    }
+#endif
     if (group->glsl) g_hash_table_destroy(group->glsl);
     if (group->uloc) g_hash_table_destroy(group->uloc);
     if (group->fetch_programs) g_hash_table_destroy(group->fetch_programs);
@@ -11794,6 +11886,11 @@ static void gles_context_free(GLESHost *state)
     g_free(state->ibuf); g_free(state->txbuf); g_free(state->zerobuf);
     g_free(state->decbuf); g_free(state->readback); g_free(state->skin);
     if (state->fbo_drawable) g_hash_table_destroy(state->fbo_drawable);
+#ifdef GLES_HOST_EGL
+    gles_names_free(&state->fb_names);
+    gles_names_free(&state->own_tex_names);
+    gles_names_free(&state->own_rb_names);
+#endif
     if (state->glsl) g_hash_table_destroy(state->glsl);
     if (state->uloc) g_hash_table_destroy(state->uloc);
     if (state->fetch_programs) g_hash_table_destroy(state->fetch_programs);
@@ -12397,3 +12494,12 @@ void gles_host_class_init(ObjectClass *oc)
         "The GL bridge's host renderer: cgl, or angle (experimental; no snapshots)");
 }
 #endif
+
+/* The driver's error, for the call trace (gles_entry.c, PURPLISH_GL_TRACE=2); 0 when no context is current. */
+unsigned gles_host_debug_error(void)
+{
+#ifdef GLES_HOST_EGL
+    if (!angle_current) return 0;
+#endif
+    return glGetError();
+}

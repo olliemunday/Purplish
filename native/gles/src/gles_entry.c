@@ -291,6 +291,7 @@ void gles_ios_drop_owner(void *owner)
  * there), the next 8000 calls of every context go to Documents/gltrace.log (id, name, ctx, args, result),
  * then the trigger file is removed. Under gles_mu. */
 static FILE *gles_tr_f;
+unsigned gles_host_debug_error(void);   /* gles-host.c */
 static unsigned gles_tr_left;
 static uint64_t gles_tr_tick;
 static bool gles_tr_tex;
@@ -300,7 +301,7 @@ bool gles_trace_enabled(void)
 {
     if (gles_tr_on < 0) {
         const char *e = getenv("PURPLISH_GL_TRACE");
-        gles_tr_on = e && atoi(e) != 0;
+        gles_tr_on = e ? atoi(e) : 0;
     }
     return gles_tr_on;
 }
@@ -340,6 +341,10 @@ static void gles_trace_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t
     fprintf(gles_tr_f, "%08x %4u %-28s", ctx, slot, gles_id_name(slot));
     for (uint32_t i = 0; i < argc && i < 10; i++) fprintf(gles_tr_f, " %x", args[i]);
     fprintf(gles_tr_f, " -> %lld", (long long)r);
+    if (gles_tr_on > 1) {   /* PURPLISH_GL_TRACE=2: name the call the driver refuses (the guest's glGetError then misses it) */
+        unsigned e = gles_host_debug_error();
+        if (e) fprintf(gles_tr_f, " GLERROR 0x%x", e);
+    }
     const char *nm = gles_id_name(slot);
     if (argc >= 2 && args[1] && args[0] && (strstr(nm, "glGen") || strstr(nm, "glDelete"))) {
         uint32_t ids[8] = { 0 }, n = args[0] < 8 ? args[0] : 8;
