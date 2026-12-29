@@ -280,11 +280,10 @@ void purplish_app_before_boot(const char* overlay, const char* package, const ch
     boot.os_version = ipa_guest_os_version(boot.rootfs);
     if (boot.os_version.empty())
         return off("Apps cannot be added to this iOS: its version cannot be read.", "");
-    // As the iPhone app. Other versions keep only the installer `purplish plan` puts in for the boot itself.
+    // As the iPhone app: iPhone OS 1 boots without the installer, and nothing newer than iOS 10 is known.
     const int major = atoi(boot.os_version.c_str());
-    if (major < 2 || major > 6)
-        return off("Apps can be added while iOS runs on iOS 2 to 6 only. This is iOS " + boot.os_version +
-                   ", which can take them only while it starts.", "");
+    if (major < 2 || major > 10)
+        return off("Apps can be added on iOS 2 to 10 only. This is iOS " + boot.os_version + ".", "");
     boot.profile = "ios" + boot.os_version;   // the store reads only the numbers
     boot.queue_kept = true;
     if (const char* dir = getenv("PURPLISH_GUEST_DIR")) boot.guest_dir = dir;
@@ -308,9 +307,11 @@ void purplish_app_before_boot(const char* overlay, const char* package, const ch
     s.queue = queue;
     s.off.clear();
     s.os_version = boot.os_version;
+    auto cache = [&](const char* arch) {
+        return access((boot.rootfs + "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_" + arch).c_str(), F_OK) == 0;
+    };
     s.cpu = ipa_macho_armv6_only(boot.rootfs + "/usr/sbin/syslogd") ? IpaCpu::armv6
-            : access((boot.rootfs + "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_armv7s").c_str(), F_OK) == 0
-                ? IpaCpu::armv7s : IpaCpu::armv7;
+            : cache("arm64") ? IpaCpu::arm64 : cache("armv7s") ? IpaCpu::armv7s : IpaCpu::armv7;
     if (const size_t n = jobs_in(queue).size()) logf("%zu queued from the last run", n);
     if (!s.worker) {
         s.worker = true;

@@ -18,7 +18,10 @@ int main() { puts("install_queue_test: skipped, Linux only"); return 0; }
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <utility>
@@ -251,14 +254,31 @@ int main() {
     put(guest + "/syslogd-wrap.guest", "b");
     setenv("PURPLISH_GUEST_DIR", guest.c_str(), 1);
     const std::string ios6 = rootfs("p6", "6.1.4", false), ios6s = rootfs("p6s", "6.1.4", true),
-                      ios7 = rootfs("p7", "7.1.2", false);
+                      ios1 = rootfs("p1", "1.1.4", false);
     const std::string good = macho(kArm, 9, false);
 
     run([&] {   // before a boot, and an iOS that takes no apps while it runs
         expect_refused(ipa("a.ipa", "a", good), "Start iOS first");
-        purplish_app_before_boot((ov + "7").c_str(), ios7.c_str(), work.c_str());
-        expect_refused(ipa("a.ipa", "a", good), "iOS 2 to 6 only. This is iOS 7.1.2");
-        CHECK(!exists(ov + "7/usr/local/bin/appinstalld"), "nothing seeded for iOS 7");
+        purplish_app_before_boot((ov + "1").c_str(), ios1.c_str(), work.c_str());
+        expect_refused(ipa("a.ipa", "a", good), "iOS 2 to 10 only. This is iOS 1.1.4");
+        CHECK(!exists(ov + "1/usr/local/bin/appinstalld"), "nothing seeded for iPhone OS 1");
+    });
+    run([&] {   // a 64-bit iOS 9: arm64 apps, and what installd and itunesstored need there
+        const std::string ios9 = rootfs("p9", "9.3.5", false), o = ov + "9", lib = o + "/usr/lib/purplish/";
+        put(ios9 + "/rootfs/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64", "x");
+        put(ios9 + "/rootfs/usr/libexec/installd", std::string("a__RESTRICT\0__restrict\0z", 24));
+        put(guest + "/misshim.guest", "m");
+        put(guest + "/storeshim.guest", "s");
+        purplish_app_before_boot(o.c_str(), ios9.c_str(), work.c_str());
+        CHECK(exists(lib + "misshim.dylib") && exists(lib + "storeshim.dylib"), "iOS 9: both shims seeded");
+        std::ifstream f(o + "/usr/libexec/installd", std::ios::binary);
+        CHECK(std::string(std::istreambuf_iterator<char>(f), {}) == std::string("a__RESTRICX\0__restricx\0z", 24), "iOS 9: installd");
+        CHECK(install(ipa("a64.ipa", "a64", macho(kArm64, 0, false))).empty(), "iOS 9: a 64-bit app");
+        const std::string rules = getenv("IOSUSER_EXEC_ENV") ? getenv("IOSUSER_EXEC_ENV") : "";
+        CHECK(rules.find("/usr/libexec/installd:") != std::string::npos && rules.find("itunesstored:") != std::string::npos, "iOS 9: rules");
+        unlink((guest + "/misshim.guest").c_str());
+        unlink((guest + "/storeshim.guest").c_str());
+        std::filesystem::remove_all(work);   // the next run counts what is queued
     });
     run([&] {   // every refusal
         purplish_app_before_boot(ov.c_str(), ios6.c_str(), work.c_str());

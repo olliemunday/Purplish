@@ -1041,6 +1041,7 @@ std::vector<Slice> macho_slices(FILE* f) {
 }
 // How well a slice suits the processor: 0 = it cannot run there.
 int slice_rank(const Slice& s, IpaCpu cpu) {
+    if (s.cputype == 0x0100000c && s.subtype <= 1) return cpu == IpaCpu::arm64 ? 7 : 0;   // CPU_TYPE_ARM64: all, v8
     if (s.cputype != 12) return 0;   // CPU_TYPE_ARM
     switch (s.subtype) {
         case 0: return 1;
@@ -1048,7 +1049,7 @@ int slice_rank(const Slice& s, IpaCpu cpu) {
         case 7: return 3;                                   // v5tej
         case 6: return 4;                                   // v6
         case 9: return cpu == IpaCpu::armv6 ? 0 : 5;        // v7
-        case 11: return cpu == IpaCpu::armv7s ? 6 : 0;      // v7s
+        case 11: return cpu == IpaCpu::armv7s || cpu == IpaCpu::arm64 ? 6 : 0;   // v7s
         default: return 0;
     }
 }

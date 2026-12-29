@@ -39,7 +39,7 @@ bool ipa_macho_armv6_only(const std::string& path);
 std::string ipa_check_min_os(const std::string& path, const std::string& os_version);
 
 // The guest's processor, for ipa_check_binary.
-enum class IpaCpu { armv6, armv7, armv7s };
+enum class IpaCpu { armv6, armv7, armv7s, arm64 };   // arm64: the 32-bit ones too
 // Whether this guest can run the app's program: "" when it can (or it cannot be told: iOS then decides), else a
 // message for the user (an encrypted App Store copy, or no slice for this processor). The program is unpacked into
 // scratch_dir for the look, and removed again.

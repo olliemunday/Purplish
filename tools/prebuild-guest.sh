@@ -98,6 +98,8 @@ cydiaui              cydiaui.dylib          armv6,armv7       $H
 fullscreen           fullscreen.dylib       armv7             $H
 jbme                 jbme.dylib             armv7             $H
 jbme-armv6           jbme.armv6.dylib       armv6             $H
+misshim              misshim.dylib          arm64,armv7       $H
+storeshim            storeshim.dylib        arm64,armv7       $H
 syslogd-wrap         syslogd-wrap           armv7             $H
 syslogd-wrap-armv6   syslogd-wrap.armv6     armv6             $H
 tlsshim              tlsshim.dylib          armv7             $H

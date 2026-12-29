@@ -22,7 +22,9 @@
 #include "ipa_server.h"
 #include "ipsw.h"
 #include "jb_boot.h"
+#include "mis_shim.h"
 #include "store_server.h"
+#include "store_shim.h"
 
 namespace seed_apps {
 namespace {
@@ -191,8 +193,23 @@ void seed_dylib(const Boot& b, const char* res, const char* name, std::initializ
     for (const char* r : rules) set_exec_rule(r, true);
 }
 
+// The overlay's installd (else the system's) without the segment that makes dyld ignore what is inserted into it.
+bool unrestrict_installd(const Boot& b) {
+    Fd dir(open_below(b.overlay, "usr/libexec", true));
+    if (!dir) return false;
+    const int own = openat(dir.fd, "installd", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    Fd f(own >= 0 ? own : open((b.rootfs + "/usr/libexec/installd").c_str(), O_RDONLY | O_CLOEXEC));
+    if (!f) return false;
+    std::string s;
+    char buf[65536];
+    ssize_t n;
+    while ((n = read(f.fd, buf, sizeof buf)) > 0) s.append(buf, (size_t)n);
+    if (n < 0 || s.empty()) return false;
+    return !mis_shim_rename(s) || put_file(dir.fd, "installd", nullptr, s, 0755);
+}
+
 void seed_shims(const Boot& b, bool armv6) {
-    for (const char* r : {kAppCompatRule, kTlsShimRule, kTlsShimAptRule, kJbmeRule, kJbmeSbRule, kCydiaUiRule})
+    for (const char* r : {kAppCompatRule, kTlsShimRule, kTlsShimAptRule, kJbmeRule, kJbmeSbRule, kCydiaUiRule, kMisShimRule, kStoreShimRule})
         set_exec_rule(r, false);
     const std::string& v = b.os_version;
     const int major = atoi(v.c_str());
@@ -211,6 +228,16 @@ void seed_shims(const Boot& b, bool armv6) {
         seed_dylib(b, "tlsshim", "tlsshim.dylib", {kTlsShimRule});
     }
     if (major == 7) seed_dylib(b, "tlsshim-ios7", "tlsshim.dylib", {kTlsShimRule, kTlsShimAptRule});
+    // iOS 8+: installd takes decrypted IPAs.
+    if (major >= 8) {
+        if (unrestrict_installd(b)) seed_dylib(b, "misshim", "misshim.dylib", {kMisShimRule});
+        else logf("installd: seed failed (%s), it will refuse IPAs", strerror(errno));
+        // On iOS 8 and 9 appinstalld uses the App Store path only when storeshim is there: no old copy stays.
+        if (Fd dir(open_below(b.overlay, "usr/lib/purplish", true)); dir) unlinkat(dir.fd, "storeshim.dylib", 0);
+    }
+    // The store daemon takes our unsigned bag. iOS 7 does so on an internal build too (ipa_server_seed_internal_build),
+    // but not when it was started before without that mark.
+    if (major >= 7 && major <= 9) seed_dylib(b, "storeshim", "storeshim.dylib", {kStoreShimRule});
 }
 
 std::atomic<unsigned> g_boots{0};   // seed() count: a restarted iOS has dropped what was handed to it
