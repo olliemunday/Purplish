@@ -31,6 +31,7 @@ namespace {
 std::mutex g_life, g_mu;
 ANativeWindow* g_window;                  // g_life
 bool g_active = true;                     // g_life
+bool g_in_call = false;                   // g_life
 bool g_stopping;                          // g_life: iOS is shutting down, its GL calls have to return
 uint32_t g_actives;                       // g_life: counts set_active, to drop a late gate that is out of date
 purplish_app::Renderer* g_renderer;       // written under both, read under either
@@ -182,8 +183,16 @@ void purplish_app_set_active(bool active) {
         gles_host_set_app_active(1);
 #endif
         if (g_renderer) g_renderer->set_active(true);
-        if (purplish_audio_set_active) purplish_audio_set_active(true);
+        if (purplish_audio_set_active) purplish_audio_set_active(!g_in_call);
     }
+}
+
+void purplish_app_in_call(bool call) {
+    std::lock_guard<std::mutex> life(g_life);
+    if (g_in_call == call) return;
+    g_in_call = call;
+    fprintf(stderr, "[audio] a phone call %s\n", call ? "began: sound and microphone wait" : "ended");
+    if (g_active && purplish_audio_set_active) purplish_audio_set_active(!call);
 }
 
 // ComponentCallbacks2's levels: 10 and 15 are memory running low, 20 and up that the app is not on screen or the

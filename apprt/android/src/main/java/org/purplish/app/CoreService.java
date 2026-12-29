@@ -16,6 +16,7 @@ import android.graphics.drawable.Icon;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.media.AudioManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -101,6 +102,7 @@ public class CoreService extends Service {
     private static native void nativeTouches(long[] ids, int[] phases, int[] xy);
     private static native void nativeButton(int button, boolean down);
     private static native void nativeSetActive(boolean active);
+    private static native void nativeInCall(boolean call);
     private static native void nativeTrimMemory(int level);
     private static native void nativeBattery(int percent, boolean charging, boolean external);
     private static native byte[] nativeStatus();   // UTF-8, as the two below
@@ -611,6 +613,7 @@ public class CoreService extends Service {
         if (to == null) return;
         JSONObject s = status();
         followSensors(s.optInt("wanted"));
+        followCalls(s.optBoolean("running"));
         String key = s.optString("phase") + s.optInt("width") + "x" + s.optInt("height") + s.optBoolean("lit")
                 + s.optInt("wanted") + s.optString("install") + s.optBoolean("restarting") + s.optBoolean("running") + s.optBoolean("started") + s.optString("exit") + s.optString("fw");
         boolean send;
@@ -628,6 +631,14 @@ public class CoreService extends Service {
             statusThread.removeCallbacks(statusPoll);
             statusThread.postDelayed(statusPoll, active ? 250 : 1000);
         }
+    }
+
+    /** Android leaves an app's sound on while a phone call rings or runs, unless the app sees to it. Asking for the
+     *  sound focus would tell, but would also stop other apps' music, which goes on beside iOS as on the iPhone. */
+    private void followCalls(boolean running) {
+        if (!running || !active) return;
+        int mode = getSystemService(AudioManager.class).getMode();
+        nativeInCall(mode == AudioManager.MODE_RINGTONE || mode == AudioManager.MODE_IN_CALL);
     }
 
     private JSONObject status() {

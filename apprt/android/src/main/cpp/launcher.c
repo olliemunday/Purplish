@@ -48,7 +48,7 @@ struct start {
 
 #define APP_FUNCTIONS(X) \
     X(set_window) X(touches) X(button) X(motion) X(battery) X(location) X(location_clear) X(rotation) X(wanted) X(set_active) \
-    X(trim_memory) X(status) X(before_boot) X(install_ipa) X(install_status) X(shut_down)
+    X(in_call) X(trim_memory) X(status) X(before_boot) X(install_ipa) X(install_status) X(shut_down)
 #define DECLARE(name) __typeof__(&purplish_app_##name) name;
 static struct { APP_FUNCTIONS(DECLARE) } g_app;   // written once, before g_loaded
 #undef DECLARE
@@ -303,6 +303,13 @@ JNI(void, nativeSetActive, jboolean active) {
         g_kept.active = active;
         pthread_mutex_unlock(&g_app_lock);
     }
+}
+
+// Only sent once the core is up: CoreService looks again four times a second.
+JNI(void, nativeInCall, jboolean call) {
+    (void)env;
+    if (loaded_or_lock()) g_app.in_call(call);
+    else pthread_mutex_unlock(&g_app_lock);
 }
 
 JNI(void, nativeTrimMemory, jint level) {

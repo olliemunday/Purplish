@@ -39,6 +39,8 @@ PURPLISH_APP uint32_t purplish_app_wanted(void);
 // the iPhone. The guest's GL calls wait only after 30 s away (gles_host_set_app_active), so that a restart or shutdown
 // of iOS's own gets through; never while the host has asked iOS to shut down.
 PURPLISH_APP void purplish_app_set_active(bool active);
+// true: a phone call rings or runs. Sound out and the microphone are paused then too; the picture goes on.
+PURPLISH_APP void purplish_app_in_call(bool call);
 PURPLISH_APP void purplish_app_trim_memory(int level);   // ComponentCallbacks2's level
 
 // One JSON object, always whole: {"phase":"starting|booting|running|ended","width":640,"height":1136,"lit":true,
