@@ -1,6 +1,8 @@
 package org.purplish.app.ui
 
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
@@ -12,6 +14,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -20,6 +26,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.core.content.IntentCompat
 
 /** The app. Its screens are Compose; what runs and what is on the phone live in other processes. */
 class AppActivity : ComponentActivity() {
@@ -27,7 +35,23 @@ class AppActivity : ComponentActivity() {
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
+        if (saved == null) opened(intent)
         setContent { App() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        opened(intent)
+    }
+
+    /** "Open with" and "Share" from another app. */
+    private fun opened(intent: Intent) {
+        val uri = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+            else -> null
+        }
+        if (uri != null) model.open(uri)
     }
 
     @Composable
@@ -77,6 +101,14 @@ class AppActivity : ComponentActivity() {
             if (!phone) model.notice?.let { n ->
                 Confirm(n.title, n.text, "OK", {}, { model.notice = null }, destructive = false, no = "")
             }
+            model.lowMemory?.let { LowMemoryDialog(model, it) }
+            model.opened?.let { file ->
+                val ios = model.catalog?.find(model.runningId)?.takeIf { model.phonePage is PhonePage.Live }
+                if (ios != null) Confirm("Install ${file.name}?", "It goes into iOS ${ios.version} on ${ios.name}.", "Install",
+                    { model.installOpened(file) }, { model.forgetOpened() }, destructive = false)
+                else if (!phone && !file.told) Confirm("Start an iOS first", "${file.name} can be installed once an iOS runs. Start the one it should go into.",
+                    "OK", {}, { file.told = true }, destructive = false, no = "")
+            }
             model.conflict?.let {
                 Confirm("Another iOS is running", "Only one iOS can run at a time. Shut the running one down first.",
                     "Show It", { model.boot(model.runningId) }, { model.conflict = null }, destructive = false)
@@ -117,4 +149,20 @@ class AppActivity : ComponentActivity() {
         if (e.repeatCount == 0) model.press(button, true)
         return true
     }
+}
+
+@Composable
+private fun LowMemoryDialog(model: AppModel, m: AppModel.LowMemory) {
+    AlertDialog(model::refuseMemory, {
+        Column(horizontalAlignment = Alignment.End) {
+            TextButton({ model.acceptMemory(never = false) }) { Text("Continue") }
+            TextButton({ model.acceptMemory(never = true) }) { Text("Continue, Don't Show Again") }
+            TextButton(model::refuseMemory) { Text("Cancel") }
+        }
+    }, title = { Text((if (m.short) "Not Enough" else "Low") + " Memory for iOS ${m.version}") }, text = {
+        Text((if (m.short) "It may start, but most apps will close or not open. "
+              else "It will work, but it will be slow at times, and apps and games may freeze, close or not open. ") +
+            "This is a known limit of devices with ${m.ram} GB of RAM or less and can't be fixed. " +
+            "iOS ${m.best} and earlier run better on this device.")
+    })
 }

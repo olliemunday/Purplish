@@ -1,6 +1,7 @@
 package org.purplish.app.ui
 
 import android.Manifest
+import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -147,6 +148,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     /** Downloads (or carries on) and builds; the progress screen follows. */
     fun download(id: String) {
         if (starting) return   // a second tap while the first is on its way
+        if (askMemory(id) { download(id) }) return
         starting = true
         askNotifications()   // the job's progress is a notification
         act(then = { if (route == "add:$id") replace("job") else push("job") }) {
@@ -212,10 +214,66 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
             conflict = id
             return
         }
+        if (running != id && askMemory(id) { boot(id) }) return
         push("phone:$id")
         if (running == id) return
         start(id)
     }
+
+    // ---- low memory: ui/Sources/Model.swift (askLowRAM) has the same notice
+
+    /** An iOS that needs more memory than this device has for it. go: what to do once that is read. */
+    class LowMemory(val version: String, val short: Boolean, val ram: Int, val best: Int, val go: () -> Unit)
+    var lowMemory by mutableStateOf<LowMemory?>(null)
+        private set
+    private val memorySeen = mutableSetOf<String>()   // iOS versions accepted since the app came up
+
+    /** true: the person is asked first. Once each time the app comes up, or never again, for each iOS version. */
+    private fun askMemory(id: String, go: () -> Unit): Boolean {
+        val version = id.removePrefix("ios").substringBefore(':')
+        val info = ActivityManager.MemoryInfo()
+        getApplication<Application>().getSystemService(ActivityManager::class.java).getMemoryInfo(info)
+        val limit = info.totalMem shr 21   // MB: half of it, as CoreService.ramLimitMb gives the core
+        val fit = fitOf(id, limit)
+        if (fit == Fit.FINE || version in memorySeen || prefs.getBoolean("lowMemoryOff.$version", false)) return false
+        lowMemory = LowMemory(version, fit == Fit.SHORT, ((info.totalMem + (1 shl 30) - 1) shr 30).toInt(),
+            (9 downTo 6).firstOrNull { fitOf("ios$it:n51ap", limit) == Fit.FINE } ?: 5, go)
+        return true
+    }
+
+    fun acceptMemory(never: Boolean) {
+        val asked = lowMemory ?: return
+        lowMemory = null
+        memorySeen += asked.version
+        if (never) prefs.edit().putBoolean("lowMemoryOff.${asked.version}", true).apply()
+        asked.go()
+    }
+
+    fun refuseMemory() { lowMemory = null }
+
+    // ---- a file that another app opens with this one
+
+    /** An app file waiting for the person's word, or for iOS. */
+    class Opened(val uri: Uri, val name: String) {
+        var told by mutableStateOf(false)   // that an iOS has to run first
+    }
+    var opened by mutableStateOf<Opened?>(null)
+        private set
+
+    fun open(uri: Uri) {
+        // Any app may send this: only what it can itself hand over, never a path in this app's own folders.
+        if (uri.scheme != "content" || uri.authority?.startsWith(getApplication<Application>().packageName) == true) return
+        val name = nameOf(uri)
+        if (name.endsWith(".ipsw", ignoreCase = true)) picked(uri)
+        else opened = Opened(uri, if (name.endsWith(".ipa", ignoreCase = true)) name.dropLast(4) else name)
+    }
+
+    fun installOpened(file: Opened) {
+        boot(runningId)
+        install(file.uri)
+    }
+
+    fun forgetOpened() { opened = null }
 
     fun startAgain() {
         val id = route.substringAfter("phone:", "")
@@ -564,6 +622,21 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
 fun idOf(fw: String): String {
     val cut = fw.lastIndexOf('-')
     return if (cut < 0) fw else fw.substring(0, cut) + ":" + fw.substring(cut + 1)
+}
+
+enum class Fit { FINE, TIGHT, SHORT }   // TIGHT: big games suffer; SHORT: the stock apps too
+
+/** How an iOS fits into limit MB. The needs are the iPhone app's (JitCache.fit in ui/Sources/Model.swift), measured there. */
+fun fitOf(id: String, limit: Long): Fit {
+    val (apps, games) = when (id.removePrefix("ios").takeWhile { it.isDigit() }.toIntOrNull() ?: 0) {
+        in 0..5 -> return Fit.FINE
+        6 -> 1100 to 1450
+        7 -> if (id.endsWith(":n51ap")) 1450 to 1850 else 1250 to 1650   // 64-bit, 32-bit
+        8 -> 1700 to 2200
+        9 -> 2000 to 2450
+        else -> 2400 to 2900
+    }
+    return if (limit < apps) Fit.SHORT else if (limit < games) Fit.TIGHT else Fit.FINE
 }
 
 /** The two services behind the app, or stand-ins (src/debug). open: routes to show at the start (stand-ins only). */
