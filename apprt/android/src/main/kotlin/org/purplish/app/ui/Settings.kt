@@ -118,6 +118,7 @@ private fun Storage(model: AppModel) {
     val pick = rememberPicker(model::picked)
     val mine = catalog?.devices.orEmpty().filter { it.totalBytes > 0 }.sortedByDescending { it.totalBytes }
     Page("Storage", onBack = model::pop) {
+        if (model.job.active || model.job.state == Job.FAILED) JobBanner(model)   // while iOS runs the first screen is not there to show it
         if (mine.isEmpty()) Note("No iOS is installed.", Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp))
         else {
             Section(footer = if (catalog == null) "" else "${size(catalog.freeBytes)} free on this device") {

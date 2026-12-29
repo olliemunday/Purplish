@@ -123,7 +123,7 @@ fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
     val page = model.phonePage
     val ios = model.catalog?.find(id)
     var menu by rememberSaveable { mutableStateOf(false) }
-    var asking by rememberSaveable { mutableStateOf("") }   // "leave" or "force"
+    var asking by rememberSaveable { mutableStateOf("") }   // "force" or nothing
     val deaths by model.core.deaths.collectAsStateWithLifecycle()
     val surface = remember(deaths) { PhoneSurface(activity, model.core) }
     val shown by rememberUpdatedState(surface)
@@ -156,7 +156,7 @@ fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
             menu -> menu = false
             asking.isNotEmpty() -> asking = ""
             page is PhonePage.Ended -> model.pop()
-            else -> asking = "leave"
+            else -> menu = true   // a swipe meant for iOS is not to leave it
         }
     }
 
@@ -252,12 +252,6 @@ fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
             onList = { menu = false; model.home() })
 
         when (asking) {
-            "leave" -> Question("Leave iOS?", "It can keep running while you are in the list.",
-                onDismiss = { asking = "" }) {
-                Choice("Back to List, Keep Running") { asking = ""; model.home() }
-                Choice("Shut Down") { asking = ""; model.shutDown(false) }
-                Choice("Cancel") { asking = "" }
-            }
             "force" -> Question("Force shut down?", "iOS stops at once, like pulling out the battery. What it had " +
                 "not saved is lost.", onDismiss = { asking = "" }) {
                 Choice("Force Shut Down", MaterialTheme.colorScheme.error) { asking = ""; model.shutDown(true) }
@@ -290,7 +284,7 @@ fun Cover(model: AppModel, page: PhonePage) {
                 Spacer(Modifier.height(24.dp))
                 MainButton("Start Again", model::startAgain, Modifier.widthIn(max = 280.dp))
                 Spacer(Modifier.height(8.dp))
-                OtherButton("Back to List", model::pop, Modifier.widthIn(max = 280.dp))
+                OtherButton("Back to Devices", model::pop, Modifier.widthIn(max = 280.dp))
             }
             PhonePage.Live -> {}
         }
@@ -475,8 +469,10 @@ private fun PhoneMenu(model: AppModel, page: PhonePage, close: () -> Unit, onIns
                 Divide()
             }
             Line("Settings", onClick = { close(); model.push("settings") })
-            Divide()
-            Line("Back to List", if (page is PhonePage.Ended) "" else "iOS keeps running", onClick = onList)
+            if (page is PhonePage.Ended) {
+                Divide()
+                Line("Back to Devices", onClick = onList)
+            }
         }
     }
 }

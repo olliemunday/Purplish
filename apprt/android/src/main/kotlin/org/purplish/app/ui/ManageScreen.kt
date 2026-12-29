@@ -26,7 +26,8 @@ fun ManageScreen(model: AppModel, id: String) {
     Page(ios.name, onBack = model::pop, subtitle = "iOS ${ios.version}, build ${ios.build}",
         bottom = when {
             inJob -> ({ MainButton("Show Progress", { model.push("job") }) })
-            built -> ({ MainButton(if (running) "Show" else "Power On", { model.boot(id) }) })
+            running -> null
+            built -> ({ MainButton("Power On", { model.boot(id) }) })
             ios.state == Ios.PARTIAL || ios.state == Ios.DOWNLOADED || ios.partialBytes > 0 ->
                 ({ MainButton(if (ios.state == Ios.DOWNLOADED) "Build" else "Resume Download", { model.download(id) }) })
             !ios.onPhone && ios.buildable -> ({ MainButton("Add This iOS", { model.replace("add:$id") }) })

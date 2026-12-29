@@ -149,6 +149,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         "monitor" to (if (showMonitor) "1" else "0"), "finger" to (if (fingerKnown) "1" else "0")))
 
     // ---- where the person is: "list", "add:<id>", "file:<uri>", "job", "manage:<id>", "phone:<id>", "settings:<page>"
+    //      While an iOS runs its phone is what the app shows: "phone" is then always next to "list", under all else.
 
     var stack by mutableStateOf<List<String>>(saved.get<ArrayList<String>>(STACK) ?: listOf("list"))
         private set
@@ -164,7 +165,12 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     fun pop() {
         if (stack.size > 1) go(stack.dropLast(1))
     }
-    fun home() = go(listOf("list"))
+    /** The first screen, or the phone while iOS runs. */
+    fun home() = if (runningId.isEmpty()) go(listOf("list")) else showPhone(runningId, false)
+    private fun showPhone(id: String, keep: Boolean) =
+        go(listOf("list", "phone:$id") + if (keep) stack.filterNot { it == "list" || it.startsWith("phone:") } else emptyList())
+    private val hasPhone: Boolean get() = stack.any { it.startsWith("phone:") }
+    private fun leavePhone() = go(stack.filterNot { it.startsWith("phone:") })
 
     // ---- the tool: the list and the one job
 
@@ -290,7 +296,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         }
         if (running != id && askMemory(id) { boot(id) }) return
         catalog?.find(id)?.let(::pick)   // the first screen comes back to it
-        push("phone:$id")
+        showPhone(id, false)
         if (running == id) return
         start(id)
     }
@@ -459,6 +465,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         last = s
         if (s.running) {
             sawRun = true
+            if (!hasPhone) showPhone(idOf(s.fw), true)   // the app is opened while iOS runs
             followGps(s)
             endBetween()
             if (s.phase == "running" && litPid != s.pid) {
@@ -472,14 +479,14 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
             }
         } else {
             shuttingDown = false
-            if (route.startsWith("phone:")) {
+            if (hasPhone) {
                 when {
-                    s.exitAsked && sawRun -> { sawRun = false; endBetween(); pop() }
+                    s.exitAsked && sawRun -> { sawRun = false; endBetween(); leavePhone() }
                     booting -> {}
                     // The service starts the iOS again by itself.
                     sawRun && s.restarting -> startBetween("Restarting iOS", 30_000)
                     sawRun && s.exit.isEmpty() -> startBetween("Reconnecting", 20_000)
-                    !sawRun && !startFailed && s.exit.isEmpty() -> pop()   // restored after everything was gone
+                    !sawRun && !startFailed && s.exit.isEmpty() -> leavePhone()   // restored after everything was gone
                     else -> endBetween()
                 }
             }
@@ -644,8 +651,6 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         if (bits and Status.WANTS_CAMERA != 0) want(Manifest.permission.CAMERA)
     }
 
-    private var seenCore = false
-
     init {
         val fresh = saved.get<ArrayList<String>>(STACK) == null
         core.setLocationAllowed(location)
@@ -654,12 +659,6 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
             core.status.collect {
                 heard(it)
                 if (it?.running == true) wanted(it.wanted)
-                // A start of the app (from the notification, say) while iOS runs: straight to the phone.
-                if (it != null && !seenCore) {
-                    seenCore = true
-                    if (it.running && stack == listOf("list") && saved.get<ArrayList<String>>(STACK) == null)
-                        push("phone:${idOf(it.fw)}")
-                }
             }
         }
         viewModelScope.launch {

@@ -126,7 +126,7 @@ class AppActivity : ComponentActivity() {
             }
             model.conflict?.let {
                 Confirm("Another iOS is running", "Only one iOS can run at a time. Shut the running one down first.",
-                    "Show It", { model.boot(model.runningId) }, { model.conflict = null }, destructive = false)
+                    "OK", {}, { model.conflict = null }, destructive = false, no = "")
             }
         }
     }

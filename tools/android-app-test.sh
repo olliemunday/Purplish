@@ -331,6 +331,11 @@ boot_checks() {
     two "$(sx 267)" "$(sy 420)" "$(sx 373)" "$(sy 540)" "$(sx 119)" "$(sy 215)" "$(sx 521)" "$(sy 745)"; sleep 3; shot pinched
     changed_by "two fingers: a pinch zooms the screenshot just taken" photo pinched 20
 
+    sh_ input keyevent BACK; sleep 1
+    if wait_for 'Shut Down' 10 && ! has 'Back to .*'; then pass "Back: the menu, and no way off the running device"
+    else fail "Back: the menu, and no way off the running device"; fi
+    sh_ input keyevent BACK; sleep 1
+
     # An iPod touch has no GPS: its menu has no Location switch.
     tap Menu
     if wait_for 'Silent' 10 && ! has 'Location'; then pass "location: no switch for an iPod touch"
@@ -370,7 +375,7 @@ boot_checks() {
     tap "$WHILE_USING" 3 >/dev/null 2>&1
     result "the core dies: the app says so" wait_for 'iOS stopped unexpectedly' 30
     shot died
-    tap 'Back to List'
+    tap 'Back to Devices'
     result "the core dies: back to the list" wait_for 'Power On' 30
 }
 

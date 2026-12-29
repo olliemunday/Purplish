@@ -247,7 +247,7 @@ private fun Action(model: AppModel, ios: Ios) {
             LinearProgressIndicator({ job.fraction }, Modifier.fillMaxWidth().padding(28.dp, 0.dp, 28.dp, 7.dp).height(3.dp),
                 gapSize = 0.dp, drawStopIndicator = {})
         }
-        ios.state == Ios.RUNNING || ios.id == model.runningId -> MainButton("Show", { model.boot(ios.id) })
+        ios.state == Ios.RUNNING || ios.id == model.runningId -> MainButton("Power On", {}, enabled = false)   // for a moment: the phone comes
         ios.state == Ios.READY -> MainButton("Power On", { model.boot(ios.id) })
         ios.state == Ios.BROKEN -> MainButton("Manage", { model.push("manage:${ios.id}") })
         ios.state == Ios.DOWNLOADED -> MainButton("Build iOS ${ios.version}", { model.download(ios.id) })

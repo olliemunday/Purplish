@@ -108,8 +108,7 @@ private fun Installed(model: AppModel, ios: Ios, running: String) {
             extra = { LinearProgressIndicator(progress = { job.fraction },
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp), gapSize = 0.dp, drawStopIndicator = {}) })
         ios.state == Ios.RUNNING || ios.id == running -> Line(ios.name, "iOS ${ios.version} · Running",
-            onClick = manage, clickLabel = "Manage",
-            end = { Button({ model.boot(ios.id) }, small) { Text("Show") } })
+            onClick = manage, clickLabel = "Manage", opens = true)
         ios.state == Ios.READY -> Line(ios.name, "iOS ${ios.version} · ${size(ios.totalBytes)}", onClick = manage,
             clickLabel = "Manage", end = { Button({ model.boot(ios.id) }, small) { Text("Power On") } })
         ios.state == Ios.BROKEN -> Line(ios.name, "iOS ${ios.version} · Damaged. Delete it and add it again.",
