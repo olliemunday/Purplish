@@ -1,6 +1,7 @@
 package org.purplish.app.ui
 
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -15,6 +16,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -27,7 +29,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.IntentCompat
+import androidx.core.view.isVisible
 
 /** The app. Its screens are Compose; what runs and what is on the phone live in other processes. */
 class AppActivity : ComponentActivity() {
@@ -57,7 +62,14 @@ class AppActivity : ComponentActivity() {
     @Composable
     private fun App() {
         val phone = model.route.startsWith("phone:")
-        val dark = isSystemInDarkTheme() || phone   // around the phone it is always dark
+        val stage = if (model.welcomed && !model.stageFailed) rememberStage(model) else null
+        val onStage = phone || stage != null && model.route == "list"
+        val dark = isSystemInDarkTheme() || onStage   // around the phone it is always dark
+        // A phone stays upright there, so that tilting it turns iOS (by the sensors) and not Android's window.
+        LaunchedEffect(onStage) {
+            requestedOrientation = if (onStage && resources.configuration.smallestScreenWidthDp < 600)
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
         DisposableEffect(dark) {
             val bars = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark }
             enableEdgeToEdge(bars, bars)
@@ -85,6 +97,9 @@ class AppActivity : ComponentActivity() {
             val states = rememberSaveableStateHolder()
             val route = model.route
             BackHandler(model.stack.size > 1 && !phone) { model.pop() }
+            if (stage != null) AndroidView({ stage }, Modifier.fillMaxSize(), update = {
+                it.isVisible = !phone || model.display != "adaptive"   // iOS's screen alone has a view of its own
+            })
             states.SaveableStateProvider(route) {
                 val arg = route.substringAfter(':', "")
                 when (route.substringBefore(':')) {
@@ -92,10 +107,11 @@ class AppActivity : ComponentActivity() {
                     "file" -> FileScreen(model, android.net.Uri.parse(arg))
                     "job" -> JobScreen(model)
                     "manage" -> ManageScreen(model, arg)
-                    "phone" -> PhoneScreen(model, arg)
+                    "phone" -> PhoneScreen(model, arg, stage)
                     "settings" -> SettingsScreen(model, arg)
                     "files" -> FilesScreen(model, arg)
-                    else -> ListScreen(model)
+                    "all" -> ListScreen(model, model::pop)
+                    else -> if (stage != null) Picker(model, stage) else ListScreen(model)
                 }
             }
             if (!phone) model.notice?.let { n ->

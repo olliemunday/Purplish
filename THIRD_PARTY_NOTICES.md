@@ -120,6 +120,34 @@ Licence text: `native/gles/vendor/COPYING`
 - Licence: zlib (`external-sources/SDL/LICENSE.txt`)
 - The Linux window and sound, only in builds with `-DPURPLISH_SDL=ON`.
 
+### Filament
+
+- Where: `libfilament-jni.so`, `libgltfio-jni.so` and their Java classes in the Android app, which draw the device in
+  3D; and the light and shaders in its `assets/3d`, made with Filament's `cmgen` and `matc`. Not in git:
+  `tools/android-3d.sh`
+- Source: https://github.com/google/filament (1.82.0, unmodified: `filament-android` and `gltfio-android` from Maven
+  Central)
+- Copyright The Android Open Source Project
+- Licence: Apache-2.0 (`legal/Apache-2.0.txt`)
+
+Compiled into these libraries by Filament's makers: Draco (Google) and Basis Universal (Binomial LLC), both Apache-2.0;
+Zstandard (Meta Platforms, Inc.), BSD-3-Clause; MikkTSpace (Morten S. Mikkelsen), zlib; stb (Sean Barrett), public
+domain; and meshoptimizer (Arseny Kapoulkine), cgltf (Johannes Kuhlmann) and robin-map (Thibaut Goetghebuer-Planchon),
+under the MIT licence:
+
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+> documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+> rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+> persons to whom the Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+> Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+> WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+> COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+> OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 ### FFmpeg
 
 - Where: libavcodec, libavutil; `external-sources/ffmpeg`, not in git; Android build

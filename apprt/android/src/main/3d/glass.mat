@@ -1,0 +1,28 @@
+// The glass over the screen: only what it reflects, added to the picture under it. The studio with its bright lights
+// rolled off (Light3D.screenReflection), faint face-on and stronger at a flat angle, and a trace of grey: an LCD that is
+// off is not black.
+material {
+    name : glass,
+    parameters : [
+        { type : samplerCubemap, name : studio },
+        { type : float, name : strength },
+        { type : float, name : floor }
+    ],
+    requires : [ tangents ],
+    shadingModel : unlit,
+    blending : add,
+    depthWrite : false,
+    variantFilter : [ skinning, stereo, vsm, fog ]
+}
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec3 n = normalize(getWorldGeometricNormalVector());
+        vec3 v = getWorldViewVector();
+        vec3 c = textureLod(materialParams_studio, reflect(-v, n), 0.0).rgb * 2.8;
+        vec3 e = max(c - 0.25, 0.0);
+        c = min(c, vec3(0.25)) + e / (1.0 + e);
+        float facing = clamp(dot(n, v), 0.0, 1.0);
+        material.baseColor = vec4(c * pow(1.0 - facing, 1.5) * materialParams.strength + materialParams.floor, 0.0);
+    }
+}

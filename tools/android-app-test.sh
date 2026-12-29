@@ -410,6 +410,9 @@ sh_ "mkdir -p $DATA/files/state && echo PURPLISH_URL_PREFIX=http://127.0.0.1:9/ 
     die "downloads are pointed away from Apple" "not an image that allows adb root?"
 shot 01-first-run
 tap Continue
+result "the devices are there to pick from" wait_for 'Download iOS 6.*' 30
+shot 01-picker
+tap 'All iOS Versions'
 result "the list is read from the tool" wait_for 'Add from IPSW File' 30
 result "nothing is installed yet" wait_for 'No iOS yet.*' 5
 shot 02-list

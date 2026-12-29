@@ -51,6 +51,8 @@ else
         "$here/dummy/dummy.cpp" "$native/host/api.cpp" "$native/plat/linux/kqueue.cpp" "$B/obj/probe.o" \
         -o "$L/libpurplish.so" -llog -landroid
 fi
+mkdir -p "$B/assets"
+"$here/../../tools/android-3d.sh" "$B/assets/3d" "$B/filament" "$L"   # Filament's libraries, and what the 3D view shows
 if "$NDK/bin/llvm-readelf" -d "$L/libpurplish.so" | grep -q 'libc++_shared\.so'; then
     cp "$NDK/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$L/"
 fi

@@ -1,7 +1,6 @@
 package org.purplish.app.ui
 
 import android.app.Activity
-import android.content.pm.ActivityInfo
 import android.os.SystemClock
 import android.view.WindowInsets as AndroidInsets
 import android.view.WindowInsetsController
@@ -45,7 +44,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -90,6 +91,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.purplish.app.stage.Phones
 
 private val Around = Color(0xFF0B0B0D)
 private val Edge = Color(0xFF26262B)
@@ -116,7 +118,7 @@ fun hideBars(activity: Activity, hide: Boolean) {
 }
 
 @Composable
-fun PhoneScreen(model: AppModel, id: String) {
+fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
     val activity = LocalContext.current as Activity
     val page = model.phonePage
     val ios = model.catalog?.find(id)
@@ -125,15 +127,13 @@ fun PhoneScreen(model: AppModel, id: String) {
     val deaths by model.core.deaths.collectAsStateWithLifecycle()
     val surface = remember(deaths) { PhoneSurface(activity, model.core) }
     val shown by rememberUpdatedState(surface)
+    val kind = Phones.of(ios?.board ?: "")
+    val stage = view?.takeIf { model.display != "adaptive" && kind != null }
     val pick = rememberPicker(model::install)
 
     DisposableEffect(Unit) {
         hideBars(activity, true)
-        // A phone stays upright, so that tilting it turns iOS (by the sensors) and not Android's window.
-        if (activity.resources.configuration.smallestScreenWidthDp < 600)
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         onDispose {
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             hideBars(activity, false)
             activity.window.decorView.keepScreenOn = false
             model.keysToGuest = false
@@ -147,6 +147,7 @@ fun PhoneScreen(model: AppModel, id: String) {
         activity.window.decorView.keepScreenOn = page !is PhonePage.Ended
         if (covered) {
             surface.release()
+            stage?.release()
             model.releaseButtons()
         }
     }
@@ -166,10 +167,14 @@ fun PhoneScreen(model: AppModel, id: String) {
     surface.guestWidth = gw
     surface.guestHeight = gh
 
-    // A Surface, so that text here is light without saying so each time.
-    Surface(Modifier.fillMaxSize(), color = Around, contentColor = MaterialTheme.colorScheme.onSurface) { Box {
+    // The 3D view lies under this and takes the touches: no Surface then, which would take them all.
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+        Box(Modifier.fillMaxSize().then(if (stage == null) Modifier.background(Around) else Modifier)) {
         // What is under the menu or a question is not there for TalkBack.
-        BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout)
+        if (stage != null && kind != null) Box(Modifier.fillMaxSize()
+            .then(if (covered) Modifier.clearAndSetSemantics {} else Modifier)) {
+            StagePhone(model, stage, kind, page, status, gw to gh, deaths) { menu = true }
+        } else BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout)
             .then(if (covered) Modifier.clearAndSetSemantics {} else Modifier)) {
             val density = LocalDensity.current
             val w = constraints.maxWidth
@@ -267,7 +272,7 @@ fun PhoneScreen(model: AppModel, id: String) {
 
 /** Over the screen while there is none to see: starting, stopping, stopped. */
 @Composable
-private fun Cover(model: AppModel, page: PhonePage) {
+fun Cover(model: AppModel, page: PhonePage) {
     Column(Modifier.fillMaxSize().background(Color.Black).verticalScroll(rememberScrollState()).padding(24.dp),
         Arrangement.Center, Alignment.CenterHorizontally) {
         when (page) {
@@ -292,13 +297,9 @@ private fun Cover(model: AppModel, page: PhonePage) {
     }
 }
 
-/**
- * A key of the phone's case: down and up are sent as the finger does them, so that a double press and a hold are the
- * guest's to tell. TalkBack presses it, or holds it.
- */
 /** Settings > Graphics > Debug: rates over the time between two statuses, which come each second then. */
 @Composable
-private fun Badge(model: AppModel, status: Status) {
+fun Badge(model: AppModel, status: Status) {
     class Seen(val at: Long, val gl: Long, val frames: Long, val pid: Int)
     var seen by remember { mutableStateOf<Seen?>(null) }
     var rates by remember { mutableStateOf(0 to 0) }
@@ -323,10 +324,9 @@ private fun Badge(model: AppModel, status: Status) {
         .padding(horizontal = 8.dp, vertical = 4.dp), color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
 }
 
+/** What TalkBack does with a key. */
 @Composable
-private fun HardKey(model: AppModel, button: Int, label: String, modifier: Modifier, twice: Boolean = false,
-                    content: @Composable (down: Boolean) -> Unit) {
-    var down by remember { mutableStateOf(false) }
+fun Modifier.keyFor(model: AppModel, button: Int, label: String, twice: Boolean): Modifier {
     val scope = rememberCoroutineScope()
     fun pressFor(millis: Long, times: Int = 1) = scope.launch {
         repeat(times) {
@@ -336,6 +336,23 @@ private fun HardKey(model: AppModel, button: Int, label: String, modifier: Modif
             delay(100)
         }
     }
+    return semantics(mergeDescendants = true) {
+        contentDescription = label
+        role = Role.Button
+        onClick("Press") { pressFor(80); true }
+        onLongClick("Hold") { pressFor(1500); true }
+        if (twice) customActions = listOf(CustomAccessibilityAction("Press twice") { pressFor(80, 2); true })
+    }
+}
+
+/**
+ * A key of the phone's case: down and up are sent as the finger does them, so that a double press and a hold are the
+ * guest's to tell. TalkBack presses it, or holds it.
+ */
+@Composable
+private fun HardKey(model: AppModel, button: Int, label: String, modifier: Modifier, twice: Boolean = false,
+                    content: @Composable (down: Boolean) -> Unit) {
+    var down by remember { mutableStateOf(false) }
     Box(modifier
         .pointerInput(button) {
             awaitEachGesture {
@@ -350,13 +367,7 @@ private fun HardKey(model: AppModel, button: Int, label: String, modifier: Modif
                 }
             }
         }
-        .semantics(mergeDescendants = true) {
-            contentDescription = label
-            role = Role.Button
-            onClick("Press") { pressFor(80); true }
-            onLongClick("Hold") { pressFor(1500); true }
-            if (twice) customActions = listOf(CustomAccessibilityAction("Press twice") { pressFor(80, 2); true })
-        }, Alignment.Center) {
+        .keyFor(model, button, label, twice), Alignment.Center) {
         content(down)
     }
 }
@@ -381,7 +392,7 @@ private fun SleepKey(model: AppModel) {
 }
 
 @Composable
-private fun MenuKey(open: () -> Unit) {
+fun MenuKey(open: () -> Unit) {
     Box(Modifier.size(48.dp).clip(CircleShape).background(Key).clickable(role = Role.Button, onClick = open)
         .semantics { contentDescription = "Menu" }, Alignment.Center) {
         Icon(Icons.Filled.MoreVert, null, tint = Ink)
@@ -436,13 +447,15 @@ private fun PhoneMenu(model: AppModel, page: PhonePage, close: () -> Unit, onIns
                       onShutDown: () -> Unit, onForce: () -> Unit, onList: () -> Unit) {
     Scrim(close, Alignment.BottomCenter) {
         Panel("Menu") {
-            if (model.hideButtons && page is PhonePage.Live) {
+            if ((model.hideButtons || model.display == "real") && page is PhonePage.Live) {
                 Row(Modifier.fillMaxWidth().padding(16.dp), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
                     Rocker(model, upright = false)
                     SleepKey(model)
                 }
                 Divide()
             }
+            Displays(model)
+            Divide()
             SwitchLine("Silent", model.silent, { model.toggleSilent() }, "The switch on the side")
             Divide()
             if (model.hasGps) {

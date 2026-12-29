@@ -42,7 +42,7 @@ private fun Start(model: AppModel) {
             Line("Files", onClick = { model.push("files:${running.id} /") }, opens = true)
         }
         Section {
-            Line("Interface", "Buttons and place of the screen", onClick = { model.push("settings:interface") }, opens = true)
+            Line("Interface", "How the phone is shown, buttons", onClick = { model.push("settings:interface") }, opens = true)
             Divide()
             Line("Graphics", "Upscaling, frames per second", onClick = { model.push("settings:graphics") }, opens = true)
             Divide()
@@ -68,9 +68,17 @@ private fun <T> Choose(options: List<Pair<T, String>>, chosen: T, onChoose: (T) 
     }
 }
 
+val displays = listOf("fit" to "Best Fit", "real" to "Real Size", "free" to "Free", "adaptive" to "Adaptive")
+
 @Composable
 private fun Interface(model: AppModel) {
     Page("Interface", onBack = model::pop) {
+        Section("Phone", when (model.display) {
+            "fit" -> "The whole phone in 3D, never bigger than the real one."
+            "real" -> "The phone in 3D at its real size. What does not fit runs off the top."
+            "free" -> "The phone in 3D, to turn with a finger and zoom with two."
+            else -> "The screen of the phone alone, as big as there is room for."
+        }) { Choose(displays, model.display) { model.display(it) } }
         Section(footer = "Hidden buttons are in the menu.") {
             SwitchLine("Hide Buttons", model.hideButtons, { model.hideButtons(it) }, "Only Home and the menu stay")
             Divide()
@@ -89,6 +97,9 @@ private fun Graphics(model: AppModel) {
         }
         if (sharp) Section("Sharpness") {
             Choose(listOf("low" to "Low", "medium" to "Medium", "high" to "High"), model.sharpness) { model.sharpness(it) }
+        }
+        if (model.display != "adaptive") Section(footer = "The pixels of the phone's screen, seen from close by.") {
+            SwitchLine("LCD Simulation", model.lcd, { model.lcd(it) })
         }
         Section("Debug", "GL is what iOS draws with its 3D graphics, Screen what it shows.") {
             SwitchLine("Show FPS", model.showFps, { model.showFps(it) })

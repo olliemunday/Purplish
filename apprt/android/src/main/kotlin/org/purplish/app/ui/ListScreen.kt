@@ -32,12 +32,12 @@ fun rememberPicker(onPicked: (android.net.Uri) -> Unit): () -> Unit {
 }
 
 @Composable
-fun ListScreen(model: AppModel) {
+fun ListScreen(model: AppModel, onBack: (() -> Unit)? = null) {
     val pick = rememberPicker(model::picked)
     val catalog = model.catalog
     // Once there is something to start, adding is the second thing this screen is for.
     val first = catalog == null || catalog.devices.none { it.onPhone }
-    Page("Purplish", bottom = {
+    Page(if (onBack == null) "Purplish" else "All iOS Versions", onBack, bottom = {
         if (first) MainButton("Add from IPSW File", pick) else OtherButton("Add from IPSW File", pick)
     }) {
         if (catalog == null) {
@@ -62,7 +62,7 @@ fun ListScreen(model: AppModel) {
             Note("No iOS yet. Choose a version below to download it, or add an IPSW file you already have.", Modifier.padding(start = 8.dp, end = 8.dp, bottom = 24.dp))
         }
 
-        Section {
+        if (onBack == null) Section {
             Line("Settings", onClick = { model.push("settings") }, opens = true)
         }
 
@@ -141,7 +141,7 @@ private fun JobBanner(model: AppModel) {
 }
 
 /** 6.1.3 before 6.1.4 before 10.3.3: the tool lists them in the order they were brought up. */
-private val byVersion = Comparator<Ios> { a, b ->
+val byVersion = Comparator<Ios> { a, b ->
     val x = a.version.split('.').map { it.toIntOrNull() ?: 0 }
     val y = b.version.split('.').map { it.toIntOrNull() ?: 0 }
     (0 until maxOf(x.size, y.size)).map { x.getOrElse(it) { 0 }.compareTo(y.getOrElse(it) { 0 }) }

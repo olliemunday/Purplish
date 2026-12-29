@@ -54,4 +54,7 @@ dependencies {
     implementation(libs.compose.icons)
     implementation(libs.activity.compose)
     implementation(libs.lifecycle.compose)
+    // Google's Filament, which draws the phone in 3D (tools/android-3d.sh). Its classes and not its .aar files: those ask
+    // for compileSdk 37 whatever of them is used, and nothing used here needs it.
+    implementation(files("$out/native/build/filament/filament-android.jar", "$out/native/build/filament/gltfio-android.jar"))
 }

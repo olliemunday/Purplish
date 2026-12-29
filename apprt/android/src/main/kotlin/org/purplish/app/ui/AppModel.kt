@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -18,6 +19,9 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job as Coroutine
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.purplish.app.stage.Look
+import org.purplish.app.stage.PhoneKind
+import org.purplish.app.stage.Phones
 
 /** What the phone screen shows. */
 sealed interface PhonePage {
@@ -56,6 +60,61 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     var showMonitor by mutableStateOf(prefs.getBoolean("showMonitor", false))
         private set
 
+    /** How the running phone is shown: in 3D as "fit" (Best Fit), "real" (Real Size) or "free", or "adaptive": its screen
+     *  alone, as big as there is room for. */
+    var display by mutableStateOf(prefs.getString("display", null) ?: "fit")
+        private set
+    var lcd by mutableStateOf(prefs.getBoolean("lcd", true))
+        private set
+    /** This device could not do the 3D view since the app came up. */
+    var stageFailed by mutableStateOf(false)
+
+    fun display(to: String) { display = to; prefs.edit().putString("display", to).apply() }
+    fun lcd(on: Boolean) { lcd = on; keep("lcd", on) }
+
+    private var looks by mutableStateOf(prefs.all.filterKeys { it.startsWith("look.") }.mapValues { "${it.value}" })
+    /** The 3D model a device is shown with: the colour picked for it, or its first. */
+    fun lookOf(kind: PhoneKind): Look = looks["look.${kind.boards[0]}"].let { m -> kind.looks.firstOrNull { it.model == m } }
+        ?: kind.looks[0]
+    fun look(kind: PhoneKind, look: Look) {
+        looks = looks + ("look.${kind.boards[0]}" to look.model)
+        prefs.edit().putString("look.${kind.boards[0]}", look.model).apply()
+    }
+
+    // ---- the first screen: a device, and one of its iOS versions
+    val kinds: List<PhoneKind> by derivedStateOf {
+        val c = catalog
+        if (c == null) emptyList() else Phones.all.filter { k -> c.devices.any { it.board in k.boards } }
+    }
+    private var pickedBoard by mutableStateOf(prefs.getString("device", null) ?: "")
+    private var pickedIos by mutableStateOf(prefs.all.filterKeys { it.startsWith("ios.") }.mapValues { "${it.value}" })
+
+    /** The one picked last; before that one that can be started, or the iPhone 4. */
+    val pickedKind: PhoneKind?
+        get() = kinds.firstOrNull { pickedBoard in it.boards }
+            ?: catalog?.devices?.firstOrNull { it.built }?.let { ready -> kinds.firstOrNull { ready.board in it.boards } }
+            ?: kinds.firstOrNull { "n90ap" in it.boards } ?: kinds.firstOrNull()
+
+    fun versionsOf(kind: PhoneKind): List<Ios> = catalog?.devices.orEmpty().filter { it.board in kind.boards }.sortedWith(byVersion)
+
+    /** Of a device: the iOS picked for it; before that one that is there, or the newest 6. */
+    fun iosOf(kind: PhoneKind): Ios? {
+        val all = versionsOf(kind)
+        return all.firstOrNull { it.id == pickedIos["ios.${kind.boards[0]}"] } ?: all.firstOrNull { it.built } ?: all.firstOrNull { it.onPhone }
+            ?: all.lastOrNull { it.buildable && it.version.startsWith("6.") } ?: all.lastOrNull { it.buildable } ?: all.lastOrNull()
+    }
+
+    fun pick(kind: PhoneKind) {
+        pickedBoard = kind.boards[0]
+        prefs.edit().putString("device", pickedBoard).apply()
+    }
+    fun pick(ios: Ios) {
+        val kind = Phones.of(ios.board) ?: return
+        pick(kind)
+        pickedIos = pickedIos + ("ios.${kind.boards[0]}" to ios.id)
+        prefs.edit().putString("ios.${kind.boards[0]}", ios.id).apply()
+    }
+
     private fun keep(name: String, on: Boolean) = prefs.edit().putBoolean(name, on).apply()
     fun hideButtons(on: Boolean) { hideButtons = on; keep("hideButtons", on) }
     fun centreScreen(on: Boolean) { centreScreen = on; keep("centreScreen", on) }
@@ -74,7 +133,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     private fun sendOptions() = core.setOptions(mapOf("upscale" to sharpness, "fps" to (if (showFps) "1" else "0"),
         "monitor" to (if (showMonitor) "1" else "0")))
 
-    // ---- where the person is: "list", "add:<id>", "file:<uri>", "job", "manage:<id>", "phone:<id>", "settings:<page>"
+    // ---- where the person is: "list", "all", "add:<id>", "file:<uri>", "job", "manage:<id>", "phone:<id>", "settings:<page>"
 
     var stack by mutableStateOf<List<String>>(saved.get<ArrayList<String>>(STACK) ?: listOf("list"))
         private set
@@ -215,6 +274,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
             return
         }
         if (running != id && askMemory(id) { boot(id) }) return
+        catalog?.find(id)?.let(::pick)   // the first screen comes back to it
         push("phone:$id")
         if (running == id) return
         start(id)

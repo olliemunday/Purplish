@@ -15,9 +15,7 @@ class PhoneSurface(context: Context, private val core: Core) : SurfaceView(conte
     var guestWidth = 640
     var guestHeight = 1136
 
-    private class Finger(val id: Long, var x: Int, var y: Int)
-    private val fingers = HashMap<Int, Finger>()   // by Android's pointer id
-    private var next = 1L
+    private val fingers = Fingers(core)
 
     // API 30 names a SurfaceView android.view.View; test scripts look for the SurfaceView.
     override fun getAccessibilityClassName(): CharSequence = SurfaceView::class.java.name
@@ -47,48 +45,25 @@ class PhoneSurface(context: Context, private val core: Core) : SurfaceView(conte
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        val changed = ArrayList<Triple<Long, Int, Finger>>()
         val index = e.actionIndex
+        val x = toGuest(e.getX(index), width, guestWidth)
+        val y = toGuest(e.getY(index), height, guestHeight)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 if (e.actionMasked == MotionEvent.ACTION_DOWN) {
                     parent?.requestDisallowInterceptTouchEvent(true)
                     release()   // a finger whose end never came
                 }
-                val f = Finger(next++, toGuest(e.getX(index), width, guestWidth),
-                    toGuest(e.getY(index), height, guestHeight))
-                fingers[e.getPointerId(index)] = f
-                changed.add(Triple(f.id, Core.BEGAN, f))
+                fingers.began(e.getPointerId(index), x, y)
             }
-            MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) {
-                val f = fingers[e.getPointerId(i)] ?: continue
-                val x = toGuest(e.getX(i), width, guestWidth)
-                val y = toGuest(e.getY(i), height, guestHeight)
-                if (x == f.x && y == f.y) continue
-                f.x = x
-                f.y = y
-                changed.add(Triple(f.id, Core.MOVED, f))
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> fingers.remove(e.getPointerId(index))?.let {
-                it.x = toGuest(e.getX(index), width, guestWidth)
-                it.y = toGuest(e.getY(index), height, guestHeight)
-                changed.add(Triple(it.id, Core.ENDED, it))
-            }
+            MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) fingers.moved(e.getPointerId(i),
+                toGuest(e.getX(i), width, guestWidth), toGuest(e.getY(i), height, guestHeight))
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> fingers.ended(e.getPointerId(index), x, y)
             MotionEvent.ACTION_CANCEL -> release()
         }
-        send(changed)
+        fingers.send()
         return true
     }
 
-    /** Lifts every finger: the touch was taken away, or something now covers the screen. */
-    fun release() {
-        send(fingers.values.map { Triple(it.id, Core.ENDED, it) })
-        fingers.clear()
-    }
-
-    private fun send(changed: List<Triple<Long, Int, Finger>>) {
-        if (changed.isEmpty()) return
-        core.touches(LongArray(changed.size) { changed[it].first }, IntArray(changed.size) { changed[it].second },
-            IntArray(changed.size * 2) { if (it % 2 == 0) changed[it / 2].third.x else changed[it / 2].third.y })
-    }
+    fun release() = fingers.release()
 }
