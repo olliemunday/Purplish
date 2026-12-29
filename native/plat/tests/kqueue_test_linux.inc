@@ -42,7 +42,7 @@ void linux_invalid() {
         const struct timespec wait = {0, 50000000};
         check(change1(tq, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_ABSOLUTE | NOTE_NSECONDS, (int64_t)at) == 0 &&
                   kevent(tq, nullptr, 0, &ev, 1, &wait) == 0, "absolute time past INT64_MAX: does not fire");
-        close(tq);
+        xclose(tq);
     }
     check(change1(kq, p[0], EVFILT_VNODE, EV_ADD, NOTE_WRITE) == EINVAL, "vnode on a pipe: EINVAL");
     check(change1(kq, getpid(), EVFILT_PROC, EV_ADD, 0x80000000u) == EINVAL,
