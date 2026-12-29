@@ -349,7 +349,7 @@ bool purplish_app_install_ipa(const char* path, char* why, size_t n) {
     struct stat st;
     if (stat(src.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return refuse("The file cannot be read.");
     if (!ipa_read_info(src, nullptr, nullptr, nullptr, nullptr))
-        return refuse("This file is not an app: it has no readable Payload/*.app/Info.plist.");
+        return refuse("This is not an iOS app file (.ipa), or it is damaged.");
     std::string reason = ipa_check_min_os(src, os_version);
     if (reason.empty()) reason = ipa_check_binary(src, cpu, queue + "/.tmp");
     if (!reason.empty()) return refuse(reason);

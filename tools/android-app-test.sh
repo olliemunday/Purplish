@@ -263,7 +263,7 @@ install_checks() {
     [ "$part" -ge 80 ] && pass "install: the app opens" || fail "install: the app opens" "see $SHOTS/app.png"
     tap Home; sleep 2
     pick_file 'Not an App.ipa' || fail "install: the picker shows the file that is no app"
-    result "install: a file that is no app is refused in words" wait_for 'This file is not an app.*' 15
+    result "install: a file that is no app is refused in words" wait_for 'This is not an iOS app file.*' 15
     shot refused
     tap OK; tap Home; sleep 2
 }
