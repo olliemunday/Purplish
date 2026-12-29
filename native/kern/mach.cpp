@@ -294,7 +294,13 @@ bool enabled() {
     return on;
 }
 }  // namespace yield
+}  // namespace kern
 
+extern "C" __attribute__((weak)) void (*gles_wait_hook)(int begin) = nullptr;   // native/gles/src/host.cpp
+[[maybe_unused]] static const bool g_gles_wait_set =
+    (gles_wait_hook = [](int begin) { begin ? kern::yield::block_begin() : kern::yield::block_end(); }, true);
+
+namespace kern {
 void Kernel::mach_trap(int num) {
     cpu::Cpu& c = cpu();
     uint32_t r0 = c.reg(0);

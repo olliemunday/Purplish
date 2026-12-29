@@ -168,7 +168,7 @@ inline int open_guest(const char* path, int g, mode_t mode) {
             errno = EWOULDBLOCK;
             return -1;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        yield::sleep_for(std::chrono::milliseconds(2));
     }
     struct stat st;
     if ((g & gabi::O_TRUNC_) && ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {

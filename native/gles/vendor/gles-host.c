@@ -4076,6 +4076,16 @@ static int64_t gles_write_xparams(CPUState *cpu, uint32_t ptr, uint32_t pname, u
  */
 bool gles_mu_drop_for_wait(void);
 void gles_mu_retake(bool dropped);
+extern void (*gles_wait_hook)(int begin);   /* src/host.cpp */
+
+/* glFinish of a present: a sleep of the calling guest thread. */
+static void gles_finish_wait(void)
+{
+    void (*hook)(int) = gles_wait_hook;
+    if (hook) hook(1);
+    glFinish();
+    if (hook) hook(0);
+}
 static uint32_t gles_cur_ctx;
 
 static const uint8_t *gles_frame_lock(size_t *stride)
@@ -4098,7 +4108,7 @@ static const uint8_t *gles_frame_lock(size_t *stride)
 
         glFlush();
         dropped = gles_mu_drop_for_wait();
-        glFinish();
+        gles_finish_wait();
         gles_mu_retake(dropped);
         if (dropped) {
             gh_current = self;
@@ -4915,7 +4925,7 @@ static int gles_present_to_surface(CPUState *cpu, const GLESSurface *dst, uint32
         if (gp_on > 0) {
             gp_cnt[GP_PRES_SLOW]++;
         }
-        glFinish();
+        gles_finish_wait();
         GP_ADD(GP_PRES_FIN, gp_f0);
 
         /*

@@ -5,7 +5,7 @@
 // own swtch_pri returns at once, so a guest spin-yield loop (OSSpinLock, game loaders) burns a whole host core
 // while the thread it waits for runs on another. Here a yielding thread parks while the guest has at least
 // ncpu other runnable threads: live guest threads minus those blocked in a kernel wait (the perf wait hooks:
-// WaitHub, host poll / kevent, JIT pool) minus parked yielders. A thread that blocks wakes the parked yielders
+// WaitHub, host poll / kevent / blocking reads, file locks, JIT pool) minus parked yielders. A thread that blocks wakes the parked yielders
 // so they re-check. Guest-visible results do not change: a yield may always block, and the device blocks here.
 // IOSUSER_YIELD_PARK=0 turns it off.
 #pragma once
@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 namespace kern::yield {
 
@@ -54,6 +55,9 @@ inline void block_begin() {
 inline void block_end() {
     if (--t_guest == 1) g_blocked.fetch_sub(1, std::memory_order_relaxed);
 }
+
+// A timed sleep inside a guest call.
+template <class D> inline void sleep_for(D d) { block_begin(); std::this_thread::sleep_for(d); block_end(); }
 
 struct Live {
     Live() { t_guest = 1; g_live.fetch_add(1, std::memory_order_relaxed); }

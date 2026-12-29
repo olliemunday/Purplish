@@ -622,7 +622,7 @@ static Ret do_setlk(Kernel& k, HostFile& f, uint32_t arg, int64_t wait_ms) {
         if (!wait) return Ret::fail(r);
         if (wait_ms > 0 && tries * 2 >= wait_ms) return Ret::fail(ETIMEDOUT);
         if (wait_ms < 0 && tries >= 5000) return Ret::fail(r);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        yield::sleep_for(std::chrono::milliseconds(2));
     }
 #else
     (void)wait;
@@ -1168,7 +1168,7 @@ Ret sys_flock(Kernel& k, const uint32_t* a) {
         return Ret::fail(EWOULDBLOCK);
 #else
         if (tries >= 5000) return Ret::fail(EWOULDBLOCK);   // ~10 s, then give up instead of hanging
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        yield::sleep_for(std::chrono::milliseconds(2));
 #endif
     }
 #endif

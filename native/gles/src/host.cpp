@@ -33,6 +33,9 @@ void (*gles_pace_hook)(uint32_t base, uint32_t w, uint32_t h) = nullptr;
 // Guest GL frames: every GLES_OP_PRESENT / GLES_OP_PRESENT_SURFACE that succeeded, perf on or off (one relaxed add
 // per frame). The apps' Show FPS reads it (purplish_gl_frames, native/host/display_*.mm); weak copy in host/perf.cpp.
 uint64_t gles_present_frames = 0;
+// Around a present's wait for the GPU (1 before, 0 after): the thread sleeps there on the device, so guest yields must
+// not count it as running (kern/yield.h; kern/mach.cpp sets it, weak copy there).
+void (*gles_wait_hook)(int begin) = nullptr;
 }
 
 namespace gles {
