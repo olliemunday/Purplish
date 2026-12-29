@@ -123,7 +123,6 @@ fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
     val page = model.phonePage
     val ios = model.catalog?.find(id)
     var menu by rememberSaveable { mutableStateOf(false) }
-    var asking by rememberSaveable { mutableStateOf("") }   // "force" or nothing
     val deaths by model.core.deaths.collectAsStateWithLifecycle()
     val surface = remember(deaths) { PhoneSurface(activity, model.core) }
     val shown by rememberUpdatedState(surface)
@@ -141,7 +140,7 @@ fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
             model.releaseButtons()
         }
     }
-    val covered = menu || asking.isNotEmpty() || model.notice != null
+    val covered = menu || model.notice != null
     SideEffect {
         model.keysToGuest = !covered && page !is PhonePage.Ended
         activity.window.decorView.keepScreenOn = page !is PhonePage.Ended
@@ -154,7 +153,6 @@ fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
     BackHandler {
         when {
             menu -> menu = false
-            asking.isNotEmpty() -> asking = ""
             page is PhonePage.Ended -> model.pop()
             else -> menu = true   // a swipe meant for iOS is not to leave it
         }
@@ -247,17 +245,11 @@ fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
                 style = MaterialTheme.typography.bodyMedium)
         }
 
-        if (menu) PhoneMenu(model, page, { menu = false }, onInstall = { menu = false; pick() },
-            onShutDown = { menu = false; model.shutDown(false) }, onForce = { menu = false; asking = "force" },
-            onList = { menu = false; model.home() })
+        PhoneMenu(model, menu, page, { menu = false }, onInstall = { menu = false; pick() }, onShutDown = {
+            menu = false
+            if (page is PhonePage.Ended) model.home() else model.shutDown()
+        })
 
-        when (asking) {
-            "force" -> Question("Force shut down?", "iOS stops at once, like pulling out the battery. What it had " +
-                "not saved is lost.", onDismiss = { asking = "" }) {
-                Choice("Force Shut Down", MaterialTheme.colorScheme.error) { asking = ""; model.shutDown(true) }
-                Choice("Cancel") { asking = "" }
-            }
-        }
         model.notice?.let { n ->
             Question(n.title, n.text, onDismiss = { model.notice = null }) { Choice("OK") { model.notice = null } }
         }
@@ -433,47 +425,6 @@ private fun Panel(title: String, content: @Composable () -> Unit) {
         .pointerInput(Unit) { detectTapGestures {} },   // a tap inside is not one outside
         shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Column(Modifier.verticalScroll(rememberScrollState())) { content() }
-    }
-}
-
-@Composable
-private fun PhoneMenu(model: AppModel, page: PhonePage, close: () -> Unit, onInstall: () -> Unit,
-                      onShutDown: () -> Unit, onForce: () -> Unit, onList: () -> Unit) {
-    Scrim(close, Alignment.BottomCenter) {
-        Panel("Menu") {
-            if ((model.hideButtons || model.display == "real") && page is PhonePage.Live) {
-                Row(Modifier.fillMaxWidth().padding(16.dp), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
-                    Rocker(model, upright = false)
-                    SleepKey(model)
-                }
-                Divide()
-            }
-            if (!model.stageFailed) {
-                Displays(model)
-                Divide()
-            }
-            SwitchLine("Silent", model.silent, { model.toggleSilent() }, "The switch on the side")
-            Divide()
-            if (model.hasGps) {
-                SwitchLine("Location", model.location, { model.toggleLocation() }, "Let iOS use this device's location")
-                Divide()
-            }
-            if (page is PhonePage.Live) {
-                Line("Install App", "From an IPA file", onClick = onInstall)
-                Divide()
-            }
-            if (page !is PhonePage.Ended) {
-                Line("Shut Down", onClick = onShutDown)
-                Divide()
-                Line("Force Shut Down", onClick = onForce, titleColor = MaterialTheme.colorScheme.error)
-                Divide()
-            }
-            Line("Settings", onClick = { close(); model.push("settings") })
-            if (page is PhonePage.Ended) {
-                Divide()
-                Line("Back to Devices", onClick = onList)
-            }
-        }
     }
 }
 

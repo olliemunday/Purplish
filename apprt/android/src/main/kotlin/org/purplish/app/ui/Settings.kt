@@ -42,6 +42,9 @@ private fun Start(model: AppModel) {
         if (ios != null && (ios.onPhone || ios.id == model.runningId)) Section {
             Line("${ios.name} ${ios.version} Settings", "Files, storage, erase", onClick = { model.push("manage:${ios.id}") }, opens = true)
         }
+        if (model.hasGps) Section {   // the running iOS has a GPS
+            SwitchLine("Location", model.location, { model.toggleLocation() }, "Let iOS use this device's location")
+        }
         Section {
             Line("Interface", "How the phone is shown, buttons", onClick = { model.push("settings:interface") }, opens = true)
             Divide()

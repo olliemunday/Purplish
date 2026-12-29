@@ -494,13 +494,20 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         if (before?.running != s.running) refresh()
     }
 
-    fun shutDown(force: Boolean) {
+    /**
+     * iOS shuts down as launchd does it; the core powers it off when that takes longer than 5 s, and so does this when
+     * iOS does not take the request. An iOS that is not far enough up for either is asked again until it is.
+     */
+    fun shutDown() {
+        if (shuttingDown) return
         shuttingDown = true
         viewModelScope.launch {
-            if (!core.shutDown(force)) {
-                shuttingDown = false
-                notice = Notice("Could not shut down", "iOS did not take the request. Try Force Shut Down.")
+            repeat(120) {
+                if (core.shutDown(false) || core.shutDown(true) || !shuttingDown) return@launch
+                delay(500)
             }
+            shuttingDown = false
+            notice = Notice("Could not shut down", "iOS did not take the request.")
         }
     }
 

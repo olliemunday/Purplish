@@ -14,9 +14,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -188,16 +185,5 @@ fun StagePhone(model: AppModel, view: StageView, kind: PhoneKind, page: PhonePag
         Box(Modifier.align(Alignment.TopEnd).windowInsetsPadding(cut).padding(top = 8.dp, end = 16.dp)) { MenuKey(openMenu) }
         if (free) Text("Drag to turn · Pinch to zoom · Double-tap to reset", Modifier.align(Alignment.BottomCenter)
             .windowInsetsPadding(cut).padding(bottom = 10.dp), color = Color.White.copy(alpha = 0.45f), fontSize = 12.sp)
-    }
-}
-
-/** The ways to show the phone, in its menu. */
-@Composable
-fun Displays(model: AppModel) {
-    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(16.dp)) {
-        displays.forEachIndexed { i, (value, title) ->
-            SegmentedButton(model.display == value, { model.display(value) }, SegmentedButtonDefaults.itemShape(i, displays.size),
-                icon = {}) { Text(title, fontSize = 13.sp, maxLines = 1, softWrap = false) }
-        }
     }
 }

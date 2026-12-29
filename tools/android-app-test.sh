@@ -336,9 +336,9 @@ boot_checks() {
     else fail "Back: the menu, and no way off the running device"; fi
     sh_ input keyevent BACK; sleep 1
 
-    # An iPod touch has no GPS: its menu has no Location switch.
-    tap Menu
-    if wait_for 'Silent' 10 && ! has 'Location'; then pass "location: no switch for an iPod touch"
+    # An iPod touch has no GPS: Settings has no Location switch then.
+    tap Menu; tap Settings
+    if wait_for 'Interface' 10 && ! has 'Location'; then pass "location: no switch for an iPod touch"
     else fail "location: no switch for an iPod touch"; fi
     sh_ input keyevent BACK; sleep 1
 
