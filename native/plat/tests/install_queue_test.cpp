@@ -289,14 +289,14 @@ int main() {
         CHECK(prefs.find("/bag.xml") != std::string::npos, "the overlay points at the server");
         CHECK(server.size() > 17 && only_loopback(server.substr(17)), "the server listens on loopback only");
         put(g_dir + "/in/text.ipa", "not a zip at all");
-        expect_refused(g_dir + "/in/text.ipa", "not an app");
+        expect_refused(g_dir + "/in/text.ipa", "not an iOS app");
         put(g_dir + "/in/empty.ipa", "");
-        expect_refused(g_dir + "/in/empty.ipa", "not an app");
+        expect_refused(g_dir + "/in/empty.ipa", "not an iOS app");
         put(g_dir + "/in/other.ipa", zip({{"readme.txt", "hello"}}));
-        expect_refused(g_dir + "/in/other.ipa", "not an app");
+        expect_refused(g_dir + "/in/other.ipa", "not an iOS app");
         const std::string whole = get(ipa("cut.ipa", "cut", good));
         put(g_dir + "/in/cut.ipa", whole.substr(0, whole.size() / 2));
-        expect_refused(g_dir + "/in/cut.ipa", "not an app");
+        expect_refused(g_dir + "/in/cut.ipa", "not an iOS app");
         expect_refused(g_dir + "/in/gone.ipa", "cannot be read");
         expect_refused(ipa("new.ipa", "new", good, "7.0"), "needs iOS 7.0 or later");
         expect_refused(ipa("enc.ipa", "enc", macho(kArm, 9, true)), "is encrypted");
