@@ -6,6 +6,7 @@
 // other guest index is sent as 0 (the default route) and any other host index is reported as en0.
 #include "plat/sock_abi.h"
 
+#include <linux/filter.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -36,6 +37,31 @@
 #endif
 
 namespace plat::sock {
+bool local_only(int hfd) {
+    const uint32_t net = (uint32_t)SKF_NET_OFF;
+    sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_B | BPF_ABS, net),            // IP version
+        BPF_STMT(BPF_ALU | BPF_RSH | BPF_K, 4),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 6, 2, 0),
+        BPF_STMT(BPF_LD | BPF_B | BPF_ABS, net + 12),       // IPv4 source: 127.x.x.x
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 127, 8, 9),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, net + 8),        // IPv6 source: ::1
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 7),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, net + 12),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 5),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, net + 16),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, net + 20),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, 0xffffffff),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    const sock_fprog p{(unsigned short)(sizeof f / sizeof f[0]), f};
+    if (setsockopt(hfd, SOL_SOCKET, SO_ATTACH_FILTER, &p, sizeof p) == 0) return true;
+    // No filters here (some containers): only what arrives over the loopback device. Linux 5.7+ without privileges.
+    return setsockopt(hfd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) == 0;
+}
+
 namespace {
 
 using namespace kern::gabi;

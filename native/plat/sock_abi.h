@@ -9,6 +9,9 @@
 #include <vector>
 
 namespace plat::sock {
+// A listening TCP socket that only this machine's own programs can reach: the kernel drops what comes from another
+// address, so to the network the port does not answer. The guest sees no difference. False: errno says why.
+bool local_only(int hfd);
 int family_to_host(int guest);                       // AF_*; -1 unknown
 int family_to_guest(int host);
 bool sockopt_to_host(int glevel, int gname, int* hlevel, int* hname);   // false: no host equivalent

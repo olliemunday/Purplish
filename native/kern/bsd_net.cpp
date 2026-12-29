@@ -327,6 +327,21 @@ Ret sys_listen(Kernel& k, const uint32_t* a) {
     int backlog = (int)a[1];
 #ifndef __APPLE__
     if (backlog <= 0) backlog = SOMAXCONN;   // xnu solisten; Linux takes 0 literally
+    // lockdownd (62078) and other guest services listen on every address, and here that is the phone's Wi-Fi. Only
+    // this device may reach them, except the guest's sshd, which the user installs to reach it from a computer.
+    // PURPLISH_LAN_SERVICES=1 opens them all.
+    if (sockaddr_storage me; !getenv("PURPLISH_LAN_SERVICES")) {
+        socklen_t ml = sizeof me;
+        if (getsockname(s, (sockaddr*)&me, &ml) == 0 && (me.ss_family == AF_INET || me.ss_family == AF_INET6)) {
+            const char* e = getenv("PURPLISH_SSH_PORT");
+            const int ssh = e && atoi(e) > 0 && atoi(e) < 65536 ? atoi(e) : 2222;
+            const int port = ntohs(me.ss_family == AF_INET ? ((sockaddr_in*)&me)->sin_port : ((sockaddr_in6*)&me)->sin6_port);
+            if (port != ssh && !plat::sock::local_only(s)) {
+                fprintf(stderr, "[net] %d listen on port %d: not limited to this device (%s): refused\n", k.task().pid, port, strerror(errno));
+                return Ret::fail(EACCES);
+            }
+        }
+    }
 #endif
     if (hostio::listen(s, backlog) < 0) return Ret::fail(errno);
 #ifndef __APPLE__

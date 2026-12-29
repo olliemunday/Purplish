@@ -11,6 +11,9 @@ int main() {
 }
 #else
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/un.h>
@@ -259,6 +262,64 @@ static void kqueue_sockets() {
     for (int fd : {c, closed, kq}) io::close(fd);
 }
 
+// A listener on every address that only this machine reaches: 127.0.0.1 and ::1 get in, this machine's own network
+// address (as a stranger's would) does not.
+static void local_only() {
+    for (int fam : {AF_INET, AF_INET6}) {
+        const int srv = io::socket(fam, SOCK_STREAM, 0);
+        sockaddr_in6 a6{};
+        sockaddr_in a4{};
+        a6.sin6_family = AF_INET6;
+        a4.sin_family = AF_INET;
+        sockaddr* a = fam == AF_INET ? (sockaddr*)&a4 : (sockaddr*)&a6;
+        socklen_t l = fam == AF_INET ? sizeof a4 : sizeof a6;
+        CHECK(!io::bind(srv, a, l) && plat::sock::local_only(srv) && !io::listen(srv, 8) && !io::getsockname(srv, a, &l));
+        const in_port_t port = fam == AF_INET ? a4.sin_port : a6.sin6_port;
+        auto reaches = [](const sockaddr* to, socklen_t tl) {
+            const int c = io::socket(to->sa_family, SOCK_STREAM | SOCK_NONBLOCK, 0);
+            pollfd p{c, POLLOUT, 0};
+            int err = 0;
+            socklen_t el = sizeof err;
+            const bool ok = (!io::connect(c, to, tl) || errno == EINPROGRESS) && poll(&p, 1, 400) == 1 &&
+                            !getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &el) && !err;
+            io::close(c);
+            return ok;
+        };
+        sockaddr_in v4{};
+        v4.sin_family = AF_INET;
+        v4.sin_port = port;
+        v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(reaches((sockaddr*)&v4, sizeof v4));   // over an IPv6 listener too
+        if (fam == AF_INET6) {
+            sockaddr_in6 v6{};
+            v6.sin6_family = AF_INET6;
+            v6.sin6_port = port;
+            v6.sin6_addr = in6addr_loopback;
+            CHECK(reaches((sockaddr*)&v6, sizeof v6));
+        }
+        // Without filters it is the loopback device alone, and this machine's own address comes in over that too.
+        char dev[IFNAMSIZ] = "";
+        socklen_t dl = sizeof dev;
+        if (!getsockopt(srv, SOL_SOCKET, SO_BINDTODEVICE, dev, &dl) && !strcmp(dev, "lo")) {
+            puts("local_only: no socket filters here, the loopback device instead");
+            io::close(srv);
+            continue;
+        }
+        ifaddrs* ifs = nullptr;
+        int others = 0;
+        getifaddrs(&ifs);
+        for (ifaddrs* i = ifs; i; i = i->ifa_next)
+            if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !(i->ifa_flags & IFF_LOOPBACK) && (i->ifa_flags & IFF_UP)) {
+                v4.sin_addr = ((sockaddr_in*)i->ifa_addr)->sin_addr;
+                CHECK(!reaches((sockaddr*)&v4, sizeof v4));
+                others++;
+            }
+        if (ifs) freeifaddrs(ifs);
+        if (!others) puts("local_only: no network address here, only loopback tried");
+        io::close(srv);
+    }
+}
+
 int main() {
     const char* t = getenv("TMPDIR");
     std::string tmpl = std::string(t ? t : "/tmp") + "/net_test.XXXXXX";
@@ -268,6 +329,7 @@ int main() {
     long_paths();
     half_close_urgent_sigpipe();
     kqueue_sockets();
+    local_only();
     if (!chdir("..")) rmdir(tmpl.c_str());
     printf("net_test: %d checks, %d failed\n", checks, fails);
     return fails != 0;
