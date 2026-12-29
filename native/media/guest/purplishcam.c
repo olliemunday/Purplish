@@ -159,20 +159,25 @@ static int load(void) {
 
 static CFTypeRef str(const char* s) { return F.CFStringCreateWithCString(0, s, 0x08000100); }
 static CFTypeRef num(i32 v) { return F.CFNumberCreate(0, 3 /* kCFNumberSInt32Type */, &v); }
-// An exported CFStringRef constant, or null.
+#if CAM_ISP >= 6
 static int same(const char* a, const char* b) {
     while (*a && *a == *b) { a++; b++; }
     return *a == *b;
 }
+#endif
+// An exported CFStringRef constant, or null.
 static CFTypeRef konst(void* image, const char* name) {
     const CFTypeRef* p = dlsym(image, name);
     // iOS 9 moved some Fig constants between CoreMedia and MediaToolbox: dlsym on one handle misses re-exports.
     if (!p && F.cm && image != F.cm) p = dlsym(F.cm, name);
     if (!p && F.mt && image != F.mt) p = dlsym(F.mt, name);
-    // iOS 10 renamed two constants (CFRetain(NULL) in mediaserverd with the old port type).
+#if CAM_ISP >= 6
+    // iOS 10 renamed two constants (CFRetain(NULL) in mediaserverd with the old port type). Not on iOS 6: there the
+    // second name exists as well, and iOS's own code adds to the dictionary under it (mediaserverd traps on ours).
     if (!p && same(name, "kFigCapturePortType_Camera")) return konst(image, "kFigCapturePortType_BackFacingCamera");
     if (!p && same(name, "kFigCaptureStreamSampleBufferAttachmentKey_MetadataDictionary"))
         return konst(image, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
+#endif
 #ifdef CAM_TRACE
     if (!p) { extern void cam_log_missing(const char*); cam_log_missing(name); }
 #endif
