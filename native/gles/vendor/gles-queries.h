@@ -1,11 +1,26 @@
-/* Context-local ES occlusion queries backed by desktop GPU sample queries. */
+/* Context-local ES occlusion queries backed by desktop GPU sample queries, or on an ES 3.0 host by its own boolean
+ * ones, which carry the guest's tokens (EXT_occlusion_query_boolean's are the core's). */
 static bool gles_query_boolean(GLenum target)
 {
     return target == 0x8c2f || target == 0x8d6a;
 }
 static bool gles_query_target(GLenum target)
 {
+#ifdef GLES_HOST_EGL
+    return gles_query_boolean(target);
+#else
     return gles_query_boolean(target) || target == GL_SAMPLES_PASSED;
+#endif
+}
+/* The host's target for a query the guest made with `target`. */
+static GLenum gles_query_host_target(GLenum target)
+{
+#ifdef GLES_HOST_EGL
+    return target;
+#else
+    (void)target;
+    return GL_SAMPLES_PASSED;
+#endif
 }
 static GLuint gles_query_combine(GLESQuery *query, GLuint value)
 {
@@ -22,9 +37,11 @@ static GLESQuery *gles_query_active(void)
                         : NULL;
 }
 /* GL 2.1 may forbid name allocation/deletion while a query is active. Split
- * its GPU work around those operations, preserving the accumulated result. */
+ * its GPU work around those operations, preserving the accumulated result. ES 3.0
+ * allows both, and reading a result here would wait for the GPU. */
 static void gles_query_pause(void)
 {
+#ifndef GLES_HOST_EGL
     GLESQuery *q = gles_query_active();
     if (q) {
         GLuint value = 0;
@@ -32,12 +49,15 @@ static void gles_query_pause(void)
         glGetQueryObjectuiv(q->host, GL_QUERY_RESULT, &value);
         q->partial = gles_query_combine(q, value);
     }
+#endif
 }
 static void gles_query_resume(void)
 {
+#ifndef GLES_HOST_EGL
     GLESQuery *q = gles_query_active();
     if (q)
         glBeginQuery(GL_SAMPLES_PASSED, q->host);
+#endif
 }
 static int64_t gles_query_call(CPUState *cpu, uint32_t slot, const uint32_t *a)
 {
@@ -110,7 +130,7 @@ static int64_t gles_query_call(CPUState *cpu, uint32_t slot, const uint32_t *a)
         if (!query || gh.active_query ||
             (query->target && query->target != a[0]))
             return gles_reject(GL_INVALID_OPERATION);
-        glBeginQuery(GL_SAMPLES_PASSED, query->host);
+        glBeginQuery(gles_query_host_target(a[0]), query->host);
         GLenum error = glGetError();
         if (error)
             return gles_reject(error);
@@ -128,7 +148,7 @@ static int64_t gles_query_call(CPUState *cpu, uint32_t slot, const uint32_t *a)
         query = gles_query_active();
         if (!query || query->target != a[0])
             return gles_reject(GL_INVALID_OPERATION);
-        glEndQuery(GL_SAMPLES_PASSED);
+        glEndQuery(gles_query_host_target(a[0]));
         query->ended = true;
         gh.active_query = 0;
         if (gh.deleted_query) {
@@ -146,9 +166,13 @@ static int64_t gles_query_call(CPUState *cpu, uint32_t slot, const uint32_t *a)
             query = gles_query_active();
             if (query && query->target == a[0])
                 value = gh.active_query;
-        } else if (a[1] == GL_QUERY_COUNTER_BITS) {
+        } else if (a[1] == 0x8864 /* QUERY_COUNTER_BITS */) {
+#ifdef GLES_HOST_EGL
+            GLint bits = 1;     /* not a question of ES 3.0's */
+#else
             GLint bits = 0;
             glGetQueryiv(GL_SAMPLES_PASSED, GL_QUERY_COUNTER_BITS, &bits);
+#endif
             value = gles_query_boolean(a[0]) ? !!bits : bits;
         } else
             return gles_reject(GL_INVALID_ENUM);
@@ -177,8 +201,12 @@ static void gles_queries_free(GLESHost *host)
 {
     if (!host->queries)
         return;
-    if (host->active_query)
-        glEndQuery(GL_SAMPLES_PASSED);
+    if (host->active_query) {
+        GLESQuery *active = host->deleted_query ? host->deleted_query
+            : g_hash_table_lookup(host->queries, GUINT_TO_POINTER(host->active_query));
+        if (active)
+            glEndQuery(gles_query_host_target(active->target));
+    }
     if (host->deleted_query) {
         glDeleteQueries(1, &host->deleted_query->host);
         g_free(host->deleted_query);

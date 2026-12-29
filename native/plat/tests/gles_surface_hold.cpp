@@ -422,6 +422,51 @@ int main() {
         check("present: a surface released meanwhile is freed after it", gone.expired());
         release(drawable);
     }
+    {   // occlusion queries (iOS's Maps makes them): did anything of what was drawn show?
+        constexpr uint32_t kAny = 0x8C2F, kResult = 0x8866, kAvailable = 0x8867, kScissor = 0x0C11;
+        Surf out = create(140, kRed);
+        uint32_t target = texture(), names = galloc(12), value = galloc(4);
+        bind_surface(out);
+        framebuffer_on(target);
+        gl(GLES_ID_glBindTexture, {TEXTURE_2D, texture()});
+        while (gl(GLES_ID_glGetError, {})) {}
+        gl(GLES_ID_glGenQueries, {3, names});
+        const uint32_t seen = rd32(names), hidden = rd32(names + 4), nested = rd32(names + 8);
+        check("queries: three names", seen && hidden && nested && seen != hidden && hidden != nested);
+        auto draw = [&](uint32_t q) {
+            gl(GLES_ID_glBeginQuery, {kAny, q});
+            gl(GLES_ID_glDrawArrays, {TRIANGLE_STRIP, 0, 4});
+            gl(GLES_ID_glEndQuery, {kAny});
+        };
+        draw(seen);
+        gl(GLES_ID_glEnable, {kScissor});
+        gl(GLES_ID_glScissor, {0, 0, 0, 0});
+        draw(hidden);
+        gl(GLES_ID_glDisable, {kScissor});
+        auto result = [&](uint32_t q) {
+            g_mem->write(value, "\x77\x77\x77\x77", 4);
+            gl(GLES_ID_glGetQueryObjectuiv, {q, kResult, value});
+            return rd32(value);
+        };
+        check("queries: a quad in sight gives 1", result(seen) == 1, result(seen));
+        check("queries: one clipped away gives 0", result(hidden) == 0, result(hidden));
+        gl(GLES_ID_glGetQueryObjectuiv, {seen, kAvailable, value});
+        check("queries: a result read is available", rd32(value) == 1, rd32(value));
+        // names made and deleted while a query runs leave it alone, and its own name may go
+        gl(GLES_ID_glBeginQuery, {kAny, nested});
+        gl(GLES_ID_glDrawArrays, {TRIANGLE_STRIP, 0, 4});
+        gl(GLES_ID_glDeleteQueries, {1, names});
+        gl(GLES_ID_glGenQueries, {1, names});
+        gl(GLES_ID_glEndQuery, {kAny});
+        check("queries: one that ran across others' names gives 1", result(nested) == 1, result(nested));
+        check("queries: no GL error so far", gl(GLES_ID_glGetError, {}) == 0);
+        gl(GLES_ID_glBeginQuery, {0x8914 /* SAMPLES_PASSED */, hidden});
+#ifndef __APPLE__
+        check("queries: a desktop target is refused", gl(GLES_ID_glGetError, {}) == 0x0500);
+#endif
+        gl(GLES_ID_glBeginQuery, {kAny, hidden});       // still running when the context goes
+        release(out);
+    }
     {   // the reference goes with a rebind, a detach and a delete, however often it was bound
         Surf a = create(120, kGreen), b = create(121, kRed);
         uint32_t t = texture();

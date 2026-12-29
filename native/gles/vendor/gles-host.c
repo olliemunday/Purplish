@@ -9474,7 +9474,7 @@ static bool gles_program_uniform(CPUState *cpu, uint32_t slot, uint32_t argc,
     return true;
 }
 
-#if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
+#if (!defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)) || defined(GLES_HOST_EGL)
 #include "gles-queries.h"
 #endif
 
@@ -9487,7 +9487,7 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
     g_autofree void *v = NULL;
     uint32_t i, a[10] = { 0 };
 
-#if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
+#if (!defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)) || defined(GLES_HOST_EGL)
     if (slot >= 634 && slot <= 641) { *r = gles_query_call(cpu,slot,ga); return true; }
 #endif
     if (slot >= 837 && slot <= 840) {
@@ -12384,7 +12384,7 @@ static void gles_context_free(GLESHost *state)
     if (state->fetch_programs) g_hash_table_destroy(state->fetch_programs);
     if (state->cgl) {
         CGLSetCurrentContext(state->cgl);
-#if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
+#if (!defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)) || defined(GLES_HOST_EGL)
         gles_queries_free(state);
 #endif
         glDeleteFramebuffersEXT(1, &state->fbo);
