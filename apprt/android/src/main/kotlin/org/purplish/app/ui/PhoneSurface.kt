@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Rect
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 
@@ -14,6 +15,15 @@ import android.view.SurfaceView
 class PhoneSurface(context: Context, private val core: Core) : SurfaceView(context), SurfaceHolder.Callback {
     var guestWidth = 640
     var guestHeight = 1136
+
+    /** What the guest draws a second: a 90 or 120 Hz display may run at that. Android takes this from the process that
+     *  owns the view, not from the core's. */
+    var guestHz = 60
+        set(v) {
+            if (field == v) return
+            field = v
+            setRate()
+        }
 
     private val fingers = Fingers(core)
 
@@ -29,8 +39,15 @@ class PhoneSurface(context: Context, private val core: Core) : SurfaceView(conte
 
     override fun surfaceCreated(holder: SurfaceHolder) {}
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        setRate()
         core.setSurface(holder.surface)
+    }
+
+    private fun setRate() {
+        val s = holder.surface
+        if (s.isValid) s.setFrameRate(guestHz.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+    }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) = core.dropSurface(holder.surface)
 

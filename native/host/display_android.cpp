@@ -292,9 +292,6 @@ private:
                         if (window_) ANativeWindow_release(window_);
                         window_ = next;
                         retries_ = 0;
-                        if (window_)   // a 90 or 120 Hz screen may drop to the guest's rate
-                            ANativeWindow_setFrameRate(window_, (float)purplish_vsync_hz(),
-                                                       ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
                     }
                     // twice after a change: a resized window hands out the new size only after a swap
                     if (swap || now_active != active) redraw = 2;

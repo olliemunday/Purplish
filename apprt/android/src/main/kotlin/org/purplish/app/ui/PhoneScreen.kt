@@ -144,6 +144,7 @@ fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
     }
     val covered = menu || model.notice != null
     SideEffect {
+        surface.guestHz = model.guestHz(ios?.version ?: "")
         model.keysToGuest = !covered && page !is PhonePage.Ended
         activity.window.decorView.keepScreenOn = page !is PhonePage.Ended
         if (covered) {
