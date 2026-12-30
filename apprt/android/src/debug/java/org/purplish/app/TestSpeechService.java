@@ -20,7 +20,7 @@ import java.util.List;
 /**
  * Debug builds: a speech recognition service for Speech.java on an emulator, which has none. It keeps the sound it got in
  * files/log/speech.pcm and "understands" the text of files/speech.txt; "microphone" there makes it one that does not
- * take the sound. To use it: adb shell settings put secure voice_recognition_service org.purplish.app/.TestSpeechService
+ * take the sound, "slow <text>" one that needs 5 s to begin. To use it: adb shell settings put secure voice_recognition_service org.purplish.app/.TestSpeechService
  */
 public class TestSpeechService extends RecognitionService {
     @Override
@@ -30,6 +30,11 @@ public class TestSpeechService extends RecognitionService {
             try {
                 File say = new File(getFilesDir(), "speech.txt");
                 String text = say.isFile() ? new String(Files.readAllBytes(say.toPath()), StandardCharsets.UTF_8).trim() : "";
+                if (text.startsWith("slow ")) {
+                    Thread.sleep(5000);
+                    text = text.substring(5);
+                }
+                callback.readyForSpeech(new Bundle());
                 if (from == null || text.equals("microphone")) return;
                 try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(from);
                      OutputStream out = new FileOutputStream(new File(getFilesDir(), "log/speech.pcm"))) {

@@ -310,8 +310,9 @@ private:
             if (showing_) {
                 const bool fresh = dirty_.exchange(false);
                 if (fresh || redraw > 0 || (real_due_ && mono_ns() >= real_due_)) {
-                    if (redraw > 0) redraw--;
-                    draw();
+                    const bool again = redraw > 0;
+                    if (again) redraw--;
+                    draw(again);
                 }
             }
             if (log_ns_) log_line();
@@ -589,27 +590,36 @@ private:
         if (panel <= 0 || panel > 9500000 || now < framegen_rest_) return false;
         return framegen_.ready();
     }
+    // Before each draw: was the GPU done with the last made picture when its half gap was over? `over`: the next frame
+    // is there already.
+    void check_made(bool over) {
+        if (!made_fence_) return;
+        bool late = glClientWaitSync(made_fence_, 0, 0) == GL_TIMEOUT_EXPIRED;
+        const int64_t now = mono_ns();   // after the call: some drivers wait in it, or in the swap
+        if (late && !over && now < real_due_) return;
+        late = late || (real_due_ && now > real_due_ + 4000000);
+        glDeleteSync(made_fence_);
+        made_fence_ = nullptr;
+        made_late_ += late;
+        if (++made_checked_ < 60) return;
+        if (made_late_ >= 30) {
+            rest_s_ = std::min(rest_s_ * 2, 320);   // 10, 20, 40 s and so on, until it goes well again
+            framegen_rest_ = now + rest_s_ * 1000000000ll;
+            fprintf(stderr, "[framegen] %d of 60 too late: the GPU is busy, off for %d s\n", made_late_, rest_s_);
+        } else {
+            rest_s_ = 5;
+        }
+        made_late_ = made_checked_ = 0;
+    }
     // The picture between the last two frames, 0: none, show the frame.
     GLuint make_between(int64_t before) {
         const int64_t gap = taken_ - before;
-        if (made_fence_) {   // was the last one ready before the frame after it was due?
-            made_late_ += glClientWaitSync(made_fence_, 0, 0) == GL_TIMEOUT_EXPIRED;
-            glDeleteSync(made_fence_);
-            made_fence_ = nullptr;
-            if (++made_checked_ == 60) {
-                if (made_late_ >= 30) {
-                    framegen_rest_ = mono_ns() + 10000000000;
-                    fprintf(stderr, "[framegen] %d of 60 too late: the GPU is busy, off for 10 s\n", made_late_);
-                }
-                made_late_ = made_checked_ = 0;
-            }
-        }
         if (gap < 11000000 || gap > 34000000 || older_w_ != tex_w_ || older_h_ != tex_h_ || !tex_w_) return 0;
         const GLuint t = framegen_.between(older_, older_id_, tex_, uploaded_, tex_w_, tex_h_, tex_format_);
         if (t) gap_ns_ = gap_ns_ ? (gap_ns_ * 7 + gap) / 8 : gap;
         return t;
     }
-    void draw() {
+    void draw(bool again) {
         if (!ensure_egl()) return;   // tried again with the next frame or window
         EGLint w = 0, h = 0;
         eglQuerySurface(dpy_, surface_, EGL_WIDTH, &w);
@@ -625,10 +635,15 @@ private:
         if (format != tex_format_) tex_format_ = format, tex_w_ = tex_h_ = older_w_ = older_h_ = 0, uploaded_ = 0;   // the picture again
         if (can_take_ < 0) can_take_ = make_frame_program();
         glBindTexture(GL_TEXTURE_2D, tex_);
+        check_made(false);
         const bool generate = generating();
         const int64_t before = taken_;
         const bool fresh = upload(generate);
-        if (fresh) game_frames_ += generate, unseen_ += real_due_ != 0;   // the next frame came before the last one's turn
+        if (!fresh && !again && real_due_ && mono_ns() < real_due_) return;   // woken early: the made picture stays
+        if (fresh) {
+            check_made(true);
+            game_frames_ += generate, unseen_ += real_due_ != 0;   // the next frame came before the last one's turn
+        }
         GLuint shown = fresh && generate ? make_between(before) : 0;
         const bool made = shown != 0;
         real_due_ = made ? taken_ + gap_ns_ / 2 : 0;
@@ -727,6 +742,7 @@ private:
     int64_t gap_ns_ = 0, real_due_ = 0;  // a made picture is shown: when tex_ is to follow, else 0
     int64_t framegen_rest_ = 0, framegen_logged_ = 0;
     GLsync made_fence_ = nullptr;
+    int rest_s_ = 5;
     int made_ = 0, game_frames_ = 0, unseen_ = 0, made_late_ = 0, made_checked_ = 0;
     using Target = void (*)(GLenum, void*);
     using Wait = EGLint (*)(EGLDisplay, void*, EGLint);

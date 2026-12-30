@@ -25,6 +25,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -134,6 +135,7 @@ final class Speech {
 
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<Heard> heard = new AtomicReference<>();
+        AtomicLong ready = new AtomicLong();   // when it began to listen
         AtomicReference<String> partly = new AtomicReference<>("");
         AtomicReference<SpeechRecognizer> made = new AtomicReference<>();
         AtomicBoolean over = new AtomicBoolean();   // main thread
@@ -144,6 +146,7 @@ final class Speech {
                         : SpeechRecognizer.createSpeechRecognizer(context);
                 made.set(r);
                 r.setRecognitionListener(new Listener() {
+                    @Override public void onReadyForSpeech(Bundle b) { ready.compareAndSet(0, System.nanoTime()); }
                     @Override public void onResults(Bundle b) { end(new Heard(first(b), "nothing understood", 0)); }
                     @Override public void onPartialResults(Bundle b) { if (!first(b).isEmpty()) partly.set(first(b)); }
                     @Override public void onError(int code) { end(new Heard(partly.get(), "error " + code, code)); }
@@ -168,11 +171,13 @@ final class Speech {
         });
         writer.start();
         try {
-            // One that does not know the pipe would listen to the microphone instead: not that.
-            long deaf = System.nanoTime() + 3_000_000_000L;
+            // One that does not know the pipe would listen to the microphone instead: not that. It may take its time
+            // to begin, though: the first use loads a model.
+            long start = System.nanoTime();
             while (!done.await(100, TimeUnit.MILLISECONDS)) {
                 if (!CoreService.nativeSpeechWanted(id)) return new Heard("", "too late", 0);
-                if (sent.get() <= PIPE && System.nanoTime() > deaf) break;
+                long now = System.nanoTime(), since = ready.get();
+                if (sent.get() <= PIPE && (since != 0 ? now - since > 3_000_000_000L : now - start > 10_000_000_000L)) break;
             }
             Heard h = heard.get();
             if (h != null && h.code != 0 && h.text.isEmpty()) return h;
@@ -198,7 +203,6 @@ final class Speech {
     }
 
     private abstract static class Listener implements RecognitionListener {
-        @Override public void onReadyForSpeech(Bundle b) {}
         @Override public void onBeginningOfSpeech() {}
         @Override public void onRmsChanged(float db) {}
         @Override public void onBufferReceived(byte[] b) {}
