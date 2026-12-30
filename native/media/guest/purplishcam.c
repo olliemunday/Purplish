@@ -301,6 +301,7 @@ typedef struct {
     CFTypeRef desc;           // format description of the pool's buffers
     void* thread;
     volatile int run, still;
+    volatile int flash;       // FlashMode is ForceFlashOn
 #if CAM_ISP >= 6
     // iOS 9 multi-stream: Celestial hands the stream one pixel buffer handler (a block) per output and turns outputs on.
     CFTypeRef handler[NOUT];  // the handler blocks (retained)
@@ -464,6 +465,8 @@ static void deliver_out(Stream* s, int o) {
 }
 #endif
 
+static void post(Stream* s, const char* name);
+
 static void* pump(void* arg) {
     Stream* s = arg;
     while (s->run) {
@@ -477,7 +480,13 @@ static void* pump(void* arg) {
 #endif
         {
             deliver(s, s->queue);
-            if (s->still) { s->still = 0; deliver(s, s->stillQueue); }
+            if (s->still) {
+                // With the flash on, Celestial tells the app "will capture photo" only when the pre-flash is over. Without
+                // that Camera's PLCameraView gets a release and no retain for each photo, and is gone after the fourth.
+                if (s->flash) post(s, "kFigCaptureStreamNotification_PreFlashComplete");
+                s->still = 0;
+                deliver(s, s->stillQueue);
+            }
         }
         F.usleep(s->fps >= 24 ? 33000 : 66000);   // no divide: no libgcc helpers here
     }
@@ -784,6 +793,9 @@ static OSStatus stream_set(CFTypeRef base, CFTypeRef key, CFTypeRef value) {
     } else if (is(key, "kFigCaptureStreamProperty_StillImageCaptureNow")) {
         s->still = 1;
         host_log("still", 0);
+    } else if (is(key, "kFigCaptureStreamProperty_FlashMode")) {
+        s->flash = value && is(value, "kFigCaptureFlashMode_ForceFlashOn");
+        host_log(s->flash ? "flash on" : "flash off", 0);
 #if CAM_ISP >= 6
     } else if (is(key, "kFigCaptureStreamProperty_VideoOutputHandlers")) {
         // {output ID: {kFigCaptureStreamVideoOutputHandlerKey_PixelBufferHandler: block}}; Celestial sets it once per output
