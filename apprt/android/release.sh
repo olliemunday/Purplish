@@ -1,13 +1,14 @@
 #!/bin/bash
 # The Android release: apprt/android/release.sh [--test-key] [--online] [out-dir]
 #                                                        (default out-dir ~/Developer/purplish-release-<version>)
-#   Purplish-<v>.apk             signed with the release key that PURPLISH_ANDROID_SIGNING names
+#   Purplish-<v>.apk             signed with the release key in signing/ (git ignores that folder)
 #   Purplish-<v>-testkey.apk     --test-key: signed with this Mac's Android debug key, for trying it out
 #
 # Every part is brought up to date first: the libraries, the guest helpers, the core, then the app. The version is the
 # iPhone app's (apprt/ios/Info.plist). BUILDING-ANDROID.md says what has to be installed and how to make the key.
 #   --online   let Gradle download the app's libraries (the first build on a computer)
-# Env: PURPLISH_ANDROID_SIGNING   a file with storeFile, storePassword, keyAlias and keyPassword; keep it out of git
+# Env: PURPLISH_ANDROID_SIGNING   the file that describes the key: storeFile (from that file's folder), storePassword,
+#                                 keyAlias, keyPassword (default signing/android.properties)
 #      PURPLISH_ANDROID_BUILD     folder for the app's build output (default ~/Developer/ios-android-release)
 #      CORE_NAME                  the core is built in ~/Developer/ios-android-<name> (default release)
 #      JOBS (4), PURPLISH_ANDROID_DEPS, PURPLISH_GUEST_PREBUILT, MODELS, FILAMENT, GRADLE: see tools/android-*.sh
@@ -18,14 +19,15 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --test-key) key=test ;;
         --online) online=--online ;;
-        -h | --help) sed -n '2,15p' "$0"; exit 0 ;;
+        -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
         -*) echo "usage: release.sh [--test-key] [--online] [out-dir]" >&2; exit 2 ;;
         *) out=$1 ;;
     esac
     shift
 done
 [ -n "${ANDROID_HOME:-}" ] || { [ ! -f /Volumes/Android/env.sh ] || . /Volumes/Android/env.sh; }
-: "${ANDROID_HOME:=}" "${ANDROID_NDK_HOME:=}" "${JAVA_HOME:=}" "${GRADLE_USER_HOME:=}" "${PURPLISH_ANDROID_SIGNING:=}"
+: "${ANDROID_HOME:=}" "${ANDROID_NDK_HOME:=}" "${JAVA_HOME:=}" "${GRADLE_USER_HOME:=}"
+export PURPLISH_ANDROID_SIGNING=${PURPLISH_ANDROID_SIGNING:-$ROOT/signing/android.properties}
 
 # What is missing, all of it at once.
 bad=0
@@ -43,7 +45,7 @@ for p in boost nlohmann-json; do need "Homebrew's $p" "[ -d \"\$(brew --prefix $
 need "submodules and archives (tools/fetch-external-sources.sh)" \
     '[ -f "$ROOT/external-sources/dynarmic/CMakeLists.txt" ] && [ -f "$ROOT/external-sources/mbedtls/CMakeLists.txt" ] && ls "$ROOT"/external-sources/archives/ffmpeg-*.tar.xz'
 if [ $key = release ]; then
-    need "a release key (PURPLISH_ANDROID_SIGNING), or use --test-key" '[ -f "$PURPLISH_ANDROID_SIGNING" ]'
+    need "the release key ($PURPLISH_ANDROID_SIGNING), or use --test-key" '[ -f "$PURPLISH_ANDROID_SIGNING" ]'
 else
     unset PURPLISH_ANDROID_SIGNING
 fi

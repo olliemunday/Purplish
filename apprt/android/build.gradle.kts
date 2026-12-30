@@ -16,9 +16,8 @@ val info = providers.fileContents(layout.projectDirectory.file("../ios/Info.plis
 fun plist(key: String) = Regex("<key>$key</key>\\s*<string>([^<]+)</string>").find(info)!!.groupValues[1]
 
 // The release key (BUILDING-ANDROID.md): storeFile, storePassword, keyAlias, keyPassword. Without it, the debug key.
-val signing = providers.environmentVariable("PURPLISH_ANDROID_SIGNING").orNull?.let { path ->
-    Properties().apply { file(path).inputStream().use { load(it) } }
-}
+val signingFile = providers.environmentVariable("PURPLISH_ANDROID_SIGNING").orNull?.let { file(it) }
+val signing = signingFile?.let { f -> Properties().apply { f.inputStream().use { load(it) } } }
 
 android {
     namespace = "org.purplish.app"
@@ -41,7 +40,7 @@ android {
     }
     signing?.let { key ->
         signingConfigs.create("release") {
-            storeFile = file(key.getProperty("storeFile"))
+            storeFile = signingFile!!.absoluteFile.parentFile.resolve(key.getProperty("storeFile"))   // or an absolute path
             storePassword = key.getProperty("storePassword")
             keyAlias = key.getProperty("keyAlias")
             keyPassword = key.getProperty("keyPassword")

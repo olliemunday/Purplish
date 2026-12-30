@@ -124,27 +124,31 @@ system from it on the phone. Nothing from Apple is in this repo or in the app.
 
 ## Release builds
 
-A release is signed with your own key. Make it once:
+A release is signed with your own key. It lives in `signing/` in the repo, which git ignores. Make it once:
 
 ```sh
-keytool -genkeypair -keystore ~/purplish-android.jks -alias purplish -keyalg RSA -keysize 4096 -validity 10000
+mkdir -p -m 700 signing
+keytool -genkeypair -keystore signing/purplish-android.jks -alias purplish -keyalg RSA -keysize 4096 \
+    -validity 10000 -dname "CN=Purplish"
 ```
 
-Keep the key file and its password safe, with a backup, and out of git. Without them you cannot update the app for
-people who have it. Describe the key in a file that is also outside the repo:
+`keytool` asks for a password. The name in `-dname` can be read by everyone who has the APK. Then describe the key in
+`signing/android.properties` (`storeFile` is looked up from that folder):
 
 ```
-storeFile=/Users/you/purplish-android.jks
+storeFile=purplish-android.jks
 storePassword=...
 keyAlias=purplish
 keyPassword=...
 ```
 
+Keep a backup of the folder in a safe place outside the repo: `git clean -x` deletes it, and git has no copy. Without
+the key you cannot update the app for people who have it, and whoever else has it can sign updates in your name.
+
 Then build:
 
 ```sh
-chmod 600 ~/purplish-android.properties
-export PURPLISH_ANDROID_SIGNING=~/purplish-android.properties
+chmod 600 signing/*
 apprt/android/release.sh [out-dir]    # default out-dir: ~/Developer/purplish-release-<version>
 ```
 
@@ -155,7 +159,7 @@ Settings (environment variables):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PURPLISH_ANDROID_SIGNING` | none | File that describes the release key |
+| `PURPLISH_ANDROID_SIGNING` | `signing/android.properties` | File that describes the release key |
 | `PURPLISH_ANDROID_BUILD` | `~/Developer/ios-android-release` | The app's build output |
 | `CORE_NAME` | `release` | The core is built in `~/Developer/ios-android-<name>` |
 | `PURPLISH_ANDROID_DEPS` | `~/Developer/ios-android-deps` | The built libraries |
