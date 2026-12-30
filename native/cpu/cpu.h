@@ -90,6 +90,10 @@ public:
     // Runs until halt() is called from a callback. Returns when stopped.
     virtual void run() = 0;
     virtual void halt() = 0;
+#ifndef __APPLE__
+    // Another thread: run() comes out of guest code once, and goes on (cpu/gl_hold.h).
+    virtual void poke() {}
+#endif
     // Debug (IOSUSER_PCSAMPLE): print pc/lr at the next block boundary, then keep running. A64 only.
     virtual void sample(int /*pid*/, uint64_t /*tid*/) {}
 

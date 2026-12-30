@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include "plat/thread.h"
 #include <thread>
 #include <utility>
 #ifdef __APPLE__
@@ -28,9 +29,7 @@ inline uint64_t steady_ns() {
 // `now` is the clock the deadlines are in (ns).
 template <class Now, class Fn> inline void run_at(uint64_t when, Now now, Fn fn) {
     std::thread([when, now, fn]() mutable {
-#ifdef __APPLE__
-        pthread_setname_np("timer");
-#endif
+        plat::set_thread_name("timer");
         uint64_t dl = when;
         while (dl) {
             uint64_t n = now();
@@ -42,9 +41,7 @@ template <class Now, class Fn> inline void run_at(uint64_t when, Now now, Fn fn)
 
 template <class Fn> inline std::thread service(const char* name, Fn loop) {
     return std::thread([name, loop = std::move(loop)]() mutable {
-#ifdef __APPLE__
-        pthread_setname_np(name);   // host thread name (Instruments, perf top threads)
-#endif
+        plat::set_thread_name(name);   // host thread name (Instruments, perf top threads)
         loop();
     });
 }

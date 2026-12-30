@@ -23,18 +23,42 @@
 // with a send already done redoes only the receive). Blocking that does not go through WaitHub
 // (host poll / kevent slices, host-blocking read/accept/connect) is behind kern/hostio.h.
 #pragma once
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #include "host/perf.h"
 #include "kern/yield.h"
 
 namespace kern::ipc {
+
+inline void cpu_relax() {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+// Ipc::mu for the calls that hand work from thread to thread (messages, semaphores, psynch). Two sides of one
+// exchange meet at this lock, which is held for a few hundred ns, while sleeping on it costs a wake (see WaitHub's
+// spin): so try for a few us first. A Mac's wake is cheap and its mutex spins by itself.
+struct BriefLock : std::unique_lock<std::mutex> {
+    explicit BriefLock(std::mutex& m) : std::unique_lock<std::mutex>(m, std::try_to_lock) {
+#ifndef __APPLE__
+        for (int i = 0; i < 200 && !owns_lock(); i++) {
+            for (int k = 0; k < 8; k++) cpu_relax();
+            (void)try_lock();
+        }
+#endif
+        if (!owns_lock()) lock();
+    }
+};
 
 enum class WaitPoint : uint8_t {
     Other,
@@ -116,7 +140,7 @@ public:
     void notify_all(uint8_t site = 0) {
         std::lock_guard<std::mutex> g(list_mu_);
         stat_call(site);
-        for (Node* n = head_.next; n != &head_; n = n->next) { n->diag_woken = true; n->cv.notify_one(); stat_node(site, n); }
+        for (Node* n = head_.next; n != &head_; n = n->next) { n->diag_woken = true; n->signal(); stat_node(site, n); }
     }
     void wait(std::unique_lock<std::mutex>& lk, WaitPoint wp = WaitPoint::Other) { wait_key(lk, nullptr, wp); }
     template <class Pred> void wait(std::unique_lock<std::mutex>& lk, Pred pred, WaitPoint wp = WaitPoint::Other) {
@@ -142,7 +166,7 @@ public:
     void notify_unkeyed(uint8_t site = 0) {
         std::lock_guard<std::mutex> g(list_mu_);
         stat_call(site);
-        for (Node* n = head_.next; n != &head_; n = n->next) if (!n->key) { n->diag_woken = true; n->cv.notify_one(); stat_node(site, n); }
+        for (Node* n = head_.next; n != &head_; n = n->next) if (!n->key) { n->diag_woken = true; n->signal(); stat_node(site, n); }
     }
 
     // Targeted wake, as XNU clear_wait_internal on one thread (thread_abort) or on each thread of a task
@@ -157,7 +181,7 @@ public:
             const bool w = !n->owner_thread || (thread && n->owner_thread == thread)
                 || (task && n->owner_task == task && ((how & kWakeTaskAll) || ((how & kWakeTaskUnkeyed) && !n->key)))
                 || ((how & kWakeUnkeyed) && !n->key);
-            if (w) { n->diag_woken = true; n->cv.notify_one(); stat_node(site, n); }
+            if (w) { n->diag_woken = true; n->signal(); stat_node(site, n); }
         }
     }
 
@@ -174,7 +198,7 @@ public:
         auto it = by_key_.find(key);
         if (it == by_key_.end()) return;
         stat_call(kSiteKeyStat);
-        for (Node* n = it->second; n; n = n->knext) { n->woken = n->diag_woken = true; n->cv.notify_one(); stat_node(kSiteKeyStat, n); }
+        for (Node* n = it->second; n; n = n->knext) { n->woken = n->diag_woken = true; n->signal(); stat_node(kSiteKeyStat, n); }
     }
     // Wakes one waiter on `key` that no earlier notify has woken yet (a waiter stays linked until it gets
     // Ipc::mu back, so a second call before then must pick another). For pools of equivalent waiters (idle
@@ -187,7 +211,7 @@ public:
         auto it = by_key_.find(key);
         if (it == by_key_.end()) return false;
         for (Node* n = it->second; n; n = n->knext)
-            if (!n->woken) { n->woken = n->diag_woken = true; n->cv.notify_one(); stat_call(kSiteKeyOneStat); stat_node(kSiteKeyOneStat, n); return true; }
+            if (!n->woken) { n->woken = n->diag_woken = true; n->signal(); stat_call(kSiteKeyOneStat); stat_node(kSiteKeyOneStat, n); return true; }
         return false;
     }
     // Callers loop on their own condition: wakeups may be spurious.
@@ -200,8 +224,10 @@ public:
         uint64_t pt = perf::wait_begin((uint32_t)wp);
         yield::block_begin();
         const auto rc = keyed_recheck();
-        if (rc.count() > 0 && (key || keyed_rescue_log())) { if (n.cv.wait_for(lk, rc) == std::cv_status::timeout) rescue_note(n); }
+        if (spin_first(n, lk, t0, Clock::time_point::max())) {}
+        else if (rc.count() > 0 && (key || keyed_rescue_log())) { if (n.cv.wait_for(lk, rc) == std::cv_status::timeout) rescue_note(n); }
         else n.cv.wait(lk);
+        spin_learn(n, t0);
         yield::block_end();
         perf::wait_end(pt);
         log_long(n, t0);
@@ -216,12 +242,17 @@ public:
         yield::block_begin();
         std::cv_status st;
         const auto rc = keyed_recheck();
-        if (rc.count() > 0 && (key || keyed_rescue_log()) && tp - C::now() > rc) {
+        const std::chrono::duration<double> left = tp - C::now();
+        const auto by = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::min<std::chrono::duration<double>>(left, std::chrono::seconds(1)));
+        if (spin_first(n, lk, t0, by)) {
+            st = std::cv_status::no_timeout;
+        } else if (rc.count() > 0 && (key || keyed_rescue_log()) && tp - C::now() > rc) {
             if (n.cv.wait_for(lk, rc) == std::cv_status::timeout && C::now() + std::chrono::milliseconds(5) < tp) rescue_note(n);   // not at the deadline
             st = std::cv_status::no_timeout;   // backstop wakeup: the caller re-checks
         } else {
             st = n.cv.wait_until(lk, tp);
         }
+        spin_learn(n, t0);
         yield::block_end();
         perf::wait_end(pt);
         log_long(n, t0);
@@ -238,6 +269,49 @@ public:
     }
 private:
     struct Node;
+    // --- spin before sleep (Linux and Android hosts) ---
+    // Waking a sleeping thread on another CPU costs a few us on a Mac, but tens of us where the idle CPU has to be
+    // woken first (40 in the Android emulator), and iOS answers most messages, semaphores and condition variables
+    // within less. So a thread whose last waits at this wait point were short looks at its node for spin_us() before
+    // it sleeps. One whose waits are longer sleeps at once, and at most half the CPUs spin at a time.
+    // PURPLISH_WAIT_SPIN_US: the time, 0 = never.
+    static int spin_us() {
+#ifdef __APPLE__
+        static const int us = [] { const char* e = getenv("PURPLISH_WAIT_SPIN_US"); return e ? atoi(e) : 0; }();
+#else
+        static const int us = [] { const char* e = getenv("PURPLISH_WAIT_SPIN_US"); return e ? atoi(e) : 50; }();
+#endif
+        return us;
+    }
+    static inline thread_local int t_short[(int)WaitPoint::HostMain + 1] = {};   // above 0: spin
+    static inline std::atomic<int> spinners_{0};
+    // True: a notify came (the caller re-checks its condition). `lk` is let go meanwhile, as in the sleep. A change
+    // of state made before it is taken back is either already in `sig`, or its notify comes later and ends the sleep.
+    static bool spin_first(Node& n, std::unique_lock<std::mutex>& lk, Clock::time_point t0, Clock::time_point deadline) {
+        const int us = spin_us();
+        if (us <= 0 || !n.key || t_short[(int)n.wp] <= 0) return false;
+        static const int most = std::max(1, (int)std::thread::hardware_concurrency() / 2);
+        if (spinners_.fetch_add(1, std::memory_order_relaxed) >= most) { spinners_.fetch_sub(1, std::memory_order_relaxed); return false; }
+        const auto end = std::min(deadline, t0 + std::chrono::microseconds(us));
+        lk.unlock();
+        bool got = false;
+        do {
+            for (int i = 0; i < 16 && !(got = n.sig.load(std::memory_order_acquire)); i++) cpu_relax();
+        } while (!got && Clock::now() < end);
+        // The notifier usually still holds the lock: sleeping on that would cost the wake just saved.
+        for (int i = 0; got && i < 2000 && !lk.try_lock(); i++) cpu_relax();
+        spinners_.fetch_sub(1, std::memory_order_relaxed);
+        if (!lk.owns_lock()) lk.lock();
+        return n.sig.load(std::memory_order_acquire);
+    }
+    static void spin_learn(const Node& n, Clock::time_point t0) {
+        const int us = spin_us();
+        if (us <= 0 || !n.key) return;
+        int& s = t_short[(int)n.wp];
+        // The time of a wait that slept includes the wake itself.
+        const bool brief = Clock::now() - t0 < std::chrono::microseconds(2 * us);
+        s = brief ? std::min(s + 1, 4) : std::max(s - 2, -4);
+    }
     // Rescue logger: unkeyed waits (backstopped only with IOSUSER_KEYED_RESCUE_LOG) are tracked under a sentinel key.
     static const void* rescue_key(const void* key) { return key ? key : (const void*)&t_rescue; }
     static void rescue_enter(const void* key) {
@@ -269,6 +343,8 @@ private:
             if (g_wait_owner) g_wait_owner(owner_thread, owner_task);
         }
         std::condition_variable cv;
+        std::atomic<bool> sig{false};          // any notify reached it: ends the spin before the sleep
+        void signal() { sig.store(true, std::memory_order_release); cv.notify_one(); }
         const void* key;
         WaitPoint wp;
         bool woken = false;        // a notify_key / notify_key_one reached it (under list_mu_)

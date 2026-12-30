@@ -4,6 +4,7 @@
 // Anything outside the window (PAGEZERO, the 64-bit commpage) goes to on_unmapped_read64 or faults.
 // Memory goes through the callbacks for now (no page table / fastmem yet): correct first, fast later.
 #include "cpu/dynarmic_a32.h"
+#include "cpu/gl_hold.h"
 
 #include <algorithm>
 #include <array>
@@ -203,6 +204,7 @@ public:
 #else
             HaltReason hr = jit_->Run();
 #endif
+            glhold::drop();   // out of guest code: no GL context kept
             in_run_ = false;
             if (stop_) break;
             if (Has(hr, HaltReason::UserDefined2) && sample_pid_ >= 0) { print_sample("run"); sample_pid_ = -1; }
@@ -223,6 +225,9 @@ public:
         }
     }
     void halt() override { stop_ = true; jit_->HaltExecution(); }
+#ifndef __APPLE__
+    void poke() override { jit_->HaltExecution(HaltReason::UserDefined3); }
+#endif
     void sample(int pid, uint64_t tid) override {
         sample_tid_ = tid; sample_pid_ = pid;
         if (!in_run_) { print_sample("blocked"); sample_pid_ = -1; return; }   // parked in a syscall/trap: registers are at rest

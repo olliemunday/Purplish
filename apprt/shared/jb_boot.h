@@ -15,6 +15,25 @@
 
 namespace jb {
 
+// The whole jailbreak step for one overlay, from files the caller gives: nothing is downloaded, no state is read or
+// kept (jb_boot.cpp). Call it before every boot of an overlay that is or is to be jailbroken, with install set once.
+struct Files {
+    std::string rootfs, overlay;   // the overlay exists
+    // Cydia's bootstrap (tar.gz), or for iPhone OS 1.x AppTapp Installer's zip. Also read by later boots (setuid
+    // marks); a missing file is fine when install is false.
+    std::string bootstrap;
+    bool installer = false;   // iPhone OS 1.x
+    bool install = false;     // unpack bootstrap now
+    std::string syslogd_wrap, uicache;   // the iOS 8/9 guest helpers (seed_boot below); empty: no boot job
+};
+struct Outcome {
+    bool ok = true;          // false: install was asked and failed (error says why); the guest can still boot
+    std::string error;
+    uint64_t files = 0;      // unpacked now
+    bool boot_job = false;   // the iOS 8/9 boot job is in place
+};
+Outcome apply(const Files& f);
+
 // rootfs: the guest's system volume. wrapper / uicache: host paths of the two guest binaries. False: nothing seeded.
 inline bool seed_boot(const std::string& overlay, const std::string& rootfs, const std::string& wrapper,
                       const std::string& uicache) {

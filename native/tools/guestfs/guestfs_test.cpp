@@ -2,6 +2,7 @@
 //   native/tools/guestfs/run.sh
 // Every change is checked again through a fresh Vfs on the same dirs (what the guest kernel sees at its next start)
 // and, for the live case, through the Vfs registered with guestfs_set_live.
+#include "kern/guest_files.h"
 #include "kern/guestfs.h"
 #include "kern/gattr.h"
 #include "kern/vfs.h"
@@ -15,13 +16,14 @@
 #include <fstream>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "kern/kernel.h"
 // profile.cpp names every iOS's syscall table; the test never boots one, so they are stubs here.
 namespace kern {
 #define STUB(n) const SyscallTable& n() { static SyscallTable t; return t; }
 STUB(ios1_table) STUB(ios2_table) STUB(ios3_table) STUB(ios30_table) STUB(ios4_table) STUB(ios43_table)
-STUB(ios5_table) STUB(ios6_table) STUB(ios7_table) STUB(ios8_table)
+STUB(ios5_table) STUB(ios6_table) STUB(ios7_table) STUB(ios8_table) STUB(ios9_table) STUB(ios10_table)
 }  // namespace kern
 
 namespace fs = std::filesystem;
@@ -160,6 +162,30 @@ int main() {
             purplish_fs_free(out);
             CHECK(purplish_fs_read(R.c_str(), O.c_str(), "/var/mobile/a.plist", 0, &out, &len) == EFBIG);
             CHECK(purplish_fs_read(R.c_str(), O.c_str(), "/var/mobile", 100, &out, &len) == EISDIR);
+        }
+
+        // For a UI in another process (kern/guest_files.h): names whole in both directions, apps by name.
+        {
+            auto ask = [&](std::vector<const char*> words, bool live_only = false) {
+                const std::string out = H + "/answer";
+                CHECK(purplish_files(R.c_str(), O.c_str(), (int)words.size(), words.data(), out.c_str(), live_only) == 0);
+                return get(out);
+            };
+            const std::string done = "{\"error\":\"\",\"detail\":\"\"}\n";
+            CHECK(ask({"mkdir", "/var/mobile/a%22b%25%F0%9F%8E%B5"}) == done);
+            CHECK(exists_fresh("/var/mobile/a\"b%\xF0\x9F\x8E\xB5"));
+            CHECK(ask({"list", "/var/mobile"}).find("\"a%22b%25%F0%9F%8E%B5\",\"\"]") != std::string::npos);
+            CHECK(ask({"mkdir", "/var/mobile/a%22b%25%F0%9F%8E%B5"}).find("{\"error\":\"exists\"") == 0);
+            CHECK(ask({"mkdir"}).find("{\"error\":\"failed\"") == 0);
+            const std::string id = "01234567-89AB-CDEF-0123-456789ABCDEF", plist = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>";
+            const std::string info = plist + "<key>CFBundleIdentifier</key><string>x.y</string><key>CFBundleName</key><string>My App</string></dict></plist>";
+            put(O + "/private/var/mobile/Applications/" + id + "/A.app/Info.plist", info);
+            put(O + "/private/var/mobile/Containers/Bundle/Application/" + id + "/A.app/Info.plist", info);
+            put(O + "/private/var/mobile/Containers/Data/Application/" + id + "/.com.apple.mobile_container_manager.metadata.plist",
+                plist + "<key>MCMMetadataIdentifier</key><string>x.y</string></dict></plist>");
+            for (const char* dir : {"/var/mobile/Applications", "/var/mobile/Containers/Bundle/Application", "/var/mobile/Containers/Data/Application"})
+                CHECK(ask({"list", dir}).find(id + "\",\"My%20App\"]") != std::string::npos);
+            CHECK((ask({"list", "/"}, true).find("{\"error\":\"starting\"") == 0) == !live);
         }
 
         // No overlay yet (iOS never started): refused.

@@ -16,14 +16,22 @@
 #include <cstdio>
 
 #include "cpu/dynarmic_a32.h"
+#include "cpu/gl_hold.h"
 #include "kern/bootstrap.h"
 #include "kern/iokit/registry.h"
 #include "kern/sync.h"
 #include "loader/macho.h"
 #include "kern/stats.h"
 #include "kern/hostio.h"
+#include "kern/file_abi.h"
+#ifdef __APPLE__
 #include <sys/clonefile.h>
+#endif
 #include "host/perf.h"
+#include "plat/thread.h"
+#include "plat/clock.h"
+#include "plat/errno_map.h"
+#include "plat/platform.h"
 #include "kern/qos.h"
 namespace gfx { void y420_shadow(uint32_t id); }   // gfx/surface.cpp
 #include <signal.h>
@@ -49,6 +57,13 @@ static thread_local Thread* g_cur = nullptr;
 void Kernel::set_current(Thread* th) { g_cur = th; }   // one worker: run_slice sets it (S3)
 #endif
 static void kick_handler(int) {}
+static inline uint64_t uptime_ns() {   // CLOCK_UPTIME_RAW
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    return plat::monotonic_ns();
+#endif
+}
 Thread* Kernel::current() { return g_cur; }
 
 TraceFlag::operator bool() const {
@@ -509,6 +524,7 @@ void Kernel::wire_cpu(Thread* raw, cpu::Cpu* c) {
         // must not turn a clean exit into SIGSEGV (wifiFirmwareLoader / passd: a workqueue thread ran on with a
         // syscall result that was never written back, see Kernel::bsd).
         if (task().exiting) { cp->halt(); return; }
+        glhold::drop();   // Ipc::mu below may be held by a thread that waits for the context (cpu/gl_hold.h)
         // A guest handler for the fault's signal gets it (xnu: exception_triage -> ux_exception ->
         // threadsignal): SIGSEGV for an unmapped address, SIGBUS for a protection failure, SIGILL
         // for an undefined instruction. The Jit halts and run_current builds the frame; the saved
@@ -626,9 +642,9 @@ std::shared_ptr<HostLaunch> Kernel::reserve_host_thread(Task& t) {
         size_t kb = e ? strtoul(e, nullptr, 0) : 0;
         // iOS 8 (64-bit): ~600 guest threads plus the 2x-mapped JIT pool ran the host out of VA at 2 MB
         // (pthread_create EAGAIN, 2026-12-06); 512 KB is the iOS default for secondary threads.
-        // iPhone host: 512 KB for every profile. iOS 16 gives an app 7.3 GB of range with 3.9 GB of it the host
+        // Phone-like host (PURPLISH_PHONE_HOST): 512 KB for every profile. iOS 16 gives an app 7.3 GB of range with 3.9 GB of it the host
         // shared cache; ~180 guest threads at 2 MB took 369 MB and iOS 6.1.4 (iPhone 5) ran out (2026-12-11).
-#if TARGET_OS_IPHONE
+#if PURPLISH_PHONE_HOST
         return kb >= 256 ? kb << 10 : (size_t)512 << 10;
 #else
         return kb >= 256 ? kb << 10 : profile::ios8plus() ? (size_t)512 << 10 : (size_t)2 << 20;
@@ -780,15 +796,15 @@ Thread* Kernel::create_thread(Task& t, bool start, std::function<void(cpu::Cpu&)
         // boot, timing-dependent). Detached, 8 MB stack.
         auto* body = new std::function<void()>([this, raw, setup] {
             { std::lock_guard<std::mutex> g(ipc.mu); }  // the creator holds the lock until it has finished (thread port name...)
-#ifdef __APPLE__
             {   // host thread name <pid>.<exe>.<tid> (Instruments, perf top threads, crash logs)
                 const std::string& exe = raw->task->exe;
                 size_t sl = exe.rfind('/');
                 char nm[64];
                 snprintf(nm, sizeof nm, "%d.%.40s.%llu", raw->task->pid, exe.c_str() + (sl == std::string::npos ? 0 : sl + 1),
                          (unsigned long long)raw->tid);
-                pthread_setname_np(nm);
+                plat::set_thread_name(nm);
             }
+#ifdef __APPLE__
             qos::birth(*raw);   // R5b: a raised creator does not hand its class to another task's thread
 #endif
             if (setup()) run_current(*raw);
@@ -924,6 +940,7 @@ void Kernel::exit_task_locked(Task& t, int code, bool set_status) {
     if (ipc::targeted_wake(ipc::kSiteExitTask)) ipc.cv.notify_owner(nullptr, &t, ipc::kWakeTaskAll | ipc::kWakeUnkeyed, ipc::kSiteExitTask);
     else ipc.cv.notify_all(ipc::kSiteExitTask);
     if (ipc.on_enqueue) ipc.on_enqueue(nullptr);
+    if (on_task_halt) on_task_halt();
 }
 
 void Kernel::suspend_point(Thread& th) {
@@ -1764,7 +1781,7 @@ static void syscall_lr_note(Kernel& k, cpu::Cpu& c, int num) {
     }
     std::lock_guard<std::mutex> g(mu);
     counts[{t.pid, num, c.reg(14), b, d}]++;
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t now = uptime_ns();
     if (now - last_ns < 5000000000ull) return;
     last_ns = now;
     std::vector<std::pair<uint64_t, Key>> v;
@@ -1777,6 +1794,9 @@ static void syscall_lr_note(Kernel& k, cpu::Cpu& c, int num) {
 }
 
 void Kernel::on_svc(uint32_t imm) {
+    // A system call may block: no GL context is kept across one (cpu/gl_hold.h). The iOS 4 lock and barrier
+    // stand-ins never do, and come with every guest lock.
+    if (imm != kSvcSwap && imm != kSvcUnlock && imm != kSvcFence) glhold::drop();
     if (ipc::keyed_rescue_log()) ipc::rescue_flush("svc");   // IOSUSER_KEYED_RESCUE_LOG (ipc/wait.h)
     cpu::Cpu& c = cpu();
     if (imm == kSvcBkpt) {
@@ -1923,7 +1943,7 @@ void Kernel::on_svc(uint32_t imm) {
     // (registers change); the destructor records it on every return path.
     struct StatTimer {
         int key = 0; uint64_t t0 = 0;
-        ~StatTimer() { if (t0) stats::sys_done(key, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0); }
+        ~StatTimer() { if (t0) stats::sys_done(key, uptime_ns() - t0); }
     } stat_timer;
     // perf: this call's host-handler / blocked time on this thread (host/perf.h; one branch when off).
     // mach_msg's key is replaced by the MIG routine or IOKit selector when it goes to a kernel port.
@@ -1933,7 +1953,7 @@ void Kernel::on_svc(uint32_t imm) {
         int key = r12 ? r12 : (int32_t)c.reg(0);
         if ((key == -31 || key == -32) && (c.reg(1) & 2)) key = -310;   // mach_msg_trap with MACH_RCV_MSG
         stat_timer.key = key;
-        stat_timer.t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        stat_timer.t0 = uptime_ns();
     }
     Thread& cur = thread();
 #ifndef IOS_USER_COOPERATIVE
@@ -1957,7 +1977,7 @@ void Kernel::on_svc(uint32_t imm) {
     // Either it sees 0 (and waits for this thread to gate at the block end), or this thread sees the gate.
     struct Clear { Kernel& k; Thread& t; ~Clear() { t.in_sys.store(0); if (t.task->fork_gate.load()) k.fork_gate_wait(t); } } clear{*this, cur};
     if (r12 < 0) {
-        if (c.is64() && r12 == -3) { c.set_xreg(0, mach_absolute_time()); return; }   // one 64-bit register, not r0:r1
+        if (c.is64() && r12 == -3) { c.set_xreg(0, plat::ticks()); return; }   // one 64-bit register, not r0:r1
         mach_trap(r12);
 #ifdef IOS_USER_COOPERATIVE
         if (ipc.cv.parked()) return;   // restarting: no signals on a rewound svc
@@ -2140,6 +2160,8 @@ void Kernel::bsd(int num, const uint32_t* a) {
     if (r.err == iosweb::hostio_web::kParkErrno) r.err = EINTR;
     if (ipc.cv.parked()) return;
     if (r.err) r.err = coop::darwin_errno(r.err);   // host (musl) errno -> guest (Darwin)
+#else
+    if (r.err) r.err = plat::darwin_errno(r.err);   // the one host -> guest errno exit (nothing on Apple)
 #endif
     if (!r.keep) {
         if (r.err) {
@@ -2188,8 +2210,12 @@ void Kernel::platform(uint32_t r3) {
 }
 
 // The file as it is now, for a map that must not see later changes: an APFS clone (no data copied), already unlinked.
-// -1: not possible here (another file system).
+// -1: not possible here (another file system, or not Apple: Android's f2fs has no clones).
 static int snapshot_fd(int fd, const std::string& dir) {
+#ifndef __APPLE__
+    (void)fd; (void)dir;
+    return -1;
+#else
     static std::atomic<unsigned> seq{0};
     if (dir.empty()) return -1;
     const std::string p = dir + "/.purplish-map-" + std::to_string(getpid()) + "-" + std::to_string(seq++);
@@ -2197,6 +2223,7 @@ static int snapshot_fd(int fd, const std::string& dir) {
     const int c = open(p.c_str(), O_RDONLY | O_CLOEXEC);
     unlink(p.c_str());
     return c;
+#endif
 }
 
 uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags, int gfd, int64_t off, int& err) {
@@ -2226,7 +2253,7 @@ uint32_t Kernel::do_mmap(Task& t, uint32_t addr, uint32_t len, uint32_t prot, ui
     if (big_ro) {
         char fp[PATH_MAX], rp[PATH_MAX];
         const size_t n = realpath(vfs.root.c_str(), rp) ? strlen(rp) : 0;
-        const bool image = n && fcntl(fd, F_GETPATH, fp) == 0 && strncmp(fp, rp, n) == 0 && fp[n] == '/';   // read-only
+        const bool image = n && fileabi::fd_path(fd, fp) == 0 && strncmp(fp, rp, n) == 0 && fp[n] == '/';   // read-only
         if (!image) big_ro = (snap = snapshot_fd(fd, vfs.overlay)) >= 0;
     }
     struct Close { int fd; ~Close() { if (fd >= 0) close(fd); } } close_snap{snap};

@@ -68,6 +68,11 @@ void setup(const std::string& overlay, const std::string& root, bool trace);
 // main.cpp warm reboot: the overlay seeding of setup() again (the host app may have erased the overlay). No-op
 // with networking off.
 void reseed(const std::string& overlay);
+#ifndef __APPLE__
+// The host's network changed: read its DNS servers again now. Linux finds out by itself (netlink); Android's front end
+// calls this after plat::set_dns_servers.
+void network_changed();
+#endif
 
 // sysctl CTL_NET.PF_ROUTE.0.af.{NET_RT_DUMP=1, NET_RT_FLAGS=2, NET_RT_IFLIST=3}.arg
 std::vector<uint8_t> route_sysctl(int af, int op, int arg);

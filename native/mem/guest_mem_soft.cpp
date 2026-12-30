@@ -23,6 +23,9 @@
 #include <mach/mach.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifndef __APPLE__
+#include "plat/alias.h"
+#endif
 
 #include <algorithm>
 #include <sys/stat.h>
@@ -75,7 +78,11 @@ struct Pool {
     size_t chunks = 0;           // under mu
     size_t released_pages = 0;   // host pages given back with MADV_FREE_REUSABLE (under mu)
     size_t fpg;   // frames per host page
+#ifdef __APPLE__
     Pool() { size_t hp = (size_t)getpagesize(); fpg = hp > 4096 ? hp / 4096 : 1; }
+#else   // give back 16K at a time on 4K hosts too, not one madvise for every freed frame
+    Pool() { size_t hp = (size_t)getpagesize(); fpg = (hp > 16384 ? hp : 16384) / 4096; }
+#endif
 
     static ChunkHdr* hdr(const uint8_t* p) { return (ChunkHdr*)((uintptr_t)p & ~(uintptr_t)(kChunk - 1)); }
     static size_t idx(const uint8_t* p) { return ((uintptr_t)p & (kChunk - 1)) >> 12; }
@@ -103,7 +110,9 @@ struct Pool {
             ChunkHdr* h = hdr(p);
             size_t grp = idx(p) / fpg;
             if (h->released[grp]) {   // host page was given back (unref): take it again first
+#ifdef __APPLE__   // (MADV_DONTNEED needs no counterpart: the next touch takes a fresh zero page)
                 madvise((uint8_t*)h + grp * fpg * 4096, fpg * 4096, MADV_FREE_REUSE);
+#endif
                 h->released[grp] = 0;
                 released_pages--;
             }
@@ -140,7 +149,11 @@ struct Pool {
         // takes REUSABLE pages out of phys_footprint at once, MADV_FREE ones stay counted until the kernel
         // reclaims them, and iOS jetsams a suspended app by footprint. alloc() pairs it with MADV_FREE_REUSE.
         if (++h->freecnt[grp] == fpg && grp != 0) {
+#ifdef __APPLE__
             madvise((uint8_t*)h + grp * fpg * 4096, fpg * 4096, MADV_FREE_REUSABLE);
+#else   // private anonymous memory: the pages leave the RSS at once and read zero afterwards
+            madvise((uint8_t*)h + grp * fpg * 4096, fpg * 4096, MADV_DONTNEED);
+#endif
             h->released[grp] = 1;
             released_pages++;
         }
@@ -188,6 +201,9 @@ void tbi_fault(int) { siglongjmp(g_tbi_jb, 1); }
 // and 62 (the bits the tagged page table uses). Faults are caught with temporary SIGSEGV/SIGBUS handlers (the ones
 // in place are put back), as cpu/dual_map.cpp's probes do.
 bool host_tbi_ok() {
+#if !defined(__APPLE__) && defined(__aarch64__)
+    return true;   // arm64 Linux and Android ignore the top byte of loads, stores and atomics (T02)
+#endif
     void* pg = mmap(nullptr, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (pg == MAP_FAILED) return false;
     struct sigaction sa = {}, osegv, obus;
@@ -275,7 +291,11 @@ struct GuestMem::Region {
     bool shared = false;     // writable, shared with other mappers (not a private file map)
     bool fork_copy = false;  // share_range: private memory another task maps; a fork child gets a copy
     int kind = -1;           // VaKind for the host VA counters
+#ifdef __APPLE__
     ~Region() { if (base) { munmap(base, len); if (kind >= 0) va_add(kind, -(int64_t)len); } }
+#else   // alias_unmap also drops what plat/alias.h keeps about the mapping; plain mmap memory goes the same way
+    ~Region() { if (base) { plat::alias_unmap(base, len); if (kind >= 0) va_add(kind, -(int64_t)len); } }
+#endif
 };
 
 size_t GuestMem::frames_in_use() { return pool().in_use.load(); }
@@ -709,6 +729,7 @@ void GuestMem::dump_host_va(const char* why) { dump_host_vm(why, true); }
 static void dump_host_vm(const char* why, bool force) {
     static std::atomic<bool> once{false};
     if (!force && once.exchange(true)) return;   // a forced (script) dump leaves the one failure dump armed
+#ifdef __APPLE__
     vm_address_t a = 0; vm_size_t sz = 0;
     uint64_t total = 0, hi = 0, nreg = 0, bytag[256] = {}, ntag[256] = {}, hist[8] = {}, big_a[12] = {}, big_s[12] = {}; int big_t[12] = {};
     for (;;) {
@@ -744,6 +765,34 @@ static void dump_host_vm(const char* why, bool force) {
             fprintf(stderr, "[mem]   ours: %-12s %6lld MB in %lld\n", nm[k], (long long)(g_va[k].load() >> 20), (long long)g_va_n[k].load());
     }
     fprintf(stderr, "[mem]   sizes <=16K %llu, <=64K %llu, <=256K %llu, <=1M %llu, <=4M %llu, <=16M %llu, <=64M %llu, more %llu\n", (unsigned long long)hist[0], (unsigned long long)hist[1], (unsigned long long)hist[2], (unsigned long long)hist[3], (unsigned long long)hist[4], (unsigned long long)hist[5], (unsigned long long)hist[6], (unsigned long long)hist[7]);
+#else
+    // The number of mappings is what runs out first (Android: about 65,530 a process). No allocations: the
+    // operator new handler comes through here.
+    uint64_t n = 0, total = 0, shared = 0, lo = 0, hi = 0;
+    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[4096];
+        int field = 0;   // of the line: 0 start address, 1 end, 2 permissions, 3 the rest
+        for (ssize_t got; (got = ::read(fd, buf, sizeof buf)) > 0;)
+            for (ssize_t i = 0; i < got; i++) {
+                const char c = buf[i];
+                if (c == '\n') { n++; total += hi - lo; lo = hi = 0; field = 0; }
+                else if (field < 2) {
+                    if (c == '-' || c == ' ') field++;
+                    else (field ? hi : lo) = (field ? hi : lo) * 16 + (c <= '9' ? c - '0' : c - 'a' + 10);
+                } else if (field == 2) {
+                    if (c == 's') shared++;
+                    else if (c == ' ') field = 3;
+                }
+            }
+        close(fd);
+    }
+    fprintf(stderr, "[mem] host VM at %s: %llu mappings (%llu shared), %llu MB mapped\n", why, (unsigned long long)n,
+            (unsigned long long)shared, (unsigned long long)(total >> 20));
+    static const char* nm[VA_N] = {"page tables", "frame pool", "file shared", "file private", "anon shared", "share_range", "vm_remap"};
+    for (int k = 0; k < VA_N; k++)
+        fprintf(stderr, "[mem]   ours: %-12s %6lld MB in %lld\n", nm[k], (long long)(g_va[k].load() >> 20), (long long)g_va_n[k].load());
+#endif
 }
 
 bool GuestMem::map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int hostfd, int64_t off) {
@@ -779,9 +828,19 @@ bool GuestMem::map_shared_file(uint32_t addr, uint32_t len, uint8_t prot, int ho
             cache.erase(it);
         }
     }
+#ifdef __APPLE__
     void* p = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_SHARED, hostfd, off);
+#else   // through plat/alias.h: share_range can hand this region out as an alias source
+    void* p = plat::alias_map_file(hostfd, off, hlen, true);
+    if (!p) p = MAP_FAILED;
+#endif
     if (p == MAP_FAILED && errno == EACCES) {   // read-only fd: stores become private copies (the old build faulted)
+#ifdef __APPLE__
         p = mmap(nullptr, hlen, PROT_READ, MAP_SHARED, hostfd, off);
+#else
+        p = plat::alias_map_file(hostfd, off, hlen, false);
+        if (!p) p = MAP_FAILED;
+#endif
         flags = F_NOWRITE;
     }
     if (p == MAP_FAILED) { fprintf(stderr, "[mem] mmap MAP_SHARED %llu KB off 0x%llx: %s\n", (unsigned long long)(hlen >> 10), (unsigned long long)off, strerror(errno)); if (errno == ENOMEM) dump_host_vm("MAP_SHARED"); return false; }
@@ -802,7 +861,20 @@ bool GuestMem::map_private_file(uint32_t addr, uint32_t len, uint8_t prot, int h
     if ((uint64_t)addr + len > (1ull << 32)) return false;
     // Clean pages stay file-backed and droppable, shared by every task mapping them; a store copies the 4K. (The host
     // map is never written: every task's pages are F_NOWRITE.)
+#ifdef __APPLE__
     void* p = mmap(nullptr, hlen, PROT_READ, MAP_PRIVATE, hostfd, off - (int64_t)skip);
+#else   // host pages may be smaller than the 16K the caller rounds to: past the file's last page they are zeros, not SIGBUS
+    void* p = mmap(nullptr, hlen, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    struct stat st;
+    const uint64_t left = fstat(hostfd, &st) == 0 && st.st_size > off - (int64_t)skip ? (uint64_t)st.st_size - (uint64_t)(off - (int64_t)skip) : 0;
+    const uint64_t flen = std::min<uint64_t>(hlen, (left + hp - 1) & ~(hp - 1));
+    if (p != MAP_FAILED && flen && mmap(p, flen, PROT_READ, MAP_PRIVATE | MAP_FIXED, hostfd, off - (int64_t)skip) == MAP_FAILED) {
+        const int e = errno;
+        munmap(p, hlen);
+        p = MAP_FAILED;
+        errno = e;
+    }
+#endif
     if (p == MAP_FAILED) { perror("[mem] mmap MAP_PRIVATE"); if (errno == ENOMEM) dump_host_vm("MAP_PRIVATE"); return false; }
     auto r = std::make_shared<Region>();
     r->base = (uint8_t*)p; r->len = hlen; r->kind = VA_FILE_PRIV; va_add(VA_FILE_PRIV, (int64_t)hlen);
@@ -816,7 +888,12 @@ bool GuestMem::map_shared_anon(uint32_t addr, uint32_t len, uint8_t prot) {
     uint64_t hp = host_page_;
     if (addr & (hp - 1)) return false;
     uint64_t hlen = ((uint64_t)len + hp - 1) & ~(hp - 1);
+#ifdef __APPLE__
     void* p = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, VM_MAKE_TAG(kTagGuestShared), 0);
+#else
+    void* p = plat::alias_alloc(hlen);
+    if (!p) p = MAP_FAILED;
+#endif
     if (p == MAP_FAILED) { if (errno == ENOMEM) dump_host_vm("MAP_SHARED|MAP_ANON"); return false; }
     auto r = std::make_shared<Region>();
     r->base = (uint8_t*)p; r->len = hlen; r->shared = true; r->kind = VA_ANON_SH; va_add(VA_ANON_SH, (int64_t)hlen);
@@ -832,6 +909,7 @@ uint32_t GuestMem::map_shared(void* host_ptr, uint32_t size, uint8_t prot, uint3
     uint32_t addr = find_free_aligned((uint32_t)hlen, from);
     if (!addr) return 0;
     // Our own alias of the host pages: stays valid after the owner drops its mapping, like the old remap.
+#ifdef __APPLE__
     vm_address_t d = 0;
     vm_prot_t cur, max;
     kern_return_t kr = vm_remap(mach_task_self(), &d, (vm_size_t)hlen, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
@@ -841,6 +919,14 @@ uint32_t GuestMem::map_shared(void* host_ptr, uint32_t size, uint8_t prot, uint3
         if (kr == KERN_NO_SPACE) dump_host_vm("vm_remap");
         return 0;
     }
+#else
+    void* d = plat::alias_view(host_ptr, hlen);   // host_ptr must be shared memory
+    if (!d) {
+        fprintf(stderr, "[mem] map_shared(%p, 0x%llx) failed: %s\n", host_ptr, (unsigned long long)hlen, strerror(errno));
+        if (errno == ENOMEM) dump_host_vm("alias_view");
+        return 0;
+    }
+#endif
     auto r = std::make_shared<Region>();
     r->base = (uint8_t*)d; r->len = hlen; r->shared = true; r->kind = VA_REMAP; va_add(VA_REMAP, (int64_t)hlen);
     install(addr, r, r->base, (uint32_t)hlen, prot, 0);
@@ -865,7 +951,12 @@ uint8_t* GuestMem::share_range(uint32_t addr, uint32_t len) {
         if (m.reg->shared && m.addr <= s && (uint64_t)m.addr + m.len >= e)
             return m.reg->base + (hs - m.reg->gaddr);
     const uint32_t hlen = (uint32_t)(((e + hp - 1) & ~(hp - 1)) - hs);
+#ifdef __APPLE__
     void* p = mmap(nullptr, hlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(kTagGuestShared), 0);   // zero-filled
+#else   // an alias source must be shared; fork still copies it (fork_copy, fork_from)
+    void* p = plat::alias_alloc(hlen);
+    if (!p) { p = MAP_FAILED; if (errno == ENOMEM) dump_host_vm("share_range"); }
+#endif
     if (p == MAP_FAILED) return nullptr;
     auto r = std::make_shared<Region>();
     r->base = (uint8_t*)p; r->len = hlen; r->shared = true; r->gaddr = hs; r->fork_copy = true;
@@ -908,6 +999,9 @@ uint32_t GuestMem::find_free_aligned(uint32_t len, uint32_t from) const {
     std::lock_guard<std::recursive_mutex> g(mu);
     if (is64 && from < kLow64) from = kLow64;
     uint64_t hp = host_page_;
+#ifndef __APPLE__
+    if (is64 && hp < 0x4000) hp = 0x4000;   // the task's VM granule, which a 16K host gives for free
+#endif
     len = (uint32_t)(((uint64_t)len + hp - 1) & ~(hp - 1));
     uint64_t a = ((uint64_t)from + hp - 1) & ~(hp - 1);
     while (a + len <= 0xF0000000ull) {

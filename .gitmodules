@@ -12,3 +12,8 @@
 [submodule "external-sources/mbedtls"]
 	path = external-sources/mbedtls
 	url = https://github.com/Mbed-TLS/mbedtls.git
+[submodule "external-sources/SDL"]
+	path = external-sources/SDL
+	url = https://github.com/libsdl-org/SDL.git
+	update = none
+	shallow = true

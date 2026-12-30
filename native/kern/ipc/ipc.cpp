@@ -1,6 +1,7 @@
 #include "kern/ipc/ipc.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -70,6 +71,7 @@ static void erase_entry(Space& s, uint32_t name) {
     auto it = s.names.find(name);
     if (it == s.names.end()) return;
     if (it->second.port) {
+        it->second.port->unnamed(it->second.type & TYPE_SEND_ONCE);
         auto r = s.rev.find(it->second.port.get());
         if (r != s.rev.end() && r->second == name) s.rev.erase(r);
     }
@@ -93,6 +95,7 @@ uint32_t Ipc::insert(Task& t, Right r) {
         uint32_t n = s.alloc_name();
         Entry& e = s.names[n];
         e.port = r.port; e.type = TYPE_SEND; e.urefs = 1;
+        p->named(false);
         s.rev[p] = n;
         return n;
     }
@@ -100,6 +103,7 @@ uint32_t Ipc::insert(Task& t, Right r) {
         uint32_t n = s.alloc_name();
         Entry& e = s.names[n];
         e.port = r.port; e.type = TYPE_SEND_ONCE;
+        p->named(true);
         return n;
     }
     case PORT_RECEIVE: {
@@ -109,6 +113,7 @@ uint32_t Ipc::insert(Task& t, Right r) {
         uint32_t n = s.alloc_name();
         Entry& e = s.names[n];
         e.port = r.port; e.type = TYPE_RECEIVE;
+        p->named(false);
         s.rev[p] = n;
         return n;
     }
@@ -214,6 +219,30 @@ void Ipc::destroy_message(std::unique_ptr<Message> m) {
     }
 }
 
+// IOSUSER_IPC_CHECK=1: Port::names against a walk over every space. Too low a count would leave a live name behind.
+void Ipc::check_names(const Port& p, const char* when) {
+    uint32_t names = 0, so = 0, rev = 0, sr = 0;
+    for (auto& tp : k_.tasks) {
+        for (auto& [n, e] : tp->space.names) {
+            if (e.port.get() != &p) continue;
+            names++;
+            if (e.type & TYPE_SEND_ONCE) so++;
+            else sr++;
+        }
+        auto r = tp->space.rev.find(const_cast<Port*>(&p));
+        if (r == tp->space.rev.end()) continue;
+        const Entry* e = tp->space.find(r->second);
+        if (e && e->port.get() == &p) rev++;
+    }
+    static std::atomic<uint64_t> checked, bad, high;
+    if (names > p.names || so > p.so_names || rev != sr) bad++;
+    else if (names != p.names || so != p.so_names) high++;
+    else if (++checked % 1000 != 1) return;
+    fprintf(stderr, "[ipc] names %s %s#%llu: walk %u (%u send-once, %u in rev), count %u (%u); exact %llu, high %llu, WRONG %llu\n",
+            when, p.label.c_str(), (unsigned long long)p.serial, names, so, rev, p.names, p.so_names,
+            (unsigned long long)checked.load(), (unsigned long long)high.load(), (unsigned long long)bad.load());
+}
+
 void Ipc::destroy_port(const PortRef& pr) {
     PortRef p = pr;  // keep alive
     if (p->dead) return;
@@ -236,15 +265,30 @@ void Ipc::destroy_port(const PortRef& pr) {
     p->queue.clear();
     for (auto& m : q) destroy_message(std::move(m));
     if (p->nsrequest) { Right r{std::move(p->nsrequest), PORT_SEND_ONCE}; release(r); }
-    // Every name for this port in every task becomes a dead name.
+    // Every name for this port in every task becomes a dead name. A send or receive name is in Space::rev, so while
+    // the port has no send-once name each task costs one lookup, and the search ends at the last name (a walk over
+    // every name of every task was 2.6% of an iOS 6 boot on Linux).
+    static const bool check = getenv("IOSUSER_IPC_CHECK") != nullptr;
+    if (check) check_names(*p, "before");
+    uint32_t left = p->names;
     for (auto& tp : k_.tasks) {
+        if (!left) break;
         Space& s = tp->space;
+        auto it = s.names.begin(), end = s.names.end();
+        if (!p->so_names) {
+            auto r = s.rev.find(p.get());
+            if (r == s.rev.end()) continue;
+            it = s.names.find(r->second);
+            if (it != end) end = std::next(it);
+        }
         std::vector<std::pair<PortRef, uint32_t>> notes, dels;
-        for (auto it = s.names.begin(); it != s.names.end();) {
+        while (it != end) {
             Entry& e = it->second;
             if (e.port.get() != p.get()) { ++it; continue; }
             uint32_t n = it->first;
             uint32_t keep = e.type & (TYPE_SEND | TYPE_SEND_ONCE);
+            p->unnamed(e.type & TYPE_SEND_ONCE);
+            left--;
             if (!keep) {
                 if (e.dnrequest) dels.push_back({std::move(e.dnrequest), n});
                 s.rev.erase(p.get()); it = s.names.erase(it); continue;
@@ -260,6 +304,7 @@ void Ipc::destroy_port(const PortRef& pr) {
         for (auto& [np, n] : notes) send_dead_name(np, n);
         for (auto& [np, n] : dels) send_port_deleted(np, n);
     }
+    if (check) check_names(*p, "after");
     // Wake the threads that wait on this port: a receive on it (MACH_RCV_PORT_DIED), a send blocked on its queue
     // limit, a receive on a set it was in. A broadcast here woke every blocked guest thread of every task for each
     // port death (reply ports die all the time): ~1000 threads during iOS 8 Setup, each then contending for Ipc::mu.
@@ -362,6 +407,7 @@ int32_t Ipc::allocate(Task& t, uint32_t right, uint32_t& name, uint32_t want) {
         e.port = new_port("user");
         e.port->receiver = &t;
         e.type = TYPE_RECEIVE;
+        e.port->named(false);
         s.rev[e.port.get()] = name;
         break;
     }

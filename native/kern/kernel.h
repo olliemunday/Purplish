@@ -20,7 +20,8 @@
 namespace kern {
 
 // iOS 9 GL override (main.cpp): dyld 360 takes a cache dylib's override only from a DYLD_VERSIONED_FRAMEWORK_PATH
-// directory holding a newer current_version. Set before launchd starts; every exec then carries the variable.
+// directory holding a newer current_version. Set before launchd starts; exec then adds the variable
+// for every program that may draw (proc.cpp wants_gl_override).
 inline const char* g_dyld_versioned_framework_path = nullptr;
 
 struct Ret {
@@ -222,6 +223,9 @@ public:
     std::function<void(mem::GuestMem*)> on_task_mem_gone;
     // A task has exited (task_died, under ipc.mu, after its "[proc] ... exited" line). Must not block or take ipc.mu.
     std::function<void(const Task&)> on_task_exit;
+    // exit_task marked a task exiting and halted its threads (under ipc.mu): main.cpp wakes those waiting outside the
+    // kernel's own waits (the GL gate). Must not take ipc.mu.
+    std::function<void()> on_task_halt;
 
     // helpers
     std::string str(uint32_t a) { return mem().read_cstr(a); }

@@ -22,6 +22,11 @@
 // bucket, blocked stacks, dispatcher targets. A "raw" section lists every sampled block for tools/pcprof_sym.py,
 // which names guest functions from the rootfs dyld shared cache. Other host threads: running samples by name.
 // thread_suspend / thread_get_state stop each sampled thread for a moment: the app runs a little slower while on.
+#ifndef __APPLE__
+// Not ported: the sampler stops and reads other threads with Mach calls. Off Apple use `perf`.
+void pcprof_start() {}
+#else
+#include "plat/thread.h"
 #include <cctype>
 #include <cxxabi.h>
 #include <dlfcn.h>
@@ -577,7 +582,7 @@ void pcprof_start() {
     else return;
     const std::string trig = dir + "/pcprof", out = dir + "/pcprof.txt";
     std::thread([trig, out] {
-        pthread_setname_np("pcprof");
+        plat::set_thread_name("pcprof");
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             FILE* f = fopen(trig.c_str(), "r");
@@ -591,3 +596,4 @@ void pcprof_start() {
         }
     }).detach();
 }
+#endif  // __APPLE__

@@ -30,11 +30,25 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 
+#include "plat/clock.h"
+#include "plat/hostinfo.h"
+#ifndef __APPLE__
+#include "plat/meminfo.h"
+#include "plat/platform.h"
+#endif
 #include "cpu/dynarmic_a32.h"
+#include "cpu/gl_hold.h"
 #include "gfx/gfx.h"
+#include "gfx/gpu_frame.h"
 #include "bio/mesa.h"
 #include "hid/hid.h"
 #include "host/display.h"
+#ifdef PURPLISH_SDL
+#include "host/display_sdl.h"
+#ifndef __APPLE__
+#include "audio/out_device.h"
+#endif
+#endif
 #include "host/api.h"
 #include "host/spinner.h"
 #include "audio/audio.h"
@@ -53,6 +67,9 @@
 #include "mem/guest_mem.h"
 #include "kern/stats.h"
 #include "host/perf.h"
+#ifdef PURPLISH_SEED_APPS   // T43
+#include "seed_apps.h"
+#endif
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 #ifndef IOSUSER_SOFTMEM
@@ -76,7 +93,9 @@ static void usage() {
     exit(2);
 }
 
+#ifdef __APPLE__
 extern "C" int _NSGetExecutablePath(char* buf, uint32_t* bufsize);   // <mach-o/dyld.h> clashes with kern/ipc names
+#endif
 // --on-reboot warm: the host app's say after the guest's tasks have ended (all of iOS is down). 1 = boot iOS again,
 // 0 = end the run. Called on a host thread; may block (e.g. until the user starts iOS again). This weak default (Mac:
 // no host app) returns -1: RB_AUTOBOOT boots again, RB_HALT ends the run. apprt/ios/main.mm defines the real one.
@@ -182,9 +201,14 @@ extern "C" void ios_user_mem_tags(char* buf, size_t n);
 static void poolstat_glue(const char* tag) {   // script poolstat / pressure: pool use + this process's footprint
     char b[256];
     ios_user_pool_line(b, sizeof b);
+#ifdef __APPLE__
     task_vm_info_data_t vi{};
     mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
     double fp = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS ? vi.phys_footprint / 1048576.0 : -1;
+#else
+    plat::MemInfo mi;
+    double fp = plat::mem_info(&mi) ? mi.footprint / 1048576.0 : -1;
+#endif
     fprintf(stderr, "[glue] %s: phys_footprint %.1f MB, %s\n", tag, fp, b);
     char m[512];
     ios_user_mem_line(m, sizeof m);
@@ -304,6 +328,7 @@ static void gles_pace(kern::Task* t, uint32_t rt, mem::GuestMem& m) {
     const uint64_t period = 1000000000ull / (uint64_t)hz;
     uint64_t now = kern::timerq::steady_ns(), due = t->pace_due_ns.load(std::memory_order_relaxed);
     if (due && now < due) {
+        glhold::drop();   // no GL context kept across a sleep (cpu/gl_hold.h)
         std::this_thread::sleep_for(std::chrono::nanoseconds(due - now));
         now = due;
     }
@@ -339,7 +364,15 @@ static void gles_service(mem::GuestMem& m, uint32_t rt) {
         th->sys_pc = th->cpu->reg(15); th->sys_lr = th->cpu->reg(14); th->sys_r7 = th->cpu->reg(7);
         th->in_sys = kern::kInSysGles;
     }
+    if (th && th->task) gm.killed = &th->task->exiting;
+#ifndef __APPLE__
+    // For the time of the call this thread may be made to leave guest code again: it can keep its GL context.
+    if (th && th->cpu) glhold::poke = {[](void* c) { static_cast<cpu::Cpu*>(c)->poke(); }, th->cpu.get()};
     g_gles->handle_call(gm, rt);
+    glhold::poke = {};
+#else
+    g_gles->handle_call(gm, rt);
+#endif
     if (mark) th->in_sys = 0;
 }
 #endif
@@ -371,10 +404,21 @@ static std::vector<ScriptCmd> load_script(const std::string& path) {
 // --- IOSUSER_STATS helpers (kern/stats.h) ---
 // Host process memory: phys_footprint and resident size (TASK_VM_INFO), in bytes.
 static void host_mem(uint64_t& footprint, uint64_t& resident) {
+#ifdef __APPLE__
     task_vm_info_data_t vi{};
     mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     footprint = resident = 0;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS) { footprint = vi.phys_footprint; resident = vi.resident_size; }
+#else   // resident counts an aliased page once per view, footprint does not
+    footprint = resident = 0;
+    plat::MemInfo mi;
+    if (plat::mem_info(&mi)) footprint = mi.footprint;
+    if (FILE* f = fopen("/proc/self/statm", "re")) {
+        unsigned long long total = 0, res = 0;
+        if (fscanf(f, "%llu %llu", &total, &res) == 2) resident = res * plat::page_size();
+        fclose(f);
+    }
+#endif
 }
 static uint64_t mapped_guest_pages(const mem::GuestMem& m) {
     const auto& p = m.prot_table();
@@ -514,6 +558,9 @@ int main(int argc, char** argv) {
     // --on-reboot: restart = re-exec the process (default), exit = end with code 3, warm = end every guest task and
     // boot a fresh launchd in this process (the host app: no exec on iOS, and the JIT pool must survive).
     enum class RebootMode { Restart, Exit, Warm } reboot_mode = RebootMode::Restart;
+#ifdef __ANDROID__
+    reboot_mode = RebootMode::Warm;   // an app cannot exec itself
+#endif
     char start_cwd[PATH_MAX] = {};
     // IOSUSER_DUMP_SYSCALLS=3|4|6: print the registered BSD syscall numbers of that iOS table, exit.
     if (const char* ds = getenv("IOSUSER_DUMP_SYSCALLS")) {
@@ -556,9 +603,15 @@ int main(int argc, char** argv) {
             std::string v = argv[++i];
             reboot_mode = v == "exit" ? RebootMode::Exit : v == "warm" ? RebootMode::Warm : RebootMode::Restart;
         }
+#ifdef PURPLISH_SEED_APPS   // T43 (apprt/shared/seed_apps.h): --install and friends
+        else if (seed_apps::take_option(argc, argv, &i)) {}
+#endif
         else if (a.rfind("--", 0) == 0) usage();
         else break;
     }
+#ifdef PURPLISH_SEED_APPS   // T43: "--overlay <dir> --install x.ipa" alone sends to the running ios-user
+    if (seed_apps::is_client(root, i < argc)) return seed_apps::run_client(overlay);
+#endif
     if (root.empty() || i >= argc) usage();
     if (getenv("IOSUSER_RESTARTED") && !script_path.empty()) {
         fprintf(stderr, "ios-user: restarted boot: --script %s not replayed\n", script_path.c_str());
@@ -592,6 +645,9 @@ int main(int argc, char** argv) {
 
     // Host-written overlay state. Runs again before a warm reboot boots (the host app may have erased the overlay).
     auto seed_overlay_dir = [&] {
+#ifdef PURPLISH_SEED_APPS   // ---- T43: install apps (apprt/shared/seed_apps.h); before every boot ----
+    seed_apps::boot(root, overlay, profile::current().name(), profile::os().version);
+#endif                      // ---- end T43 ----
     kern::g_dyld_versioned_framework_path = nullptr;   // set below for iOS 9 GL only: not the previous boot's
     // GL on/off: dyld loads the overlay's OpenGLES (the qemu-ios gles-public build) instead of the
     // cached one only while this empty switch file exists (gles/README.md).
@@ -622,7 +678,8 @@ int main(int argc, char** argv) {
             // iOS 9 dyld (360) ignores the switch file: a cache dylib is overridden only by a copy in a
             // DYLD_VERSIONED_FRAMEWORK_PATH directory whose current_version is newer than the one at the dylib's own
             // path (read from disk when a file is there: the override above, version 1.0.0). So: a copy of the
-            // override with current_version 9999 in /System/Library/PurplishGL, and every exec gets the variable.
+            // override with current_version 9999 in /System/Library/PurplishGL, and proc.cpp sets the variable
+            // for every program that may draw (wants_gl_override).
             if (profile::ios9plus()) {
                 std::string vd = overlay;
                 for (const char* part : {"/System", "/Library", "/PurplishGL", "/OpenGLES.framework"}) { vd += part; mkdir(vd.c_str(), 0755); }
@@ -712,6 +769,14 @@ int main(int argc, char** argv) {
         g_gles->set_framebuffer_fetch(atoi(profile::os().version) >= 7 && strcmp(getenv("PURPLISH_GL_FETCH") ?: "1", "0") != 0);
     }
 #endif
+#ifndef __APPLE__
+    // Off Apple an embedding app draws the frames itself: --api opens no window unless it asks for one
+    // (apprt/electron's `window: true`).
+    if (const char* w = getenv("PURPLISH_API_WINDOW"); !api_spec.empty() && !(w && !strcmp(w, "1"))) headless = true;
+#ifndef PURPLISH_SDL
+    if (!headless) fprintf(stderr, "ios-user: built without a window (PURPLISH_SDL=OFF): running headless\n"), headless = true;
+#endif
+#endif
     fprintf(stderr, "ios-user: display %s, GL %s\n", headless ? "headless" : "window", gl ? "on (gles host)" : "off (software CA)");
 
     // Display, input and the IOKit user clients behind them. A host app that switches devices calls this main again
@@ -729,6 +794,13 @@ int main(int argc, char** argv) {
         // Also publishes CMHIDTouchscreen / CMHIDButtons / CMHIDAccelerometer, and on iOS 4+ CMHIDGyro
         // (motion events use each version's IOHIDEvent layout).
         hid::registerUserClients(hidDev, atoi(profile::os().version) >= 4, profile::os().version[0] == '6');
+#ifdef PURPLISH_SEED_APPS   // T43: the App Store goes Home after a purchase
+        seed_apps::set_home([hidDev] {
+            hidDev->button(hid::Button::Home, true);
+            usleep(120000);
+            hidDev->button(hid::Button::Home, false);
+        });
+#endif
     }
     // Networking (net/): en0 Wi-Fi over host sockets; seeds the overlay's network preferences and
     // publishes the Wi-Fi IOKit entries (before load_device_tree). --net off: lo0 only.
@@ -798,7 +870,19 @@ int main(int argc, char** argv) {
     }
     dcb.vsyncHz = vsync_hz;
     std::unique_ptr<host::Display> display = host::Display::create((int)pdev.screen_w, (int)pdev.screen_h, "ios-user: " + exe, dcb, headless);
+#ifdef __APPLE__
     if (!display) { fprintf(stderr, "ios-user: cannot create the display window\n"); return 1; }
+#else
+    if (!display) {   // nothing of the guest runs yet: leave without destructors
+        fprintf(stderr, "ios-user: cannot create the display window; --headless boots without one\n");
+        fflush(nullptr);
+        _exit(1);
+    }
+#endif
+#ifdef PURPLISH_SDL
+    // Closing the window shuts iOS down as the app's Shut Down does; reboot() then ends the run.
+    if (!headless) host::sdl_set_close_request(*display, [] { return ios_user_request_shutdown(); });
+#endif
     // --api: frames and input for an embedding app (Electron / three.js, apprt/electron). Hooks set below once
     // finish() exists; the server starts there.
     if (!api_spec.empty()) display = host::api::wrap(std::move(display), (int)pdev.screen_w, (int)pdev.screen_h);
@@ -826,8 +910,10 @@ int main(int argc, char** argv) {
                 kern::Thread* th = kern::Kernel::current();
                 if (!g_gles || !th || !th->task || !th->task->mem) return;
                 gles::GuestMemory gm = gles_guest_memory(th->task->mem);
+                gm.killed = &th->task->exiting;
                 g_gles->writeback(gm, address);
             };
+        if (gc.sync_surface && gles_frames_never) gles_frames_never();
 #endif
         gc.width = pdev.screen_w;
         gc.height = pdev.screen_h;
@@ -846,6 +932,11 @@ int main(int argc, char** argv) {
                     fprintf(stderr, "[jit] pool at first frame: live %.1f MB, high-water %.1f MB of %zu MB\n", live / 1048576.0, hw / 1048576.0, sz >> 20);
 #endif
             }
+        };
+        gc.present_frame = [disp, &first_frame, &spinning](const std::shared_ptr<gfx::GpuFrame>& f) {
+            if (!first_frame.load(std::memory_order_relaxed) || !disp->presentFrame(f)) return false;
+            spinning.store(false, std::memory_order_relaxed);
+            return true;
         };
         gfxDev = std::make_shared<gfx::Gfx>(gc);
 #ifdef IOS_USER_GLES
@@ -904,6 +995,7 @@ int main(int argc, char** argv) {
     // speed; backboardd, SpringBoard, stock and UIKit-only apps stay at 120. Test switch: PURPLISH_VSYNC_APP_MATCH=
     // <text> also caps GL users whose executable path holds it. The guard clears the hook before `k` goes away.
     // GL presents of the same apps are paced too (gles_pace).
+#ifdef IOS_USER_GLES   // the capped apps are the GL users: nothing to cap without gles/
     struct VsyncCapGuard { ~VsyncCapGuard() { g_vsync_caps = false; gfx::set_vsync_cap(nullptr); } } vsync_cap_guard;
     g_vsync_caps = false;
     if (vsync_hz > 60) {
@@ -915,6 +1007,7 @@ int main(int argc, char** argv) {
             return t && t->gl_used.load(std::memory_order_relaxed) ? vsync_cap_hz(t->exe) : 0;
         });
     }
+#endif
     // Persistent JIT block cache (cpu/jit_pcache.cpp), A32 and A64: load it, or record system code into it.
     // Each boot: an iOS restart in the app may have turned it off or reset it.
     if (const char* pc = getenv("IOSUSER_JIT_PCACHE"); !(pc && *pc)) cpu::jit_pcache_init("");
@@ -1034,7 +1127,11 @@ int main(int argc, char** argv) {
         // Counters first, then the slower walks.
         double wall = since_start(), cpu = cpu_seconds() - cpu0;
         uint64_t ins = stats::insns.load(), sv = stats::svc80.load(), svall = stats::svc.load(), cr = stats::code_reads.load();
+#ifdef __APPLE__
         double self = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 1e9;
+#else
+        double self = plat::thread_cpu_ns() / 1e9;
+#endif
         size_t lt = 0, lth = 0; uint64_t mapped = 0;
         if (full) live_counts(lt, lth, mapped);
         uint64_t fp, rs; host_mem(fp, rs);
@@ -1124,6 +1221,9 @@ int main(int argc, char** argv) {
         stats_exit();
         cpu::jit_pcache_finish();
         perf::flush_exit();   // IOSUSER_PERF: last [perf] line, pending [jank]s, [perf-hist]
+#ifdef PURPLISH_SEED_APPS   // T43: an install cut off by this exit is reported
+        seed_apps::stopping();
+#endif
         if (getenv("IOSUSER_DUMP_THREADS")) k.dump_threads();
         size_t live_tasks = 0, live_threads = 0;
         {
@@ -1310,6 +1410,9 @@ int main(int argc, char** argv) {
         if (g_gles) g_gles->drop_owner(m);   // gles_service's opaque
 #endif
     };
+#ifdef IOS_USER_GLES
+    if (g_gles) k.on_task_halt = gles_host_wake_gate;
+#endif
     k.on_reboot = [&, argv](int howto) {
         g_reboots++;
         if (g_halt_next.exchange(false) && !(howto & 8)) {
@@ -1331,8 +1434,13 @@ int main(int argc, char** argv) {
         fflush(stderr);
         for (int fd = 3; fd < 4096; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
         char self[PATH_MAX];
+#ifdef __APPLE__
         uint32_t sz = sizeof self;
         if (_NSGetExecutablePath(self, &sz) != 0) strlcpy(self, argv[0], sizeof self);
+#else
+        const std::string exe = plat::executable_path();
+        snprintf(self, sizeof self, "%s", exe.empty() ? argv[0] : exe.c_str());
+#endif
         if (start_cwd[0]) chdir(start_cwd);
         setenv("IOSUSER_RESTARTED", "1", 1);   // the restarted boot ignores --script (no replayed input)
         host::api::restarting();   // API clients reconnect to the same port
@@ -1359,7 +1467,11 @@ int main(int argc, char** argv) {
     }
 
     // Host-side restart (Erase iPhone while iOS runs): no guest shutdown, every task just ends. Warm mode only.
+#ifdef __ANDROID__
+    g_host_reboot = [&](int howto) { k.on_reboot(howto); };   // purplish_app_shut_down(force), in any reboot mode
+#else
     if (reboot_mode == RebootMode::Warm) g_host_reboot = [&](int howto) { k.on_reboot(howto); };
+#endif
     g_host_shutdown = [&]() -> bool {
         if (rebooting) return false;
         {
@@ -1638,6 +1750,10 @@ int main(int argc, char** argv) {
         }
     }).detach();
 
+#if defined(PURPLISH_SDL) && !defined(__APPLE__)
+    if (headless) audio::out::events_init();   // on the main thread, before the guest can open sound
+#endif
+
     // The root guest thread runs on its own host thread like every other guest thread; the host
     // main thread belongs to AppKit. Guest code never assumes it runs on the host main thread.
     {
@@ -1648,7 +1764,16 @@ int main(int argc, char** argv) {
         {
             std::unique_lock<std::mutex> lk(k.ipc.mu);
             // The guest main thread may leave early (bsdthread_terminate); the task lives until exit().
-            k.ipc.cv.wait(lk, [&] { return root_task.load()->zombie && !rebooting; }, kern::ipc::WaitPoint::HostMain);
+            auto gone = [&] { return root_task.load()->zombie && !rebooting; };
+#if defined(PURPLISH_SDL) && !defined(__APPLE__)
+            // Without a window nothing else reads SDL's queue, so it could not leave a sound device that goes.
+            while (headless && !k.ipc.cv.wait_for(lk, std::chrono::seconds(1), gone, kern::ipc::WaitPoint::HostMain)) {
+                lk.unlock();
+                audio::out::events_poll();
+                lk.lock();
+            }
+#endif
+            k.ipc.cv.wait(lk, gone, kern::ipc::WaitPoint::HostMain);
         }
         int st = root_task.load()->wait_status;
         int code = (st & 0x7f) ? 128 + (st & 0x7f) : (st >> 8) & 0xff;

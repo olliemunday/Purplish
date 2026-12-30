@@ -7,8 +7,20 @@
 #include <memory>
 #include <string>
 #include <vector>
+#ifndef __APPLE__
+#include <sys/stat.h>
+#endif
 
 namespace ipsw {
+
+#ifndef __APPLE__
+// Off Apple, held by each step that writes a tree: the same modes whatever the caller's umask (adb shell has 0, an
+// app 077). The umask is the process's, so other threads see it too while a step runs.
+struct FixedUmask {
+    mode_t old = ::umask(022);
+    ~FixedUmask() { ::umask(old); }
+};
+#endif
 
 // Random-access byte source. read() returns false on short read or error.
 struct BlockDev {
@@ -18,6 +30,7 @@ struct BlockDev {
 };
 using DevPtr = std::shared_ptr<BlockDev>;
 
+// path, or "fd://N": the file behind a descriptor the caller holds (a picked document), read where it is with pread.
 DevPtr open_file(const std::string& path, std::string* err);
 
 // Remote file over HTTP(S) range requests (Apple platforms: NSURLSession). Reads are served from a
@@ -28,7 +41,7 @@ DevPtr open_http(const std::string& url, std::string* err);
 long http_fetch(const std::string& url, std::string* body, const char* user_agent = nullptr);
 
 // ---- zip ----
-struct ZipEntry { std::string name; uint16_t method = 0; uint64_t csize = 0, usize = 0, local_off = 0; };
+struct ZipEntry { std::string name; uint16_t method = 0; uint64_t csize = 0, usize = 0, local_off = 0; uint32_t crc = 0; };
 class Zip {
 public:
     bool open(const std::string& path, std::string* err);
@@ -114,6 +127,7 @@ struct Firmware {
 // iOS 7.0.x: launchd overrides (wirelessproxd off) in overlay `ov`; no-op for other builds. Safe to repeat.
 bool launchd_overrides(const std::string& rootfs, const std::string& ov, std::string* err);
 std::string package_os_tag(const Firmware* fw);
+const Firmware* firmware_rows(size_t* count);   // every known firmware, in table order
 const Firmware* known_firmware(const std::string& profile);   // "ios6.1.3" (iPhone 4) or "ios6.1.3:n41ap"; nullptr if unknown
 std::string package_os_tag(const Firmware* fw);   // "6", "2.2.1": the <tag> of the app's ios<tag>-ipsw package dir
 struct PackageOptions {

@@ -76,7 +76,7 @@
  * IOSurface lock, the glReadPixels, the row copy into guest memory, and how many took the IOSurface
  * path (FAST) or the readback (SLOW). gles_mu_wait_*: time callers waited to take gles_mu. */
 enum { GP_CALL, GP_WB, GP_WB_READ, GP_SWAP, GP_WB_COPY, GP_UP, GP_CHG, GP_FLUSH, GP_FIN, GP_IOS_WB, GP_IOS_CONV, GP_LOCK, GP_HIT, GP_ROT, GP_MISS,
-       GP_PRES, GP_PRES_FIN, GP_PRES_LOCK, GP_PRES_READ, GP_PRES_COPY, GP_PRES_FAST, GP_PRES_SLOW, GP_N };
+       GP_PRES, GP_PRES_FIN, GP_PRES_LOCK, GP_PRES_READ, GP_PRES_COPY, GP_PRES_FAST, GP_PRES_SLOW, GP_PRES_LATER, GP_N };
 static int gp_on = -1;
 static uint64_t gp_ns[GP_N], gp_cnt[GP_N], gp_wb_px, gp_up_px;
 static uint64_t gp_slot_ns[8192], gp_slot_n[8192];
@@ -449,6 +449,16 @@ typedef struct {
     /* An open glMapBuffer: the guest memory the shim gave it, its length and access. Zero map_va: unmapped. */
     uint32_t map_va, map_size, map_access, map_offset;
     bool map_range;
+#ifdef GLES_HOST_EGL
+    /* The driver's copy (gles_buffer_host), for the ES 2.0 contexts of `owner`. [stale_lo, stale_hi) is what
+     * changed here since; `used` the bytes draws have fetched from this buffer in that time. */
+    struct GLESGroup *owner;
+    GLuint host;
+    uint32_t host_serial;           /* names `host` for good: the driver gives a deleted buffer's name out again */
+    size_t host_size, stale_lo, stale_hi;
+    uint64_t used;
+    struct GLESIndexSpan *spans;    /* the vertices some index lists in it reach (gles_index_span) */
+#endif
 } GLESBuffer;
 
 typedef struct {
@@ -537,6 +547,12 @@ static uint64_t gles_check_epoch = 1;
  * every cover at every draw: half of backboardd's composite thread). */
 static int gles_recheck_on = -1;
 static inline void gles_epoch_bump(void) { __atomic_add_fetch(&gles_check_epoch, 1, __ATOMIC_RELAXED); }
+#ifdef GLES_HOST_EGL
+#include "../src/egl_present.h"
+static inline void gles_presents_settle(void) { gles_egl_presents_settle(); }
+#else
+static inline void gles_presents_settle(void) {}
+#endif
 void gles_ios_surface_written(void) { gles_epoch_bump(); }
 #define GLES_SURFACE_SNAP_BYTES 36
 QEMU_BUILD_BUG_ON(offsetof(GLESSurface, dirty) >= GLES_SURFACE_SNAP_BYTES ||
@@ -560,7 +576,15 @@ typedef struct {
     unsigned pvrtc_mode;
 } GLESPVRTC;
 
+#ifdef GLES_HOST_EGL
+/* The names of one kind of object the guest has generated and not deleted (gles_names_gen). */
 typedef struct {
+    GHashTable *taken;
+    uint32_t low;               /* none below this is free; 0 = nothing generated yet */
+} GLESNames;
+#endif
+
+typedef struct GLESGroup {
 #if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_ANGLE)
     CGLContextObj root;
 #endif
@@ -568,6 +592,11 @@ typedef struct {
     GHashTable *buffers, *surfaces, *rb_sized, *pvrtc;
     GHashTable *charged;        /* gles_charge_key -> bytes, the group's named objects */
     uint32_t next_buffer_name;
+#ifdef GLES_HOST_EGL
+    GLESNames tex_names[2], rb_names[2];    /* per API (ES 1.1, ES 2.0): the host shares only within one */
+    GArray *dead_buffers;                   /* host names of deleted buffers, for a context that can delete them */
+    uint32_t dead_gen;                      /* counts the times some were deleted (gles_host_arrays) */
+#endif
     GHashTable *glsl;           /* guest shader/program id -> host id */
     uint32_t glsl_next;
     GHashTable *uloc;           /* guest program id -> uniform location map */
@@ -640,6 +669,21 @@ typedef struct {
      * GPU and read out of the IOSurface instead of by glReadPixels. */
     struct { void *ios; GLuint tex, fbo; uint32_t w, h, stride; uint64_t used; } wb[4];
     void *wb_ios;               /* the entry the last copy went to */
+#ifdef GLES_HOST_EGL
+    /* Presents finished by the worker (egl_present.h): textures the frames are handed over in, and the number of
+     * the present each is busy with. Two do, unless frames stay on the GPU: then each is busy until the display and
+     * the surfaces (an app's three drawables, the display's two) are done with it (`slot`). */
+    struct {
+        GLuint tex, fbo;
+        uint32_t w, h;
+        uint64_t busy;
+        void *slot;
+    } later[6];
+    unsigned later_next;
+    bool later_broken;
+    struct GLESHostArrays *arrays;  /* GLES_HOST_ARRAYS of them, made at the first use (gles_host_arrays) */
+    uint32_t arrays_gen;
+#endif
     uint32_t wb_stride;
     uint64_t wb_clock;
     bool wb_broken;
@@ -699,6 +743,10 @@ typedef struct {
      * VBOs never allocates it. The two bindings are resolved pointers rather
      * than names, because that is what the draw path wants. */
     GHashTable *buffers;
+#ifdef GLES_HOST_EGL
+    GLESNames fb_names;                     /* framebuffers are a context's own */
+    GLESNames own_tex_names, own_rb_names;  /* without a group */
+#endif
     uint32_t next_buffer_name;
     GLESBuffer *array_buffer;
     /* GL_TEXTURE_CROP_RECT_OES per texture name (int[4]), for glDrawTex*OES. */
@@ -983,6 +1031,32 @@ static GHashTable *gles_charge_table(bool own)
     return *table;
 }
 
+#ifdef GLES_HOST_EGL
+/* A texture entry that holds decoded PVRTC carries this bit, so that redefining or deleting it gives its bytes back.
+ *
+ * The 16-bit budget (gles_pvrtc_use_16) goes by the decoded PVRTC each guest task holds, so that one app's textures do
+ * not cost another its quality. It is counted per charge table (a share group's, a context's own), each one task's:
+ * the task whose upload put the first decoded texture there. */
+#define GLES_CHARGE_PVRTC (UINT64_C(1) << 63)
+typedef struct { void *owner; uint64_t live; bool said; } GLESPVRTCAccount;
+static GHashTable *gles_pvrtc_accounts;     /* charge table -> GLESPVRTCAccount */
+static void *gles_pvrtc_owner;              /* the task of the call being served (CPUState.opaque) */
+
+/* `table`'s decoded PVRTC bytes change by `delta`. */
+static void gles_pvrtc_count(GHashTable *table, int64_t delta)
+{
+    if (!delta) return;
+    if (!gles_pvrtc_accounts) gles_pvrtc_accounts = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    GLESPVRTCAccount *a = g_hash_table_lookup(gles_pvrtc_accounts, table);
+    if (!a) {
+        a = g_new0(GLESPVRTCAccount, 1);
+        a->owner = gles_pvrtc_owner;
+        g_hash_table_insert(gles_pvrtc_accounts, table, a);
+    }
+    a->live += delta;
+}
+#endif
+
 /* The image at `key` holds `bytes` from now on, in place of what it held (0
  * forgets it); *old, if given, gets what that was. False, with nothing
  * changed, when the total would pass GLES_MAX_GPU_BYTES: the caller fails the
@@ -993,6 +1067,11 @@ static bool gles_charge(GHashTable *table, gpointer key, uint64_t bytes, uint64_
     uint64_t held = (uintptr_t)g_hash_table_lookup(table, key);
 
     if (old) *old = held;
+#ifdef GLES_HOST_EGL
+    uint64_t pvrtc_was = held & GLES_CHARGE_PVRTC, pvrtc_is = bytes & GLES_CHARGE_PVRTC;
+    held &= ~GLES_CHARGE_PVRTC;
+    bytes &= ~GLES_CHARGE_PVRTC;
+#endif
     if (!gles_budget_ok(held, bytes)) {
         if (gles_refuse("cap:gpu-memory")) {
             fprintf(stderr, "[gles] GL objects hold %" PRIu64 " MiB; %" PRIu64 " bytes more would pass the "
@@ -1002,7 +1081,12 @@ static bool gles_charge(GHashTable *table, gpointer key, uint64_t bytes, uint64_
         return false;
     }
     gles_held_bytes = gles_held_bytes - held + bytes;
+#ifdef GLES_HOST_EGL
+    gles_pvrtc_count(table, (int64_t)(pvrtc_is ? bytes : 0) - (int64_t)(pvrtc_was ? held : 0));
+    if (bytes) g_hash_table_insert(table, key, (gpointer)(uintptr_t)(bytes | pvrtc_is));
+#else
     if (bytes) g_hash_table_insert(table, key, (gpointer)(uintptr_t)bytes);
+#endif
     else g_hash_table_remove(table, key);
     if ((gles_held_bytes + gles_buffer_bytes) >> 26 > reported) {
         reported = (gles_held_bytes + gles_buffer_bytes) >> 26;
@@ -1020,7 +1104,12 @@ static void gles_charge_free(GHashTable *table)
 
     if (!table) return;
     g_hash_table_iter_init(&it, table);
+#ifdef GLES_HOST_EGL
+    while (g_hash_table_iter_next(&it, NULL, &value)) gles_held_bytes -= (uintptr_t)value & ~GLES_CHARGE_PVRTC;
+    if (gles_pvrtc_accounts) g_hash_table_remove(gles_pvrtc_accounts, table);
+#else
     while (g_hash_table_iter_next(&it, NULL, &value)) gles_held_bytes -= (uintptr_t)value;
+#endif
     g_hash_table_destroy(table);
 }
 
@@ -1040,7 +1129,13 @@ static void gles_charge_forget_textures(const uint32_t *ids, uint32_t n)
         uint64_t k = (uintptr_t)key;
         if ((k >> 8 & 0xff) == GLES_CHARGE_TEXTURE &&
             g_hash_table_contains(names, GUINT_TO_POINTER((uint32_t)(k >> 16)))) {
+#ifdef GLES_HOST_EGL
+            uint64_t entry = (uintptr_t)value;
+            gles_held_bytes -= entry & ~GLES_CHARGE_PVRTC;
+            if (entry & GLES_CHARGE_PVRTC) gles_pvrtc_count(gh.charged, -(int64_t)(entry & ~GLES_CHARGE_PVRTC));
+#else
             gles_held_bytes -= (uintptr_t)value;
+#endif
             g_hash_table_iter_remove(&it);
         }
     }
@@ -1069,7 +1164,7 @@ static uint64_t gles_hosterr_n;
 static uint64_t gles_pvrtc_native_bytes, gles_pvrtc_native_n, gles_pvrtc_decoded_bytes, gles_pvrtc_decoded_n;
 
 /* MiB the OS still lets this process allocate (EAGL2: os_proc_available_memory), -1 where unknown. */
-#ifdef GLES_HOST_EAGL2
+#if defined(GLES_HOST_EAGL2) && !defined(GLES_HOST_EGL)
 #include <os/proc.h>
 static int64_t gles_avail_mib(void) { return (int64_t)(os_proc_available_memory() >> 20); }
 #else
@@ -1118,6 +1213,16 @@ static bool gles_charge_texture(uint32_t target, uint32_t level, uint64_t bytes)
     }
     return true;
 }
+
+#ifdef GLES_HOST_EGL
+/* The upload gles_charge_texture just charged is decoded PVRTC. */
+static void gles_pvrtc_charged(void)
+{
+    gles_pvrtc_count(gles_tex_charge.table, gles_tex_charge.bytes);
+    g_hash_table_insert(gles_tex_charge.table, gles_tex_charge.key,
+                        (gpointer)(uintptr_t)(gles_tex_charge.bytes | GLES_CHARGE_PVRTC));
+}
+#endif
 
 /*
  * Profiling and strictness switches, read once.
@@ -1263,6 +1368,9 @@ static int gles_present_mode_get(void)
     if (gles_present_mode < 0) {
         const char *e = getenv("PURPLISH_GL_PRESENT");
         gles_present_mode = e ? atoi(e) : 1;
+#ifdef GLES_HOST_EGL
+        if (!gles_egl_surfaces()) gles_present_mode = 0;   /* no shareable storage: present by readback */
+#endif
     }
     return gles_present_mode;
 }
@@ -1507,6 +1615,52 @@ static bool gles_guest_names(GLuint *ids, uint32_t n)
     }
     return ok;
 }
+
+#ifdef GLES_HOST_EGL
+/*
+ * glGenTextures, glGenRenderbuffers and glGenFramebuffers for the guest, without the driver. Mali hands out the
+ * name after the highest in use, so once the bridge has bound a private name the guest's next one lies in the
+ * private range too, and every bind of it is refused: iOS drew nothing. The lowest free name, as on the device;
+ * the host creates the object at its first bind, as for a private name. `in_use` finds the objects the guest
+ * bound without generating a name.
+ */
+static void gles_names_gen(GLESNames *names, GLboolean (*in_use)(GLuint), uint32_t n, GLuint *ids)
+{
+    if (!names->taken) names->taken = g_hash_table_new(g_direct_hash, g_direct_equal);
+    for (uint32_t i = 0; i < n; i++) {
+        GLuint name = names->low ? names->low : 1;
+        while (g_hash_table_contains(names->taken, GUINT_TO_POINTER(name)) || in_use(name)) name++;
+        g_hash_table_add(names->taken, GUINT_TO_POINTER(name));
+        names->low = name + 1;
+        ids[i] = name;
+    }
+}
+
+static void gles_names_deleted(GLESNames *names, uint32_t n, const GLuint *ids)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if (!ids[i]) continue;
+        if (names->taken) g_hash_table_remove(names->taken, GUINT_TO_POINTER(ids[i]));
+        if (ids[i] < names->low) names->low = ids[i];
+    }
+}
+
+static void gles_names_free(GLESNames *names)
+{
+    if (names->taken) g_hash_table_destroy(names->taken);
+    names->taken = NULL;
+}
+
+static GLESNames *gles_tex_names(void)
+{
+    return gh.group ? &gh.group->tex_names[gh.api_version == 2] : &gh.own_tex_names;
+}
+
+static GLESNames *gles_rb_names(void)
+{
+    return gh.group ? &gh.group->rb_names[gh.api_version == 2] : &gh.own_rb_names;
+}
+#endif
 
 static bool gles_is_drawable(uint32_t name)
 {
@@ -2177,6 +2331,13 @@ static void gles_draw_sized_points(CPUState *cpu, uint32_t first,
  * ponytail: immediate mode; a VBO path only matters if a game DrawTex-es
  * thousands of sprites a frame.
  */
+#ifdef GLES_HOST_EGL
+static const GLint *gles_es1_crop(GLuint texture)
+{
+    return gh.crop ? g_hash_table_lookup(gh.crop, GUINT_TO_POINTER((guint)texture)) : NULL;
+}
+#endif
+
 static void gles_draw_tex(float x, float y, float z, float w, float h)
 {
 #ifndef GLES_HOST_EAGL
@@ -2250,6 +2411,9 @@ static void gles_draw_tex(float x, float y, float z, float w, float h)
     glMatrixMode(mode);
     glPopAttrib();
 #else
+#ifdef GLES_HOST_EGL
+    if (gles_es1) es1_DrawTexf(x, y, z, w, h, gles_es1_crop);
+#endif
     (void)x; (void)y; (void)z; (void)w; (void)h;
 #endif
 }
@@ -3947,7 +4111,7 @@ bool gles_mu_drop_for_wait(void);
 void gles_mu_retake(bool dropped);
 extern void (*gles_wait_hook)(int begin);   /* src/host.cpp */
 
-/* glFinish of a present: a sleep of the calling guest thread. */
+/* glFinish of a present, or the guest's own: a sleep of the calling guest thread. */
 static void gles_finish_wait(void)
 {
     void (*hook)(int) = gles_wait_hook;
@@ -4586,6 +4750,131 @@ static void gles_present_verify(uint32_t w, uint32_t h)
 static int gles_present_staged(CPUState *cpu, const GLESSurface *dst, uint32_t stride, uint32_t rw, uint32_t rh);
 #endif
 
+static void gles_texture_begin(void);
+#ifdef GLES_HOST_EGL
+/*
+ * A present whose wait for the GPU and read-back are left to the worker (egl_present.h): the drawable is copied on
+ * the GPU, turned the surface's way up, into a texture that goes there with the hold on the surface's memory. False:
+ * not done, the caller reads back. PURPLISH_GL_LATER: 0 off, 2 reads back as well and compares.
+ */
+static bool gles_present_later(CPUState *cpu, GLESSurface *dst, uint32_t stride, uint32_t rw, uint32_t rh)
+{
+    static int mode = -1;
+    GLint read, draw;
+    GLboolean scissor, mask[4];
+    GLenum error;
+    unsigned i;
+
+    if (mode < 0) {
+        const char *e = getenv("PURPLISH_GL_LATER");
+        mode = getenv("IT_GLES_DUMP_DIR") ? 0 : e ? atoi(e) : 1;
+    }
+    if (!mode || !dst->hold || gh.later_broken || !gles_egl_current_es3()) return false;
+
+    const bool keep = gles_egl_frames_kept();
+    if (!keep) {
+        i = gh.later_next++ % 2;
+        if (!gles_egl_present_done(gh.later[i].busy)) gles_egl_presents_settle();
+        /* The display still shows it: another place. */
+        for (unsigned k = 0; k < ARRAY_SIZE(gh.later) && gles_egl_frame_slot_busy(gh.later[i].slot); k++) i = k;
+        if (gles_egl_frame_slot_busy(gh.later[i].slot)) return false;
+        if (!gles_egl_present_done(gh.later[i].busy)) gles_egl_presents_settle();
+    } else {
+        /* A free one of this size; else an empty place; else any free one. */
+        const unsigned n = ARRAY_SIZE(gh.later);
+        unsigned best = n;
+
+        for (int pass = 0; pass < 2 && best == n; pass++) {
+            int rank = 3;
+
+            if (pass) gles_egl_presents_settle();
+            for (unsigned k = 0; k < n; k++) {
+                const int r = !gh.later[k].tex ? 1 : gh.later[k].w == rw && gh.later[k].h == rh ? 0 : 2;
+
+                if (r >= rank || gles_egl_frame_slot_busy(gh.later[k].slot) || !gles_egl_present_done(gh.later[k].busy)) {
+                    continue;
+                }
+                rank = r;
+                best = k;
+            }
+        }
+        if (best == n) return false;
+        i = best;
+    }
+    gles_texture_begin();           /* the guest's own errors stay its own */
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    if (gh.later[i].w != rw || gh.later[i].h != rh) {
+        GLint bound;
+        GLenum status;
+
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+        if (gh.later[i].tex) {
+            gles_egl_frame_slot_drop(gh.later[i].slot);
+            gh.later[i].slot = NULL;
+            glDeleteTextures(1, &gh.later[i].tex);
+            glDeleteFramebuffersEXT(1, &gh.later[i].fbo);
+        }
+        gh.later[i].tex = gles_private_name(glIsTexture);
+        glBindTexture(GL_TEXTURE_2D, gh.later[i].tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, rw, rh);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindTexture(GL_TEXTURE_2D, bound);
+        gh.later[i].fbo = gles_private_name(glIsFramebufferEXT);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gh.later[i].fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gh.later[i].tex, 0);
+        status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+        gh.later[i].w = rw;
+        gh.later[i].h = rh;
+        error = glGetError();
+        if (error || status != GL_FRAMEBUFFER_COMPLETE) {
+            fprintf(stderr, "[gles-present] no texture for %ux%u frames (0x%x, 0x%x); presents wait\n", rw, rh, error, status);
+            gh.later_broken = true;
+            return false;
+        }
+    }
+
+    if (keep && !gh.later[i].slot) gh.later[i].slot = gles_egl_frame_slot(gh.later[i].tex);
+    scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    if (scissor) glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, gh.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gh.later[i].fbo);
+    glBlitFramebuffer(0, 0, rw, rh, 0, rh, rw, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    error = glGetError();
+    glColorMask(mask[0], mask[1], mask[2], mask[3]);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+
+    GLESPresentJob job = {
+        .texture = gh.later[i].tex, .width = rw, .height = rh, .pixels = dst->host, .stride = stride,
+        .hold = dst->hold, .unhold = dst->unhold, .owner = cpu->opaque, .slot = keep ? gh.later[i].slot : NULL,
+    };
+    if (!error && mode == 2 && (job.check = malloc((size_t)rw * rh * 4))) {
+        if (!gles_read_pixels(0, 0, rw, rh, GL_BGRA, GLES_BGRA_READ_TYPE, 4, 1, job.check, (size_t)rw * rh * 4)) {
+            free(job.check);
+            job.check = NULL;
+        }
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+    if (error || !gles_egl_present_later(&job)) {
+        free(job.check);
+        if (gles_refuse("present:later")) {
+            fprintf(stderr, "[gles-present] %ux%u: copy failed (0x%x); presents wait\n", rw, rh, error);
+        }
+        gh.later_broken = true;
+        return false;
+    }
+    gh.later[i].busy = gles_egl_presents_taken();
+    dst->hold = NULL;               /* the worker's now */
+    if (gp_on > 0) gp_cnt[GP_PRES_LATER]++;
+    return true;
+}
+#endif
+
 /* A row of a present into the drawable's memory: through the hold the call took, else the caller's mapping. */
 static int gles_present_row(CPUState *cpu, const GLESSurface *dst, uint32_t va, const void *src, size_t len)
 {
@@ -4787,6 +5076,18 @@ static int gles_present_to_surface(CPUState *cpu, const GLESSurface *dst, uint32
         }
 #endif
 
+#ifdef GLES_HOST_EGL
+        if (bpp == 4 && bgra && !gles_swizzle && gles_present_later(cpu, (GLESSurface *)dst, stride, rw, rh)) {
+            gh.presents++;
+            gles_frame_end();
+            gles_note_scene();
+            gles_note_frame_gap();
+            gles_report_progress();
+            return 0;
+        }
+        gles_presents_settle();     /* a frame kept for this memory would be read back over what is written below */
+#endif
+
         /* Same as the panel present above: read the drawable, not whichever
          * offscreen target the guest left bound. */
         glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, gh.fbo);
@@ -4902,12 +5203,60 @@ static float gles_f(uint32_t bits)
  * this is a corrupt size, and g_malloc aborts QEMU rather than failing. */
 #define GLES_MAX_BUFFER_BYTES ((size_t)64 * 1024 * 1024)
 
+#ifdef GLES_HOST_EGL
+/*
+ * Buffer objects in the driver. The bridge keeps a buffer's bytes (GLESBuffer.data) and used to hand every draw's
+ * vertices and indices over from there, which the driver copies each time: on a Pixel 8a a quarter of Epic Citadel's
+ * GL time, for a castle that never changes. An ES 2.0 draw whose arrays and indices all lie in buffer objects uses
+ * the driver's own copies instead. A buffer goes there once draws have fetched as many bytes from it as the copy
+ * takes, so data drawn once and replaced stays on the old path. PURPLISH_GL_VBO=0 turns it off, 2 compares
+ * the driver's copy with the bridge's before each draw (slow).
+ */
+#define GLES_BUFFER_HOST_MAX (128u << 20)    /* bytes of driver copies, all buffers together */
+static uint64_t gles_buffer_host_bytes;
+
+typedef struct GLESIndexSpan {
+    uint32_t offset, count, isz, lo, hi;
+} GLESIndexSpan;
+#define GLES_INDEX_SPANS 32
+
+static void gles_buffer_host_drop(GLESBuffer *b)
+{
+    if (!b->host) return;
+    if (b->owner) {
+        if (!b->owner->dead_buffers) b->owner->dead_buffers = g_array_new(false, false, sizeof(GLuint));
+        g_array_append_val(b->owner->dead_buffers, b->host);
+    }
+    gles_buffer_host_bytes -= b->host_size;
+    b->host = 0;
+    b->host_size = 0;
+}
+
+/* Bytes [off, off + n) of the buffer are new (after any change of its size). */
+static void gles_buffer_changed(GLESBuffer *b, size_t off, size_t n)
+{
+    if (b->stale_lo >= b->stale_hi) {
+        b->stale_lo = off;
+        b->stale_hi = off + n;
+    } else {
+        b->stale_lo = MIN(b->stale_lo, off);
+        b->stale_hi = MAX(b->stale_hi, off + n);
+    }
+    b->used = 0;
+    if (b->spans) memset(b->spans, 0, GLES_INDEX_SPANS * sizeof *b->spans);
+}
+#endif
+
 static void gles_buffer_destroy(gpointer p)
 {
     GLESBuffer *b = p;
 
     if (b && !--b->refs) {
         gles_buffer_bytes -= b->size;
+#ifdef GLES_HOST_EGL
+        gles_buffer_host_drop(b);
+        g_free(b->spans);
+#endif
         g_free(b->data);
         g_free(b);
     }
@@ -5260,7 +5609,11 @@ static int64_t gles_generate_mipmap(uint32_t target)
  * bytes, and Epic Citadel holds ~1.15 GB of GL objects that way on a phone with ~2.2 GB left to the app.
  *   PURPLISH_GL_PVRTC_NATIVE  1 (default) = upload the blocks with glCompressedTexImage2D when the host context
  *                             lists GL_IMG_texture_compression_pvrtc (checked once per API); 0 = always decode.
- *   PURPLISH_GL_PVRTC_16BIT   1 = decode to RGBA4444 / RGB565 instead of RGBA8 where decoding (default 0).
+ *   PURPLISH_GL_PVRTC_16BIT   1 = decode to RGBA4444 / RGB565 instead of RGBA8 where decoding, 0 = never. Unset is 0
+ *                             on Apple. On an EGL host, few of which sample PVRTC, unset is a budget for each app:
+ *                             RGBA8 while its live decoded PVRTC textures stay within PURPLISH_GL_PVRTC_BUDGET_MB
+ *                             (256), the 16-bit form for new textures past it. A texture keeps one form for all
+ *                             its levels.
  * A host GL_INVALID_ENUM on a texture's first native level turns native off for the rest of the run; another refusal
  * (not OOM) decodes that texture only. A refusal of a later level is reported and fails the call, as a mixed chain
  * would sample black anyway. glGenerateMipmap on a native texture fails on the host as it did on the SGX.
@@ -5271,13 +5624,81 @@ static int gles_pvrtc_native_on = -1, gles_pvrtc_16_on = -1;
 static bool gles_pvrtc_native_broken;
 static int8_t gles_pvrtc_ext[2] = { -1, -1 };      /* [ES1 host context, ES3 host context] */
 
+#ifdef GLES_HOST_EGL
+static uint64_t gles_pvrtc_budget;
+
+/* Whether a new texture decodes to 16 bits; gles_pvrtc_16_on 2 = by the budget. */
+/* The decoded PVRTC the calling task holds; *said, if given, whether it was told that it is past the budget. */
+static uint64_t gles_pvrtc_live(bool *said)
+{
+    GHashTableIter it;
+    gpointer value;
+    uint64_t n = 0;
+
+    if (!gles_pvrtc_accounts) return 0;
+    g_hash_table_iter_init(&it, gles_pvrtc_accounts);
+    while (g_hash_table_iter_next(&it, NULL, &value)) {
+        GLESPVRTCAccount *a = value;
+        if (a->owner != gles_pvrtc_owner) continue;
+        n += a->live;
+        if (said) *said |= a->said;
+    }
+    return n;
+}
+
+static bool gles_pvrtc_use_16(void)
+{
+    if (gles_pvrtc_16_on != 2) return gles_pvrtc_16_on != 0;
+    bool said = false;
+    uint64_t live = gles_pvrtc_live(&said);
+    if (live <= gles_pvrtc_budget) return false;
+    if (!said) {
+        GHashTableIter it;
+        gpointer value;
+        g_hash_table_iter_init(&it, gles_pvrtc_accounts);
+        while (g_hash_table_iter_next(&it, NULL, &value)) {
+            GLESPVRTCAccount *a = value;
+            if (a->owner == gles_pvrtc_owner) a->said = true;
+        }
+        fprintf(stderr, "[gles-pvrtc] an app's decoded textures hold %" PRIu64 " MiB, past the %" PRIu64 " MiB budget: "
+                "its new ones decode to 16 bits while they do\n", live >> 20, gles_pvrtc_budget >> 20);
+    }
+    return true;
+}
+
+/* PURPLISH_GL_PVRTC_LOG=1: what each decoded level cost. */
+static void gles_pvrtc_log(const struct timespec *t0, uint32_t w, uint32_t h, unsigned mode)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PURPLISH_GL_PVRTC_LOG");
+        on = e && atoi(e) > 0;
+    }
+    if (!on) return;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    fprintf(stderr, "[gles-pvrtc] %ux%u %s %lld us, live %" PRIu64 " MiB\n", w, h,
+            mode == GLES_PVRTC_16BIT ? "16" : "8888",
+            (long long)((t.tv_sec - t0->tv_sec) * 1000000 + (t.tv_nsec - t0->tv_nsec) / 1000),
+            gles_pvrtc_live(NULL) >> 20);
+}
+#else
+#define gles_pvrtc_use_16() gles_pvrtc_16_on
+#endif
+
 static unsigned gles_pvrtc_default_mode(void)
 {
     if (gles_pvrtc_native_on < 0) {
         const char *e = getenv("PURPLISH_GL_PVRTC_NATIVE");
         gles_pvrtc_native_on = e ? atoi(e) : 1;
         e = getenv("PURPLISH_GL_PVRTC_16BIT");
+#ifdef GLES_HOST_EGL
+        gles_pvrtc_16_on = e ? atoi(e) != 0 : 2;
+        e = getenv("PURPLISH_GL_PVRTC_BUDGET_MB");
+        gles_pvrtc_budget = (uint64_t)(e ? MAX(atoi(e), 0) : 256) << 20;
+#else
         gles_pvrtc_16_on = e ? atoi(e) : 0;
+#endif
     }
     int api = gles_angle_es2() ? 1 : 0;
     if (gles_pvrtc_ext[api] < 0) {
@@ -5286,10 +5707,13 @@ static unsigned gles_pvrtc_default_mode(void)
         fprintf(stderr, "[gles-pvrtc] %s host context %s GL_IMG_texture_compression_pvrtc: PVRTC %s\n",
                 api ? "ES3" : "ES1", gles_pvrtc_ext[api] ? "has" : "lacks",
                 gles_pvrtc_native_on && gles_pvrtc_ext[api] ? "stays compressed" :
+#ifdef GLES_HOST_EGL
+                gles_pvrtc_16_on == 2 ? "decodes to RGBA8, to 16 bits past the budget" :
+#endif
                 gles_pvrtc_16_on ? "decodes to 16 bits" : "decodes to RGBA8");
     }
     if (gles_pvrtc_native_on && gles_pvrtc_ext[api] && !gles_pvrtc_native_broken) return GLES_PVRTC_NATIVE;
-    return gles_pvrtc_16_on ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;
+    return gles_pvrtc_use_16() ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;
 }
 
 /*
@@ -5382,7 +5806,7 @@ static bool gles_pvrtc_storage(uint32_t target, uint32_t levels, uint32_t format
                 w = MAX(w / 2, 1u); h = MAX(h / 2, 1u);
                 continue;
             }
-            mode = gles_pvrtc_16_on ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;
+            mode = gles_pvrtc_use_16() ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;
         }
         if (mode == GLES_PVRTC_RGBA8) return false;     /* only reached at level 0 */
         /* GLES_PVRTC_16BIT: the storage gles_pvrtc_upload's 16-bit replacement writes into. */
@@ -5392,6 +5816,9 @@ static bool gles_pvrtc_storage(uint32_t target, uint32_t levels, uint32_t format
             *r = gles_reject(GL_OUT_OF_MEMORY);
             return true;
         }
+#ifdef GLES_HOST_EGL
+        gles_pvrtc_charged();
+#endif
         gles_texture_begin();
         glTexImage2D(target, level, fmt, w, h, 0, fmt, type, NULL);
         if ((*r = gles_texture_end(target, level, (GLESPVRTCLevel){ w, h, format, GLES_PVRTC_16BIT }))) return true;
@@ -5453,18 +5880,38 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
         /* A 2D level past 0 follows the texture's level 0 (mixed formats sample black); level 0 and cube faces
          * take the default. */
         GLESPVRTC *texture = target == GL_TEXTURE_2D && level ? gles_pvrtc_texture(false) : NULL;
+#ifdef GLES_HOST_EGL
+        /* The budget's answer changes as textures come and go: level 0 arriving after a higher level, or again with
+         * the same size and format, keeps the form the other levels have. */
+        if (target == GL_TEXTURE_2D && !level) {
+            GLESPVRTC *same = gles_pvrtc_texture(false);
+            if (same && same->pvrtc_mode && same->pvrtc_mode != GLES_PVRTC_NATIVE + 1 &&
+                (!same->levels[0].width || (same->levels[0].width == w && same->levels[0].height == h &&
+                                            same->levels[0].format == format))) {
+                texture = same;
+            }
+        }
+#endif
         bool first = !texture || !texture->pvrtc_mode;
         mode = first ? gles_pvrtc_default_mode() : texture->pvrtc_mode - 1;
+#ifdef GLES_HOST_EGL
+        /* A cube's faces must have one form and nothing records theirs: under a budget they stay RGBA8. */
+        if (face && gles_pvrtc_16_on == 2 && mode == GLES_PVRTC_16BIT) mode = GLES_PVRTC_RGBA8;
+#endif
         if (mode == GLES_PVRTC_NATIVE) {
             int64_t r;
             if (gles_pvrtc_native(target, level, format, w, h, src, size, standard, false, first, &r)) return r;
-            mode = gles_pvrtc_16_on ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;   /* refused: this level decodes */
+            mode = gles_pvrtc_use_16() ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;   /* refused: this level decodes */
         }
     } else if (mode == GLES_PVRTC_NATIVE) {
         int64_t r;
         gles_pvrtc_native(target, level, format, w, h, src, size, standard, true, false, &r);
         return r;
     }
+#endif
+#ifdef GLES_HOST_EGL
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
 #endif
     uint8_t *dst = gles_decode_buf((size_t)w * h * 4);
     if (!dst) {
@@ -5487,16 +5934,35 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
          * 2-byte texel lands at or before the 4 it came from), half the bytes of RGBA8. */
         bool alpha = format == PVRTC_RGBA_2BPP || format == PVRTC_RGBA_4BPP;
         uint16_t *d16 = (uint16_t *)dst;
+#ifdef GLES_HOST_EGL
+        /* Rounded with a 4x4 ordered dither: cutting the low bits banded dark gradients and darkened them. One
+         * threshold for all four channels, so premultiplied colour stays no greater than its alpha; 0 and 255
+         * stay exact. */
+        static const uint8_t bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+        for (size_t i = 0, n = (size_t)w * h; i < n; i++) {
+            const uint8_t *p = dst + i * 4;
+            unsigned t = bayer[(i / w & 3) * 4 + (i % w & 3)] * 16 + 8;
+            d16[i] = alpha ? (uint16_t)((p[0] * 15 + t) / 255 << 12 | (p[1] * 15 + t) / 255 << 8 |
+                                        (p[2] * 15 + t) / 255 << 4 | (p[3] * 15 + t) / 255)
+                           : (uint16_t)((p[0] * 31 + t) / 255 << 11 | (p[1] * 63 + t) / 255 << 5 |
+                                        (p[2] * 31 + t) / 255);
+        }
+#else
         for (size_t i = 0, n = (size_t)w * h; i < n; i++) {
             const uint8_t *p = dst + i * 4;
             d16[i] = alpha ? (uint16_t)((p[0] >> 4) << 12 | (p[1] >> 4) << 8 | (p[2] >> 4) << 4 | p[3] >> 4)
                            : (uint16_t)((p[0] >> 3) << 11 | (p[1] >> 2) << 5 | p[2] >> 3);
         }
+#endif
         GLenum fmt = alpha ? GL_RGBA : GL_RGB;
         GLenum type = alpha ? GL_UNSIGNED_SHORT_4_4_4_4 : GL_UNSIGNED_SHORT_5_6_5;
         if (!replace && !gles_charge_texture(target, level, (uint64_t)w * h * 2)) {
             return gles_reject(GL_OUT_OF_MEMORY);
         }
+#ifdef GLES_HOST_EGL
+        if (!replace) gles_pvrtc_charged();
+        gles_pvrtc_log(&t0, w, h, GLES_PVRTC_16BIT);
+#endif
         gles_texture_begin();
         gles_unpack_tight();
         if (replace) {
@@ -5512,6 +5978,10 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
     if (!replace && !gles_charge_texture(target, level, (uint64_t)w * h * 4)) {
         return gles_reject(GL_OUT_OF_MEMORY);
     }
+#ifdef GLES_HOST_EGL
+    if (!replace) gles_pvrtc_charged();
+    gles_pvrtc_log(&t0, w, h, GLES_PVRTC_RGBA8);
+#endif
     if (!replace) {
         gles_pvrtc_decoded_bytes += (uint64_t)w * h * 4;
         gles_pvrtc_decoded_n++;
@@ -5606,6 +6076,9 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
         if (!gles_charge_texture(target, level, bytes)) {
             return gles_reject(GL_OUT_OF_MEMORY);
         }
+#ifdef GLES_HOST_EGL
+        if (pvrtc_format) gles_pvrtc_charged();
+#endif
         /* No client data: unpack row-byte settings cannot affect allocation. */
         gles_texture_begin();
         glTexImage2D(target, level, host_internal, w, h, 0, format, type, NULL);
@@ -5985,6 +6458,7 @@ static bool gles_surface_read(CPUState *cpu, uint32_t base, uint32_t stride,
                               unsigned rows, unsigned rowbytes, uint8_t *dst)
 {
     if (!gles_surface_range(base, stride, rows, rowbytes)) return false;
+    gles_presents_settle();
     for (unsigned row = 0; row < rows; row++) {
         if (gles_guest_rw(cpu, base + row * stride,
                                 dst + (size_t)row * rowbytes, rowbytes, 0)) {
@@ -6032,6 +6506,7 @@ static bool gles_surface_nv12(unsigned w, unsigned h, uint32_t format,
 static bool gles_surface_plane(CPUState *cpu, const GLESSurface *s, uint32_t va, uint32_t stride,
                                unsigned rows, unsigned rowbytes, uint8_t *dst)
 {
+    gles_presents_settle();
     if (!s->hold) return gles_surface_read(cpu, va, stride, rows, rowbytes, dst);
     for (unsigned row = 0; row < rows; row++) {
         memcpy(dst + (size_t)row * rowbytes, s->host + (va - s->base) + (size_t)row * stride, rowbytes);
@@ -7176,6 +7651,9 @@ static bool gles_wb_ios_copy(GLESSurface *s)
     if (gles_ios_mode < 0) {
         const char *e = getenv("PURPLISH_GL_IOS");
         gles_ios_mode = e ? atoi(e) : 1;   /* on by default: A/B 3+3 on the iPhone, GL host 214 -> 90 ms/s */
+#ifdef GLES_HOST_EGL
+        if (!gles_egl_surfaces()) gles_ios_mode = 0;
+#endif
     }
     /* ES 3 host contexts only: glBlitFramebuffer. glCopyTexSubImage2D, the ES 1 way, costs ~10 ms a
      * 640x960 frame on the A18 (more than the readback). */
@@ -7651,6 +8129,12 @@ int gles_host_writeback_ctx(CPUState *cpu, uint32_t ctx, uint32_t base)
     GLESHost *prev = gh_current;
     gh_current = st;
     gles_platform_make_current();
+#ifdef GLES_HOST_EGL
+    if (!gles_egl_get_current()) {      /* lost, or current elsewhere: no GL to write back with */
+        gh_current = prev;
+        return -1;
+    }
+#endif
     int r = gles_surface_flush(cpu, base);
     gh_current = prev;
     return r ? -1 : 1;
@@ -7928,6 +8412,9 @@ static char *gles_es2_fetch_glsl(const char *src)
     static const char ext[] = "#extension GL_APPLE_shader_framebuffer_fetch";
     GString *out = g_string_new(src);
     const char *at = strstr(out->str, ext);
+#ifdef GLES_HOST_EGL
+    if (!at && !gles_fetch_capabilities()) at = strstr(out->str, "#extension GL_EXT_shader_framebuffer_fetch");
+#endif
 
     if (at) {
         size_t start = at - out->str;
@@ -7951,7 +8438,11 @@ static void gles_es2_fetch_refresh(GLint sampler, GLint size, GLuint *tex, GLint
     glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
     glActiveTexture(GL_TEXTURE0 + unit);
     if (!*tex) {
+#ifdef GLES_HOST_EGL
+        *tex = gles_private_name(glIsTexture);   /* the driver does not know the names gles_names_gen gave out */
+#else
         glGenTextures(1, tex);
+#endif
     }
     glBindTexture(GL_TEXTURE_2D, *tex);
     GLint w = view[0] + view[2], h = view[1] + view[3];
@@ -8375,8 +8866,282 @@ static bool gles_es2_emit_vertices(uint32_t count)
 }
 #endif
 
+#ifdef GLES_HOST_EGL
+/* What the driver's copy of `b` lacks, in bytes. */
+static size_t gles_buffer_host_stale(const GLESBuffer *b)
+{
+    if (!b->host || b->host_size != b->size) return b->size;
+    return b->stale_lo < b->stale_hi ? b->stale_hi - b->stale_lo : 0;
+}
+
+/* May a draw that takes `bytes` from `b` use the driver's copy: it is there, or it pays to make it now. */
+static bool gles_buffer_host_ready(GLESBuffer *b, uint64_t bytes)
+{
+    size_t stale = gles_buffer_host_stale(b);
+
+    if (!stale) return b->size != 0;
+    b->used += bytes;
+    return b->used >= stale && (!b->owner || b->owner == gh.group) &&
+           gles_buffer_host_bytes - b->host_size + b->size <= GLES_BUFFER_HOST_MAX;
+}
+
+/* PURPLISH_GL_VBO=2: is the driver's copy, bound to `target`, the buffer? Totals at draws 1, 2, 4, 8... */
+static void gles_buffer_host_check(const GLESBuffer *b, GLenum target)
+{
+    static uint64_t checks, bad;
+    const void *have = glMapBufferRange(target, 0, b->size, GL_MAP_READ_BIT);
+    bool same = have && !memcmp(have, b->data, b->size);
+
+    if (have) glUnmapBuffer(target);
+    if (!same) bad++;
+    checks++;
+    if (!(checks & (checks - 1)) || (!same && bad < 20)) {
+        fprintf(stderr, "[gles-vbo] %" PRIu64 " checked, %" PRIu64 " differ%s, %" PRIu64 " KiB in the driver\n", checks, bad,
+                have ? "" : " (no map)", gles_buffer_host_bytes >> 10);
+    }
+}
+
+/* The driver's copy, brought up to date; that takes a binding of its own, no array's. */
+static void gles_buffer_host_update(GLESBuffer *b)
+{
+    const GLenum target = GL_COPY_WRITE_BUFFER;
+    size_t stale = gles_buffer_host_stale(b);
+
+    if (!stale) return;
+    if (!b->host) {
+        static uint32_t serial;
+        glGenBuffers(1, &b->host);
+        b->host_serial = ++serial;
+        b->owner = gh.group;
+    }
+    glBindBuffer(target, b->host);
+    if (stale == b->size) {
+        glBufferData(target, b->size, b->data, GL_STATIC_DRAW);
+        gles_buffer_host_bytes += b->size - b->host_size;
+        b->host_size = b->size;
+    } else if (stale) {
+        glBufferSubData(target, b->stale_lo, stale, b->data + b->stale_lo);
+    }
+    glBindBuffer(target, 0);
+    b->stale_lo = b->stale_hi = 0;
+}
+
+/*
+ * Vertex layouts kept in the driver. A draw from its buffers names, per array, a buffer, an offset and a format;
+ * telling the driver all that again for every draw made it check it all again, and it is the same from frame to frame.
+ * So each layout seen gets a vertex array object, found by its contents, and a draw binds that. Object 0, which the
+ * rest of the bridge draws with, is left alone. A layout holds its buffers alive in the driver: all go when the group
+ * deletes any buffer, and an entry whose place another layout takes is written over. PURPLISH_GL_VAO=0: one object,
+ * told everything at each draw.
+ */
+#define GLES_HOST_ARRAYS 1024u      /* a power of two */
+typedef struct GLESHostArray {
+    uint32_t serial, ptr, stride;
+    uint16_t type;
+    uint8_t size, normalized;
+} GLESHostArray;
+typedef struct GLESHostArrays {
+    GLuint vao;
+    uint32_t enabled;               /* in the object */
+    uint32_t use, elements;         /* the key: which arrays, the index buffer's serial (0: none), `at` of those in use */
+    GLESHostArray at[GLES_MAX_ATTRIBS];
+} GLESHostArrays;
+
+static void gles_host_arrays_drop(GLESHostArrays *all)
+{
+    if (!all) return;
+    for (unsigned i = 0; i < GLES_HOST_ARRAYS; i++) {
+        if (all[i].vao) glDeleteVertexArrays(1, &all[i].vao);
+    }
+    memset(all, 0, GLES_HOST_ARRAYS * sizeof *all);
+}
+
+/* Binds the layout of the arrays in `use`, whose buffers are all in the driver. */
+static void gles_host_arrays_bind(uint32_t use, const GLESBuffer *elements)
+{
+    GLESHostArray key[GLES_MAX_ATTRIBS];
+    uint32_t serial = elements ? elements->host_serial : 0, h = use * 2654435761u ^ serial;
+    unsigned n = 0;
+
+    for (uint32_t left = use; left; left &= left - 1) {
+        unsigned i = __builtin_ctz(left);
+        const GLESArray *at = &gh.attr[i];
+        key[n] = (GLESHostArray){ at->vbo->host_serial, at->ptr, at->stride, at->type, at->size, gh.attr_normalized[i] };
+        h = (h ^ key[n].serial) * 2654435761u;
+        h = (h ^ (h >> 15) ^ key[n].ptr) * 2654435761u;
+        h = (h ^ (h >> 15) ^ key[n].stride ^ (uint32_t)at->type << 8 ^ (uint32_t)at->size << 24) * 2654435761u;
+        n++;
+    }
+    if (gh.arrays_gen != gh.group->dead_gen) {
+        gles_host_arrays_drop(gh.arrays);
+        gh.arrays_gen = gh.group->dead_gen;
+    }
+    if (!gh.arrays) gh.arrays = g_new0(GLESHostArrays, GLES_HOST_ARRAYS);
+    GLESHostArrays *e = &gh.arrays[(h ^ h >> 16) & (GLES_HOST_ARRAYS - 1)];
+    static int keep = -1;
+    if (keep < 0) {
+        const char *v = getenv("PURPLISH_GL_VAO");
+        keep = !v || atoi(v) != 0;
+    }
+    if (!keep) e = gh.arrays;
+    else if (e->vao && e->use == use && e->elements == serial && !memcmp(e->at, key, n * sizeof *key)) {
+        glBindVertexArray(e->vao);
+        return;
+    }
+    if (!e->vao) glGenVertexArrays(1, &e->vao);
+    glBindVertexArray(e->vao);
+    n = 0;
+    for (uint32_t left = use; left; left &= left - 1) {
+        unsigned i = __builtin_ctz(left);
+        const GLESArray *at = &gh.attr[i];
+        if (!n || at->vbo->host_serial != key[n - 1].serial) glBindBuffer(GL_ARRAY_BUFFER, at->vbo->host);
+        n++;
+        glVertexAttribPointer(i, at->size, at->type, gh.attr_normalized[i], at->stride, (const void *)(uintptr_t)at->ptr);
+        if (!(e->enabled & 1u << i)) glEnableVertexAttribArray(i);
+    }
+    for (uint32_t left = e->enabled & ~use; left; left &= left - 1) glDisableVertexAttribArray(__builtin_ctz(left));
+    glBindBuffer(GL_ARRAY_BUFFER, 0);       /* no part of the object */
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elements ? elements->host : 0);
+    e->enabled = e->use = use;
+    e->elements = serial;
+    memcpy(e->at, key, n * sizeof *key);
+}
+
+/* The lowest and highest vertex an index list in a buffer names, kept until the buffer changes. */
+static const GLESIndexSpan *gles_index_span(GLESBuffer *b, uint32_t offset, uint32_t count, uint32_t isz)
+{
+    if (!b->spans) b->spans = g_new0(GLESIndexSpan, GLES_INDEX_SPANS);
+    GLESIndexSpan *s = &b->spans[(offset / isz * 2654435761u ^ count * 40503u) >> 7 & (GLES_INDEX_SPANS - 1)];
+    if (s->count == count && s->offset == offset && s->isz == isz) return s;
+    const uint8_t *idx = b->data + offset;
+    uint32_t lo = UINT32_MAX, hi = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t v = isz == 1 ? idx[i] : lduw_le_p(idx + i * 2);
+        lo = MIN(lo, v);
+        hi = MAX(hi, v);
+    }
+    *s = (GLESIndexSpan){ offset, count, isz, lo, hi };
+    return s;
+}
+
+/* PURPLISH_GL_VBO=2: what the bound layout names in the driver is what the guest set, and the buffers match. */
+static void gles_host_arrays_check(uint32_t use, bool elements)
+{
+    static uint64_t checks, bad;
+    bool ok = true;
+    GLint v = 0;
+
+    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
+        const GLESArray *at = &gh.attr[i];
+        void *ptr = NULL;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &v);
+        ok &= !!v == !!(use & 1u << i);
+        if (!(use & 1u << i)) continue;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &v);
+        ok &= (GLuint)v == at->vbo->host;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_SIZE, &v);
+        ok &= (uint32_t)v == at->size;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_TYPE, &v);
+        ok &= (uint32_t)v == at->type;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &v);
+        ok &= (uint32_t)v == at->stride;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &v);
+        ok &= !!v == gh.attr_normalized[i];
+        glGetVertexAttribPointerv(i, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+        ok &= (uint32_t)(uintptr_t)ptr == at->ptr;
+        glBindBuffer(GL_COPY_READ_BUFFER, at->vbo->host);
+        gles_buffer_host_check(at->vbo, GL_COPY_READ_BUFFER);
+    }
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &v);
+    ok &= (GLuint)v == (elements ? gh.element_buffer->host : 0);
+    if (elements) gles_buffer_host_check(gh.element_buffer, GL_ELEMENT_ARRAY_BUFFER);
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    checks++;
+    if (!ok) bad++;
+    if (!(checks & (checks - 1)) || (!ok && bad < 20)) {
+        fprintf(stderr, "[gles-vbo] layouts: %" PRIu64 " checked, %" PRIu64 " wrong\n", checks, bad);
+    }
+}
+
+static int gles_vbo_mode = -1;
+
+/* The draw, from the driver's buffers. 1 = drawn, 0 = not for this path (nothing done), -1 = a fault is pending. */
+static int gles_es2_draw_host(CPUState *cpu, bool elements, const uint32_t *a)
+{
+    uint32_t mode = a[0], first, nverts, count, isz = 0, use = 0;
+
+    if (gles_vbo_mode < 0) {
+        const char *e = getenv("PURPLISH_GL_VBO");
+        gles_vbo_mode = e ? atoi(e) : 1;
+    }
+    if (gles_vbo_mode <= 0 || !gh.group) return 0;
+    if (elements) {
+        uint32_t offset = a[3];
+        count = a[1];
+        if (!gh.element_buffer || (a[2] != GL_UNSIGNED_BYTE && a[2] != GL_UNSIGNED_SHORT)) return 0;
+        isz = a[2] == GL_UNSIGNED_BYTE ? 1 : 2;
+        if (!count || offset % isz || !gles_range_ok(offset, (size_t)count * isz, gh.element_buffer->size)) return 0;
+        const GLESIndexSpan *span = gles_index_span(gh.element_buffer, offset, count, isz);
+        first = span->lo;
+        nverts = span->hi - span->lo + 1;
+    } else {
+        first = a[1];
+        count = nverts = a[2];
+        if ((int32_t)first < 0 || (int32_t)count <= 0) return 0;
+    }
+    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
+        const GLESArray *at = &gh.attr[i];
+        uint32_t tsz = gles_type_size(at->type), esz = tsz * at->size;
+        uint64_t off, need;
+        if (!at->enabled || (!at->ptr && !at->vbo)) continue;
+        if (!at->vbo || !esz || at->type == GLES_FIXED || at->ptr % tsz || at->stride % tsz ||
+            !gles_array_range(at->ptr, at->stride ? at->stride : esz, esz, first, nverts, at->vbo->size, &off, &need)) {
+            return 0;
+        }
+        use |= 1u << i;
+    }
+    if (!use) return 0;
+    /* Every buffer is asked, so that all of them count this draw. */
+    bool ready = !elements || gles_buffer_host_ready(gh.element_buffer, (uint64_t)count * isz);
+    for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
+        const GLESArray *at = &gh.attr[i];
+        bool seen = !(use & (1u << i));
+        for (unsigned k = 0; k < i && !seen; k++) seen = (use & (1u << k)) && gh.attr[k].vbo == at->vbo;
+        if (!seen && !gles_buffer_host_ready(at->vbo, (uint64_t)(at->stride ? at->stride :
+                                             gles_type_size(at->type) * at->size) * nverts)) {
+            ready = false;
+        }
+    }
+    if (!ready) return 0;
+    if (!gles_refresh_surfaces(cpu)) return -1;
+    if (gh.group->dead_buffers && gh.group->dead_buffers->len) {
+        glDeleteBuffers(gh.group->dead_buffers->len, (const GLuint *)gh.group->dead_buffers->data);
+        g_array_set_size(gh.group->dead_buffers, 0);
+        gh.group->dead_gen++;
+    }
+    if (gh.fetch_sampler >= 0) {
+        gles_es2_fetch_refresh(gh.fetch_sampler, gh.fetch_size, &gh.fetch_tex, gh.fetch_tex_size);
+    }
+    for (uint32_t left = use; left; left &= left - 1) gles_buffer_host_update(gh.attr[__builtin_ctz(left)].vbo);
+    if (elements) gles_buffer_host_update(gh.element_buffer);
+    gles_host_arrays_bind(use, elements ? gh.element_buffer : NULL);
+    if (gles_vbo_mode > 1) gles_host_arrays_check(use, elements);
+    if (elements) glDrawElements(mode, count, a[2], (const void *)(uintptr_t)a[3]);
+    else glDrawArrays(mode, first, count);
+    gles_check_draw(elements ? "glDrawElements(ES2, host buffers)" : "glDrawArrays(ES2, host buffers)", mode, count);
+    glBindVertexArray(0);
+    gh.draws++;
+    gles_note_primitive(mode);
+    return 1;
+}
+#endif
+
 static int64_t gles_es2_draw(CPUState *cpu, bool elements, const uint32_t *a)
 {
+#ifdef GLES_HOST_EGL
+    int done = gles_es2_draw_host(cpu, elements, a);
+    if (done) return done < 0 ? -1 : 0;
+#endif
     uint32_t mode = a[0], count, nverts, first = 0, isz = 0, i, bound = 0;
     const uint8_t *idx = NULL;
 
@@ -8648,6 +9413,46 @@ static GHashTable *gles_uloc_map(uint32_t program, bool create)
     return m;
 }
 
+#ifdef GLES_HOST_EGL
+/*
+ * Uniform arrays set at once. A compiler may trim an array to the elements its shader reads, and GL ignores the
+ * values past the end. The Android emulator's driver refuses the whole call for an array trimmed to one element
+ * (GL_INVALID_OPERATION), so a blur of CoreAnimation's (9.x) kept its weights at 0. So no more values are handed on
+ * than the program has from `loc` on; the answers are kept until a link.
+ */
+static struct { const void *group; uint32_t program; GLint loc, left; } gles_uniform_ends[64];
+static GLsizei gles_uniform_count(GLint loc, GLsizei count)
+{
+    if (count <= 1 || loc < 0) return count;
+    const void *group = gh.group ? (const void *)gh.group : GUINT_TO_POINTER(gles_cur_ctx);
+    unsigned at = (gh.program * 31u + (unsigned)loc) % G_N_ELEMENTS(gles_uniform_ends);
+    if (!gles_uniform_ends[at].left || gles_uniform_ends[at].group != group ||
+        gles_uniform_ends[at].program != gh.program || gles_uniform_ends[at].loc != loc) {
+        GLint program = 0, n = 0, left = G_MAXINT;      /* no such uniform: the driver's to judge */
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        if (program) glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &n);
+        for (GLint i = 0; i < n; i++) {
+            char name[256] = "";
+            GLint size = 0;
+            GLenum type;
+            glGetActiveUniform(program, i, sizeof(name), NULL, &size, &type, name);
+            if (!strchr(name, '[')) continue;
+            GLint base = glGetUniformLocation(program, name);
+            if (base >= 0 && loc >= base && loc - base < size) { left = size - (loc - base); break; }
+        }
+        gles_uniform_ends[at].group = group;
+        gles_uniform_ends[at].program = gh.program;
+        gles_uniform_ends[at].loc = loc;
+        gles_uniform_ends[at].left = left;
+    }
+    return MIN(count, gles_uniform_ends[at].left);
+}
+static void gles_uniform_forget(void) { memset(gles_uniform_ends, 0, sizeof(gles_uniform_ends)); }
+#else
+#define gles_uniform_count(loc, count) (count)
+#define gles_uniform_forget() ((void)0)
+#endif
+
 /* Keys and values are location + 1, so location 0 and -1 both fit. */
 static GLint gles_uloc_host(uint32_t program, GLint loc)
 {
@@ -8703,7 +9508,7 @@ static bool gles_program_uniform(CPUState *cpu, uint32_t slot, uint32_t argc,
     return true;
 }
 
-#if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
+#if (!defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)) || defined(GLES_HOST_EGL)
 #include "gles-queries.h"
 #endif
 
@@ -8716,7 +9521,7 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
     g_autofree void *v = NULL;
     uint32_t i, a[10] = { 0 };
 
-#if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
+#if (!defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)) || defined(GLES_HOST_EGL)
     if (slot >= 634 && slot <= 641) { *r = gles_query_call(cpu,slot,ga); return true; }
 #endif
     if (slot >= 837 && slot <= 840) {
@@ -8812,6 +9617,7 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         if (glIsProgram(a[0])) { gles_fetch_forget(a[0]); glDeleteProgram(a[0]); }
         else glDeleteShader(a[0]);
         g_hash_table_remove(*t, GUINT_TO_POINTER(ga[0]));
+        gles_uniform_forget();
         if (*gles_uloc_table()) g_hash_table_remove(*gles_uloc_table(), GUINT_TO_POINTER(ga[0]));
         break;
     }
@@ -8871,6 +9677,7 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
     case 598: glAttachShader(a[0], a[1]); break;
     case 599: {
         GLint ok = 0;
+        gles_uniform_forget();
         if (*gles_uloc_table()) {   /* a fresh link: the guest queries anew */
             g_hash_table_remove(*gles_uloc_table(), GUINT_TO_POINTER(ga[0]));
         }
@@ -8908,24 +9715,26 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
         unsigned n = vec_n[(slot - 610) % 4];
         /* count * n in 64 bits: the host reads count elements of what was fetched */
         if (!(v = gles_es2_fetch(cpu, a[2], (uint64_t)a[1] * n))) { *r = -1; break; }
+        GLsizei count = gles_uniform_count(a[0], a[1]);
         switch (slot) {
-        case 610: glUniform1fv(a[0], a[1], v); break;
-        case 611: glUniform2fv(a[0], a[1], v); break;
-        case 612: glUniform3fv(a[0], a[1], v); break;
-        case 613: glUniform4fv(a[0], a[1], v); break;
-        case 614: glUniform1iv(a[0], a[1], v); break;
-        case 615: glUniform2iv(a[0], a[1], v); break;
-        case 616: glUniform3iv(a[0], a[1], v); break;
-        case 617: glUniform4iv(a[0], a[1], v); break;
+        case 610: glUniform1fv(a[0], count, v); break;
+        case 611: glUniform2fv(a[0], count, v); break;
+        case 612: glUniform3fv(a[0], count, v); break;
+        case 613: glUniform4fv(a[0], count, v); break;
+        case 614: glUniform1iv(a[0], count, v); break;
+        case 615: glUniform2iv(a[0], count, v); break;
+        case 616: glUniform3iv(a[0], count, v); break;
+        case 617: glUniform4iv(a[0], count, v); break;
         }
         break;
     }
     case 618 ... 620: {                         /* location, count, transpose, value* */
         unsigned n = slot == 618 ? 4 : slot == 619 ? 9 : 16;
         if (!(v = gles_es2_fetch(cpu, a[3], (uint64_t)a[1] * n))) { *r = -1; break; }
-        if (slot == 618) glUniformMatrix2fv(a[0], a[1], a[2], v);
-        if (slot == 619) glUniformMatrix3fv(a[0], a[1], a[2], v);
-        if (slot == 620) glUniformMatrix4fv(a[0], a[1], a[2], v);
+        GLsizei count = gles_uniform_count(a[0], a[1]);
+        if (slot == 618) glUniformMatrix2fv(a[0], count, a[2], v);
+        if (slot == 619) glUniformMatrix3fv(a[0], count, a[2], v);
+        if (slot == 620) glUniformMatrix4fv(a[0], count, a[2], v);
         break;
     }
     case 625: case 632: {                       /* program, name */
@@ -9101,6 +9910,14 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
 
     /* ---- engine-level operations (not framework dispatch slots) ---- */
     case GLES_OP_CAPABILITIES:
+#ifdef GLES_HOST_EGL
+        /* A driver without framebuffer fetch: gles_es2_fetch_glsl gives it. Without the capability CoreAnimation 7+
+         * samples the texture it draws into, with a glFlush between, which only a tile GPU of Apple's allows. */
+        if (gles_host_fetch && !gles_fetch_capabilities()) {
+            return 1u | (gles_a6 ? GLES_CAP_MAP_BUFFER | GLES_CAP_FENCE_FINISH : 0) |
+                   (gles_a6 || gles_host_native_dispatch ? GLES_CAP_NATIVE_DISPATCH : 0);
+        }
+#endif
         if (!gles_a6 && gles_host_native_dispatch) return (gles_host_fetch ? gles_fetch_capabilities() : 0) | GLES_CAP_NATIVE_DISPATCH;
         return gles_a6 ? gles_fetch_capabilities() | GLES_CAP_MAP_BUFFER | GLES_CAP_NATIVE_DISPATCH |
                                  GLES_CAP_FENCE_FINISH
@@ -9451,7 +10268,11 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             return -1;
         }
         ids = g_new0(GLuint, n ? n : 1);
+#ifdef GLES_HOST_EGL
+        gles_names_gen(gles_tex_names(), glIsTexture, n, ids);
+#else
         glGenTextures(n, ids);
+#endif
         gles_guest_rw(cpu, a[1], (uint8_t *)ids, n * sizeof(GLuint), 1);
         return 0;
     }
@@ -9867,6 +10688,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         }
         gles_charge_forget_textures(ids, n);
         glDeleteTextures(n, ids);
+#ifdef GLES_HOST_EGL
+        gles_names_deleted(gles_tex_names(), n, ids);
+#endif
         return 0;
     }
 
@@ -9952,6 +10776,10 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
         b->size = n;
         b->usage = a[3];
         b->map_va = b->map_size = 0;        /* new storage ends a mapping */
+#ifdef GLES_HOST_EGL
+        b->stale_lo = b->stale_hi = 0;      /* offsets in the old storage, maybe past this one's end */
+        gles_buffer_changed(b, 0, n);
+#endif
         /* A NULL data pointer means "allocate, contents undefined" -- the
          * alloc-then-glBufferSubData idiom. Zero it so an app that draws
          * before filling gets degenerate geometry rather than whatever the
@@ -9989,6 +10817,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             }
             return -1;
         }
+#ifdef GLES_HOST_EGL
+        gles_buffer_changed(b, off, n);
+#endif
         if (!a[3] ||
             gles_guest_rw(cpu, a[3], b->data + off, n, 0) != 0) {
             if (!gles_guest_fault_pending() && gles_refuse("guest-read:glBufferSubData")) {
@@ -10093,6 +10924,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             return gles_reject(GL_INVALID_VALUE);
         }
         /* The flush offset is relative to the mapping, not the buffer. */
+#ifdef GLES_HOST_EGL
+        gles_buffer_changed(b, b->map_offset + off, n);
+#endif
         if (n && gles_guest_rw(cpu, b->map_va + off,
                               b->data + b->map_offset + off, n, 0) != 0) {
             return -1;
@@ -10117,6 +10951,11 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             }
             return -1;                          /* reissued after the fault, or GL_FALSE */
         }
+#ifdef GLES_HOST_EGL
+        if (b->map_offset <= b->size && b->map_size <= b->size - b->map_offset) {
+            gles_buffer_changed(b, b->map_offset, b->map_size);
+        }
+#endif
         b->map_va = b->map_size = 0;
         return 1;
     }
@@ -10922,7 +11761,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
     }
 
     case GLES_SLOT_FINISH:
-        glFinish();
+        gles_finish_wait();
         return gles_sync_surface(cpu) ? -1 : gles_surface_flush(cpu, 0);
 
     case GLES_SLOT_FLUSH: {
@@ -11084,11 +11923,19 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
             return -1;
         }
         ids = g_new0(GLuint, n ? n : 1);
+#ifdef GLES_HOST_EGL
+        if (slot == GLES_SLOT_GEN_RENDERBUFFERS) {
+            gles_names_gen(gles_rb_names(), glIsRenderbufferEXT, n, ids);
+        } else {
+            gles_names_gen(&gh.fb_names, glIsFramebufferEXT, n, ids);
+        }
+#else
         if (slot == GLES_SLOT_GEN_RENDERBUFFERS) {
             glGenRenderbuffersEXT(n, ids);
         } else {
             glGenFramebuffersEXT(n, ids);
         }
+#endif
         if (a[1] && n) {
             gles_guest_rw(cpu, a[1], (uint8_t *)ids,
                                 n * sizeof(GLuint), 1);
@@ -11352,6 +12199,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
                 }
             }
             glDeleteRenderbuffersEXT(n, ids);
+#ifdef GLES_HOST_EGL
+            gles_names_deleted(gles_rb_names(), n, ids);
+#endif
         } else {
             for (i = 0; i < n; i++) {
                 /* The name stops meaning the drawable, and the host object of
@@ -11374,6 +12224,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
                 }
             }
             glDeleteFramebuffersEXT(n, ids);
+#ifdef GLES_HOST_EGL
+            gles_names_deleted(&gh.fb_names, n, ids);
+#endif
         }
         return 0;
     }
@@ -11514,10 +12367,19 @@ static void gles_group_unref(GLESGroup *group)
     if (!group || --group->refs) return;
     if (group->root) CGLReleaseContext(group->root);
     g_hash_table_destroy(group->buffers);
+#ifdef GLES_HOST_EGL
+    if (group->dead_buffers) g_array_free(group->dead_buffers, true);   /* the names went with the host's group */
+#endif
     g_hash_table_destroy(group->surfaces);
     g_hash_table_destroy(group->rb_sized);
     g_hash_table_destroy(group->pvrtc);
     gles_charge_free(group->charged);
+#ifdef GLES_HOST_EGL
+    for (unsigned i = 0; i < 2; i++) {
+        gles_names_free(&group->tex_names[i]);
+        gles_names_free(&group->rb_names[i]);
+    }
+#endif
     if (group->glsl) g_hash_table_destroy(group->glsl);
     if (group->uloc) g_hash_table_destroy(group->uloc);
     if (group->fetch_programs) g_hash_table_destroy(group->fetch_programs);
@@ -11546,12 +12408,17 @@ static void gles_context_free(GLESHost *state)
     g_free(state->ibuf); g_free(state->txbuf); g_free(state->zerobuf);
     g_free(state->decbuf); g_free(state->readback); g_free(state->skin);
     if (state->fbo_drawable) g_hash_table_destroy(state->fbo_drawable);
+#ifdef GLES_HOST_EGL
+    gles_names_free(&state->fb_names);
+    gles_names_free(&state->own_tex_names);
+    gles_names_free(&state->own_rb_names);
+#endif
     if (state->glsl) g_hash_table_destroy(state->glsl);
     if (state->uloc) g_hash_table_destroy(state->uloc);
     if (state->fetch_programs) g_hash_table_destroy(state->fetch_programs);
     if (state->cgl) {
         CGLSetCurrentContext(state->cgl);
-#if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
+#if (!defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)) || defined(GLES_HOST_EGL)
         gles_queries_free(state);
 #endif
         glDeleteFramebuffersEXT(1, &state->fbo);
@@ -11571,6 +12438,17 @@ static void gles_context_free(GLESHost *state)
             if (state->wb[i].ios) gles_eagl2_release(state->wb[i].ios);
         }
         gles_eagl2_release(state->drawable_ios);    /* after its texture, above */
+#endif
+#ifdef GLES_HOST_EGL
+        gles_host_arrays_drop(state->arrays);
+        g_free(state->arrays);
+        gles_egl_presents_settle();     /* frames kept in these textures too */
+        for (unsigned i = 0; i < ARRAY_SIZE(state->later); i++) {
+            if (!state->later[i].tex) continue;
+            gles_egl_frame_slot_drop(state->later[i].slot);
+            glDeleteFramebuffersEXT(1, &state->later[i].fbo);
+            glDeleteTextures(1, &state->later[i].tex);
+        }
 #endif
         glDeleteRenderbuffersEXT(1, &state->depth);
         CGLSetCurrentContext(NULL);
@@ -11617,6 +12495,9 @@ static int64_t gles_context_operation(unsigned slot, unsigned ctx, unsigned argc
         if (argc == 2 && args[1] != 1 && args[1] != 2) return -1;
         GLESGroup *group = g_hash_table_lookup(gles_groups, GUINT_TO_POINTER(args[0]));
         if (!group) return -1;
+#ifdef GLES_HOST_EGL
+        if (argc == 2 && args[1] == 1 && !gles_egl_es1()) return -2;   /* explicitly unsupported API (gles.h) */
+#endif
         if (!gles_begin_context()) return -1;
         GLESHost *state = g_new0(GLESHost, 1);
         state->api_version = argc == 2 ? args[1] : 0;
@@ -11877,15 +12758,20 @@ int64_t gles_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t argc
                 gp_slot_ns[best] = 0;
                 if (used >= sizeof top) break;
             }
+            uint64_t later_work = 0, later_wait = 0;
+#ifdef GLES_HOST_EGL
+            gles_egl_presents_stats(&later_work, &later_wait);
+#endif
 #define GPF(k) gp_ns[k] / 1e6, (unsigned long long)gp_cnt[k]
             fprintf(stderr, "[glprof] t=%.3f call=%.1f/%llu wb=%.1f/%llu read=%.1f/%llu swap=%.1f/%llu copy=%.1f/%llu "
                     "up=%.1f/%llu chg=%.1f/%llu flush=%.1f/%llu fin=%.1f/%llu ios_wb=%.1f/%llu stage=%.1f/%llu lock=%.1f/%llu bind_hit=%llu shadow_hit=%llu miss=%llu wb_mpx=%.2f up_mpx=%.2f "
-                    "pres=%.1f/%llu pres_fin=%.1f/%llu pres_lock=%.1f/%llu pres_read=%.1f/%llu pres_copy=%.1f/%llu pres_fast=%llu pres_slow=%llu mu=%.1f/%llu top=%s\n",
+                    "pres=%.1f/%llu pres_fin=%.1f/%llu pres_lock=%.1f/%llu pres_read=%.1f/%llu pres_copy=%.1f/%llu pres_fast=%llu pres_slow=%llu pres_later=%llu later_work=%.1f later_wait=%.1f mu=%.1f/%llu top=%s\n",
                     gp_t(), GPF(GP_CALL), GPF(GP_WB), GPF(GP_WB_READ), GPF(GP_SWAP), GPF(GP_WB_COPY), GPF(GP_UP), GPF(GP_CHG),
                     GPF(GP_FLUSH), GPF(GP_FIN), GPF(GP_IOS_WB), GPF(GP_IOS_CONV), GPF(GP_LOCK), (unsigned long long)gp_cnt[GP_HIT],
                     (unsigned long long)gp_cnt[GP_ROT], (unsigned long long)gp_cnt[GP_MISS], gp_wb_px / 1e6, gp_up_px / 1e6,
                     GPF(GP_PRES), GPF(GP_PRES_FIN), GPF(GP_PRES_LOCK), GPF(GP_PRES_READ), GPF(GP_PRES_COPY),
                     (unsigned long long)gp_cnt[GP_PRES_FAST], (unsigned long long)gp_cnt[GP_PRES_SLOW],
+                    (unsigned long long)gp_cnt[GP_PRES_LATER], later_work / 1e6, later_wait / 1e6,
                     gles_mu_wait_ns / 1e6, (unsigned long long)gles_mu_wait_n, top);
 #undef GPF
             {
@@ -11932,6 +12818,9 @@ int64_t gles_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx,
     int64_t r;
 
     gles_cur_slot = slot;
+#ifdef GLES_HOST_EGL
+    gles_pvrtc_owner = cpu ? cpu->opaque : NULL;
+#endif
     if (!gles_allowed) {
         return -1;
     }
@@ -11961,6 +12850,12 @@ int64_t gles_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx,
     }
 
     gles_platform_make_current();
+#ifdef GLES_HOST_EGL
+    if (!gles_egl_get_current()) {      /* context lost, or current on another thread */
+        gles_refuse("host:no-current-context");
+        return -1;
+    }
+#endif
     if (gles_a6) {
         gles_refresh_drawable_binding();
     }
@@ -12137,3 +13032,12 @@ void gles_host_class_init(ObjectClass *oc)
         "The GL bridge's host renderer: cgl, or angle (experimental; no snapshots)");
 }
 #endif
+
+/* The driver's error, for the call trace (gles_entry.c, PURPLISH_GL_TRACE=2); 0 when no context is current. */
+unsigned gles_host_debug_error(void)
+{
+#ifdef GLES_HOST_EGL
+    if (!angle_current) return 0;
+#endif
+    return glGetError();
+}

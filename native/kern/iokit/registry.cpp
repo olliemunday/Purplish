@@ -2,7 +2,7 @@
 #include "kern/abi64.h"
 #include "kern/iokit/registry.h"
 
-#include <CommonCrypto/CommonDigest.h>
+#include "plat/crypto.h"
 #include <mach/mach.h>
 #include <stdlib.h>
 
@@ -22,6 +22,9 @@
 
 #include "kern/ipc/mig.h"
 #include "kern/kernel.h"
+#ifndef __APPLE__
+#include "kern/host_vm.h"
+#endif
 #include "kern/iokit/user_client.h"
 #include "kern/timerq.h"
 #include "host/perf.h"
@@ -546,7 +549,7 @@ static constexpr const char* kLockStatusNote = "com.apple.mobile.keybagd.lock_st
 static constexpr const char* kFirstUnlockNote = "com.apple.mobile.keybagd.first_unlock";
 static std::array<uint8_t, 32> secret_hash(const uint8_t* p, size_t n) {
     std::array<uint8_t, 32> h{};
-    CC_SHA256(p, (CC_LONG)n, h.data());
+    plat::crypto::sha256(p, n, h.data());
     return h;
 }
 static constexpr char kBagMagic[8] = {'P', 'R', 'P', 'L', 'A', 'K', 'S', '1'};
@@ -1600,11 +1603,16 @@ static void bindTaskMemory(UserClientHost& h, Task& t, Kernel& k) {
         uint8_t* src = m->host_pages(hs);
 #endif
         if (!src) return nullptr;
+#ifdef __APPLE__
         vm_address_t d = 0;   // vm_remap, not mach_vm_remap: the iOS SDK has no mach_vm.h (as guest_mem_soft.cpp)
         vm_prot_t cur, max;
         if (vm_remap(mach_task_self(), &d, (vm_size_t)hlen, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (vm_address_t)src, FALSE,
                      &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
             return nullptr;
+#else
+        void* d = kern::host_alias(src, hlen);
+        if (!d) return nullptr;
+#endif
 #ifndef IOSUSER_SOFTMEM
         m->note_exported(addr, size);   // the task's unmap must not zero the pages in place under the alias
 #endif

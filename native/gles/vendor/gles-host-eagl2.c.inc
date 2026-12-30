@@ -22,25 +22,51 @@
  * - No NV_fence or APPLE_fence on iOS: every fence is complete (as in the browser build): the executor
  *   copies the guest's texels and arrays into the host at each call, so nothing is ever pending.
  * - BGRA texels: APPLE_texture_format_BGRA8888 stores them with internal format GL_RGBA, not GL_BGRA_EXT.
+ *
+ * GLES_HOST_EGL: the same adapter over EGL + OpenGL ES on a host that is not Apple (src/egl_ctx.cpp).
+ * gles_eagl2_* are the gles_egl_* functions there, and the differences are under that name below: a context
+ * is current on one thread at a time, so the thread lets it go when the bridge's lock is released
+ * (gles_host_thread_leave), or keeps it until it leaves guest code (egl_ctx.cpp); ES 1.1's OES entry points are loaded; and without APPLE_texture_format_BGRA8888
+ * BGRA texels are turned into RGBA here, so that storage and what may be uploaded to it stay as on Apple.
  */
 #include <OpenGLES/ES1/gl.h>
 #include <OpenGLES/ES1/glext.h>
 #include <OpenGLES/ES3/gl.h>
 #include <OpenGLES/ES3/glext.h>
 #include <OpenGLES/ES2/glext.h>
+#ifdef GLES_HOST_EGL
+#include "egl_ctx.h"
+#include "gles-host-egl-api.h"
+#define gles_eagl2_create gles_egl_create
+#define gles_eagl2_set_current gles_egl_set_current
+#define gles_eagl2_release gles_egl_release
+#define gles_eagl2_iosurface_create gles_egl_surface_create
+#define gles_eagl2_tex_iosurface gles_egl_tex_surface
+#define gles_eagl2_iosurface_lock gles_egl_surface_lock
+#define gles_eagl2_iosurface_unlock gles_egl_surface_unlock
+#define GLES_OES_DEFINE(type, name) type gles_oes_##name;
+GLES_OES_FUNCTIONS(GLES_OES_DEFINE)
+#undef GLES_OES_DEFINE
+#else
 #include "eagl_ctx.h"
+#endif
 
 #define CGLContextObj GLESAngleContextRef
 #define CGLSetCurrentContext gles_angle_set_current
 #define CGLRetainContext gles_angle_retain
 #define CGLReleaseContext gles_angle_release
 
+#define GLES_KNOWN_UNITS 96
+#define GLES_KNOWN_FBS 16
 /* A guest sharegroup's host side: one EAGLSharegroup per API, and the rectangle sizes of each. */
 typedef struct GLESEaglFamily {
     unsigned refs;
     void *sg[2];                /* retained EAGLSharegroup: [0] ES1, [1] ES3 */
     GHashTable *rect_size[2];
     bool warned;
+#ifdef GLES_HOST_EGL
+    GHashTable *uniforms;       /* ES2 program -> uniform name -> location + 1 (gles_known_GetUniformLocation) */
+#endif
 } GLESEaglFamily;
 
 typedef struct GLESAngleContext {
@@ -54,10 +80,289 @@ typedef struct GLESAngleContext {
     GLuint rect[8];
     bool rect_on[8];
     GHashTable *rect_size;
+#ifdef GLES_HOST_EGL
+    /* What this context would answer, kept here (gles_known_* below). */
+    GLint known_units;          /* texture units, 0 = not asked yet */
+    GLint known_active;         /* GL_ACTIVE_TEXTURE as an index */
+    GLuint known_tex[GLES_KNOWN_UNITS];     /* GL_TEXTURE_BINDING_2D of each unit */
+    GLuint known_fb_name;       /* the framebuffer bound for drawing, as last bound */
+    struct gles_known_fbo {     /* colour attachment 0 of the framebuffers last asked about */
+        GLuint name;
+        unsigned epoch;         /* valid while it equals gles_known_fb_epoch; 0: empty */
+        unsigned have;          /* bits 0, 1: value holds the attachment's type, name */
+        GLint value[2];
+    } known_fbs[GLES_KNOWN_FBS];
+    unsigned known_fb_next;     /* the entry to replace */
+    unsigned known_store, known_store_ok;   /* a bit per gles_known_store name: the value is known, sets are seen */
+    GLint known_store_value[6];
+    int reads_bgra;             /* GL_EXT_read_format_bgra: 0 = not looked yet, 1 yes, -1 no */
+#endif
 } *CGLContextObj;
 static __thread CGLContextObj angle_current;
 static __thread uint64_t eagl_current_serial;   /* this thread's EAGL current context, 0 = none */
 static uint64_t eagl_next_serial = 1;
+
+#ifdef GLES_HOST_EGL
+/*
+ * State the bridge asks for at each draw, answered without the driver. The Android emulator's driver sends every
+ * glGet to the Mac and waits (and glGetError with it): with a question per texture unit and draw, iOS 6 scrolled
+ * at 14 frames a second. Everything that changes this state goes through these names, so they stand in front of
+ * all code below. PURPLISH_GL_CHECK_KNOWN=1 asks the driver as well and logs where it disagrees.
+ */
+static bool gles_known_check(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PURPLISH_GL_CHECK_KNOWN");
+        on = e && atoi(e);
+    }
+    return on;
+}
+static void gles_known_compare(const char *what, GLint known, GLint real)
+{
+    static unsigned said;
+    if (known != real && said++ < 32) {
+        fprintf(stderr, "[gles-egl] known state: %s is %d, the driver says %d\n", what, known, real);
+    }
+}
+static GLint gles_known_units(CGLContextObj c)
+{
+    if (!c->known_units) {
+        glGetIntegerv(c->es2 ? GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS : GL_MAX_TEXTURE_UNITS, &c->known_units);
+    }
+    return c->known_units;
+}
+static void gles_known_ActiveTexture(GLenum texture)
+{
+    CGLContextObj c = angle_current;
+    glActiveTexture(texture);
+    if (c && texture >= GL_TEXTURE0 && texture - GL_TEXTURE0 < (GLenum)gles_known_units(c)) {
+        c->known_active = texture - GL_TEXTURE0;
+    }
+}
+static void gles_known_BindTexture(GLenum target, GLuint name)
+{
+    CGLContextObj c = angle_current;
+    glBindTexture(target, name);
+    if (c && target == GL_TEXTURE_2D && c->known_active < GLES_KNOWN_UNITS) c->known_tex[c->known_active] = name;
+}
+/* Moves on at anything that deletes an object a framebuffer may hold, in any context: every kept attachment of
+ * every context is then asked for again. */
+static unsigned gles_known_fb_epoch = 1;
+static void gles_known_fb_deleted(void) { __atomic_add_fetch(&gles_known_fb_epoch, 1, __ATOMIC_RELAXED); }
+static void gles_known_DeleteTextures(GLsizei n, const GLuint *names)
+{
+    CGLContextObj c = angle_current;
+    glDeleteTextures(n, names);
+    if (!c) return;
+    gles_known_fb_deleted();    /* a deleted texture leaves the bound framebuffer */
+    for (GLsizei i = 0; i < n; i++) {
+        for (unsigned u = 0; names[i] && u < GLES_KNOWN_UNITS; u++) {
+            if (c->known_tex[u] == names[i]) c->known_tex[u] = 0;
+        }
+    }
+}
+/* Pixel store state: index in known_store_value, -1 for a name that is not kept. */
+static int gles_known_store(GLenum pname)
+{
+    switch (pname) {
+    case GL_UNPACK_ALIGNMENT: return 0;
+    case GL_PACK_ALIGNMENT: return 1;
+    case GL_UNPACK_ROW_LENGTH: return 2;
+    case GL_PACK_ROW_LENGTH: return 3;
+    case GL_UNPACK_SKIP_ROWS: return 4;
+    case GL_UNPACK_SKIP_PIXELS: return 5;
+    }
+    return -1;
+}
+/* A driver that answers for a name takes sets of it too (an ES 2 one without the row lengths does neither), so
+ * a set is trusted once the name was asked for; a value GL refuses changes nothing. */
+static void gles_known_PixelStorei(GLenum pname, GLint value)
+{
+    CGLContextObj c = angle_current;
+    int i = gles_known_store(pname);
+    glPixelStorei(pname, value);
+    if (!c || i < 0) return;
+    if (i < 2 ? value != 1 && value != 2 && value != 4 && value != 8 : value < 0) return;
+    if (c->known_store_ok & (1u << i)) {
+        c->known_store |= 1u << i;
+        c->known_store_value[i] = value;
+    }
+}
+/* Uniform locations are fixed from one link of a program to the next, and iOS asks for them at every draw. */
+static void gles_known_program_changes(GLuint program)
+{
+    CGLContextObj c = angle_current;
+    if (c && c->family->uniforms) g_hash_table_remove(c->family->uniforms, GUINT_TO_POINTER(program));
+}
+static void gles_known_LinkProgram(GLuint program)
+{
+    glLinkProgram(program);
+    gles_known_program_changes(program);
+}
+static void gles_known_DeleteProgram(GLuint program)
+{
+    glDeleteProgram(program);
+    gles_known_program_changes(program);
+}
+static GLint gles_known_GetUniformLocation(GLuint program, const GLchar *name)
+{
+    CGLContextObj c = angle_current;
+    if (!c || !c->es2 || !name) return glGetUniformLocation(program, name);
+    GHashTable **all = &c->family->uniforms;
+    GHashTable *of = *all ? g_hash_table_lookup(*all, GUINT_TO_POINTER(program)) : NULL;
+    gpointer v;
+    if (of && g_hash_table_lookup_extended(of, name, NULL, &v)) {
+        GLint known = GPOINTER_TO_INT(v) - 1;
+        if (gles_known_check()) {
+            gles_known_compare("a uniform's location", known, glGetUniformLocation(program, name));
+        }
+        return known;
+    }
+    GLint at = glGetUniformLocation(program, name);
+    if (at < 0) {               /* no such uniform, or an error: only the first stays so */
+        GLint linked = 0;
+        if (glIsProgram(program)) glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        if (!linked) return at;
+    }
+    if (!of) {
+        if (!*all) {
+            *all = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)g_hash_table_destroy);
+        }
+        of = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        g_hash_table_insert(*all, GUINT_TO_POINTER(program), of);
+    }
+    g_hash_table_insert(of, g_strdup(name), GINT_TO_POINTER(at + 1));
+    return at;
+}
+static void gles_known_GetIntegerv(GLenum pname, GLint *v)
+{
+    CGLContextObj c = angle_current;
+    GLint known;
+    int store = gles_known_store(pname);
+    if (c && store >= 0) {
+        if (!(c->known_store & (1u << store))) {
+            GLint got = -1;
+            glGetIntegerv(pname, &got);
+            if (got == -1) return;      /* refused: nothing is written, as the driver does */
+            c->known_store |= 1u << store;
+            c->known_store_ok |= 1u << store;
+            c->known_store_value[store] = got;
+        }
+        known = c->known_store_value[store];
+    } else if (c && pname == GL_ACTIVE_TEXTURE) {
+        known = GL_TEXTURE0 + c->known_active;
+    } else if (c && pname == GL_TEXTURE_BINDING_2D && c->known_active < GLES_KNOWN_UNITS) {
+        known = c->known_tex[c->known_active];
+    } else if (c && pname == (c->es2 ? GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS : GL_MAX_TEXTURE_UNITS)) {
+        known = gles_known_units(c);
+    } else {
+        glGetIntegerv(pname, v);
+        return;
+    }
+    if (gles_known_check()) {
+        GLint real = 0;
+        glGetIntegerv(pname, &real);
+        gles_known_compare(pname == GL_ACTIVE_TEXTURE ? "the active unit" :
+                           pname == GL_TEXTURE_BINDING_2D ? "a unit's texture" :
+                           store >= 0 ? "a pixel store value" : "the number of units", known, real);
+    }
+    *v = known;
+}
+/*
+ * Colour attachment 0, kept per framebuffer: CoreAnimation changes framebuffers many times a frame and the bridge
+ * asks after each change. Framebuffers belong to one context, so only this context's calls can attach to one or
+ * change which is bound; textures and renderbuffers are shared, so a deletion anywhere forgets everything.
+ */
+static void gles_known_fb_bound(GLenum target, GLuint name)
+{
+    CGLContextObj c = angle_current;
+    /* GL_FRAMEBUFFER, GL_DRAW_FRAMEBUFFER. The read framebuffer is not the one asked about. */
+    if (c && (target == GL_FRAMEBUFFER || target == 0x8CA9)) c->known_fb_name = name;
+}
+/* Before anything is attached to the framebuffer bound at `target`. */
+static void gles_known_fb_attach(GLenum target, GLenum attachment)
+{
+    CGLContextObj c = angle_current;
+    /* Only colour attachment 0 is kept, and depth, stencil and the other colours leave it alone. */
+    if (!c || attachment != GL_COLOR_ATTACHMENT0) return;
+    if (target != GL_FRAMEBUFFER && target != 0x8CA9) {
+        gles_known_fb_deleted();    /* which one is not kept: forget all */
+        return;
+    }
+    for (unsigned i = 0; i < GLES_KNOWN_FBS; i++) {
+        if (c->known_fbs[i].name == c->known_fb_name) c->known_fbs[i].epoch = 0;
+    }
+}
+static void gles_known_fb_removed(GLsizei n, const GLuint *names)
+{
+    CGLContextObj c = angle_current;
+    for (GLsizei i = 0; c && names && i < n; i++) {
+        if (names[i] == c->known_fb_name) c->known_fb_name = 0;      /* the binding goes back to 0 */
+    }
+    gles_known_fb_deleted();
+}
+/* Colour attachment 0 of the bound framebuffer: `ask` is the driver's call. An answer that is an error (the
+ * default framebuffer) writes nothing and is not kept. */
+typedef void (*GLESFbAsk)(GLenum, GLenum, GLenum, GLint *);
+static void gles_known_attachment(GLESFbAsk ask, GLenum target, GLenum attachment, GLenum pname, GLint *v)
+{
+    CGLContextObj c = angle_current;
+    /* 0x8CD0, 0x8CD1: GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, _NAME */
+    if (!c || !v || target != GL_FRAMEBUFFER || attachment != GL_COLOR_ATTACHMENT0 ||
+        (pname != 0x8CD0 && pname != 0x8CD1)) {
+        ask(target, attachment, pname, v);
+        return;
+    }
+    unsigned i = pname - 0x8CD0, k;
+    unsigned epoch = __atomic_load_n(&gles_known_fb_epoch, __ATOMIC_RELAXED);
+    for (k = 0; k < GLES_KNOWN_FBS; k++) {
+        if (c->known_fbs[k].epoch == epoch && c->known_fbs[k].name == c->known_fb_name) break;
+    }
+    if (k < GLES_KNOWN_FBS && (c->known_fbs[k].have & (1u << i))) {
+        if (gles_known_check()) {
+            GLint real = -1;
+            ask(target, attachment, pname, &real);
+            gles_known_compare(i ? "the attached texture" : "the attachment's type", c->known_fbs[k].value[i], real);
+        }
+        *v = c->known_fbs[k].value[i];
+        return;
+    }
+    GLint got = -1;
+    ask(target, attachment, pname, &got);
+    if (got == -1) return;
+    if (k == GLES_KNOWN_FBS) {
+        k = c->known_fb_next++ % GLES_KNOWN_FBS;
+        c->known_fbs[k].name = c->known_fb_name;
+        c->known_fbs[k].epoch = epoch;
+        c->known_fbs[k].have = 0;
+    }
+    c->known_fbs[k].have |= 1u << i;
+    c->known_fbs[k].value[i] = got;
+    *v = got;
+}
+#undef glActiveTexture
+#define glActiveTexture gles_known_ActiveTexture
+#undef glBindTexture
+#define glBindTexture gles_known_BindTexture
+#undef glDeleteTextures
+#define glDeleteTextures gles_known_DeleteTextures
+#undef glGetIntegerv
+#define glGetIntegerv gles_known_GetIntegerv
+#undef glPixelStorei
+#define glPixelStorei gles_known_PixelStorei
+#undef glLinkProgram
+#define glLinkProgram gles_known_LinkProgram
+#undef glDeleteProgram
+#define glDeleteProgram gles_known_DeleteProgram
+#undef glGetUniformLocation
+#define glGetUniformLocation gles_known_GetUniformLocation
+#else
+static inline void gles_known_fb_bound(GLenum target, GLuint name) {}
+static inline void gles_known_fb_attach(GLenum target, GLenum attachment) {}
+static inline void gles_known_fb_removed(GLsizei n, const GLuint *names) {}
+static inline void gles_known_fb_deleted(void) {}
+#endif
 
 static void gles_eagl_family_unref(GLESEaglFamily *f)
 {
@@ -66,6 +371,9 @@ static void gles_eagl_family_unref(GLESEaglFamily *f)
         gles_eagl2_release(f->sg[i]);
         if (f->rect_size[i]) g_hash_table_unref(f->rect_size[i]);
     }
+#ifdef GLES_HOST_EGL
+    if (f->uniforms) g_hash_table_destroy(f->uniforms);
+#endif
     g_free(f);
 }
 
@@ -79,12 +387,26 @@ static bool gles_angle_create(CGLContextObj share, bool es2, CGLContextObj *out)
         fprintf(stderr, "[gles-eagl] an ES1 and an ES2 context in one guest sharegroup: EAGL cannot share "
                 "between APIs, so their objects stay apart on the host\n");
     }
+#ifdef GLES_HOST_EGL
+    if (!es2 && !gles_egl_es1()) {      /* every way to an ES1 context: the host's cannot be used */
+        gles_eagl_family_unref(f);
+        return false;
+    }
+#endif
     void *ctx = gles_eagl2_create(es2, f->sg[es2], f->sg[es2] ? NULL : &sg_new);
     if (!ctx) {
         gles_eagl_family_unref(f);
         return false;
     }
     if (sg_new) f->sg[es2] = sg_new;
+#ifdef GLES_HOST_EGL
+#define GLES_OES_LOAD(type, name) gles_oes_##name = (type)gles_egl_proc(#name);
+    if (!es2) {
+        GLES_OES_FUNCTIONS(GLES_OES_LOAD)
+        gles_egl_load_es1_blend();
+    }
+#undef GLES_OES_LOAD
+#endif
     if (!f->rect_size[es2]) f->rect_size[es2] = g_hash_table_new(g_direct_hash, g_direct_equal);
     CGLContextObj c = g_new0(struct GLESAngleContext, 1);
     c->eagl = ctx;
@@ -104,11 +426,35 @@ static int CGLSetCurrentContext(CGLContextObj c)
         return 0;
     }
     if (eagl_current_serial) glFlush();     /* the outgoing context: its changes, before another uses them */
-    if (!gles_eagl2_set_current(c ? c->eagl : NULL)) return -1;
+    if (!gles_eagl2_set_current(c ? c->eagl : NULL)) {
+#ifdef GLES_HOST_EGL
+        /* Nothing current rather than the last context: no GL of this call may land in another's. */
+        gles_egl_set_current(NULL);
+        eagl_current_serial = 0;
+        angle_current = NULL;
+#endif
+        return -1;
+    }
     eagl_current_serial = want;
     angle_current = c;
     return 0;
 }
+#ifdef GLES_HOST_EGL
+/* This thread stops having a context current. Its own state only: no lock of the bridge's (src/egl_ctx.cpp). */
+void gles_host_thread_release(void)
+{
+    gles_egl_set_current(NULL);    /* flushes */
+    eagl_current_serial = 0;
+    angle_current = NULL;
+}
+/* The bridge is letting go of its lock (src/gles_entry.c): the next call may come on another thread. A guest GL
+ * thread keeps its context all the same, and lets go when it leaves guest code (src/egl_ctx.cpp). */
+void gles_host_thread_leave(void)
+{
+    if (!eagl_current_serial || gles_egl_keep()) return;
+    gles_host_thread_release();
+}
+#endif
 static CGLContextObj CGLRetainContext(CGLContextObj c) { c->refs++; return c; }
 static void CGLReleaseContext(CGLContextObj c)
 {
@@ -179,6 +525,50 @@ static const void *gles_angle_unpack(GLsizei w, GLsizei h, GLenum fmt, GLenum ty
     return *tight;
 }
 
+#ifdef GLES_HOST_EGL
+static bool gles_egl_has(const char *name)
+{
+    const char *list = (const char *)glGetString(GL_EXTENSIONS), *p = list;
+    size_t n = strlen(name);
+    for (; p && (p = strstr(p, name)); p += n) {
+        if ((p == list || p[-1] == ' ') && (!p[n] || p[n] == ' ')) return true;
+    }
+    return false;
+}
+/* BGRA texels as RGBA, for a host that will not store BGRA texels in GL_RGBA storage as
+ * APPLE_texture_format_BGRA8888 does (EXT_texture_format_BGRA8888 wants BGRA storage, which then refuses
+ * RGBA sub-images). *FMT becomes GL_RGBA; the texels are copied, in the same unpack layout, into *SWAPPED. */
+static const void *gles_egl_bgra(GLsizei w, GLsizei h, GLenum *fmt, GLenum type, const void *pixels,
+                                 uint8_t **swapped)
+{
+    bool es2 = angle_current && angle_current->es2;
+    *swapped = NULL;
+    if (*fmt != GL_BGRA_EXT || type != GL_UNSIGNED_BYTE) return pixels;
+    if (gles_egl_bgra_in_rgba()) return pixels;
+    *fmt = GL_RGBA;
+    if (!pixels || w <= 0 || h <= 0) return pixels;
+    GLint rl = 0, align = 4, skip_rows = 0, skip_pixels = 0;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+    if (es2) {
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rl);
+        glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
+        glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
+    }
+    size_t stride = ((size_t)(rl > 0 ? rl : w) * 4 + align - 1) / align * align;
+    size_t first = (size_t)skip_rows * stride + (size_t)skip_pixels * 4;
+    uint8_t *out = g_malloc(first + stride * (h - 1) + (size_t)w * 4);
+    for (GLsizei y = 0; y < h; y++) {
+        const uint8_t *s = (const uint8_t *)pixels + first + (size_t)y * stride;
+        uint8_t *d = out + first + (size_t)y * stride;
+        for (GLsizei x = 0; x < w; x++, s += 4, d += 4) {
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+        }
+    }
+    *swapped = out;
+    return out;
+}
+#endif
+
 static void gles_angle_tex_image_2d(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h,
                                     GLint border, GLenum fmt, GLenum type, const void *pixels)
 {
@@ -187,7 +577,12 @@ static void gles_angle_tex_image_2d(GLenum target, GLint level, GLint ifmt, GLsi
     if (fmt == GL_BGRA_EXT && (ifmt == GL_BGRA_EXT || ifmt == 0x93A1 /* GL_BGRA8_EXT */)) ifmt = GL_RGBA;
     if (ifmt == GL_RGBA && (fmt == GL_RGB || fmt == GL_ALPHA ||
                             fmt == GL_LUMINANCE || fmt == GL_LUMINANCE_ALPHA)) ifmt = fmt;
-    glTexImage2D(target, level, ifmt, w, h, border, fmt, type, gles_angle_unpack(w, h, fmt, type, pixels, &tight));
+    const void *px = gles_angle_unpack(w, h, fmt, type, pixels, &tight);
+#ifdef GLES_HOST_EGL
+    g_autofree uint8_t *swapped = NULL;
+    px = gles_egl_bgra(w, h, &fmt, type, px, &swapped);
+#endif
+    glTexImage2D(target, level, ifmt, w, h, border, fmt, type, px);
 }
 #undef glTexImage2D
 #define glTexImage2D gles_angle_tex_image_2d
@@ -200,21 +595,39 @@ static GLboolean gles_angle_IsFramebuffer(GLuint a) { return gles_angle_es2() ? 
 static GLboolean gles_angle_IsRenderbuffer(GLuint a) { return gles_angle_es2() ? glIsRenderbuffer(a) : glIsRenderbufferOES(a); }
 static void gles_angle_GenerateMipmap(GLenum a) { if (gles_angle_es2()) glGenerateMipmap(a); else glGenerateMipmapOES(a); }
 static void gles_angle_GenFramebuffers(GLsizei a, GLuint *b) { if (gles_angle_es2()) glGenFramebuffers(a, b); else glGenFramebuffersOES(a, b); }
-static void gles_angle_BindFramebuffer(GLenum a, GLuint b) { if (gles_angle_es2()) glBindFramebuffer(a, b); else glBindFramebufferOES(a, b); }
+static void gles_angle_BindFramebuffer(GLenum a, GLuint b) { gles_known_fb_bound(a, b); if (gles_angle_es2()) glBindFramebuffer(a, b); else glBindFramebufferOES(a, b); }
 static void gles_angle_FramebufferTexture2D(GLenum a, GLenum b, GLenum c, GLuint d, GLint e)
 {
+    gles_known_fb_attach(a, b);
     if (c == 0x84F5) c = GL_TEXTURE_2D;         /* GL_TEXTURE_RECTANGLE: a 2D texture here (below) */
     if (gles_angle_es2()) glFramebufferTexture2D(a, b, c, d, e); else glFramebufferTexture2DOES(a, b, c, d, e);
 }
 static void gles_angle_GenRenderbuffers(GLsizei a, GLuint *b) { if (gles_angle_es2()) glGenRenderbuffers(a, b); else glGenRenderbuffersOES(a, b); }
 static void gles_angle_BindRenderbuffer(GLenum a, GLuint b) { if (gles_angle_es2()) glBindRenderbuffer(a, b); else glBindRenderbufferOES(a, b); }
 static void gles_angle_RenderbufferStorage(GLenum a, GLenum b, GLsizei c, GLsizei d) { if (gles_angle_es2()) glRenderbufferStorage(a, b, c, d); else glRenderbufferStorageOES(a, b, c, d); }
-static void gles_angle_FramebufferRenderbuffer(GLenum a, GLenum b, GLenum c, GLuint d) { if (gles_angle_es2()) glFramebufferRenderbuffer(a, b, c, d); else glFramebufferRenderbufferOES(a, b, c, d); }
+static void gles_angle_FramebufferRenderbuffer(GLenum a, GLenum b, GLenum c, GLuint d) { gles_known_fb_attach(a, b); if (gles_angle_es2()) glFramebufferRenderbuffer(a, b, c, d); else glFramebufferRenderbufferOES(a, b, c, d); }
 static GLenum gles_angle_CheckFramebufferStatus(GLenum a) { return gles_angle_es2() ? glCheckFramebufferStatus(a) : glCheckFramebufferStatusOES(a); }
-static void gles_angle_DeleteFramebuffers(GLsizei a, const GLuint *b) { if (gles_angle_es2()) glDeleteFramebuffers(a, b); else glDeleteFramebuffersOES(a, b); }
-static void gles_angle_DeleteRenderbuffers(GLsizei a, const GLuint *b) { if (gles_angle_es2()) glDeleteRenderbuffers(a, b); else glDeleteRenderbuffersOES(a, b); }
+static void gles_angle_DeleteFramebuffers(GLsizei a, const GLuint *b) { gles_known_fb_removed(a, b); if (gles_angle_es2()) glDeleteFramebuffers(a, b); else glDeleteFramebuffersOES(a, b); }
+static void gles_angle_DeleteRenderbuffers(GLsizei a, const GLuint *b) { gles_known_fb_deleted(); if (gles_angle_es2()) glDeleteRenderbuffers(a, b); else glDeleteRenderbuffersOES(a, b); }
 static void gles_angle_GetRenderbufferParameteriv(GLenum a, GLenum b, GLint *c) { if (gles_angle_es2()) glGetRenderbufferParameteriv(a, b, c); else glGetRenderbufferParameterivOES(a, b, c); }
-static void gles_angle_GetFramebufferAttachmentParameteriv(GLenum a, GLenum b, GLenum c, GLint *d) { if (gles_angle_es2()) glGetFramebufferAttachmentParameteriv(a, b, c, d); else glGetFramebufferAttachmentParameterivOES(a, b, c, d); }
+static void gles_angle_GetFramebufferAttachmentParameteriv(GLenum a, GLenum b, GLenum c, GLint *d)
+{
+#ifdef GLES_HOST_EGL
+    gles_known_attachment(gles_angle_es2() ? glGetFramebufferAttachmentParameteriv
+                                           : glGetFramebufferAttachmentParameterivOES, a, b, c, d);
+    if (gles_angle_es2()) return;
+#else
+    if (gles_angle_es2()) {
+        glGetFramebufferAttachmentParameteriv(a, b, c, d);
+        return;
+    }
+    glGetFramebufferAttachmentParameterivOES(a, b, c, d);
+#endif
+#ifdef GLES_HOST_EGL
+    /* The Android emulator's ES 1.1 answers a texture's target for its type: nothing is drawn back then. */
+    if (c == 0x8CD0 /* ..._OBJECT_TYPE */ && d && *d == GL_TEXTURE_2D) *d = GL_TEXTURE;
+#endif
+}
 #undef glIsFramebufferOES
 #define glIsFramebufferOES gles_angle_IsFramebuffer
 #undef glIsRenderbufferOES
@@ -261,21 +674,95 @@ static void gles_angle_get_clip_plane(GLenum plane, double *value)
  * preferred format (IMPLEMENTATION_COLOR_READ_FORMAT, OES_read_format in ES1, core in ES3) says which it is:
  * when it is not BGRA, read RGBA and swap R and B in place.
  */
+#ifdef GLES_HOST_EGL
+static bool gles_angle_es2(void);
+static bool gles_egl_has(const char *name);
+static bool gles_egl_reads_bgra(void)
+{
+    CGLContextObj c = angle_current;
+    if (!c) return true;
+    if (!c->reads_bgra) c->reads_bgra = gles_egl_has("GL_EXT_read_format_bgra") ? 1 : -1;
+    return c->reads_bgra > 0;
+}
+#endif
 static void gles_eagl_swap_rb(uint8_t *p, size_t w, size_t rows, size_t stride)
 {
     for (size_t y = 0; y < rows; y++, p += stride) {
+#ifdef GLES_HOST_EGL
+        /* Every presented frame comes through here off Apple: a word at a time, which compilers vectorise
+         * (the byte swap below does about 0.45 ns a pixel on arm64, this 0.12). Little-endian. */
+        for (size_t x = 0; x < w; x++) {
+            uint32_t v;
+            memcpy(&v, p + x * 4, 4);
+            v = (v & 0xff00ff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16;
+            memcpy(p + x * 4, &v, 4);
+        }
+#else
         for (size_t x = 0; x < w; x++) {
             uint8_t t = p[x * 4];
             p[x * 4] = p[x * 4 + 2];
             p[x * 4 + 2] = t;
         }
+#endif
     }
 }
+#ifdef GLES_HOST_EGL
+/* 565 out of a framebuffer that is not 565 (an RGB565 drawable's storage is RGB8 here): Apple and desktop GL
+ * pack it, ES hosts refuse the format pair, so read RGBA and pack, rounding as GL converts. */
+static void gles_egl_read_565(GLint x, GLint y, GLsizei w, GLsizei h, void *dst)
+{
+    GLint rl = 0, align = 4;
+    if (!dst || w <= 0 || h <= 0) return;
+    if (gles_angle_es2()) glGetIntegerv(GL_PACK_ROW_LENGTH, &rl);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+    size_t stride = ((size_t)(rl > 0 ? rl : w) * 2 + align - 1) / align * align;
+    g_autofree uint8_t *rgba = g_try_malloc((size_t)w * h * 4);
+    if (!rgba) return;
+    if (gles_angle_es2()) glPixelStorei(GL_PACK_ROW_LENGTH, 0);  /* tight rows of RGBA */
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glPixelStorei(GL_PACK_ALIGNMENT, align);
+    if (gles_angle_es2()) glPixelStorei(GL_PACK_ROW_LENGTH, rl);
+    for (GLsizei r = 0; r < h; r++) {
+        const uint8_t *p = rgba + (size_t)r * w * 4;
+        uint16_t *d = (uint16_t *)((uint8_t *)dst + (size_t)r * stride);
+        for (GLsizei c = 0; c < w; c++, p += 4) {
+            d[c] = (uint16_t)((p[0] * 31 + 127) / 255 << 11 | (p[1] * 63 + 127) / 255 << 5 | (p[2] * 31 + 127) / 255);
+        }
+    }
+}
+#endif
 static void gles_eagl_ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum type, void *dst)
 {
+#ifdef GLES_HOST_EGL
+    if (fmt == GL_RGB && type == GL_UNSIGNED_SHORT_5_6_5) {
+        GLint pref = 0, pref_type = 0;
+        if (gles_angle_es2() || gles_egl_has("GL_OES_read_format")) {
+            glGetIntegerv(0x8B9B /* GL_IMPLEMENTATION_COLOR_READ_FORMAT */, &pref);
+            glGetIntegerv(0x8B9A /* GL_IMPLEMENTATION_COLOR_READ_TYPE */, &pref_type);
+        }
+        if (pref != GL_RGB || pref_type != GL_UNSIGNED_SHORT_5_6_5) {
+            gles_egl_read_565(x, y, w, h, dst);
+            return;
+        }
+    }
+#endif
     if (fmt == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE) {
         GLint pref = 0;
+#ifdef GLES_HOST_EGL
+        /* An ES 1.1 driver without OES_read_format has no such query (and would raise an error the guest
+         * would see); and BGRA is only known to be readable as bytes when that is the preferred pair.
+         * Without EXT_read_format_bgra it never is: not asked, as the answer costs a wait. */
+        if (!gles_egl_reads_bgra()) {
+        } else if (gles_angle_es2() || gles_egl_has("GL_OES_read_format")) {
+            GLint pref_type = 0;
+            glGetIntegerv(0x8B9B /* GL_IMPLEMENTATION_COLOR_READ_FORMAT */, &pref);
+            glGetIntegerv(0x8B9A /* GL_IMPLEMENTATION_COLOR_READ_TYPE */, &pref_type);
+            if (pref_type != GL_UNSIGNED_BYTE) pref = 0;
+        }
+#else
         glGetIntegerv(0x8B9B /* GL_IMPLEMENTATION_COLOR_READ_FORMAT */, &pref);
+#endif
         if (pref != GL_BGRA_EXT) {
             GLint rl = 0, align = 4;
             glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, dst);
@@ -451,6 +938,10 @@ static void gles_angle_TexSubImage2D(GLenum target, GLint level, GLint x, GLint 
 {
     g_autofree uint8_t *tight = NULL;
     const void *px = gles_angle_unpack(w, h, fmt, type, pixels, &tight);
+#ifdef GLES_HOST_EGL
+    g_autofree uint8_t *swapped = NULL;
+    px = gles_egl_bgra(w, h, &fmt, type, px, &swapped);
+#endif
     GLES_ANGLE_ON_RECT(target, glTexSubImage2D(t_, level, x, y, w, h, fmt, type, px));
 }
 static void gles_angle_CopyTexImage2D(GLenum target, GLint level, GLenum ifmt, GLint x, GLint y,

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Built without Gradle by ../../../run-emulator.sh, which passes min and target SDK to aapt2.
+     Not debuggable, so it runs like a release app (untrusted_app). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.purplish.rulecheck">
+    <application android:label="rulecheck" android:allowBackup="false" android:extractNativeLibs="false">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

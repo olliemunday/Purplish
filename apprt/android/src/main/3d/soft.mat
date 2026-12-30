@@ -1,0 +1,42 @@
+// The whole stage's picture once more, out of focus and faded (Soft.kt): a phone that comes in, and phones that leave the
+// view at its sides. Blur: taps on a spiral, each from a small enough copy of the picture to stand for its surroundings.
+material {
+    name : soft,
+    parameters : [
+        { type : sampler2d, name : picture, precision : medium },
+        { type : float2, name : radius, precision : high },
+        { type : float, name : lod },
+        { type : float2, name : between, precision : high },
+        { type : float3, name : fades }
+    ],
+    vertexDomain : device,
+    shadingModel : unlit,
+    blending : opaque,
+    depthWrite : false,
+    depthCulling : false,
+    culling : none,
+    variantFilter : [ skinning, stereo, vsm, fog, shadowReceiver, ssr ]
+}
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        highp vec2 at = getNormalizedViewportCoord().xy;
+        vec3 c = vec3(0.0);
+        if (materialParams.radius.x > 0.0) {
+            float all = 0.0;
+            for (int i = 0; i < 24; i++) {
+                float r = 2.2 * sqrt((float(i) + 0.5) / 24.0);   // in standard deviations
+                float a = float(i) * 2.39996;
+                float w = exp(-0.5 * r * r);
+                c += w * textureLod(materialParams_picture, at + materialParams.radius * r * vec2(cos(a), sin(a)), materialParams.lod).rgb;
+                all += w;
+            }
+            c /= all;
+        } else {
+            c = textureLod(materialParams_picture, at, 0.0).rgb;
+        }
+        float fade = at.x < materialParams.between.x ? materialParams.fades.x
+            : at.x > materialParams.between.y ? materialParams.fades.z : materialParams.fades.y;
+        material.baseColor = vec4(c * fade, 1.0);
+    }
+}

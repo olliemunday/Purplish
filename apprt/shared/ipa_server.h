@@ -38,6 +38,16 @@ bool ipa_macho_armv6_only(const std::string& path);
 // read: iOS then decides), else a message for the user ("<App> needs iOS 6.0 or later. This iPhone runs iOS 5.1.1.").
 std::string ipa_check_min_os(const std::string& path, const std::string& os_version);
 
+// The guest's processor, for ipa_check_binary.
+enum class IpaCpu { armv6, armv7, armv7s, arm64 };   // arm64: the 32-bit ones too
+// Whether this guest can run the app's program: "" when it can (or it cannot be told: iOS then decides), else a
+// message for the user (an encrypted App Store copy, or no slice for this processor). The program is unpacked into
+// scratch_dir for the look, and removed again.
+std::string ipa_check_binary(const std::string& path, IpaCpu cpu, const std::string& scratch_dir);
+
+// ProductVersion of the system under `rootfs` ("6.1.4"), "" if it cannot be read.
+std::string ipa_guest_os_version(const std::string& rootfs);
+
 // Reads an IPA's Payload/*.app/Info.plist (and its biggest icon PNG when `icon` is given). False if it is no app.
 bool ipa_read_info(const std::string& path, std::string* bundle_id, std::string* version, std::string* title,
                    std::vector<uint8_t>* icon);

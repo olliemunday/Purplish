@@ -8,6 +8,7 @@
 //
 // Hook-up: gles/README.md. License: GPL-2.0-or-later (vendored from qemu-ios, vendor/COPYING).
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -22,6 +23,8 @@ struct GuestMemory {
     // The pointer must stay valid while the page stays mapped: the renderer keeps it for the
     // lifetime of an IOSurface binding (like a GPU MMU) and writes frames through it.
     void* (*translate)(void* opaque, uint32_t va, bool write) = nullptr;
+    // True once the calling guest task is being killed (ends a wait while the app is not active).
+    const std::atomic<bool>* killed = nullptr;
     // The memory behind this task's IOSurface mapping at [va, va + len) (id: the surface, 0 to find it by the
     // address), with a reference that keeps it until unhold, as the GPU's own mapping does whatever the app
     // releases. *host is va's byte, contiguous for len; *serial names that memory and is never used again.
@@ -86,3 +89,5 @@ public:
 // iOS (EAGL host) only: 0 while the app is not active (handle_call blocks, in-flight calls drain and
 // glFinish), 1 when active again. Call from the app's lifecycle notifications on the main thread.
 extern "C" void gles_host_set_app_active(int active);
+// Wake the calls blocked by the above, after a task was marked killed (GuestMemory::killed).
+extern "C" void gles_host_wake_gate();

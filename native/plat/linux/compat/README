@@ -1,0 +1,5 @@
+Stand-ins for Apple headers, on the include path of our targets only when the host is not Apple.
+Darwin values, written for what the core uses. Darwin-only *functions* and host-facing flags
+(SO_NOSIGPIPE, F_GETPATH, XATTR_NOFOLLOW, MADV_FREE_REUSABLE ...) are deliberately absent: they
+must fail to compile so the owner of the file replaces them (guest values: kern/guest_abi.h).
+Owner: T03, then the lead.

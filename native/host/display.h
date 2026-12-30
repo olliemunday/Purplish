@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+namespace gfx { struct GpuFrame; }
+
 namespace host {
 
 enum class TouchPhase { Began, Moved, Ended };
@@ -56,6 +58,8 @@ public:
     // The guest panel changed size (iOS 6 live switch): later present() calls carry frames of the new size.
     virtual void resize(int width, int height) {}
     virtual void present(const uint32_t* pixels, int stridePixels) = 0;
+    // The same with a frame still on the GPU (gfx/gpu_frame.h). False: not taken, present() it.
+    virtual bool presentFrame(const std::shared_ptr<gfx::GpuFrame>&) { return false; }
     // Write the latest frame as PNG. Any thread. Returns false on failure.
     virtual bool savePNG(const std::string& path) = 0;
     // Run the AppKit loop on the main thread until quit() (no-op in headless mode).

@@ -3,7 +3,10 @@
 // a jailbreak needs. Bootstrap: Legacy-iOS-Kit's freeze.tar.gz (Cydia 1.1.30, apt, dpkg, bash, coreutils...), the
 // one it installs for its iOS 6 jailbreaks. Pinned to a commit and checked by SHA-256.
 #include "ipsw.h"
-#include <CommonCrypto/CommonDigest.h>
+#include "../plat/crypto.h"
+#ifndef __APPLE__
+#include "../kern/vfs_nfd.h"
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -36,14 +39,13 @@ static std::string hex(const uint8_t* p, size_t n) {
 static bool sha256_file(const std::string& path, std::string* out) {
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
-    CC_SHA256_CTX c;
-    CC_SHA256_Init(&c);
+    plat::crypto::Sha256 c;
     std::vector<uint8_t> buf(1 << 20);
     size_t n;
-    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) CC_SHA256_Update(&c, buf.data(), (CC_LONG)n);
+    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) c.update(buf.data(), n);
     fclose(f);
-    uint8_t md[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(md, &c);
+    uint8_t md[plat::crypto::kSha256Len];
+    c.final(md);
     *out = hex(md, sizeof md);
     return true;
 }
@@ -60,21 +62,20 @@ bool fetch_bootstrap(const Bootstrap& b, const std::string& src, const std::stri
     std::string part = dest + ".part";
     FILE* f = fopen(part.c_str(), "wb");
     if (!f) { *err = "bootstrap: cannot write " + part + ": " + strerror(errno); return false; }
-    CC_SHA256_CTX c;
-    CC_SHA256_Init(&c);
+    plat::crypto::Sha256 c;
     std::vector<uint8_t> buf(1 << 20);
     for (uint64_t off = 0; off < total;) {
         size_t n = (size_t)std::min<uint64_t>(buf.size(), total - off);
         if (!dev->read(off, buf.data(), n)) { fclose(f); unlink(part.c_str()); *err = "bootstrap: download failed"; return false; }
-        CC_SHA256_Update(&c, buf.data(), (CC_LONG)n);
+        c.update(buf.data(), n);
         fwrite(buf.data(), 1, n, f);
         off += n;
         if (progress && !progress(off, total)) { fclose(f); unlink(part.c_str()); *err = "cancelled"; return false; }
     }
     bool wok = fflush(f) == 0;
     fclose(f);
-    uint8_t md[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(md, &c);
+    uint8_t md[plat::crypto::kSha256Len];
+    c.final(md);
     if (!wok) { unlink(part.c_str()); *err = "bootstrap: write failed"; return false; }
     if (hex(md, sizeof md) != b.sha256) { unlink(part.c_str()); *err = "bootstrap: SHA-256 mismatch"; return false; }
     if (rename(part.c_str(), dest.c_str()) != 0) { *err = "bootstrap: " + std::string(strerror(errno)); return false; }
@@ -286,6 +287,9 @@ void install_toolchain_links(const std::string& overlay) {
 }
 
 JailbreakResult install_installer(const std::string& zip, const std::string& overlay) {
+#ifndef __APPLE__
+    FixedUmask mask;
+#endif
     JailbreakResult r;
     struct stat st;
     if (stat(overlay.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) { r.error = "no overlay at " + overlay; return r; }
@@ -296,7 +300,11 @@ JailbreakResult install_installer(const std::string& zip, const std::string& ove
     for (const auto& e : z.entries()) {
         const std::string& n = e.name;
         if (n.compare(0, 14, "Installer.app/") != 0 || n.find("..") != std::string::npos) { r.skipped++; continue; }
+#ifdef __APPLE__
         std::string dest = apps + "/" + n;
+#else
+        std::string dest = apps + "/" + kern::hfs_name(n);   // names are stored decomposed, as the guest's (kern/vfs.cpp)
+#endif
         if (n.back() == '/') {
             if (mkdir(dest.c_str(), 0755) != 0 && errno != EEXIST) r.errors++;
             else r.dirs++;
@@ -356,6 +364,9 @@ static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, 
         uint64_t size = octal(h + 124, 12);
         char type = h[156];
         size_t data = off + 512;
+#ifndef __APPLE__
+        if (size > tar.size()) return "tar: truncated";   // so that data + size cannot wrap
+#endif
         if (data + size > tar.size()) return "tar: truncated";
         off = data + ((size + 511) & ~(uint64_t)511);
         if (progress) progress(off, tar.size());
@@ -375,6 +386,9 @@ static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, 
                 if (sp == std::string::npos) break;
                 size_t len = (size_t)atol(recs.c_str() + i);
                 if (!len || i + len > recs.size()) break;
+#ifndef __APPLE__   // a record covers at least its "len " and newline, and cannot send the position backwards
+                if (len > recs.size() - i || len < sp - i + 2) break;
+#endif
                 std::string kv = recs.substr(sp + 1, i + len - sp - 2);
                 if (type == 'x' && kv.rfind("path=", 0) == 0) longname = kv.substr(5);
                 if (type == 'x' && kv.rfind("linkpath=", 0) == 0) longlink = kv.substr(9);
@@ -389,6 +403,9 @@ static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, 
         std::string rel;
         if (!clean_name(name, &rel)) { R.skipped++; continue; }
         if (rel.empty()) continue;
+#ifndef __APPLE__
+        rel = kern::hfs_name(rel);   // names are stored decomposed, as the guest's (kern/vfs.cpp)
+#endif
         if (rel == "/dev" || rel.rfind("/dev/", 0) == 0) { R.skipped++; continue; }   // devfs is the emulator's
         // Patcyh needs firmware >= 8.3: on iOS 6 Cydia's first run asks to remove it. Legacy-iOS-Kit drops it below
         // 8.3 too (its files, its dpkg/info, its status entry: below). From 8.3 uikittools depends on it.
@@ -417,6 +434,9 @@ static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, 
             case '1': {   // hard link: a copy of the earlier member
                 std::string lrel, lpar;
                 if (!clean_name(link, &lrel) || lrel.empty()) { R.errors++; break; }
+#ifndef __APPLE__
+                lrel = kern::hfs_name(lrel);
+#endif
                 size_t ls = lrel.rfind('/');
                 if (have == S_IFDIR || have == S_IFLNK || !resolve_dir(L, lrel.substr(0, ls), &lpar)) { R.skipped++; break; }
                 std::string src;
@@ -446,6 +466,9 @@ static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, 
 }
 
 JailbreakResult install_bootstrap(const JailbreakOptions& o) {
+#ifndef __APPLE__
+    FixedUmask mask;
+#endif
     JailbreakResult R;
     auto fail = [&](const std::string& e) { R.error = e; return R; };
     Layers L{o.rootfs, o.overlay};
@@ -477,7 +500,11 @@ JailbreakResult install_bootstrap(const JailbreakOptions& o) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"
         static const unsigned char kApt[] = {
+#ifdef PURPLISH_APT7_INC   // off Apple: clang 18 has no #embed (ipsw/CMakeLists.txt)
+#include PURPLISH_APT7_INC
+#else
 #embed "bootstrap/apt7-lib_0.7.25.3-16.tar.gz"
+#endif
         };
 #pragma clang diagnostic pop
         std::vector<uint8_t> apt;

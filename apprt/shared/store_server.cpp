@@ -5,10 +5,21 @@
 #include "ipsw.h"
 #include <sqlite3.h>
 #include <zlib.h>
+// Apple hosts read plists with CoreFoundation and draw with CoreGraphics; elsewhere plat/plist.h and
+// store_server.art.inc. PURPLISH_SERVERS_PORTABLE builds the second form on the Mac, to compare the two.
+#if defined(__APPLE__) && !defined(PURPLISH_SERVERS_PORTABLE)
+#define SERVERS_CF 1
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
 #include <ImageIO/ImageIO.h>
+#else
+#include "plat/plist.h"
+#endif
+#include <ctype.h>
+#include <limits.h>
+#include <memory>
+#include <stdlib.h>
 #include <dirent.h>
 #include <math.h>
 #include <stdio.h>
@@ -87,6 +98,13 @@ std::string url_enc(const std::string& s) {
     return o;
 }
 std::string lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
+
+// The catalogue is a file from elsewhere: its ids name cache files only if they stay in the folder, and its URLs are
+// fetched only if they are web URLs.
+bool safe_name(const std::string& s) {
+    return !s.empty() && s[0] != '.' && s.size() < 200 && s.find('/') == std::string::npos && s.find('\0') == std::string::npos;
+}
+bool web_url(const std::string& u) { return u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0; }
 
 // ---- catalog ----
 // Two sources: the IPAs in the Store folder (installable as they are), and the AppArchive catalog (catalog.db in the
@@ -174,7 +192,8 @@ std::vector<App> ipa_apps(std::map<long long, std::vector<uint8_t>>* icons) {
         a.desc = a.title + " is installable: it comes from the Store folder of the Purplish app (Files > Purplish > Store).";
         a.whatsnew = "Version " + a.version + ".";
         char d[16];
-        strftime(d, sizeof d, "%Y-%m-%d", gmtime(&st.st_mtime));
+        struct tm tm;
+        strftime(d, sizeof d, "%Y-%m-%d", gmtime_r(&st.st_mtime, &tm));
         a.released = d;
         if (icons && !c.icon.empty()) (*icons)[a.id] = c.icon;
         v.push_back(a);
@@ -486,7 +505,7 @@ bool read_file(const std::string& p, std::string* out) {
 }
 // The app's 57 px icon from AppArchiveIcons (disk cache; empty = none).
 std::string db_icon(const App& a) {
-    if (a.icon_id.empty()) return "";
+    if (!safe_name(a.icon_id)) return "";
     static std::mutex m;
     static std::map<std::string, time_t> failed;
     std::string dir = cache_dir("icons"), p = dir + "/" + a.icon_id + ".png", png;
@@ -511,6 +530,7 @@ std::string db_icon(const App& a) {
 
 // ---- generated artwork (PNG via CoreGraphics; cached) ----
 std::map<std::string, std::string> g_png;   // url path -> PNG bytes (under g_mu)
+#ifdef SERVERS_CF
 
 CGColorRef rgb(CGColorSpaceRef cs, unsigned c, double a = 1) {
     CGFloat v[4] = {((c >> 16) & 255) / 255.0, ((c >> 8) & 255) / 255.0, (c & 255) / 255.0, a};
@@ -613,6 +633,7 @@ std::string icon_png(const App& a, int size) {
     c.text(a.glyph, size * 0.55, 0xffffff, size / 2.0, size / 2.0);
     return c.png();
 }
+#endif   // SERVERS_CF
 // -- Period App Store listings: description and screenshot links from Apple's own App Store pages as the Wayback
 // Machine saved them (tools/store/meta2012.py: store_meta, store_shots). Screenshots are fetched from the Wayback
 // Machine when first shown and kept on disk.
@@ -663,10 +684,11 @@ Period period_meta(const App& a) {
     return L;
 }
 
+#ifdef SERVERS_CF
 // A period screenshot as the store shows it: portrait (landscape shots turned), at most 640 wide.
 std::string period_shot_png(const Shot& sh) {
     std::string raw;
-    if (ipsw::http_fetch(sh.url, &raw, "PurplishStore/1.0") != 200 || raw.empty()) return "";
+    if (!web_url(sh.url) || ipsw::http_fetch(sh.url, &raw, "PurplishStore/1.0") != 200 || raw.empty()) return "";
     CFDataRef data = CFDataCreate(nullptr, (const UInt8*)raw.data(), (CFIndex)raw.size());
     CGImageSourceRef src = CGImageSourceCreateWithData(data, nullptr);
     CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, nullptr) : nullptr;
@@ -737,10 +759,12 @@ std::string banner_png(const App& a, int n, const std::vector<uint8_t>* own_icon
     return c.png();
 }
 
+#endif   // SERVERS_CF
 // Tab bar glyphs: alpha masks (the tab bar tints them). 60x60 = 30 pt @2x.
 // Apple's own tab art, read at run time from an older firmware on this machine (iOS 2-4 App Stores carry it; from
 // iOS 5 it came from Apple's servers, so 6.x has none). Never bundled. These PNGs are Xcode-crushed (CgBI: raw
 // deflate, BGRA premultiplied), which ImageIO on the host refuses, so they are decoded here.
+#ifdef SERVERS_CF
 CGImageRef cgbi_image(const std::string& path, CGRect* ink = nullptr) {
     std::string d;
     if (!read_file(path, &d) || d.size() < 8 || memcmp(d.data(), "\x89PNG", 4) != 0) return nullptr;
@@ -803,6 +827,7 @@ CGImageRef cgbi_image(const std::string& path, CGRect* ink = nullptr) {
     CGDataProviderRelease(dp); CFRelease(data); CGColorSpaceRelease(cs);
     return img;
 }
+#endif   // SERVERS_CF
 std::string system_tab_dir() {   // first firmware here whose App Store has the art
     static std::mutex m;
     static std::string found, searched_in;
@@ -830,6 +855,7 @@ std::string system_tab_dir() {   // first firmware here whose App Store has the 
     if (!found.empty()) fprintf(stderr, "[store] tab art from %s\n", found.c_str());
     return found;
 }
+#ifdef SERVERS_CF
 // v: d (tab bar), s (selected: blue), m (More list), ms (More list, selected).
 std::string system_tab_png(const std::string& name, const std::string& v) {
     const char* f = name == "featured" ? "Featured" : name == "charts" ? "TopApps" : name == "search" ? "Search"
@@ -938,6 +964,10 @@ std::string tab_png(const std::string& name, const std::string& v) {
     CGContextRestoreGState(g);
     return c.png();
 }
+
+#else
+#include "store_server.art.inc"
+#endif   // SERVERS_CF
 
 std::string cached_png(const std::string& key, const std::function<std::string()>& make) {
     { std::lock_guard<std::mutex> lk(g_mu); auto it = g_png.find(key); if (it != g_png.end()) return it->second; }
@@ -1544,8 +1574,9 @@ std::string search_cards_html(const std::vector<App>& hits, const std::string& b
     return html_page("Search", s, js);
 }
 
-// A value from the buy request body (plist dict, else form-encoded).
-std::string body_param(const std::string& body, const char* key) {
+// The buy request body as a property list: the value of a key, when it is a dictionary with a number or string there.
+#ifdef SERVERS_CF
+std::string plist_param(const std::string& body, const char* key) {
     std::string out;
     CFDataRef d = CFDataCreate(nullptr, (const UInt8*)body.data(), (CFIndex)body.size());
     CFPropertyListRef p = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListImmutable, nullptr, nullptr);
@@ -1561,6 +1592,54 @@ std::string body_param(const std::string& body, const char* key) {
         }
     }
     if (p) CFRelease(p);
+    return out;
+}
+long long plist_adam_id(const std::string& body) {
+    CFDataRef d = CFDataCreate(nullptr, (const UInt8*)body.data(), (CFIndex)body.size());
+    CFPropertyListRef p = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListImmutable, nullptr, nullptr);
+    CFRelease(d);
+    long long id = 0;
+    if (p && CFGetTypeID(p) == CFDictionaryGetTypeID()) {
+        CFTypeRef v = CFDictionaryGetValue((CFDictionaryRef)p, CFSTR("salableAdamId"));
+        if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberLongLongType, &id);
+        else if (v && CFGetTypeID(v) == CFStringGetTypeID()) id = CFStringGetIntValue((CFStringRef)v);
+    }
+    if (p) CFRelease(p);
+    return id;
+}
+#else
+using PValue = plat::plist::Value;
+// CFNumberGetValue's long long of a number; false for anything else.
+bool plist_number(const PValue& v, long long* n) {
+    if (v.is(PValue::Type::Integer)) *n = v.i;
+    else if (v.is(PValue::Type::Real)) *n = v.r != v.r ? 0 : v.r >= 9.2e18 ? LLONG_MAX : v.r <= -9.2e18 ? LLONG_MIN : (long long)v.r;
+    else return false;
+    return true;
+}
+std::string plist_param(const std::string& body, const char* key) {
+    PValue root;
+    if (!plat::plist::parse(body.data(), body.size(), &root)) return "";
+    const PValue* v = root.get(key);
+    if (!v) return "";
+    if (long long n = 0; plist_number(*v, &n)) return num(n);
+    // As with CFStringGetCString into 256 bytes: nothing for a longer string, and it ends at a NUL.
+    return v->is(PValue::Type::String) && v->s.size() < 256 ? std::string(v->s.c_str()) : std::string();
+}
+long long plist_adam_id(const std::string& body) {
+    PValue root;
+    if (!plat::plist::parse(body.data(), body.size(), &root)) return 0;
+    const PValue* v = root.get("salableAdamId");
+    if (!v) return 0;
+    long long n = 0;
+    if (plist_number(*v, &n)) return n;
+    // CFStringGetIntValue: a 32-bit leading number, saturated.
+    return v->is(PValue::Type::String) ? std::min<long long>(INT_MAX, std::max<long long>(INT_MIN, strtoll(v->s.c_str(), nullptr, 10))) : 0;
+}
+#endif
+
+// A value from the buy request body (plist dict, else form-encoded).
+std::string body_param(const std::string& body, const char* key) {
+    std::string out = plist_param(body, key);
     if (out.empty()) {
         std::string k = std::string(key) + "=";
         for (size_t at = body.find(k); at != std::string::npos; at = body.find(k, at + 1))
@@ -1574,16 +1653,7 @@ std::string body_param(const std::string& body, const char* key) {
 }
 
 long long parse_adam_id(const std::string& body) {
-    CFDataRef d = CFDataCreate(nullptr, (const UInt8*)body.data(), (CFIndex)body.size());
-    CFPropertyListRef p = CFPropertyListCreateWithData(nullptr, d, kCFPropertyListImmutable, nullptr, nullptr);
-    CFRelease(d);
-    long long id = 0;
-    if (p && CFGetTypeID(p) == CFDictionaryGetTypeID()) {
-        CFTypeRef v = CFDictionaryGetValue((CFDictionaryRef)p, CFSTR("salableAdamId"));
-        if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberLongLongType, &id);
-        else if (v && CFGetTypeID(v) == CFStringGetTypeID()) id = CFStringGetIntValue((CFStringRef)v);
-    }
-    if (p) CFRelease(p);
+    long long id = plist_adam_id(body);
     if (!id) {   // form-encoded fallback
         size_t k = body.find("salableAdamId=");
         if (k != std::string::npos) id = atoll(body.c_str() + k + 14);
@@ -1594,7 +1664,8 @@ long long parse_adam_id(const std::string& body) {
 std::string iso_now() {
     time_t now = time(nullptr);
     char ts[32];
-    strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
+    struct tm tm;
+    strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", gmtime_r(&now, &tm));
     return ts;
 }
 
@@ -1770,8 +1841,8 @@ void store_handle(const std::string& method, const std::string& path, const std:
         if (!find_app(atoll(p.c_str() + 4), &a, nullptr, query_get(query, "row"))) return;
         r->type = "application/octet-stream";
         if (!a.ipa.empty()) { r->code = 200; r->file = a.ipa; return; }
-        if (a.url.empty()) return;
-        std::string dir = cache_dir("ipa"), file = dir + "/" + a.app_row + ".ipa";
+        if (!web_url(a.url)) return;
+        std::string dir = safe_name(a.app_row) ? cache_dir("ipa") : std::string(), file = dir + "/" + a.app_row + ".ipa";
         struct stat st;
         if (!dir.empty() && stat(file.c_str(), &st) == 0) { r->code = 200; r->file = file; return; }
         // Not cached: stream it from the archive while writing the cache (renamed into place once complete).
@@ -1799,7 +1870,18 @@ void store_handle(const std::string& method, const std::string& path, const std:
             if (tee->f && off == tee->done) {
                 fwrite(buf, 1, len, tee->f);
                 tee->done += len;
-                if (tee->done == size) { fclose(tee->f); tee->f = nullptr; rename(tee->part.c_str(), tee->file.c_str()); }
+                if (tee->done == size) {
+                    fclose(tee->f);
+                    tee->f = nullptr;
+                    // Kept for later installs only if it opens: a source that states a wrong size would otherwise
+                    // leave a cut-off file that every retry is given. An IPA's directory is at its end.
+                    std::string id;
+                    if (ipa_read_info(tee->part, &id, nullptr, nullptr, nullptr)) rename(tee->part.c_str(), tee->file.c_str());
+                    else {
+                        fprintf(stderr, "[store] %s: not a complete IPA, not kept (wrong size at the source?)\n", tee->file.c_str());
+                        unlink(tee->part.c_str());
+                    }
+                }
             }
             return true;
         };
@@ -1844,6 +1926,6 @@ void store_handle(const std::string& method, const std::string& path, const std:
             else if (kind == "banner") png = cached_png(p, [&] { return banner_png(a, sub, own.empty() ? nullptr : &own); });
         }
         if (png.empty()) return;
-        return ok(r, "image/png", png);
+        return ok(r, png.compare(0, 2, "\xff\xd8") == 0 ? "image/jpeg" : "image/png", png);
     }
 }

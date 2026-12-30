@@ -20,7 +20,17 @@
 #include <pthread.h>
 #endif
 
+#include "plat/clock.h"
+#include "plat/thread.h"
 #include "gfx.h"
+#include "gpu_frame.h"
+#ifdef __APPLE__
+#define SURF_UNVIEW(p, n) munmap(p, n)
+#else
+#include "plat/alias.h"
+#include "plat/platform.h"
+#define SURF_UNVIEW(p, n) plat::alias_unmap(p, n)
+#endif
 #include "host/perf.h"
 #include "kern/qos.h"
 
@@ -55,7 +65,7 @@ Gfx::Gfx(Config c) : cfg(std::move(c)), screen(cfg.width * cfg.height, 0xff00000
     if (e ? atoi(e) != 0 : kPaceDefault) scan_ = std::make_unique<Scanout>(this);
     if (cfg.v1)
         v1scan_ = std::thread([this] {
-            pthread_setname_np("v1-scanout");
+            plat::set_thread_name("v1-scanout");
             // The display controller scans the swapped layers out every refresh, so pixels the render
             // server writes after SwapEnd still reach the screen. Before the first swap: the framebuffer (id 1).
             Layer fb[3] = {};
@@ -160,9 +170,7 @@ struct Gfx::Scanout {
         return true;
     }
     void run() {
-#ifdef __APPLE__
-        pthread_setname_np("scanout");
-#endif
+        plat::set_thread_name("scanout");
         kern::qos::host_thread_ui("scanout");
         std::unique_lock<std::mutex> lk(m);
         for (;;) {
@@ -225,7 +233,7 @@ std::pair<uint64_t, uint64_t> Gfx::now() {
 #else
     static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t; mach_timebase_info(&t); return t; }();
 #endif
-    return {mach_absolute_time(), (uint64_t)(1e9 * tb.denom / tb.numer)};
+    return {plat::ticks(), (uint64_t)(1e9 * tb.denom / tb.numer)};
 }
 
 std::shared_ptr<Surface> Gfx::find(uint32_t id) {
@@ -316,9 +324,16 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
             uint32_t total = px + hp;
             if (s.yuvShadow && total <= kYuvShadowOff) total = kYuvShadowOff + ((s.width * s.height * 4 + hp - 1) & ~(hp - 1));
             else s.yuvShadow = false;
+#ifdef __APPLE__
             void* p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
             if (p == MAP_FAILED) return false;
             s.hostMem = std::shared_ptr<uint8_t>((uint8_t*)p, [total](uint8_t* q) { munmap(q, total); });
+#else   // an alias source (map_shared below) must be shared memory, in whole host pages
+            total = (total + (uint32_t)plat::page_size() - 1) & ~((uint32_t)plat::page_size() - 1);
+            void* p = plat::alias_alloc(total);
+            if (!p) return false;
+            s.hostMem = std::shared_ptr<uint8_t>((uint8_t*)p, [total](uint8_t* q) { plat::alias_unmap(q, total); });
+#endif
             s.hostSize = total;
             s.stateOff = px;
             s.serial = ++g_serial;
@@ -354,10 +369,10 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
         mu.unlock();
         void* p = host->alias_range(s.address, wsize, &hlen, &delta);
         mu.lock();
-        if (s.owner != host) { if (p) munmap(p, hlen); return false; }   // the wrapping task went away meanwhile
-        if (p && s.wrapAlias) munmap(p, hlen);   // mapped by someone else meanwhile
+        if (s.owner != host) { if (p) SURF_UNVIEW(p, hlen); return false; }   // the wrapping task went away meanwhile
+        if (p && s.wrapAlias) SURF_UNVIEW(p, hlen);   // mapped by someone else meanwhile
         else if (p) {
-            s.wrapAlias = std::shared_ptr<uint8_t>((uint8_t*)p, [hlen](uint8_t* q) { munmap(q, hlen); });
+            s.wrapAlias = std::shared_ptr<uint8_t>((uint8_t*)p, [hlen](uint8_t* q) { SURF_UNVIEW(q, hlen); });
             s.wrapAliasLen = hlen;
             s.wrapDelta = delta;
             s.serial = ++g_serial;
@@ -709,6 +724,8 @@ uint32_t paceSerial(const Surface& s) {
 }
 
 void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
+    // Before the compose otherwise, which may not need the pixels (gpu_frame.h).
+    if (cfg.sync_surface || !cfg.present_frame) settle_presents();
     perf::swap_begin();
 #ifndef IOS_USER_COOPERATIVE
     kern::qos::note_swap();   // R5b: the composing task (backboardd / SpringBoard) goes user-interactive
@@ -855,6 +872,24 @@ void Gfx::composeLayers(const Layer* cur, uint32_t bg, bool timed) {
         }
         if (!why) directPx = reinterpret_cast<const uint32_t*>(direct.hostBase() + direct.offset);
     }
+    if (directPx && !kVerify && cfg.present_frame && gles_frame_at) {
+        if (auto f = gles_frame_at(reinterpret_cast<const uint8_t*>(directPx), cfg.width, cfg.height)) {
+            bool taken;
+            if (timed) perf::swap_composed();
+            {
+                std::lock_guard<std::mutex> lk(screenMu);
+                taken = cfg.present_frame(f);
+                if (taken) frames++;
+            }
+            if (taken) {
+                if (perf::on) { perf::pace_note(2, (uint32_t)(cur[0].id & 0xffffff)); perf::pace_swap_slow(paceSerial(direct)); }
+                if (timed) perf::swap_presented();
+                ++nDirect;
+                return;
+            }
+        }
+    }
+    settle_presents();
     if (directPx && !kVerify) {
         if (perf::on) { perf::pace_note(2, (uint32_t)(cur[0].id & 0xffffff)); perf::pace_swap_slow(paceSerial(direct)); }
         if (timed) perf::swap_composed();

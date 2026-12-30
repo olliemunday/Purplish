@@ -1,3 +1,4 @@
+#include "plat/clock.h"
 #include "kern/sync.h"
 
 #include "kern/host_time.h"
@@ -10,6 +11,10 @@
 #include "kern/ipc/mig.h"
 #include "kern/kernel.h"
 #include "kern/timerq.h"
+
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 namespace kern {
 
@@ -58,8 +63,26 @@ static void sem_signal(Kernel& k, Semaphore* s, bool all) {
 }
 
 // Returns KERN_SUCCESS, KERN_OPERATION_TIMED_OUT or KERN_ABORTED.
+// Linux lets a thread's timers run 50 us late, to wake the CPU less often; a device's end on time. A thread that
+// naps for a few milliseconds at a time (a game waiting for its next frame) gets them on time, from its first such
+// nap on; all others keep the allowance.
+static inline void exact_naps(Clock::duration left) {
+#ifdef __linux__
+    static thread_local bool set = false;
+    if (set || left > std::chrono::milliseconds(4)) return;
+    set = true;
+    prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0);
+#else
+    (void)left;
+#endif
+}
+
 static int32_t sem_wait(Kernel& k, Task& t, Semaphore* s, std::unique_lock<std::mutex>& lk, bool timed, Clock::time_point deadline) {
-    if (timed && s->count <= 0 && deadline <= Clock::now()) return KERN_OPERATION_TIMED_OUT;
+    if (timed && s->count <= 0) {
+        const auto left = deadline - Clock::now();
+        if (left <= Clock::duration::zero()) return KERN_OPERATION_TIMED_OUT;
+        exact_naps(left);
+    }
 #ifdef IOS_USER_COOPERATIVE
     // A parked waiter stays counted (semaphore_signal_all adds it); a restart does not count it
     // again; the thread dying or leaving for another call undoes it (RestartState).
@@ -140,8 +163,16 @@ int32_t sem_trap(Kernel& k, int num, std::unique_lock<std::mutex>& lk) {
     return KERN_FAILURE;
 }
 
+// misd (Internet sharing) starts at boot with sleep(5) when no request is queued yet, to stay out
+// of the way of a slow boot. SpringBoard then asks it a question before the lock screen and waits for the answer. A
+// device gets there after the 5 seconds; here SpringBoard is ready after 3 and stood still for the rest. misd
+// skips the sleep itself when a request is already queued, so ending it at once is a path it has.
+static bool is_boot_delay(const Task& t, int64_t sec, int32_t nsec) {
+    return sec == 5 && nsec == 0 && t.exe == "/usr/libexec/misd";
+}
+
 int semwait_signal(Kernel& k, uint32_t cond, uint32_t mutex, bool timeout, bool relative, int64_t sec, int32_t nsec) {
-    std::unique_lock<std::mutex> lk(k.ipc.mu);
+    ipc::BriefLock lk(k.ipc.mu);
     Task& t = k.task();
     Semaphore* cs = cond ? sem_of(t, cond) : nullptr;
     Semaphore* ms = mutex ? sem_of(t, mutex) : nullptr;
@@ -153,6 +184,7 @@ int semwait_signal(Kernel& k, uint32_t cond, uint32_t mutex, bool timeout, bool 
     Clock::time_point d{};
     if (timeout) {
         if (relative) {
+            if (is_boot_delay(t, sec, nsec)) return ETIMEDOUT;
             d = Clock::now() + std::chrono::seconds(sec) + std::chrono::nanoseconds(nsec);
         } else {
             struct timeval tv;
@@ -190,7 +222,7 @@ TimerService::TimerService(Kernel& k) : k_(k) { th_ = timerq::service("mk_timer"
 
 TimerService::~TimerService() {
     {
-        std::lock_guard<std::mutex> g(k_.ipc.mu);
+        ipc::BriefLock g(k_.ipc.mu);
         quit_ = true;
     }
     cv_.notify_all();
@@ -203,9 +235,9 @@ static uint64_t ticks_to_ns(uint64_t t) {
 }
 
 void TimerService::loop() {
-    std::unique_lock<std::mutex> lk(k_.ipc.mu);
+    ipc::BriefLock lk(k_.ipc.mu);
     while (!quit_) {
-        uint64_t now = mach_absolute_time();
+        uint64_t now = plat::ticks();
         uint64_t next = UINT64_MAX;
         if (deliver_due(now, next)) continue;
         if (next == UINT64_MAX) cv_.wait(lk);
@@ -260,10 +292,10 @@ int32_t TimerService::arm(Task& t, uint32_t name, uint64_t deadline) {
     cv_.notify_all();
 #ifdef IOS_USER_COOPERATIVE
     // S9: one scheduler timer per arm (mach ticks = steady ns on web). A stale one finds nothing due.
-    timerq::run_at(deadline, mach_absolute_time, [this](uint64_t) -> uint64_t {
-        std::lock_guard<std::mutex> g(k_.ipc.mu);
+    timerq::run_at(deadline, plat::ticks, [this](uint64_t) -> uint64_t {
+        ipc::BriefLock g(k_.ipc.mu);
         uint64_t next = UINT64_MAX;
-        deliver_due(mach_absolute_time(), next);
+        deliver_due(plat::ticks(), next);
         return 0;
     });
 #endif
@@ -274,7 +306,7 @@ std::string TimerService::describe(const ipc::Port* p) const {
     auto it = timers_.find(const_cast<ipc::Port*>(p));
     if (it == timers_.end()) return "";
     if (!it->second.armed) return " idle";
-    const uint64_t now = mach_absolute_time(), d = it->second.deadline;
+    const uint64_t now = plat::ticks(), d = it->second.deadline;
     char b[48];
     snprintf(b, sizeof b, " armed %s%.1fms", d >= now ? "+" : "-", (double)ticks_to_ns(d >= now ? d - now : now - d) / 1e6);
     return b;

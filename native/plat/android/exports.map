@@ -1,0 +1,27 @@
+{
+  global: purplish_core_main; purplish_core_network_changed; purplish_tool_main; purplish_files;
+    # app.h
+    purplish_app_set_window;
+    purplish_app_touches;
+    purplish_app_button;
+    purplish_app_motion;
+    purplish_app_battery;
+    purplish_app_location;
+    purplish_app_location_clear;
+    purplish_app_wanted;
+    purplish_app_set_active;
+    purplish_app_in_call;
+    purplish_app_set_option;
+    purplish_app_trim_memory;
+    purplish_app_status;
+    purplish_app_before_boot;
+    purplish_app_install_ipa;
+    purplish_app_install_status;
+    purplish_app_shut_down;
+    purplish_app_rotation;
+    purplish_app_speech_wait;
+    purplish_app_speech_pcm;
+    purplish_app_speech_wanted;
+    purplish_app_speech_heard;
+  local: *;
+};

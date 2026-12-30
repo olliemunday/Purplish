@@ -7,6 +7,9 @@
 namespace gfx { class Gfx; }
 
 namespace media {
+// Moving colour bars as '420v': the picture when there is no host camera (media/camera.cpp).
+void testPattern(int w, int h, uint32_t n, bool front, std::vector<uint8_t>& y, std::vector<uint8_t>& uv);
+
 // Registers AppleH1CamIn on profiles with a guest capture plugin (profile::camera_plugin), AppleJPEGDriver on those
 // and every other iOS 6 profile.
 void registerCamera(std::shared_ptr<gfx::Gfx> g);

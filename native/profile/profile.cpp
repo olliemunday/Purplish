@@ -3,6 +3,9 @@
 #include "profile/profile.h"
 
 #include <sys/mount.h>
+#ifndef __APPLE__
+#include <sys/statvfs.h>
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -460,8 +463,13 @@ bool select(const std::string& spec, const std::string& root, const std::string&
     g_cur.dev = d;
     g_cur.root_disk_bytes = o->root_disk_bytes;
     if (!g_cur.root_disk_bytes) {
+#ifdef __APPLE__
         struct statfs sf;
         if (statfs(root.c_str(), &sf) == 0) g_cur.root_disk_bytes = (uint64_t)sf.f_blocks * sf.f_bsize;
+#else
+        struct statvfs sf;
+        if (statvfs(root.c_str(), &sf) == 0) g_cur.root_disk_bytes = (uint64_t)sf.f_blocks * sf.f_frsize;
+#endif
         if (!g_cur.root_disk_bytes) g_cur.root_disk_bytes = 512ull << 20;
     }
     fprintf(stderr, "ios-user: profile %s (iOS %s %s, %s %s, %ux%u)\n", g_cur.name().c_str(), o->version, o->build, d->hw_machine,

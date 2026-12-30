@@ -2,6 +2,7 @@
 #include "hid/gps.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -27,11 +28,20 @@ std::vector<int> g_socks;   // host ends being fed
 std::once_flag g_once;
 void (*g_host_start)() = nullptr;
 
+// The values besides the place, kept to what a receiver could report (they also size the NMEA sentences).
+Fix sane(Fix f) {
+    if (!(f.accuracy >= 0 && f.accuracy <= 100000)) f.accuracy = 10;
+    if (!(std::fabs(f.alt) <= 100000)) f.alt = 0;
+    if (!(f.speed >= 0 && f.speed <= 100000)) f.speed = -1;
+    if (!(f.course >= 0 && f.course <= 360)) f.course = -1;
+    return f;
+}
+
 void env_fix() {
     const char* e = getenv("PURPLISH_LOCATION");
     if (!e) e = getenv("IOSUSER_LOCATION");
     Fix f;
-    if (e && sscanf(e, "%lf,%lf,%lf", &f.lat, &f.lon, &f.accuracy) >= 2) { g_fix = f; g_have = true; }
+    if (e && sscanf(e, "%lf,%lf,%lf", &f.lat, &f.lon, &f.accuracy) >= 2 && valid(f)) { g_fix = sane(f); g_have = true; }
 }
 
 std::string sentence(const char* body) {
@@ -43,9 +53,9 @@ std::string sentence(const char* body) {
 }
 // ddmm.mmmm / dddmm.mmmm and the hemisphere letter
 void dm(double v, bool lat, char* out, size_t n, char* hemi) {
-    double a = fabs(v);
-    int d = (int)a;
-    double m = (a - d) * 60;
+    const long long t = llround(fabs(v) * 600000);   // 0.0001 minutes, rounded once: never "60.0000"
+    const int d = (int)(t / 600000);
+    const double m = (double)(t % 600000) / 10000;
     snprintf(out, n, lat ? "%02d%07.4f" : "%03d%07.4f", d, m);
     *hemi = lat ? (v >= 0 ? 'N' : 'S') : (v >= 0 ? 'E' : 'W');
 }
@@ -73,7 +83,11 @@ void feeder() {
         if (!g_have || g_socks.empty()) continue;
         std::string s = nmea(g_fix);
         for (size_t i = 0; i < g_socks.size();) {
-            ssize_t n = send(g_socks[i], s.data(), s.size(), 0);
+#ifdef __APPLE__
+            ssize_t n = send(g_socks[i], s.data(), s.size(), 0);   // SO_NOSIGPIPE, set in open_hook
+#else
+            ssize_t n = send(g_socks[i], s.data(), s.size(), MSG_NOSIGNAL);   // reader gone: EPIPE, not SIGPIPE
+#endif
             if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { close(g_socks[i]); g_socks.erase(g_socks.begin() + (long)i); continue; }
             i++;
         }
@@ -81,11 +95,30 @@ void feeder() {
 }
 }  // namespace
 
-void set_fix(const Fix& f) { std::lock_guard<std::mutex> g(g_mu); g_fix = f; g_have = true; }
+void set_fix(const Fix& f) {
+    if (!valid(f)) return;
+    std::lock_guard<std::mutex> g(g_mu);
+    g_fix = sane(f);
+    g_have = true;
+}
 void clear_fix() { std::lock_guard<std::mutex> g(g_mu); g_have = false; }
 bool has_fix() { std::lock_guard<std::mutex> g(g_mu); return g_have; }
 bool get_fix(Fix& out) { std::lock_guard<std::mutex> g(g_mu); if (g_have) out = g_fix; return g_have; }
 void set_host_start(void (*fn)()) { g_host_start = fn; }
+bool in_use() {
+    std::lock_guard<std::mutex> g(g_mu);
+    for (size_t i = 0; i < g_socks.size();) {   // an end the guest closed: POLLHUP (the feeder only sees it with a fix)
+        pollfd p{g_socks[i], 0, 0};
+        if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            close(g_socks[i]);
+            g_socks.erase(g_socks.begin() + (long)i);
+        } else i++;
+    }
+    return !g_socks.empty();
+}
+namespace {
+[[maybe_unused]] const bool g_api = (api_fix = [](const Fix* f) { f ? set_fix(*f) : clear_fix(); }, true);
+}
 
 bool open_hook(kern::Kernel& k, const std::string& path, int flags, kern::Ret& r) {
     if (path != kDevice) return false;

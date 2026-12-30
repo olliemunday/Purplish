@@ -2,6 +2,7 @@
 // Read-only; no journal replay (restore images are clean). Resource forks and decmpfs are not extracted.
 #include "ipsw.h"
 #include "decmpfs.h"
+#include "hosttree.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -9,8 +10,12 @@
 #include <fcntl.h>
 #include <map>
 #include <set>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef __APPLE__
+#include <sys/statvfs.h>
+#endif
 
 namespace ipsw {
 
@@ -73,7 +78,7 @@ struct Vol {
 
     bool read_fork(const Fork& f, uint64_t off, void* buf, size_t len) {
         uint8_t* p = (uint8_t*)buf;
-        if (off + len > f.logical) return false;
+        if (len > f.logical || off > f.logical - len) return false;
         uint64_t pos = 0;   // fork byte position of current extent start
         for (auto& e : f.ext) {
             uint64_t elen = (uint64_t)e.count * bs;
@@ -98,10 +103,12 @@ struct Vol {
         if (nsz < 512 || nsz > 65536) { setErr(err, "bad btree node size"); return false; }
         std::vector<uint8_t> node(nsz);
         uint32_t n = first;
-        uint64_t guard = f.logical / nsz + 2;
-        while (n && guard--) {
+        std::set<uint32_t> seen;
+        while (n) {
+            if (!seen.insert(n).second || seen.size() > (1u << 22)) { setErr(err, "btree node loop"); return false; }
             if (!read_fork(f, (uint64_t)n * nsz, node.data(), nsz)) { setErr(err, "btree node read"); return false; }
             uint16_t nrec = be16(&node[10]);
+            if (2u * (nrec + 1u) > nsz - 14) { setErr(err, "bad btree record count"); return false; }
             for (uint16_t i = 0; i < nrec; ++i) {
                 size_t o = be16(&node[nsz - 2 * (i + 1)]);
                 size_t e = be16(&node[nsz - 2 * (i + 2)]);
@@ -116,6 +123,8 @@ struct Vol {
 
 
 std::string join(const std::string& a, const std::string& b) { return a.empty() ? b : a + "/" + b; }
+// One path component from the image: it must name an object inside its folder.
+bool plain_name(const std::string& n) { return !n.empty() && n != "." && n != ".." && n.find('/') == std::string::npos; }
 }
 
 bool hfs_probe(BlockDev& dev, uint64_t base) {
@@ -147,11 +156,11 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         if (!ok) return false;
     }
     auto complete = [&](Fork& f, uint32_t id, uint8_t ftype = 0) {
-        uint32_t have = 0;
+        uint64_t have = 0;
         for (auto& e : f.ext) have += e.count;
         while (have < f.blocks) {
-            auto it = ovf.find({id, ftype, have});
-            if (it == ovf.end()) return false;
+            auto it = ovf.find({id, ftype, (uint32_t)have});
+            if (it == ovf.end() || it->second.empty()) return false;
             for (auto& e : it->second) { f.ext.push_back(e); have += e.count; }
         }
         return true;
@@ -169,8 +178,10 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         uint16_t type = be16(r + d);
         if (type != 1 && type != 2) return;
         Rec rc;
+        if (klen < 6) return;
         rc.parent = be32(k);
         uint16_t nl = be16(k + 4);
+        if (6u + 2u * nl > klen) return;
         rc.name = utf8(k + 6, nl);
         const uint8_t* b = r + d;
         size_t rem = n - d;
@@ -178,7 +189,7 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
             if (rem < 48) return;
             rc.dir = true; rc.id = be32(b + 8);
         } else {
-            if (rem < 88 + 80) return;
+            if (rem < 248) return;   // both forks
             rc.id = be32(b + 8);
             rc.data = parse_fork(b + 88);
             rc.rsrc = parse_fork(b + 168);
@@ -209,7 +220,7 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
                 size_t d = (2 + klen + 1) & ~(size_t)1;
                 uint32_t fid = be32(r + 4);
                 uint16_t nl = be16(r + 12);
-                if (nl != 17 || d + 16 > n || !want.count(fid)) return;
+                if (nl != 17 || n < 14 + 2 * 17 || d + 16 > n || !want.count(fid)) return;
                 for (int i = 0; i < 17; ++i) if (be16(r + 14 + 2 * i) != (uint16_t)nm[i]) return;
                 if (be32(r + d) != 0x10) return;
                 uint32_t sz = be32(r + d + 12);
@@ -223,13 +234,19 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
     // path of folders
     std::map<uint32_t, std::string> paths;
     paths[2] = "";   // root
+    int depth = 0;   // a damaged catalog can make a folder its own parent
     std::function<bool(uint32_t, std::string*)> pathOf = [&](uint32_t id, std::string* out) -> bool {
         auto it = paths.find(id);
         if (it != paths.end()) { *out = it->second; return true; }
         auto f = folders.find(id);
         if (f == folders.end()) return false;
         std::string pp;
-        if (!pathOf(f->second.parent, &pp)) return false;
+        if (depth >= 256) return false;
+        ++depth;
+        bool up = pathOf(f->second.parent, &pp);
+        --depth;
+        if (!up || pp.size() > 4096) return false;
+        if (!plain_name(f->second.name)) return false;
         std::string me = join(pp, f->second.name);
         paths[id] = me; *out = me;
         return true;
@@ -243,12 +260,43 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         if (privId && f.parent == privId && f.name.compare(0, 5, "iNode") == 0) inodes[(uint32_t)strtoul(f.name.c_str() + 5, nullptr, 10)] = &f;
 
     ::mkdir(outdir.c_str(), 0755);
+#ifndef __APPLE__
+    {
+        uint64_t need = 64u << 20;
+        need += folders.size() * 4096ull;
+        for (auto& f : files) {
+            if (f.hlnk) continue;
+            uint64_t n = f.data.logical;
+            auto di = decmp.find(f.id);
+            if ((f.ownerFlags & 0x20) && di != decmp.end() && di->second.size() >= 16) {
+                n = 0;
+                for (int i = 7; i >= 0; --i) n = (n << 8) | di->second[8 + i];
+            }
+            need += n > (1ull << 50) ? (1ull << 50) : (n + 4095) & ~4095ull;
+        }
+        struct statvfs vfs;
+        if (::statvfs(outdir.c_str(), &vfs) == 0 && need > (uint64_t)vfs.f_bavail * vfs.f_frsize) {
+            setErr(err, "not enough free space in " + outdir + ": need " + std::to_string(need >> 20) + " MB, " +
+                        std::to_string(((uint64_t)vfs.f_bavail * vfs.f_frsize) >> 20) + " MB free");
+            return false;
+        }
+    }
+#endif
     struct DirFix { std::string path; mode_t mode; };
     std::vector<DirFix> dirfix;
-    FILE* man = manifest_path.empty() ? nullptr : fopen(manifest_path.c_str(), "w");
-    auto manifest = [&](const std::string& rel, const Rec& r) {
-        if (man) fprintf(man, "%s\t%o\t%u\t%u\n", rel.c_str(), r.mode, r.uid, r.gid);
-    };
+#ifndef __APPLE__
+    int widened = 0;   // entries whose host mode says more than the image's
+#endif
+    // Lines are written sorted by path, so the manifest does not depend on the host's sort or on extraction order.
+    // (The paths stay where dl and items keep them: nothing is copied.)
+    std::vector<std::pair<const std::string*, const Rec*>> lines;
+    auto manifest = [&](const std::string& rel, const Rec& r) { lines.push_back({&rel, &r}); };
+    // Each name once per folder: a second record could be written through the first (a link).
+    std::set<std::pair<uint32_t, std::string_view>> used;
+
+    // A record whose path cannot be made (no parent, a cycle, a bad name) means a damaged image: count it, do not drop it.
+    auto lost = [&](const std::string& name) { st->errors++; setErr(err, "unusable entry in the image: " + name); };
+    std::set<uint32_t> made{2};   // folder ids that exist on disk: nothing is written below any other
 
     // dirs (parents first: sort by path length is enough since a parent path is a prefix)
     std::vector<std::pair<std::string, const Rec*>> dl;
@@ -256,14 +304,19 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         if (kv.first == 2 || kv.first == privId) continue;
         if (kv.second.parent == 2 && kv.second.name.compare(0, 4, ".HFS") == 0) continue;
         std::string p;
-        if (!pathOf(kv.first, &p) || p.empty()) continue;
-        // skip anything under the private dir
+        if (!pathOf(kv.first, &p) || p.empty()) { lost(kv.second.name); continue; }
         dl.push_back({p, &kv.second});
     }
-    std::sort(dl.begin(), dl.end(), [](auto& a, auto& b) { return a.first.size() < b.first.size(); });
+    std::sort(dl.begin(), dl.end(), [](auto& a, auto& b) { return a.first.size() != b.first.size() ? a.first.size() < b.first.size() : a.first < b.first; });
     for (auto& d : dl) {
         std::string full = outdir + "/" + d.first;
-        if (::mkdir(full.c_str(), 0755) != 0 && errno != EEXIST) { st->errors++; continue; }
+        struct stat have;
+        if (!made.count(d.second->parent)) { lost(d.first); continue; }
+        if (!used.insert({d.second->parent, d.second->name}).second) { st->errors++; setErr(err, "duplicate path " + d.first); continue; }
+        if (::mkdir(full.c_str(), 0755) != 0 && (errno != EEXIST || ::lstat(full.c_str(), &have) != 0 || !S_ISDIR(have.st_mode))) {
+            st->errors++; setErr(err, "cannot create folder " + full); continue;
+        }
+        made.insert(d.second->id);
         dirfix.push_back({full, (mode_t)(d.second->mode & 07777)});
         manifest(d.first, *d.second);
         st->dirs++;
@@ -278,7 +331,7 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         if (f.parent == privId) continue;
         if (f.parent == 2 && (f.name.compare(0, 8, ".journal") == 0 || f.name.compare(0, 4, ".HFS") == 0)) continue;
         std::string pp;
-        if (!pathOf(f.parent, &pp)) continue;
+        if (!pathOf(f.parent, &pp) || !made.count(f.parent)) { lost(f.name); continue; }
         const Rec* src = &f;
         if (f.hlnk) {
             auto it = inodes.find(f.special);
@@ -287,7 +340,8 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         }
         items.push_back({&f, join(pp, f.name), src});
     }
-    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+    // Stable: ties (empty and compressed files, hard links) keep catalog order on every host.
+    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
         uint32_t x = a.src->data.ext.empty() ? 0 : a.src->data.ext[0].start, y = b.src->data.ext.empty() ? 0 : b.src->data.ext[0].start;
         return x < y;
     });
@@ -301,24 +355,26 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         Rec s = *it.src;   // copy: extents get completed
         std::string full = outdir + "/" + it.rel;
         uint16_t fmt = f.mode & S_FMT;
+        if (!plain_name(f.name) || !used.insert({f.parent, f.name}).second) { st->errors++; setErr(err, "bad or duplicate name: " + it.rel); continue; }
         if (f.hlnk) {
             auto fp = firstPath.find(f.special);
-            if (fp != firstPath.end()) {
+            if (fp != firstPath.end() && use_host_links()) {
                 if (::link(fp->second.c_str(), full.c_str()) == 0) { st->hardlinks++; manifest(it.rel, f); continue; }
             }
         }
         if (!complete(s.data, s.id)) { setErr(err, "extents missing for " + it.rel); st->errors++; continue; }
         if (fmt == S_LNK) {
+            if (s.data.logical > 4096) { st->errors++; setErr(err, "link target too long: " + it.rel); continue; }
             std::string tgt((size_t)s.data.logical, 0);
             if (!tgt.empty() && !v.read_fork(s.data, 0, &tgt[0], tgt.size())) { st->errors++; continue; }
             ::unlink(full.c_str());
-            if (::symlink(tgt.c_str(), full.c_str()) != 0) { st->errors++; continue; }
+            if (::symlink(tgt.c_str(), full.c_str()) != 0) { st->errors++; setErr(err, "cannot link " + full); continue; }
             st->symlinks++; manifest(it.rel, f);
             continue;
         }
         if (fmt != S_REG && fmt != 0) continue;   // devices, fifos, sockets: not needed
-        int fd = ::open(full.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (fd < 0) { st->errors++; setErr(err, "cannot create " + full); continue; }
+        int fd = ::open(full.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (fd < 0) { int e = errno; st->errors++; setErr(err, "cannot create " + full + ": " + strerror(e)); continue; }
         uint64_t off = 0;
         bool good = true;
         if (s.ownerFlags & 0x20) {   // UF_COMPRESSED: data lives in com.apple.decmpfs (+ resource fork)
@@ -327,9 +383,15 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
             uint64_t w = 0;
             std::vector<uint8_t> rf;
             bool have = di != decmp.end() && complete(s.rsrc, s.id, 0xFF);
+            if (have && !decmpfs_fork_ok(s.rsrc.logical, di->second, &why)) have = false;
+#ifndef __APPLE__   // the claimed length needs blocks behind it
+            uint64_t blocks = 0;
+            for (auto& e : s.rsrc.ext) blocks += e.count;
+            if (have && s.rsrc.logical > blocks * v.bs) { have = false; why = "bad decmpfs resource fork size"; }
+#endif
             if (have) { rf.resize((size_t)s.rsrc.logical); have = rf.empty() || v.read_fork(s.rsrc, 0, rf.data(), rf.size()); }
             if (!have || !decmpfs_write(rf, di->second, fd, &w, &why)) {
-                good = false; setErr(err, it.rel + ": " + why); st->compressed_skipped++;
+                good = false; if (!st->errors) setErr(err, it.rel + ": " + why); st->compressed_skipped++;
             } else { done += w; st->compressed++; if (cb && !cb(std::min(done, totalBytes), totalBytes)) { cancelled = true; good = false; setErr(err, "cancelled"); } }
             s.data.logical = 0;   // skip the plain-data loop
             if (good) st->bytes += w;
@@ -337,21 +399,45 @@ bool hfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const std
         while (off < s.data.logical) {
             size_t take = (size_t)std::min<uint64_t>(buf.size(), s.data.logical - off);
             if (!v.read_fork(s.data, off, buf.data(), take)) { good = false; setErr(err, "read error in " + it.rel); break; }
-            if (::write(fd, buf.data(), take) != (ssize_t)take) { good = false; setErr(err, "write error (disk full?)"); break; }
+            if (const int e = write_all(fd, buf.data(), take)) { good = false; if (!st->errors) setErr(err, "cannot write " + it.rel + ": " + strerror(e)); break; }
             off += take; done += take;
             if (cb && !cb(std::min(done, totalBytes), totalBytes)) { cancelled = true; good = false; setErr(err, "cancelled"); break; }
         }
+#ifdef __APPLE__
         ::fchmod(fd, (mode_t)(f.mode & 07777));
+#else
+        ::fchmod(fd, host_mode_keeping(full, fd, (mode_t)(f.mode & 07777), false, &widened));
+#endif
         ::close(fd);
         if (!good) { st->errors++; if (cancelled) break; continue; }
         st->files++; if (!(s.ownerFlags & 0x20)) st->bytes += s.data.logical;
         if (f.hlnk) firstPath[f.special] = full;
         manifest(it.rel, f);
     }
-    if (man) fclose(man);
+    if (!manifest_path.empty()) {
+        std::sort(lines.begin(), lines.end(), [](auto& a, auto& b) { return *a.first < *b.first; });
+        int fd = ::open(manifest_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0666);
+        FILE* man = fd < 0 ? nullptr : fdopen(fd, "w");
+        bool wrote = man != nullptr;
+        for (auto& l : lines)
+            if (wrote) wrote = fprintf(man, "%s\t%o\t%u\t%u\n", l.first->c_str(), l.second->mode, l.second->uid, l.second->gid) > 0;
+        int why = wrote ? 0 : errno;   // a full disk shows at a write or only at the close
+        if (man && fclose(man) != 0 && wrote) { why = errno; wrote = false; }
+        // Not over an earlier error: on a full disk the files fail first and say which one did.
+        if (!wrote) { if (!st->errors) setErr(err, "cannot write " + manifest_path + ": " + strerror(why)); st->errors++; }
+    }
     // Exact modes, deepest first (e.g. 0555 on /dev and the dyld cache dir, like the real volume). Owner r-x is kept so
-    // the tree can still be walked and removed (package.mm remove_tree adds write back).
+    // the tree can still be walked and removed (package.mm remove_tree adds write back). Off Apple: rwx, above.
+#ifdef __APPLE__
     for (auto it = dirfix.rbegin(); it != dirfix.rend(); ++it) ::chmod(it->path.c_str(), it->mode | 0500);
+#else
+    for (auto it = dirfix.rbegin(); it != dirfix.rend(); ++it)
+        ::chmod(it->path.c_str(), host_mode_keeping(it->path, -1, it->mode, true, &widened));
+    if (widened && plat::xattr_set({outdir.c_str()}, kern::kWidenedXattr, "1", 1) != 0) {
+        st->errors++;
+        setErr(err, "cannot mark " + outdir);
+    }
+#endif
     (void)used_blocks;
     if (cancelled) return false;
     if (st->errors) { if (err && err->empty()) *err = "some files failed"; return false; }

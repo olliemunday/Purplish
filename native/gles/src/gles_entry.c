@@ -20,6 +20,8 @@ int gles_compat_trace;
 /* ---- serialisation: gles-host.c is one global renderer (gh, context tables) ---- */
 #ifdef __EMSCRIPTEN__   /* ios-web: one cooperative thread, the lock is never contended (pthread stubs) */
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#elif !defined(__APPLE__)   /* glibc's and bionic's name for it */
+#define PTHREAD_RECURSIVE_MUTEX_INITIALIZER PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
 #endif
 static pthread_mutex_t gles_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 
@@ -31,20 +33,39 @@ uint64_t gles_mu_wait_ns, gles_mu_wait_n;
 /* How deep this thread holds gles_mu (it is recursive): gles_mu_drop_for_wait only lets go of an outermost hold. */
 static __thread int gles_mu_depth;
 
+#ifdef GLES_HOST_EGL
+void gles_host_thread_release(void);   /* vendor/gles-host-eagl2.c.inc */
+#endif
+
+extern void (*gles_wait_hook)(int begin);   /* src/host.cpp */
+
+/* Waiting for the lock: a sleep of the calling guest thread, so that others' yields do not wait for it. */
+static void gles_mu_block(void)
+{
+    void (*hook)(int) = gles_wait_hook;
+    if (hook) hook(1);
+    pthread_mutex_lock(&gles_mu);
+    if (hook) hook(0);
+}
+
 static void gles_mu_take(void)
 {
     if (gles_mu_prof < 0) {
         const char *e = getenv("PURPLISH_GL_PROF");
         gles_mu_prof = e && atoi(e) > 0;
     }
+#ifdef GLES_HOST_EGL
+    if (pthread_mutex_trylock(&gles_mu) == 0) return;
+    gles_host_thread_release();   /* the lock's owner may be waiting for the context this thread keeps (egl_ctx.cpp) */
+#endif
+    if (pthread_mutex_trylock(&gles_mu) == 0) return;
     if (!gles_mu_prof) {
-        pthread_mutex_lock(&gles_mu);
+        gles_mu_block();
         return;
     }
-    if (pthread_mutex_trylock(&gles_mu) == 0) return;
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
-    pthread_mutex_lock(&gles_mu);
+    gles_mu_block();
     clock_gettime(CLOCK_MONOTONIC, &b);
     gles_mu_wait_ns += (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ull + (uint64_t)b.tv_nsec - (uint64_t)a.tv_nsec;
     gles_mu_wait_n++;
@@ -56,9 +77,16 @@ static void gles_mu_lock(void)
     gles_mu_depth++;
 }
 
+#ifdef GLES_HOST_EGL
+void gles_host_thread_leave(void);   /* vendor/gles-host-eagl2.c.inc */
+#endif
+
 static void gles_mu_unlock(void)
 {
     gles_mu_depth--;
+#ifdef GLES_HOST_EGL
+    if (!gles_mu_depth) gles_host_thread_leave();   /* an EGL context is current on one thread at a time */
+#endif
     pthread_mutex_unlock(&gles_mu);
 }
 
@@ -75,6 +103,9 @@ bool gles_mu_drop_for_wait(void)
         const char *e = getenv("PURPLISH_GL_PRESENT_UNLOCK");
         on = !e || atoi(e) != 0;
     }
+#ifdef GLES_HOST_EGL
+    on = 0;   /* the context stays current across the wait, so no other thread may be let at it */
+#endif
     if (!on || gles_mu_depth != 1) return false;
     gles_mu_depth = 0;
     pthread_mutex_unlock(&gles_mu);
@@ -226,6 +257,9 @@ static void gles_owned_note(CPUState *cpu, uint32_t slot, uint32_t ctx, const ui
 static void gles_drop_dead(void)
 {
     if (!gles_dead_pending) return;
+#ifdef GLES_HOST_EGL
+    gles_host_thread_release();   /* deleting starts with no context current: not with one this thread kept */
+#endif
     pthread_mutex_lock(&gles_dead_mu);
     void **dead = gles_dead;
     size_t n = gles_dead_n;
@@ -268,6 +302,7 @@ void gles_ios_drop_owner(void *owner)
  * there), the next 8000 calls of every context go to Documents/gltrace.log (id, name, ctx, args, result),
  * then the trigger file is removed. Under gles_mu. */
 static FILE *gles_tr_f;
+unsigned gles_host_debug_error(void);   /* gles-host.c */
 static unsigned gles_tr_left;
 static uint64_t gles_tr_tick;
 static bool gles_tr_tex;
@@ -277,7 +312,7 @@ bool gles_trace_enabled(void)
 {
     if (gles_tr_on < 0) {
         const char *e = getenv("PURPLISH_GL_TRACE");
-        gles_tr_on = e && atoi(e) != 0;
+        gles_tr_on = e ? atoi(e) : 0;
     }
     return gles_tr_on;
 }
@@ -317,6 +352,10 @@ static void gles_trace_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t
     fprintf(gles_tr_f, "%08x %4u %-28s", ctx, slot, gles_id_name(slot));
     for (uint32_t i = 0; i < argc && i < 10; i++) fprintf(gles_tr_f, " %x", args[i]);
     fprintf(gles_tr_f, " -> %lld", (long long)r);
+    if (gles_tr_on > 1) {   /* PURPLISH_GL_TRACE=2: name the call the driver refuses (the guest's glGetError then misses it) */
+        unsigned e = gles_host_debug_error();
+        if (e) fprintf(gles_tr_f, " GLERROR 0x%x", e);
+    }
     const char *nm = gles_id_name(slot);
     if (argc >= 2 && args[1] && args[0] && (strstr(nm, "glGen") || strstr(nm, "glDelete"))) {
         uint32_t ids[8] = { 0 }, n = args[0] < 8 ? args[0] : 8;
@@ -331,10 +370,58 @@ static void gles_trace_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t
     if (!--gles_tr_left) { fprintf(gles_tr_f, "==== trace end\n"); fflush(gles_tr_f); }
 }
 
+#ifdef GLES_HOST_EGL
+/* PURPLISH_GL_THREADS=1: how often guests move a context between threads. EAGL lets them; EGL does not while
+ * the context is still current elsewhere, which is why the bridge lets go after each call. Prints a line at a
+ * context's first call, at moves 1, 2, 4, 8... and every 16384 calls. Under gles_mu. */
+static void gles_threads_note(uint32_t ctx)
+{
+    static int on = -1;
+    static struct { uint32_t ctx; pthread_t thread; uint64_t calls, moves; } seen[256];
+    static unsigned contexts, contexts_moved;
+    static uint64_t calls, moves;
+    if (on < 0) {
+        const char *e = getenv("PURPLISH_GL_THREADS");
+        on = e && atoi(e) != 0;
+    }
+    if (!on || !ctx) return;
+    unsigned i = 0;
+    while (i < contexts && seen[i].ctx != ctx) i++;
+    if (i == sizeof seen / sizeof seen[0]) return;
+    pthread_t self = pthread_self();
+    calls++;
+    if (i == contexts) {
+        seen[i].ctx = ctx;
+        seen[i].thread = self;
+        contexts++;
+        fprintf(stderr, "[gles-threads] context %08x first used on thread %lx\n", ctx, (unsigned long)self);
+    }
+    seen[i].calls++;
+    if (!pthread_equal(seen[i].thread, self)) {
+        seen[i].thread = self;
+        if (!seen[i].moves++) contexts_moved++;
+        moves++;
+        if (!(seen[i].moves & (seen[i].moves - 1)))
+            fprintf(stderr, "[gles-threads] context %08x move %" PRIu64 " after %" PRIu64 " calls, now thread %lx\n",
+                    ctx, seen[i].moves, seen[i].calls, (unsigned long)self);
+    }
+    if (!(calls & 16383))
+        fprintf(stderr, "[gles-threads] total: %" PRIu64 " calls, %u contexts, %u of them moved, %" PRIu64 " moves\n",
+                calls, contexts, contexts_moved, moves);
+}
+#endif
+
 static int64_t gles_handle_call(CPUState *cpu, qc_gles_args_t *a)
 {
     gles_trace_poll();
     gles_drop_dead();
+#ifdef GLES_HOST_EGL
+    gles_threads_note(a->ctx);
+#endif
+#ifdef GLES_HOST_EGL
+    /* As gles_drop_dead: making and deleting contexts starts with none current. */
+    if (a->slot >= GLES_OP_NEW_SHAREGROUP && a->slot <= GLES_OP_DELETE_CONTEXT) gles_host_thread_release();
+#endif
     if (a->slot == GLES_OP_BATCH) return gles_run_batch(cpu, a);
     if (a->slot >= GLES_MAX_SLOTS) {
         gles_bad_slots++;
@@ -382,6 +469,9 @@ int gles_ios_writeback(struct CPUState *cpu, uint32_t base)
 {
     int n = 0;
     gles_mu_lock();
+#ifdef GLES_HOST_EGL
+    gles_host_thread_release();
+#endif
     for (size_t i = 0; i < gles_owned_n; i++) {
         if (gles_owned[i].group || gles_owned[i].owner != cpu->opaque) continue;
         int r = gles_host_writeback_ctx(cpu, gles_owned[i].handle, base);
@@ -427,6 +517,9 @@ int64_t gles_ios_hello(uint32_t proto, uint64_t name_table)
 void gles_ios_reset(void)
 {
     gles_mu_lock();
+#ifdef GLES_HOST_EGL
+    gles_host_thread_release();
+#endif
     gles_host_reset();
     gles_owned_n = 0;   /* every native context is gone */
     gles_mu_unlock();

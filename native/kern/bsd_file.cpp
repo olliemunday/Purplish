@@ -42,8 +42,16 @@
 #include "kern/vfsops.h"
 #include <atomic>
 #include "kern/gattr.h"
+#include "kern/bsd_names.h"
+#include "kern/file_abi.h"
+#include "plat/errno_map.h"
 
 namespace kern {
+namespace fa = fileabi;
+#ifndef __APPLE__
+bool unix_dgram(int s);          // kern/bsd_net.cpp
+bool unix_reset_is_eof(int s);
+#endif
 bool conninfo_ioctl(Kernel& k, int hfd, uint32_t req, uint32_t arg, Ret& r);   // kern/bsd_net.cpp
 std::string open_write_path(Kernel& k, const std::string& g, const std::string& cwd, int flags);
 namespace {
@@ -83,40 +91,26 @@ bool is_vnode(HostFile& f, struct stat* st = nullptr) {
 // Data-protection class per host file (st_dev, st_ino), see fcntl F_SETPROTECTIONCLASS.
 static std::mutex prot_mu;
 static std::map<std::pair<dev_t, ino_t>, int> prot_class;
-
-// Guest owner and mode of overlay files: GAttr and its xattr helpers (kern/gattr.h).
-// A file the guest just created (host file `h` or open fd) with `mode`: owner is the caller.
-static void attr_created(Kernel& k, const std::string& h, int fd, uint32_t mode, bool dir) {
-    GAttr a{k.task().euid, k.task().egid, mode & 07777};
-    attr_store(h, fd, a, dir, false);
-}
-// chmod / chown on an overlay file (path `h`, or fd >= 0). uid/gid of -1 keep the value.
-static void attr_change(const std::string& h, int fd, int64_t mode, int64_t uid, int64_t gid, bool follow = true) {
+#ifndef __APPLE__
+// ext4 gives a new file the inode of a deleted one (APFS never does): drop the dead file's class.
+static void forget_prot_class(int fd) {
     struct stat st;
-    if ((fd >= 0 ? fstat(fd, &st) : follow ? stat(h.c_str(), &st) : lstat(h.c_str(), &st)) != 0) return;
-    bool dir = S_ISDIR(st.st_mode);
-    GAttr a;
-    bool had = attr_read(h, fd, a);
-    if (!had) a.mode = st.st_mode & 07777;
-    if (mode >= 0) a.mode = (uint32_t)mode & 07777;
-    if (uid >= 0) a.uid = (uint32_t)uid;
-    if (gid >= 0) a.gid = (uint32_t)gid;
-    if (mode >= 0 && !S_ISLNK(st.st_mode)) {
-        if (fd >= 0) fchmod(fd, host_mode(a.mode, dir)); else chmod(h.c_str(), host_mode(a.mode, dir));
-    }
-    attr_store(h, fd, a, dir, had);
+    if (hostio::fstat(fd, &st) != 0) return;
+    std::lock_guard<std::mutex> g(prot_mu);
+    prot_class.erase({st.st_dev, st.st_ino});
 }
+#endif
 
 template <typename T>
-void fill_common(T& g, const struct stat& s, const GAttr* ga = nullptr) {
+void fill_common(T& g, const fa::HStat& s, const GAttr* ga = nullptr) {
     g.dev = (int32_t)s.st_dev; g.mode = s.st_mode; g.nlink = (uint16_t)s.st_nlink;
     // The rootfs is mounted with ownership ignored (files show as the host user): report root.
     g.uid = s.st_uid == getuid() ? 0 : s.st_uid; g.gid = s.st_uid == getuid() ? 0 : s.st_gid; g.rdev = (int32_t)s.st_rdev;
     if (ga) { g.uid = ga->uid; g.gid = ga->gid; g.mode = (uint16_t)((s.st_mode & ~07777) | (ga->mode & 07777)); }
-    g.at = {(int32_t)s.st_atimespec.tv_sec, (int32_t)s.st_atimespec.tv_nsec};
-    g.mt = {(int32_t)s.st_mtimespec.tv_sec, (int32_t)s.st_mtimespec.tv_nsec};
-    g.ct = {(int32_t)s.st_ctimespec.tv_sec, (int32_t)s.st_ctimespec.tv_nsec};
-    g.size = s.st_size; g.blocks = s.st_blocks; g.blksize = s.st_blksize; g.flags = IOS_USER_ST_FLAGS(s); g.gen = 0;
+    g.at = {(int32_t)fa::atime_of(s).tv_sec, (int32_t)fa::atime_of(s).tv_nsec};
+    g.mt = {(int32_t)fa::mtime_of(s).tv_sec, (int32_t)fa::mtime_of(s).tv_nsec};
+    g.ct = {(int32_t)fa::ctime_of(s).tv_sec, (int32_t)fa::ctime_of(s).tv_nsec};
+    g.size = s.st_size; g.blocks = s.st_blocks; g.blksize = s.st_blksize; g.flags = fa::flags_of(s); g.gen = 0;
 }
 
 // arm64 layouts (natural alignment, 16-byte timespec): struct stat64 144 bytes, struct stat (32-bit ino) 120 bytes.
@@ -135,21 +129,21 @@ static_assert(sizeof(gstat64_a64) == 144 && offsetof(gstat64_a64, at) == 32 && o
 static_assert(sizeof(gstat_a64) == 120 && offsetof(gstat_a64, at) == 24);
 
 template <typename T>
-static void fill_a64(T& g, const struct stat& s, const GAttr* ga = nullptr) {
+static void fill_a64(T& g, const fa::HStat& s, const GAttr* ga = nullptr) {
     g.dev = (int32_t)s.st_dev; g.mode = s.st_mode; g.nlink = (uint16_t)s.st_nlink;
     g.uid = s.st_uid == getuid() ? 0 : s.st_uid; g.gid = s.st_uid == getuid() ? 0 : s.st_gid; g.rdev = (int32_t)s.st_rdev;
-    g.at = {s.st_atimespec.tv_sec, s.st_atimespec.tv_nsec};
-    g.mt = {s.st_mtimespec.tv_sec, s.st_mtimespec.tv_nsec};
-    g.ct = {s.st_ctimespec.tv_sec, s.st_ctimespec.tv_nsec};
-    g.size = s.st_size; g.blocks = s.st_blocks; g.blksize = s.st_blksize; g.flags = IOS_USER_ST_FLAGS(s); g.gen = 0;
+    g.at = {fa::atime_of(s).tv_sec, fa::atime_of(s).tv_nsec};
+    g.mt = {fa::mtime_of(s).tv_sec, fa::mtime_of(s).tv_nsec};
+    g.ct = {fa::ctime_of(s).tv_sec, fa::ctime_of(s).tv_nsec};
+    g.size = s.st_size; g.blocks = s.st_blocks; g.blksize = s.st_blksize; g.flags = fa::flags_of(s); g.gen = 0;
     if (ga) { g.uid = ga->uid; g.gid = ga->gid; g.mode = (uint16_t)((s.st_mode & ~07777) | (ga->mode & 07777)); }
 }
 
-Ret put_stat(Kernel& k, uint32_t buf, const struct stat& s, bool is64, const GAttr* ga = nullptr) {
+Ret put_stat(Kernel& k, uint32_t buf, const fa::HStat& s, bool is64, const GAttr* ga = nullptr) {
     if (k.mem().is64) {   // 64-bit task (kern/abi64.h)
         if (is64) {
             gstat64_a64 g{}; fill_a64(g, s, ga); g.ino = s.st_ino;
-            g.bt = {s.st_birthtimespec.tv_sec, s.st_birthtimespec.tv_nsec};
+            g.bt = {fa::btime_of(s).tv_sec, fa::btime_of(s).tv_nsec};
             if (!k.mem().write(buf, &g, sizeof g)) return Ret::fail(EFAULT);
         } else {
             gstat_a64 g{}; fill_a64(g, s, ga); g.ino = (uint32_t)s.st_ino;
@@ -159,7 +153,7 @@ Ret put_stat(Kernel& k, uint32_t buf, const struct stat& s, bool is64, const GAt
     }
     if (is64) {
         gstat64 g{}; fill_common(g, s, ga); g.ino = s.st_ino;
-        g.bt = {(int32_t)s.st_birthtimespec.tv_sec, (int32_t)s.st_birthtimespec.tv_nsec};
+        g.bt = {(int32_t)fa::btime_of(s).tv_sec, (int32_t)fa::btime_of(s).tv_nsec};
         if (!k.mem().write(buf, &g, sizeof g)) return Ret::fail(EFAULT);
     } else {
         gstat g{}; fill_common(g, s, ga); g.ino = (uint32_t)s.st_ino;
@@ -168,10 +162,38 @@ Ret put_stat(Kernel& k, uint32_t buf, const struct stat& s, bool is64, const GAt
     return Ret::ok(0);
 }
 
+#ifndef __APPLE__
+// A pty end is a socket here. Linux reports ECONNRESET, once, where Darwin's tty reads EOF: the other end closed with
+// data unread.
+static bool pty_fd(Kernel& k, uint32_t fd) {
+    const int e = errno;
+    auto f = k.task().fds.get((int)fd);
+    errno = e;
+    return f && f->pty;
+}
+// write and writev to an AF_UNIX datagram socket, as send does (bsd_net.cpp): XNU answers ENOBUFS at once
+// for a full receiver, Linux sleeps. One datagram for all of iov. False: not such a socket.
+static bool dgram_write(Kernel& k, uint32_t fd, const iovec* iov, int count, ssize_t& n) {
+    auto f = k.task().fds.get((int)fd);
+    if (!f || f->fd < 0) return false;
+    if (f->udgram < 0) f->udgram = unix_dgram(f->fd);
+    if (!f->udgram) return false;
+    msghdr m{};
+    m.msg_iov = const_cast<iovec*>(iov);
+    m.msg_iovlen = (size_t)count;
+    n = hostio::sendmsg(f->fd, &m, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n < 0 && errno == EAGAIN) errno = ENOBUFS;
+    return true;
+}
+#endif
 Ret sys_read(Kernel& k, const uint32_t* a) {
     if (!k.mem().is_mapped(a[1]) && a[2]) return Ret::fail(EFAULT);
     mem::GuestSpan buf(k.mem(), a[1], a[2], false, true);
     ssize_t n = hostio::read(k.hfd(a[0]), buf.data(), a[2]);
+#ifndef __APPLE__
+    if (n < 0 && errno == ECONNRESET && pty_fd(k, a[0])) n = 0;
+    if (n < 0 && unix_reset_is_eof(k.hfd(a[0]))) n = 0;
+#endif
     buf.done(n);
     if (stats::on && n > 0) stats::fd_read(k.hfd(a[0]), -1, n);
     return n < 0 ? Ret::fail(errno) : Ret::ok(n);
@@ -185,7 +207,13 @@ Ret sys_write(Kernel& k, const uint32_t* a) {
         pty::write_hook(k, *f, buf.data(), a[2], r);
         return r;
     }
+#ifdef __APPLE__
     ssize_t n = hostio::write(k.hfd(a[0]), buf.data(), a[2]);
+#else
+    const iovec one = {buf.data(), a[2]};
+    ssize_t n;
+    if (!dgram_write(k, a[0], &one, 1, n)) n = hostio::write(k.hfd(a[0]), buf.data(), a[2]);
+#endif
     // Debug knob: IOSUSER_ECHO_STDERR=1 copies every guest write to fd 2 to host stderr (daemons'
     // stderr is usually a launchd pipe or /dev/null, which hides assertion messages).
     static const bool echo = getenv("IOSUSER_ECHO_STDERR") != nullptr;
@@ -207,7 +235,7 @@ Ret sys_pread(Kernel& k, const uint32_t* a) {
 Ret sys_pwrite(Kernel& k, const uint32_t* a) {
     int64_t off = (int64_t)((uint64_t)a[3] | ((uint64_t)a[4] << 32));
     mem::GuestSpan buf(k.mem(), a[1], a[2], true, false);
-    ssize_t n = hostio::pwrite(k.hfd(a[0]), buf.data(), a[2], off);
+    ssize_t n = fa::pwrite_at(k.hfd(a[0]), buf.data(), a[2], off);
     return n < 0 ? Ret::fail(errno) : Ret::ok(n);
 }
 Ret sys_writev(Kernel& k, const uint32_t* a) {
@@ -228,7 +256,12 @@ Ret sys_writev(Kernel& k, const uint32_t* a) {
         pty::write_hook(k, *f, all.data(), all.size(), r);
         return r;
     }
+#ifdef __APPLE__
     ssize_t n = hostio::writev(k.hfd(a[0]), iov.data(), (int)a[2]);
+#else
+    ssize_t n;
+    if (!dgram_write(k, a[0], iov.data(), (int)a[2], n)) n = hostio::writev(k.hfd(a[0]), iov.data(), (int)a[2]);
+#endif
     static const bool echo = getenv("IOSUSER_ECHO_STDERR") != nullptr;   // as sys_write (CFLog writes with writev)
     if (echo && a[0] == 2 && n > 0) {
         std::string all;
@@ -249,6 +282,10 @@ Ret sys_readv(Kernel& k, const uint32_t* a) {
         iov[i] = {sp.back().data(), l};
     }
     ssize_t n = hostio::readv(k.hfd(a[0]), iov.data(), (int)a[2]);
+#ifndef __APPLE__
+    if (n < 0 && errno == ECONNRESET && pty_fd(k, a[0])) n = 0;
+    if (n < 0 && unix_reset_is_eof(k.hfd(a[0]))) n = 0;
+#endif
     for (size_t i = 0, left = n > 0 ? (size_t)n : 0; i < sp.size(); i++) { size_t c = std::min(left, iov[i].iov_len); sp[i].done((long)c); left -= c; }
     if (stats::on && n > 0) stats::fd_read(k.hfd(a[0]), -1, n);
     return n < 0 ? Ret::fail(errno) : Ret::ok(n);
@@ -267,7 +304,7 @@ static bool fsevents_open(Kernel& k, const std::string& g, int flags, Ret& r) {
     if (fd < 0) { r = Ret::fail(errno); return true; }
     auto f = std::make_shared<HostFile>(fd);
     f->gpath = kFseventsDev;
-    int gfd = k.task().fds.install(f, 0, (flags & O_CLOEXEC) != 0);
+    int gfd = k.task().fds.install(f, 0, (flags & gabi::O_CLOEXEC_) != 0);
     r = gfd < 0 ? Ret::fail(EMFILE) : Ret::ok(gfd);
     return true;
 }
@@ -321,7 +358,7 @@ static bool pf_open(Kernel& k, const std::string& g, int flags, Ret& r) {
     if (fd < 0) { r = Ret::fail(errno); return true; }
     auto f = std::make_shared<HostFile>(fd);
     f->gpath = n;
-    int gfd = k.task().fds.install(f, 0, (flags & O_CLOEXEC) != 0);
+    int gfd = k.task().fds.install(f, 0, (flags & gabi::O_CLOEXEC_) != 0);
     r = gfd < 0 ? Ret::fail(EMFILE) : Ret::ok(gfd);
     return true;
 }
@@ -350,12 +387,11 @@ static bool jbme_open(Kernel& k, const std::string& g, int flags, Ret& r) {
     if (fd < 0) { r = Ret::fail(errno); return true; }
     auto f = std::make_shared<HostFile>(fd);
     f->gpath = "/dev/purplish/jbme";
-    int gfd = k.task().fds.install(f, 0, (flags & O_CLOEXEC) != 0);
+    int gfd = k.task().fds.install(f, 0, (flags & gabi::O_CLOEXEC_) != 0);
     r = gfd < 0 ? Ret::fail(EMFILE) : Ret::ok(gfd);
     return true;
 }
 
-static bool in_overlay(Kernel& k, const std::string& h);
 Ret sys_open(Kernel& k, const uint32_t* a) {
     std::string g = k.gpath(a[0]);
     int flags = (int)a[1];
@@ -365,17 +401,20 @@ Ret sys_open(Kernel& k, const uint32_t* a) {
     if (Ret r; jbme_open(k, g, flags, r)) return r;
     if (Ret r; pty::open_hook(k, g, flags, r)) return r;   // /dev/ptmx, /dev/ttysNNN, /dev/tty (kern/pty.cpp)
     if (Ret r; gps::open_hook(k, g, flags, r)) return r;   // host location as NMEA for locationd (hid/gps.h)
-    bool wr = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
-    bool nofollow = flags & O_NOFOLLOW;
+    bool wr = (flags & (gabi::O_WRONLY_ | gabi::O_RDWR_ | gabi::O_CREAT_ | gabi::O_TRUNC_ | gabi::O_APPEND_)) != 0;
+    bool nofollow = flags & gabi::O_NOFOLLOW_;
     std::string h = wr ? open_write_path(k, g, k.cwd(), flags) : k.vfs.resolve(g, k.cwd(), !nofollow);
     int fd = Vfs::open_bt_uart(h);
     bool fresh = false;
     if (fd == -2) {
-        if (flags & O_CREAT) { struct stat ex; fresh = lstat(h.c_str(), &ex) != 0; }
-        fd = open(h.c_str(), flags & ~O_CLOEXEC, (mode_t)((a[2] & ~k.task().umask) | 0600));
+        if (flags & gabi::O_CREAT_) { struct stat ex; fresh = lstat(h.c_str(), &ex) != 0; }
+        fd = fa::open_guest(h.c_str(), flags & ~gabi::O_CLOEXEC_, (mode_t)((a[2] & ~k.task().umask) | 0600));
         if (fd >= 0 && fresh) attr_created(k, h, fd, a[2] & ~k.task().umask, false);
+#ifndef __APPLE__
+        if (fd >= 0 && fresh) forget_prot_class(fd);
+#endif
     }   // owner rw: guest root ignores mode bits (dpkg creates with 0)
-    else if (fd >= 0) fcntl(fd, F_SETFL, flags & O_NONBLOCK);   // dups share one description: set it per open
+    else if (fd >= 0) fcntl(fd, F_SETFL, fa::host_status_flags(flags & gabi::O_NONBLOCK_));   // dups share one description: set it per open
     // Root ignores mode bits (xnu vnode_authorize: suser passes DAC). The host user does not: open with the owner
     // bits added, then put the mode back. backupd (root) creates /tmp/RestoreFromBackupLock with open(O_CREAT) and no
     // mode, so the file gets stack junk (e.g. 0140); every later backupd then died on "Permission denied".
@@ -384,7 +423,7 @@ Ret sys_open(Kernel& k, const uint32_t* a) {
         if (stat(h.c_str(), &st) == 0 && st.st_uid == getuid() && !S_ISDIR(st.st_mode) && in_overlay(k, h)) {
             mode_t m = st.st_mode & 07777;
             chmod(h.c_str(), m | 0600);
-            fd = open(h.c_str(), flags & ~O_CLOEXEC, (mode_t)(a[2] & ~k.task().umask));
+            fd = fa::open_guest(h.c_str(), flags & ~gabi::O_CLOEXEC_, (mode_t)(a[2] & ~k.task().umask));
             int e = errno;
             chmod(h.c_str(), m);
             errno = e;
@@ -403,7 +442,7 @@ Ret sys_open(Kernel& k, const uint32_t* a) {
     if (fd < 0) return Ret::fail(errno);
     auto f = std::make_shared<HostFile>(fd);
     f->gpath = k.vfs.canonical(g, k.cwd());
-    int gfd = k.task().fds.install(f, 0, (flags & O_CLOEXEC) != 0);
+    int gfd = k.task().fds.install(f, 0, (flags & gabi::O_CLOEXEC_) != 0);
     if (gfd < 0) return Ret::fail(EMFILE);   // f closes the host fd
     return Ret::ok(gfd);
 }
@@ -419,7 +458,7 @@ static std::string shm_path(Kernel& k, uint32_t name) {
 }
 Ret sys_shm_open(Kernel& k, const uint32_t* a) {
     std::string h = shm_path(k, a[0]);
-    int fd = open(h.c_str(), (int)a[1], (mode_t)a[2]);
+    int fd = fa::open_guest(h.c_str(), (int)a[1], (mode_t)a[2]);
     if (k.trace || fd < 0) {
         static std::atomic<int> nfail{0};
         if (k.trace || fd >= 0 || nfail++ < 3) fprintf(stderr, "[vfs] shm_open %s -> %d (flags 0x%x, lr 0x%x)\n", h.c_str(), fd, a[1], k.cpu().reg(14));
@@ -469,26 +508,36 @@ static void guest_stat(Kernel& k, const std::string& g, struct stat& s) {
     if (g.empty()) return;
     if (int d = Vfs::disk_dev(g)) {
         s.st_mode = ((d & 0x10) ? S_IFCHR : S_IFBLK) | 0640;
-        s.st_rdev = makedev(14, d & 0xf);
+        s.st_rdev = fa::make_rdev(14, d & 0xf);
         s.st_size = 0; s.st_blocks = 0; s.st_nlink = 1;
         s.st_dev = k.vfs.guest_dev("/dev");
         return;
     }
     s.st_dev = k.vfs.guest_dev(g);
 }
+#ifndef __APPLE__
+// A file with several names keeps it under one; the host's link count there is 1 (Vfs::link_count).
+template <class K>
+static void linked_stat(const Vfs& v, const K& h, fa::HStat& s) {
+    if (unsigned n = v.link_count(h)) s.st_nlink = n;
+}
+#endif
 Ret do_stat(Kernel& k, const uint32_t* a, bool is64, bool l) {
-    if (struct stat ps; pty::stat_hook(k, k.str(a[0]), ps)) return put_stat(k, a[1], ps, is64);
+    if (struct stat ps; pty::stat_hook(k, k.str(a[0]), ps)) return put_stat(k, a[1], fa::from_stat(ps), is64);
     std::string g;
     std::string h = k.vfs.resolve(k.str(a[0]), k.cwd(), !l, &g);
-    struct stat s;
-    if ((l ? lstat(h.c_str(), &s) : stat(h.c_str(), &s)) < 0) {
+    fa::HStat s;
+    if ((l ? fa::xlstat(h.c_str(), &s) : fa::xstat(h.c_str(), &s)) < 0) {
         if (k.trace) fprintf(stderr, "[vfs] %d %sstat %s -> %s\n", k.task().pid, l ? "l" : "", g.c_str(), strerror(errno));
         return Ret::fail(errno);
     }
     if (k.trace) fprintf(stderr, "[vfs] %d %sstat %s\n", k.task().pid, l ? "l" : "", g.c_str());
+#ifndef __APPLE__
+    linked_stat(k.vfs, h, s);
+#endif
     if (h[0] == '/' && (h.rfind(k.vfs.root, 0) == 0 || (!k.vfs.overlay.empty() && h.rfind(k.vfs.overlay, 0) == 0))) guest_stat(k, g, s);
     GAttr ga;
-    bool has = !k.vfs.overlay.empty() && h.rfind(k.vfs.overlay + "/", 0) == 0 && attr_read(h, -1, ga);
+    bool has = k.vfs.keeps_attr(h) && attr_read(h, -1, ga);
     return put_stat(k, a[1], s, is64, has ? &ga : nullptr);
 }
 Ret sys_stat(Kernel& k, const uint32_t* a) { return do_stat(k, a, false, false); }
@@ -496,10 +545,13 @@ Ret sys_lstat(Kernel& k, const uint32_t* a) { return do_stat(k, a, false, true);
 Ret sys_stat64(Kernel& k, const uint32_t* a) { return do_stat(k, a, true, false); }
 Ret sys_lstat64(Kernel& k, const uint32_t* a) { return do_stat(k, a, true, true); }
 Ret do_fstat(Kernel& k, const uint32_t* a, bool is64) {
-    struct stat s;
+    fa::HStat s;
     auto f = k.task().fds.get((int)a[0]);
     if (!f) return Ret::fail(EBADF);
-    if (hostio::fstat(f->fd, &s) < 0) return Ret::fail(errno);
+    if (fa::xfstat(f->fd, &s) < 0) return Ret::fail(errno);
+#ifndef __APPLE__
+    if (S_ISREG(s.st_mode)) linked_stat(k.vfs, f->fd, s);
+#endif
     if (S_ISREG(s.st_mode) || S_ISDIR(s.st_mode)) guest_stat(k, f->gpath, s);
     pty::fstat_hook(*f, s);
     GAttr ga;
@@ -526,7 +578,7 @@ Ret sys_lseek(Kernel& k, const uint32_t* a) {
         f->dpos = (size_t)np;
         return Ret::ok64(np);
     }
-    off_t r = hostio::lseek(f->fd, off, (int)a[3]);
+    off_t r = hostio::lseek(f->fd, off, fa::host_whence((int)a[3]));
     return r < 0 ? Ret::fail(errno) : Ret::ok64(r);
 }
 Ret sys_readlink(Kernel& k, const uint32_t* a) {
@@ -603,24 +655,24 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
     auto f = ft.get((int)a[0]);
     if (!f) return Ret::fail(EBADF);
     switch (cmd) {
-    case F_DUPFD: case gabi::F_DUPFD_CLOEXEC_: {
+    case gabi::F_DUPFD_: case gabi::F_DUPFD_CLOEXEC_: {
         int min = (int)a[2];
         if (min < 0 || (uint32_t)min >= ft.nofile_cur) return Ret::fail(EINVAL);
         int r = ft.install(f, min, cmd == gabi::F_DUPFD_CLOEXEC_);
         return r < 0 ? Ret::fail(EMFILE) : Ret::ok(r);
     }
-    case F_GETFD: {
+    case gabi::F_GETFD_: {
         std::lock_guard<std::mutex> g(ft.mu);
         return Ret::ok(ft.v[a[0]].cloexec ? FD_CLOEXEC : 0);
     }
-    case F_SETFD: {
+    case gabi::F_SETFD_: {
         std::lock_guard<std::mutex> g(ft.mu);
         ft.v[a[0]].cloexec = (a[2] & FD_CLOEXEC) != 0;
         return Ret::ok(0);
     }
-    case F_GETFL: case F_SETFL: case gabi::F_GETOWN_: case gabi::F_SETOWN_: {
-        int r = hostio::fcntl(f->fd, cmd, (int)a[2]);
-        return r < 0 ? Ret::fail(errno) : Ret::ok(r);
+    case gabi::F_GETFL_: case gabi::F_SETFL_: case gabi::F_GETOWN_: case gabi::F_SETOWN_: {
+        int r = fa::status_fcntl(f->fd, cmd, (int)a[2]);
+        return fa::status_failed(r) ? Ret::fail(errno) : Ret::ok(r);
     }
     case gabi::F_GETLK_: case 66 /* F_GETLKPID (CONFIG_EMBEDDED: same as F_GETLK) */:
         return do_getlk(k, *f, a[2]);
@@ -661,10 +713,14 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
     case 73: /* F_SETNOSIGPIPE */ case 74: /* F_GETNOSIGPIPE */ {
         struct stat st;
         bool sock = f->fd >= 0 && hostio::fstat(f->fd, &st) == 0 && S_ISSOCK(st.st_mode);
+#ifdef __APPLE__   // Linux has no such flag; SIGPIPE is ignored for the whole process (main.cpp)
         if (sock && !f->net) {   // socket: SO_NOSIGPIPE of the host socket
             int r = cmd == 73 ? hostio::fcntl(f->fd, cmd, (int)a[2]) : hostio::fcntl(f->fd, cmd);
             return r < 0 ? Ret::fail(errno) : Ret::ok(r);
         }
+#else
+        (void)sock;
+#endif
         if (cmd == 73) { f->nosigpipe = a[2] != 0; return Ret::ok(0); }
         return Ret::ok(f->nosigpipe ? 1 : 0);
     }
@@ -716,7 +772,7 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
         l2p.contigbytes = cmd == 65 ? std::max<int64_t>(0, st.st_size - off) : 0;
         return k.mem().write(a[2], &l2p, sizeof l2p) ? Ret::ok(0) : Ret::fail(EFAULT);
     }
-    case F_NOCACHE: case F_RDAHEAD: case F_FULLFSYNC: case 61 /* F_ADDFILESIGS */: case 59 /* F_ADDSIGS */:
+    case gabi::F_NOCACHE_: case gabi::F_RDAHEAD_: case gabi::F_FULLFSYNC_: case 61 /* F_ADDFILESIGS */: case 59 /* F_ADDSIGS */:
         return Ret::ok(0);
     // F_RDADVISE (44), F_NODIRECT (62; SpringBoard's CPBitmap cache reader gives up on EINVAL and its
     // folder linen image list stays empty): hints, accepted.
@@ -750,9 +806,12 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
         std::string s = f->gpath;
         if (s.empty()) {
             char p[MAXPATHLEN];
-            if (hostio::fcntl(f->fd, gabi::F_GETPATH_, p) < 0) return Ret::fail(errno);
+            if (fa::fd_path(f->fd, p) < 0) return Ret::fail(errno);
             s = k.vfs.to_guest(p);
         }
+#ifndef __APPLE__
+        if (s.size() >= 1024) return Ret::fail(ENOSPC);   // the guest buffer is its MAXPATHLEN
+#endif
         k.mem().write(a[2], s.c_str(), s.size() + 1);
         return Ret::ok(0);
     }
@@ -783,13 +842,13 @@ Ret sys_ioctl(Kernel& k, const uint32_t* a) {
     case 0x8004667e: {  // FIONBIO
         int on = (int)k.mem().r32(a[2]);
         int fl = hostio::fcntl(f->fd, F_GETFL);
-        hostio::fcntl(f->fd, F_SETFL, on ? (fl | gabi::O_NONBLOCK_) : (fl & ~gabi::O_NONBLOCK_));
+        hostio::fcntl(f->fd, F_SETFL, on ? (fl | fa::kNonblock) : (fl & ~fa::kNonblock));
         return Ret::ok(0);
     }
     case 0x8004667d: return Ret::ok(0);  // FIOASYNC
     case 0x4004667f: {  // FIONREAD
         int n = 0;
-        if (hostio::ioctl(f->fd, gabi::FIONREAD_, &n) < 0) return Ret::fail(errno);
+        if (hostio::ioctl(f->fd, fa::kFionread, &n) < 0) return Ret::fail(errno);
         k.mem().w32(a[2], (uint32_t)n);
         return Ret::ok(0);
     }
@@ -801,7 +860,7 @@ Ret sys_ioctl(Kernel& k, const uint32_t* a) {
     case 0x40087468: {  // TIOCGWINSZ
         struct winsize w;
         if (!guest_tty(*f)) return Ret::fail(ENOTTY);
-        if (!isatty(f->fd) || hostio::ioctl(f->fd, gabi::TIOCGWINSZ_, &w) < 0) w = {24, 80, 0, 0};
+        if (!isatty(f->fd) || hostio::ioctl(f->fd, fa::kTiocgwinsz, &w) < 0) w = {24, 80, 0, 0};
         return k.mem().write(a[2], &w, 8) ? Ret::ok(0) : Ret::fail(EFAULT);
     }
     }
@@ -834,20 +893,32 @@ Ret sys_ioctl(Kernel& k, const uint32_t* a) {
         int v = 0;
         if (a[1] == 0x8004667c) {
             if (!k.mem().read(a[2], &v, 4)) return Ret::fail(EFAULT);
+#ifdef __APPLE__
             if (hostio::ioctl(f->fd, (unsigned long)FIOSETOWN, &v) < 0) return Ret::fail(errno);
+#else
+            fa::owner_of(f->fd, true, v);   // a socket or pipe (checked above): a guest pid, kept here
+#endif
             return Ret::ok(0);
         }
+#ifdef __APPLE__
         if (hostio::ioctl(f->fd, (unsigned long)FIOGETOWN, &v) < 0) return Ret::fail(errno);
+#else
+        v = fa::owner_of(f->fd, false, 0);
+#endif
         return k.mem().write(a[2], &v, 4) ? Ret::ok(0) : Ret::fail(EFAULT);
     }
     case 0x402c7413: {   // TIOCGETA (struct termios is 44 bytes on armv7: 4-byte tcflag_t / speed_t)
         if (!guest_tty(*f)) return Ret::fail(ENOTTY);
         gtermios t;
+#ifdef __APPLE__
         struct termios h;
         if (isatty(f->fd) && tcgetattr(f->fd, &h) == 0) {
             t.iflag = (uint32_t)h.c_iflag; t.oflag = (uint32_t)h.c_oflag; t.cflag = (uint32_t)h.c_cflag; t.lflag = (uint32_t)h.c_lflag;
             memcpy(t.cc, h.c_cc, 20); t.ispeed = (uint32_t)h.c_ispeed; t.ospeed = (uint32_t)h.c_ospeed;
         } else default_termios(t);
+#else
+        default_termios(t);   // Linux termios bits, c_cc order and speeds are not Darwin's
+#endif
         return k.mem().write(a[2], &t, sizeof t) ? Ret::ok(0) : Ret::fail(EFAULT);
     }
     case 0x802c7414: case 0x802c7415: case 0x802c7416: {   // TIOCSETA / SETAW / SETAF: accepted, the host tty is left alone
@@ -970,7 +1041,7 @@ static bool list_dir(Kernel& k, HostFile& f) {
         if (k.vfs.overlay.empty() || (!k.vfs.is_opaque(f.gpath) && k.vfs.lower_visible(f.gpath))) hosts.push_back(k.vfs.root + f.gpath);
     } else {
         char p[MAXPATHLEN];
-        if (hostio::fcntl(f.fd, gabi::F_GETPATH_, p) < 0) return false;
+        if (fa::fd_path(f.fd, p) < 0) return false;
         hosts.push_back(p);
     }
     std::set<std::string> seen;
@@ -983,6 +1054,10 @@ static bool list_dir(Kernel& k, HostFile& f) {
             if (root_dir && hi == 0 && !k.vfs.overlay.empty() && !strncmp(e->d_name, ".ios-user-", 10)) continue;   // vfs logs
             if (lower && k.vfs.is_whiteout((root_dir ? "" : f.gpath) + "/" + e->d_name)) continue;   // deleted by the guest
             std::string nm = vfs_guest_name(e->d_name);
+#ifndef __APPLE__
+            if (struct stat st; e->d_type == DT_UNKNOWN && fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0)
+                e->d_type = (st.st_mode & S_IFMT) >> 12;   // IFTODT: some filesystems do not say
+#endif
             if (seen.insert(nm).second) f.ents.push_back({nm, e->d_type, e->d_ino});
         }
         closedir(d);
@@ -991,13 +1066,16 @@ static bool list_dir(Kernel& k, HostFile& f) {
     // APFS hash order. iOS 8 datamigrator runs DataClassMigrators in directory order ("00LaunchServicesMigrator",
     // "0AppMigrator" sort first by design); in hash order MobileSlideShow ran before Accounts and deadlocked on
     // accountsd, which holds clients until Accounts.migrator posts ACMigrationDidFinish.
-    if (profile::ios8plus() && f.gpath != "/dev") {
+    if ((fa::kSortListings || profile::ios8plus()) && f.gpath != "/dev") {
         auto dot = [](const std::string& n) { return n == "." || n == ".."; };
         auto it = std::stable_partition(f.ents.begin(), f.ents.end(), [&](const auto& e) { return dot(e.name); });
         std::sort(it, f.ents.end(), [](const auto& x, const auto& y) {
             int c = strcasecmp(x.name.c_str(), y.name.c_str());
             return c ? c < 0 : x.name < y.name;
         });
+#ifndef __APPLE__
+        std::sort(f.ents.begin(), it, [](const auto& x, const auto& y) { return x.name < y.name; });   // "." then ".."
+#endif
     }
     if (f.gpath == "/dev")   // ptmx and the live ttysNNN (ttyname walks /dev for the slave's st_rdev)
         for (auto& n : pty::dev_names())
@@ -1063,249 +1141,12 @@ Ret sys_getdirentries64(Kernel& k, const uint32_t* a) {
     return Ret::ok(used);
 }
 
-// --- path operations on the overlay ---
-static bool in_overlay(Kernel& k, const std::string& h) { return !k.vfs.overlay.empty() && h.rfind(k.vfs.overlay, 0) == 0; }
-static bool in_root(Kernel& k, const std::string& h) { return h.rfind(k.vfs.root, 0) == 0; }
-
-// Copy a rootfs-only regular file (canonical guest path) into the overlay, as open() for writing does.
-// Returns the overlay host path, or "" when there is nothing to copy (not a regular file, too big, no
-// overlay). `max_bytes` keeps attribute-only operations from copying huge files.
-static std::string copy_up(Kernel& k, const std::string& canon, uint64_t max_bytes = UINT64_MAX) {
-    if (k.vfs.overlay.empty()) return "";
-    std::string r = k.vfs.root + canon;
-    struct stat sr;
-    if (stat(r.c_str(), &sr) != 0 || !S_ISREG(sr.st_mode) || (uint64_t)sr.st_size > max_bytes) return "";
-    std::string o = k.vfs.resolve_write(canon);
-    int in = open(r.c_str(), O_RDONLY), out = open(o.c_str(), O_WRONLY | O_CREAT | O_EXCL, host_mode(sr.st_mode, false) & 0777);
-    bool ok = in >= 0 && out >= 0;
-    if (ok) {   // the rootfs mode may lack the owner bits the host copy needs: keep the guest's in the xattr
-        GAttr ga{0, 0, (uint32_t)(sr.st_mode & 07777)};
-        attr_store(o, out, ga, false, false);
-    }
-    char buf[65536];
-    ssize_t n;
-    while (ok && (n = hostio::read(in, buf, sizeof buf)) > 0)
-        if (hostio::write(out, buf, n) != n) ok = false;
-    if (in >= 0) hostio::close(in);
-    if (out >= 0) hostio::close(out);
-    if (!ok) { unlink(o.c_str()); return ""; }
-    return o;
-}
-static const uint64_t kAttrCopyUpMax = 256ull << 20;   // utimes/chflags/setattrlist copy up files up to this size
-
-// True when every rootfs entry of the directory (canonical guest path) has been deleted by the guest.
-static bool lower_all_whited(Kernel& k, const std::string& dir) {
-    DIR* d = opendir((k.vfs.root + dir).c_str());
-    if (!d) return true;
-    bool all = true;
-    while (dirent* e = readdir(d)) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        if (!k.vfs.is_whiteout((dir == "/" ? "" : dir) + "/" + e->d_name)) { all = false; break; }
-    }
-    closedir(d);
-    return all;
-}
-// The data partition's /var/run: launchctl empties it at boot and the iOS 3 image ships
-// /private/var/run/.scratch; deleting those rootfs entries is accepted without a whiteout (no-op).
-static bool var_run_path(const std::string& canon) { return canon.rfind("/private/var/run/", 0) == 0; }
-
-Ret sys_mkdir(Kernel& k, const uint32_t* a) {
-    struct stat st;
-    if (lstat(k.hpath(a[0], false).c_str(), &st) == 0) return Ret::fail(EEXIST);
-    std::string h = k.hpath_w(a[0], false);
-    // Guest root ignores permission bits, the host user does not: dpkg mkdir()s with mode 0 and fills the dir before chmod.
-    int r = mkdir(h.c_str(), (mode_t)((a[1] & ~k.task().umask & 07777) | 0700));
-    int e = errno;
-    if (r == 0) attr_created(k, h, -1, a[1] & ~k.task().umask, true);
-    if (k.trace) fprintf(stderr, "[vfs] %d mkdir %s -> %d%s\n", k.task().pid, k.gpath(a[0]).c_str(), r, r < 0 ? strerror(e) : "");
-    return r < 0 ? Ret::fail(e) : Ret::ok(0);
-}
-Ret sys_rmdir(Kernel& k, const uint32_t* a) {
-    std::string g, h = k.vfs.resolve(k.str(a[0]), k.cwd(), false, &g);
-    struct stat st;
-    if (lstat(h.c_str(), &st) < 0) return Ret::fail(errno);
-    if (!S_ISDIR(st.st_mode)) return Ret::fail(ENOTDIR);
-    bool ov = in_overlay(k, h);
-    if (!ov && !in_root(k, h)) return Ret::fail(EROFS);
-    if (k.vfs.overlay.empty()) return Ret::fail(EROFS);
-    // A rootfs dir of the same name shows through unless the overlay dir is opaque; it must be empty
-    // (every entry deleted) for the directory to go.
-    struct stat ls;
-    bool lower = k.vfs.lower_exists(g, &ls) && S_ISDIR(ls.st_mode);
-    if (lower && !k.vfs.is_opaque(g) && !lower_all_whited(k, g)) return Ret::fail(ENOTEMPTY);
-    if (ov && rmdir(h.c_str()) < 0) return Ret::fail(errno);
-    if (lower) k.vfs.add_whiteout(g);
-    k.vfs.remove_opaque(g);
-    return Ret::ok(0);
-}
-Ret sys_unlink(Kernel& k, const uint32_t* a) {
-    std::string g, h = k.vfs.resolve(k.str(a[0]), k.cwd(), false, &g);
-    struct stat st;
-    if (lstat(h.c_str(), &st) < 0) return Ret::fail(errno);
-    if (S_ISDIR(st.st_mode)) return Ret::fail(EPERM);
-    bool ov = in_overlay(k, h);
-    if (!ov) {
-        if (!in_root(k, h) || k.vfs.overlay.empty()) return Ret::fail(EROFS);
-        if (var_run_path(g)) return Ret::ok(0);
-        k.vfs.add_whiteout(g);   // rootfs-only file: hide it
-        if (k.trace) fprintf(stderr, "[vfs] %d unlink %s -> whiteout\n", k.task().pid, g.c_str());
-        return Ret::ok(0);
-    }
-    int r = unlink(h.c_str());
-    if (k.trace) fprintf(stderr, "[vfs] %d unlink %s -> %d\n", k.task().pid, h.c_str(), r);
-    if (r < 0) return Ret::fail(errno);
-    // The overlay file may have shadowed a rootfs one: keep that from coming back.
-    if (!var_run_path(g) && k.vfs.lower_exists(g)) k.vfs.add_whiteout(g);
-    return Ret::ok(0);
-}
-Ret sys_rename(Kernel& k, const uint32_t* a) {
-    if (k.str(a[0]).empty() || k.str(a[1]).empty()) return Ret::fail(ENOENT);   // xnu namei: empty path
-    std::string gf, hf = k.vfs.resolve(k.str(a[0]), k.cwd(), false, &gf);
-    std::string gt, ht0 = k.vfs.resolve(k.str(a[1]), k.cwd(), false, &gt);
-    struct stat sf, tst;
-    if (lstat(hf.c_str(), &sf) < 0) return Ret::fail(errno);
-    if (gf == gt) return Ret::ok(0);
-    if (gt.rfind(gf + "/", 0) == 0) return Ret::fail(EINVAL);
-    bool from_ov = in_overlay(k, hf);
-    if (!from_ov && (!in_root(k, hf) || k.vfs.overlay.empty())) return Ret::fail(EROFS);
-    bool tex = lstat(ht0.c_str(), &tst) == 0;
-    if (tex) {
-        bool fd_ = S_ISDIR(sf.st_mode), td = S_ISDIR(tst.st_mode);
-        if (fd_ && !td) return Ret::fail(ENOTDIR);
-        if (!fd_ && td) return Ret::fail(EISDIR);
-        struct stat lt;
-        if (td && k.vfs.lower_exists(gt, &lt) && S_ISDIR(lt.st_mode) && !k.vfs.is_opaque(gt) && !lower_all_whited(k, gt)) return Ret::fail(ENOTEMPTY);
-    }
-    struct stat lf;
-    bool lower = k.vfs.lower_exists(gf, &lf);   // a rootfs object at the source path (shadowed or not)
-    if (S_ISDIR(sf.st_mode) && lower && S_ISDIR(lf.st_mode) && !k.vfs.is_opaque(gf) && !lower_all_whited(k, gf))
-        return Ret::fail(EXDEV);   // moving a dir that merges with rootfs contents would lose them: callers copy instead
-    if (!from_ov) {   // rootfs-only source: copy it up, then move the copy
-        if (S_ISLNK(sf.st_mode)) {
-            char buf[1024];
-            ssize_t n = readlink(hf.c_str(), buf, sizeof buf - 1);
-            if (n < 0) return Ret::fail(errno);
-            buf[n] = 0;
-            std::string o = k.vfs.resolve_write(gf, "/", false);
-            if (symlink(buf, o.c_str()) < 0) return Ret::fail(errno);
-            hf = o;
-        } else if (S_ISREG(sf.st_mode)) {
-            hf = copy_up(k, gf);
-            if (hf.empty()) return Ret::fail(EIO);
-        } else return Ret::fail(EXDEV);
-    }
-    std::string ht = k.vfs.resolve_write(k.str(a[1]), k.cwd(), false);
-    if (rename(hf.c_str(), ht.c_str()) < 0) {
-        int e = errno;
-        if (!from_ov) unlink(hf.c_str());   // undo the copy-up
-        return Ret::fail(e);
-    }
-    if (lower && !var_run_path(gf)) k.vfs.add_whiteout(gf);   // the rootfs object at the old name stays hidden
-    if (k.vfs.is_opaque(gf)) { k.vfs.remove_opaque(gf); k.vfs.add_opaque(gt); }
-    else if (S_ISDIR(sf.st_mode)) {   // a dir moved over a rootfs dir of the target name replaces it
-        struct stat lt;
-        if (k.vfs.lower_exists(gt, &lt) && S_ISDIR(lt.st_mode)) k.vfs.add_opaque(gt);
-    }
-    return Ret::ok(0);
-}
-Ret sys_symlink(Kernel& k, const uint32_t* a) {
-    std::string target = k.str(a[0]);
-    struct stat st;
-    if (lstat(k.hpath(a[1], false).c_str(), &st) == 0) return Ret::fail(EEXIST);
-    std::string h = k.hpath_w(a[1], false);
-    if (symlink(target.c_str(), h.c_str()) < 0) return Ret::fail(errno);
-    attr_created(k, h, -1, 0755, false);
-    return Ret::ok(0);
-}
-Ret sys_link(Kernel& k, const uint32_t* a) {
-    std::string gf, from = k.vfs.resolve(k.str(a[0]), k.cwd(), true, &gf);
-    struct stat st;
-    if (stat(from.c_str(), &st) < 0) return Ret::fail(errno);
-    if (lstat(k.hpath(a[1], false).c_str(), &st) == 0) return Ret::fail(EEXIST);
-    if (!in_overlay(k, from) && in_root(k, from) && !k.vfs.overlay.empty()) {   // rootfs-only source: link the copy
-        stat(from.c_str(), &st);
-        if (!S_ISREG(st.st_mode)) return Ret::fail(EPERM);
-        from = copy_up(k, gf);
-        if (from.empty()) return Ret::fail(EIO);
-    }
-    std::string to = k.hpath_w(a[1], false);
-    return link(from.c_str(), to.c_str()) < 0 ? Ret::fail(errno) : Ret::ok(0);
-}
-static Ret do_mkfifo(Kernel& k, uint32_t path, uint32_t mode) {
-    struct stat st;
-    if (lstat(k.hpath(path, false).c_str(), &st) == 0) return Ret::fail(EEXIST);
-    std::string h = k.hpath_w(path, false);
-    uint32_t m = mode & 07777 & ~k.task().umask;
-    if (mkfifo(h.c_str(), host_mode(m, false)) < 0) return Ret::fail(errno);
-    attr_created(k, h, -1, m, false);
-    return Ret::ok(0);
-}
-// mknod(path, mode, dev) as xnu: FIFOs are mkfifo; anything else needs root, EEXIST first, then only
-// device nodes are valid (EINVAL otherwise, regular files included). Device nodes cannot be made on
-// the host (EPERM).
-Ret sys_mknod(Kernel& k, const uint32_t* a) {
-    mode_t type = (mode_t)a[1] & S_IFMT;
-    if (type == S_IFIFO) return do_mkfifo(k, a[0], a[1]);
-    struct stat st;
-    if (lstat(k.hpath(a[0], false).c_str(), &st) == 0) return Ret::fail(EEXIST);
-    if (type == S_IFCHR || type == S_IFBLK) return Ret::fail(EPERM);
-    return Ret::fail(EINVAL);
-}
-
-Ret sys_mkfifo(Kernel& k, const uint32_t* a) { return do_mkfifo(k, a[0], a[1]); }
-// Mode and owner of overlay files live in the GAttr xattr; changes to rootfs files are accepted and dropped
-// (chown copies small regular files up, as utimes does).
-Ret sys_chmod(Kernel& k, const uint32_t* a) {
-    if (pty::set_attr_hook(k, k.str(a[0]), (int)(a[1] & 07777), 0xffffffffu, 0xffffffffu)) return Ret::ok(0);
-    std::string h = k.hpath(a[0]);
-    if (access(h.c_str(), F_OK) < 0) return Ret::fail(ENOENT);
-    if (in_overlay(k, h)) { attr_change(h, -1, a[1] & 07777, -1, -1); k.vfs.note_mode(h, -1, a[1]); }
-    return Ret::ok(0);
-}
-// fd-based attribute calls follow their path twins and never change the rootfs: the host fd itself is
-// touched only when it is an overlay file. In the apps the rootfs is a plain host dir owned by the user,
-// so fchmod/futimens/fchflags on a read-only rootfs fd would succeed and survive Erase iPhone.
-static bool fd_in_overlay(Kernel& k, int fd) {
-    char p[MAXPATHLEN];
-    return !k.vfs.overlay.empty() && hostio::fcntl(fd, gabi::F_GETPATH_, p) == 0 && std::string(p).rfind(k.vfs.overlay + "/", 0) == 0;
-}
 static std::string attr_target(Kernel& k, const std::string& g, const std::string& h);
 // Overlay host path standing in for a non-overlay fd (its rootfs file copied up, as utimes does), "" = none.
 static std::string fd_attr_path(Kernel& k, const HostFile& f) {
     if (f.gpath.empty() || f.gpath[0] != '/') return "";
     std::string g, h = k.vfs.resolve(f.gpath, "/", true, &g);
     return attr_target(k, g, h);
-}
-Ret sys_fchmod(Kernel& k, const uint32_t* a) {
-    if (auto f = k.task().fds.get((int)a[0]); f && pty::fset_attr_hook(*f, (int)(a[1] & 07777), 0xffffffffu, 0xffffffffu)) return Ret::ok(0);
-    int fd = k.hfd(a[0]);
-    if (fd < 0) return Ret::fail(EBADF);
-    if (!fd_in_overlay(k, fd)) return Ret::ok(0);   // rootfs file: accepted, as chmod does
-    attr_change("", fd, a[1] & 07777, -1, -1);
-    k.vfs.note_mode("", fd, a[1]);
-    return Ret::ok(0);
-}
-// chown follows guest links (vfs.resolve); lchown must not: a host access() would follow the link itself,
-// and a dangling or guest-absolute target gave ENOENT (dpkg lchown()s every unpacked symlink, e.g.
-// coreutils' /usr/bin/chown.dpkg-new). The owner is stored in the GAttr xattr of overlay files; a small
-// rootfs file is copied up first. uid/gid of -1 keep the value.
-static Ret chown_path(Kernel& k, uint32_t path, bool follow, uint32_t uid, uint32_t gid) {
-    if (pty::set_attr_hook(k, k.str(path), -1, uid, gid)) return Ret::ok(0);
-    std::string g, h = k.vfs.resolve(k.str(path), k.cwd(), follow, &g);
-    struct stat st;
-    if (lstat(h.c_str(), &st) < 0) return Ret::fail(errno);
-    if (!in_overlay(k, h) && S_ISREG(st.st_mode) && !k.vfs.overlay.empty() && h.rfind(k.vfs.root, 0) == 0) h = copy_up(k, g, kAttrCopyUpMax);
-    if (!h.empty() && in_overlay(k, h)) attr_change(h, -1, -1, (int32_t)uid, (int32_t)gid, follow);
-    return Ret::ok(0);
-}
-Ret sys_chown(Kernel& k, const uint32_t* a) { return chown_path(k, a[0], true, a[1], a[2]); }
-Ret sys_lchown(Kernel& k, const uint32_t* a) { return chown_path(k, a[0], false, a[1], a[2]); }
-Ret sys_fchown(Kernel& k, const uint32_t* a) {
-    auto f = k.task().fds.get((int)a[0]);
-    if (!f || f->fd < 0) return Ret::fail(EBADF);
-    if (pty::fset_attr_hook(*f, -1, a[1], a[2])) return Ret::ok(0);
-    if (fd_in_overlay(k, f->fd)) attr_change("", f->fd, -1, (int32_t)a[1], (int32_t)a[2]);
-    return Ret::ok(0);
 }
 Ret sys_fd_ok(Kernel& k, const uint32_t* a) { return k.hfd(a[0]) < 0 ? Ret::fail(EBADF) : Ret::ok(0); }   // fsync
 // flock(fd, op): whole-file locks per open file description, which is exactly what the host's flock
@@ -1358,7 +1199,7 @@ Ret sys_utimes(Kernel& k, const uint32_t* a) {
     struct timespec ts[2];
     if (int e = read_times(k, a[1], ts)) return Ret::fail(e);
     std::string t = attr_target(k, g, h);
-    if (!t.empty()) utimensat(AT_FDCWD, t.c_str(), ts, 0);
+    if (!t.empty()) fa::set_times(t.c_str(), ts, 0);
     return Ret::ok(0);
 }
 Ret sys_futimes(Kernel& k, const uint32_t* a) {
@@ -1367,8 +1208,8 @@ Ret sys_futimes(Kernel& k, const uint32_t* a) {
     struct timespec ts[2];
     if (int e = read_times(k, a[1], ts)) return Ret::fail(e);
     if (f->fd < 0) return Ret::ok(0);
-    if (fd_in_overlay(k, f->fd)) futimens(f->fd, ts);
-    else if (std::string t = fd_attr_path(k, *f); !t.empty()) utimensat(AT_FDCWD, t.c_str(), ts, 0);
+    if (fd_in_overlay(k, f->fd)) fa::set_ftimes(f->fd, ts);
+    else if (std::string t = fd_attr_path(k, *f); !t.empty()) fa::set_times(t.c_str(), ts, 0);
     return Ret::ok(0);
 }
 // chflags / fchflags: only UF_NODUMP and UF_HIDDEN reach the host file (UF_IMMUTABLE, UF_APPEND would
@@ -1381,7 +1222,7 @@ static void host_chflags(const std::string& h, uint32_t want, bool follow, int f
     uint32_t nf = (st.st_flags & ~safe) | (want & safe);
     if (fd >= 0) fchflags(fd, nf); else if (follow) chflags(h.c_str(), nf); else lchflags(h.c_str(), nf);
 #else
-    (void)h; (void)want; (void)follow; (void)fd;
+    fa::set_flags(h.c_str(), fd, follow, want);
 #endif
 }
 Ret sys_chflags(Kernel& k, const uint32_t* a) {
@@ -1432,7 +1273,13 @@ static Ret pathconf_value(uint32_t name) {
     case 8: return Ret::ok(200112);     // _PC_NO_TRUNC
     case 9: return Ret::ok(0xff);       // _PC_VDISABLE
     case 10: return Ret::ok(255);       // _PC_NAME_CHARS_MAX
+#ifdef __APPLE__
     case 11: return Ret::ok(0);         // _PC_CASE_SENSITIVE (HFS+ default volume)
+#else
+    // iOS root volumes are HFSX with a case-sensitive catalog (signature "HX", keyCompareType 0xBC in the
+    // 3.1.3, 6.1.6 and 10.3.3 root images). The data volume is made at restore, so no image shows it.
+    case 11: return Ret::ok(1);         // _PC_CASE_SENSITIVE
+#endif
     case 12: return Ret::ok(1);         // _PC_CASE_PRESERVING
     case 13: return Ret::ok(1);         // _PC_EXTENDED_SECURITY_NP
     case 14: return Ret::ok(0);         // _PC_AUTH_OPAQUE_NP
@@ -1464,8 +1311,8 @@ Ret sys_fpathconf(Kernel& k, const uint32_t* a) {
 // (lsd) registers bundles only through this; with ENOTSUP its store had no apps and every
 // Home screen icon fell back to the blank default.
 // attrlist: {u16 bitmapcount, u16 reserved, u32 common, vol, dir, file, fork}.
-void fake_root_statfs(Kernel& k, struct statfs& f);
-void fake_data_statfs(Kernel& k, struct statfs& f);
+void fake_root_statfs(Kernel& k, fa::GStatfs& f);
+void fake_data_statfs(Kernel& k, fa::GStatfs& f);
 bool is_data_path(const std::string& g);
 // stat of a guest path (parent ids): host stat natively, vfsops in the web build.
 void stat_guest(Kernel& k, const std::string& g, struct stat* s) {
@@ -1500,7 +1347,7 @@ struct AttrPacker {
     }
 };
 // Packs one object's attributes (u32 length, fixed part, variable part; length left 0) into `out`.
-static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath, const uint32_t* al, std::vector<uint8_t>& out) {
+static Ret build_attrs(Kernel& k, const fa::HStat& s, const std::string& gpath, const uint32_t* al, std::vector<uint8_t>& out) {
     uint32_t cmn = al[1], vol = al[2], dir = al[3], file = al[4];
     bool isdir = S_ISDIR(s.st_mode);
     if (isdir) file = 0; else dir = 0;   // xnu: file attrs only for files, dir attrs only for dirs
@@ -1510,11 +1357,16 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
     auto host_uid = [&](uint32_t u) { return u == getuid() ? 0u : u; };
     GAttr ga;
     bool has_ga = false;
-    if (!gpath.empty() && gpath[0] == '/' && !k.vfs.overlay.empty()) {
+    if (!gpath.empty() && gpath[0] == '/' && k.vfs.any_attr()) {
         std::string h = k.vfs.resolve(gpath, "/", true);
-        has_ga = h.rfind(k.vfs.overlay + "/", 0) == 0 && attr_read(h, -1, ga);
+        has_ga = k.vfs.keeps_attr(h) && attr_read(h, -1, ga);
     }
     std::string name = gpath == "/" || gpath.empty() ? "/" : gpath.substr(gpath.find_last_of('/') + 1);
+#ifndef __APPLE__
+    // OBJID, OBJPERMANENTID, FILEID: the id may come back through fsgetpath.
+    if ((cmn & (0x20 | 0x40 | 0x2000000)) && !gpath.empty() && gpath[0] == '/')
+        fa::id_paths().record(s.st_ino, k.vfs.resolve(gpath, "/", false));
+#endif
     // ATTR_CMN_RETURNED_ATTRS: as vfs_attrlist.c, commonattr keeps RETURNED_ATTRS itself and volattr has only the
     // attributes packed, not ATTR_VOL_INFO (iOS 9 CoreServicesInternal checks the set it asked for came back).
     if (cmn & 0x80000000) { uint32_t r[5] = {cmn, vol & 0x7fffffff, dir, file, 0}; p.put(r, 20); }
@@ -1541,10 +1393,10 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
         p.u32((uint32_t)ps.st_ino); p.u32(0);
     }
     if (cmn & 0x100) p.u32(0);                                       // SCRIPT
-    if (cmn & 0x200) p.ts(s.st_birthtimespec);                       // CRTIME
-    if (cmn & 0x400) p.ts(s.st_mtimespec);                           // MODTIME
-    if (cmn & 0x800) p.ts(s.st_ctimespec);                           // CHGTIME
-    if (cmn & 0x1000) p.ts(s.st_atimespec);                          // ACCTIME
+    if (cmn & 0x200) p.ts(fa::btime_of(s));                       // CRTIME
+    if (cmn & 0x400) p.ts(fa::mtime_of(s));                           // MODTIME
+    if (cmn & 0x800) p.ts(fa::ctime_of(s));                           // CHGTIME
+    if (cmn & 0x1000) p.ts(fa::atime_of(s));                          // ACCTIME
     if (cmn & 0x2000) p.zero(p.lp64 ? 16 : 8);                       // BKUPTIME
     if (cmn & 0x4000) p.zero(32);                                    // FNDRINFO
     if (cmn & 0x8000) p.u32(has_ga ? ga.uid : host_uid(s.st_uid));                      // OWNERID
@@ -1570,11 +1422,11 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
     // FULLPATH (iOS 6: CFURLEnumerator asks for it and strlcpy's the reference; without it the
     // reader took garbage and mobileassetd/passd faulted in strlen).
     if (cmn & 0x8000000) p.ref(k.vfs.normalize(gpath, k.cwd()));
-    if (cmn & 0x10000000) p.ts(s.st_birthtimespec);                  // ADDEDTIME
+    if (cmn & 0x10000000) p.ts(fa::btime_of(s));                  // ADDEDTIME
     if (cmn & 0x40000000) p.u32(0);                                  // DATA_PROTECT_FLAGS (class set by fcntl not kept here)
     if (vol) {
         // The volume the path is on: root (disk0s1) or data (disk0s2, /private/var).
-        struct statfs f{};
+        fa::GStatfs f{};
         const bool dvol = !gpath.empty() && is_data_path(k.vfs.canonical(gpath, "/"));
         if (dvol) fake_data_statfs(k, f); else fake_root_statfs(k, f);
         if (vol & 0x1) p.u32(0x11);                                  // FSTYPE
@@ -1596,9 +1448,14 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
         if (vol & 0x10000) p.u64(0);                                 // ENCODINGSUSED
         if (vol & 0x20000) {                                         // CAPABILITIES: {caps[4], valid[4]}, an HFS+ volume's
             // (all zero said "no persistent object ids, no hard links, ..."; iOS 9 LaunchServices then failed every
-            // bundle registration with -10810). Not claimed: CASE_SENSITIVE (host lookups may fold case),
+            // bundle registration with -10810). Not claimed: CASE_SENSITIVE on Apple hosts (lookups may fold case),
             // PATH_FROM_ID (no fsgetpath), SEARCHFS / EXCHANGEDATA / COPYFILE / NAMEDSTREAMS.
-            const uint32_t cap[8] = {0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 | 0x10000,
+#ifdef __APPLE__
+            constexpr uint32_t caseSensitive = 0;
+#else
+            constexpr uint32_t caseSensitive = 0x100;   // VOL_CAP_FMT_CASE_SENSITIVE, as in pathconf_value
+#endif
+            const uint32_t cap[8] = {0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 | 0x10000 | caseSensitive,
                                      0x2 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x4000, 0, 0,
                                      0x3ffff, 0x7fff, 0, 0};
             // iOS 9 only for now (fsgetpath, which PATH_FROM_ID promises, is in ios9_table); older profiles keep the
@@ -1617,7 +1474,13 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
     }
     if (dir) {
         if (dir & 0x1) p.u32((uint32_t)s.st_nlink);                  // LINKCOUNT
-        if (dir & 0x2) p.u32(s.st_nlink > 2 ? (uint32_t)s.st_nlink - 2 : 0);   // ENTRYCOUNT (approx.)
+        if (dir & 0x2) {                                             // ENTRYCOUNT (approx.)
+#ifdef __APPLE__
+            p.u32(s.st_nlink > 2 ? (uint32_t)s.st_nlink - 2 : 0);
+#else
+            p.u32(gpath.empty() ? 0 : fa::dir_entries(k.vfs.resolve(gpath, "/", true).c_str()));
+#endif
+        }
         if (dir & 0x4) p.u32(gpath == "/" ? 1 : 0);                  // MOUNTSTATUS
     }
     if (file) {
@@ -1649,7 +1512,7 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
     if (k.trace) fprintf(stderr, "[bsd] %d getattrlist(%s, cmn 0x%x vol 0x%x dir 0x%x file 0x%x) = %zu bytes\n", k.task().pid, gpath.c_str(), cmn, vol, dir, file, out.size());
     return Ret::ok(0);
 }
-Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, uint32_t alp, uint32_t buf, uint32_t size, uint32_t opts) {
+Ret do_getattrlist(Kernel& k, const fa::HStat& s, const std::string& gpath, uint32_t alp, uint32_t buf, uint32_t size, uint32_t opts) {
     uint32_t al[6] = {};
     if (!k.mem().read(alp, al, sizeof al)) return Ret::fail(EFAULT);
     if ((al[0] & 0xffff) != 5) return Ret::fail(EINVAL);   // ATTR_BIT_MAP_COUNT
@@ -1680,8 +1543,11 @@ Ret sys_getattrlistbulk(Kernel& k, const uint32_t* a) {
         auto& e = f->ents[f->dpos];
         if (e.name == "." || e.name == "..") { f->dpos++; continue; }
         std::string g = base + "/" + e.name;
-        struct stat st;
-        if (lstat(k.vfs.resolve(g, "/", false).c_str(), &st) < 0) { f->dpos++; continue; }
+        fa::HStat st;
+        if (fa::xlstat(k.vfs.resolve(g, "/", false).c_str(), &st) < 0) { f->dpos++; continue; }
+#ifndef __APPLE__
+        linked_stat(k.vfs, k.vfs.overlay + g, st);
+#endif
         std::vector<uint8_t> rec;
         if (Ret r = build_attrs(k, st, g, al, rec); r.err) return r;
         while (rec.size() & 7) rec.push_back(0);
@@ -1698,8 +1564,11 @@ Ret sys_getattrlistbulk(Kernel& k, const uint32_t* a) {
 Ret sys_getattrlist(Kernel& k, const uint32_t* a) {
     std::string g = k.gpath(a[0]);
     std::string h = k.hpath(a[0], !(a[4] & 1));   // FSOPT_NOFOLLOW
-    struct stat s;
-    if (((a[4] & 1) ? lstat(h.c_str(), &s) : stat(h.c_str(), &s)) < 0) return Ret::fail(errno);
+    fa::HStat s;
+    if (((a[4] & 1) ? fa::xlstat(h.c_str(), &s) : fa::xstat(h.c_str(), &s)) < 0) return Ret::fail(errno);
+#ifndef __APPLE__
+    linked_stat(k.vfs, h, s);
+#endif
     return do_getattrlist(k, s, g, a[1], a[2], a[3], a[4]);
 }
 // setattrlist(path, attrlist*, buf, size, options): stores times (access / modification), the mode and
@@ -1743,7 +1612,7 @@ Ret sys_setattrlist(Kernel& k, const uint32_t* a) {
     }
     std::string t = attr_target(k, g, h);
     if (t.empty()) return Ret::ok(0);
-    if (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT) utimensat(AT_FDCWD, t.c_str(), ts, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+    if (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT) fa::set_times(t.c_str(), ts, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
     if (hmode && !nofollow) chmod(t.c_str(), (mode_t)(mode & 07777));
     if (hflags) host_chflags(t, flags, !nofollow);
     return Ret::ok(0);
@@ -1751,21 +1620,24 @@ Ret sys_setattrlist(Kernel& k, const uint32_t* a) {
 Ret sys_fgetattrlist(Kernel& k, const uint32_t* a) {
     auto f = k.task().fds.get((int)a[0]);
     if (!f) return Ret::fail(EBADF);
-    struct stat s;
-    if (hostio::fstat(f->fd, &s) < 0) return Ret::fail(errno);
+    fa::HStat s;
+    if (fa::xfstat(f->fd, &s) < 0) return Ret::fail(errno);
+#ifndef __APPLE__
+    if (S_ISREG(s.st_mode)) linked_stat(k.vfs, f->fd, s);
+#endif
     std::string g = f->gpath;
     if (g.empty()) {
         char p[MAXPATHLEN];
-        if (hostio::fcntl(f->fd, gabi::F_GETPATH_, p) == 0) g = k.vfs.to_guest(p);
+        if (fa::fd_path(f->fd, p) == 0) g = k.vfs.to_guest(p);
     }
     return do_getattrlist(k, s, g, a[1], a[2], a[3], a[4]);
 }
 
 // struct statfs64 has no pointer-size or 64-bit-alignment differences between armv7 and
 // the arm64 host (u32,u32 then u64s), so the host struct is copied as is (2168 bytes).
-static_assert(sizeof(struct statfs) == 2168);
-void fake_root_statfs(Kernel& k, struct statfs& f) {
-    statfs(k.vfs.root.c_str(), &f);
+static_assert(sizeof(fa::GStatfs) == 2168);
+void fake_root_statfs(Kernel& k, fa::GStatfs& f) {
+    fa::host_statfs(k.vfs.root.c_str(), &f);
     f.f_fsid.val[0] = (int32_t)k.vfs.guest_dev("/"); f.f_fsid.val[1] = 0x11;   // as getattrlist FSID (mount dev, HFS)
     strlcpy(f.f_mntonname, "/", sizeof f.f_mntonname);
     // A rootfs that is a plain directory reports the host drive's size. iOS 10 MobileGestalt's DiskUsage takes the
@@ -1778,7 +1650,7 @@ void fake_root_statfs(Kernel& k, struct statfs& f) {
     }
     strlcpy(f.f_mntfromname, "/dev/disk0s1", sizeof f.f_mntfromname);
     strlcpy(f.f_fstypename, "hfs", sizeof f.f_fstypename);
-    f.f_flags = MNT_RDONLY | MNT_ROOTFS | MNT_LOCAL;
+    f.f_flags = gabi::MNT_RDONLY_ | gabi::MNT_ROOTFS_ | gabi::MNT_LOCAL_;
 }
 // The data partition (/private/var) is the overlay: a writable mount with the host's free space.
 // With only the full read-only rootfs (0 bytes free), Camera refused to start ("Cannot Take
@@ -1786,11 +1658,11 @@ void fake_root_statfs(Kernel& k, struct statfs& f) {
 // Sizes are a 16 GB iPhone 4's (14 GiB formatted = root + data; About shows the data partition,
 // ~13.2 GB, and "Available" ~12.7 GB), with free space
 // capped by the host's real free space so the guest never promises more than the disk has.
-void fake_data_statfs(Kernel& k, struct statfs& f) {
-    statfs(k.vfs.overlay.empty() ? "/" : k.vfs.overlay.c_str(), &f);
+void fake_data_statfs(Kernel& k, fa::GStatfs& f) {
+    fa::host_statfs(k.vfs.overlay.empty() ? "/" : k.vfs.overlay.c_str(), &f);
     {
-        struct statfs r{};
-        statfs(k.vfs.root.c_str(), &r);
+        fa::GStatfs r{};
+        fa::host_statfs(k.vfs.root.c_str(), &r);
         const uint64_t bs = 4096, total = 14ull << 30;
         uint64_t root = (uint64_t)r.f_blocks * r.f_bsize;
         uint64_t data = (total > root + (1ull << 30) ? total - root : 13ull << 30) / bs;
@@ -1806,7 +1678,7 @@ void fake_data_statfs(Kernel& k, struct statfs& f) {
     strlcpy(f.f_mntonname, "/private/var", sizeof f.f_mntonname);
     strlcpy(f.f_mntfromname, "/dev/disk0s2", sizeof f.f_mntfromname);
     strlcpy(f.f_fstypename, "hfs", sizeof f.f_fstypename);
-    f.f_flags = MNT_LOCAL | MNT_NOSUID | MNT_NODEV;
+    f.f_flags = gabi::MNT_LOCAL_ | gabi::MNT_NOSUID_ | gabi::MNT_NODEV_;
 }
 // The data partition counts as mounted from the start, except on iOS 9: there, as on a device, only the root is
 // mounted until launchd's boot mount of /private/var (sys_mount), which comes after `fsck -q`. iOS 9 fsck_hfs -q
@@ -1825,9 +1697,9 @@ Ret sys_getfsstat64(Kernel& k, const uint32_t* a) {
     // Root (the rootfs) and the data partition (the overlay) once mounted. (buf, bufsize, flags)
     const uint32_t mounts = data_mounted() ? 2 : 1;
     if (!a[0]) return Ret::ok(mounts);
-    uint32_t n = std::min<uint32_t>(mounts, a[1] / sizeof(struct statfs));
+    uint32_t n = std::min<uint32_t>(mounts, a[1] / sizeof(fa::GStatfs));
     for (uint32_t i = 0; i < n; i++) {
-        struct statfs f;
+        fa::GStatfs f;
         if (i == 0) fake_root_statfs(k, f); else fake_data_statfs(k, f);
         k.mem().write(a[0] + i * sizeof f, &f, sizeof f);
     }
@@ -1839,14 +1711,14 @@ Ret sys_fstatfs64(Kernel& k, const uint32_t* a) {
     char path[MAXPATHLEN] = {};
     auto file = k.task().fds.get((int)a[0]);
     bool data = file && !file->gpath.empty() ? is_data_path(file->gpath)
-              : data_mounted() && !k.vfs.overlay.empty() && hostio::fcntl(h, gabi::F_GETPATH_, path) == 0 && std::string(path).rfind(k.vfs.overlay + "/", 0) == 0;
-    struct statfs f;
+              : data_mounted() && !k.vfs.overlay.empty() && fa::fd_path(h, path) == 0 && std::string(path).rfind(k.vfs.overlay + "/", 0) == 0;
+    fa::GStatfs f;
     if (data) fake_data_statfs(k, f); else fake_root_statfs(k, f);
     k.mem().write(a[1], &f, sizeof f);
     return Ret::ok(0);
 }
 Ret sys_statfs64(Kernel& k, const uint32_t* a) {
-    struct statfs f;
+    fa::GStatfs f;
     const std::string g = k.gpath(a[0]);
     // A path that is not there is ENOENT, as XNU's lookup says: iOS 10 MobileGestalt probes statfs("/mnt4") for a
     // second data volume before it looks at /private/var; answered, its DiskUsage had no data space ("iPhone Storage
@@ -1875,7 +1747,7 @@ struct StatfsOld {
     int32_t f_reserved4[4];
 };
 static_assert(sizeof(StatfsOld) == 272);
-static void put_statfs_old(Kernel& k, uint32_t addr, const struct statfs& f) {
+static void put_statfs_old(Kernel& k, uint32_t addr, const fa::GStatfs& f) {
     StatfsOld o{};
     auto c = [](uint64_t v) { return (int32_t)std::min<uint64_t>(v, 0x7fffffff); };
     o.f_bsize = c(f.f_bsize);
@@ -1895,7 +1767,7 @@ static void put_statfs_old(Kernel& k, uint32_t addr, const struct statfs& f) {
     k.mem().write(addr, &o, sizeof o);
 }
 Ret sys_statfs_old(Kernel& k, const uint32_t* a) {
-    struct statfs f;
+    fa::GStatfs f;
     if (is_data_path(k.vfs.canonical(k.gpath(a[0]), "/"))) fake_data_statfs(k, f); else fake_root_statfs(k, f);
     put_statfs_old(k, a[1], f);
     return Ret::ok(0);
@@ -1903,7 +1775,7 @@ Ret sys_statfs_old(Kernel& k, const uint32_t* a) {
 Ret sys_fstatfs_old(Kernel& k, const uint32_t* a) {
     if (k.hfd(a[0]) < 0) return Ret::fail(EBADF);
     auto file = k.task().fds.get((int)a[0]);
-    struct statfs f;
+    fa::GStatfs f;
     if (file && is_data_path(file->gpath)) fake_data_statfs(k, f); else fake_root_statfs(k, f);
     put_statfs_old(k, a[1], f);
     return Ret::ok(0);
@@ -1912,7 +1784,7 @@ Ret sys_getfsstat_old(Kernel& k, const uint32_t* a) {
     if (!a[0]) return Ret::ok(2);
     uint32_t n = std::min<uint32_t>(2, a[1] / sizeof(StatfsOld));
     for (uint32_t i = 0; i < n; i++) {
-        struct statfs f;
+        fa::GStatfs f;
         if (i == 0) fake_root_statfs(k, f); else fake_data_statfs(k, f);
         put_statfs_old(k, a[0] + i * sizeof(StatfsOld), f);
     }
@@ -1934,9 +1806,9 @@ void register_bsd_ios1(SyscallTable& t) {
 // A visible rootfs-only regular file is copied up first (O_TRUNC empties it anyway), so writes never
 // reach the rootfs. A file the guest deleted (whiteout) comes back empty, not with its old contents.
 std::string open_write_path(Kernel& k, const std::string& g, const std::string& cwd, int flags) {
-    bool follow = !(flags & O_NOFOLLOW);
+    bool follow = !(flags & gabi::O_NOFOLLOW_);
     struct stat lr;
-    bool lower = !k.vfs.overlay.empty() && !(flags & O_TRUNC) &&
+    bool lower = !k.vfs.overlay.empty() && !(flags & gabi::O_TRUNC_) &&
                  k.vfs.lower_exists(k.vfs.canonical(g, cwd, follow), &lr) && S_ISREG(lr.st_mode);
     std::string h = k.vfs.resolve_write(g, cwd, follow);   // lifts a whiteout: check `lower` first
     struct stat so;
@@ -1947,7 +1819,7 @@ std::string open_write_path(Kernel& k, const std::string& g, const std::string& 
 #ifdef IOS_USER_VFS_EXTERN
 // The web glue's getattrlist/fgetattrlist (glue/vfs_glue.cpp) pack through the same code.
 Ret web_do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, uint32_t alp, uint32_t buf, uint32_t size, uint32_t opts) {
-    return do_getattrlist(k, s, gpath, alp, buf, size, opts);
+    return do_getattrlist(k, fa::from_stat(s), gpath, alp, buf, size, opts);
 }
 #endif
 
@@ -1982,7 +1854,7 @@ Ret aio_submit(Kernel& k, uint32_t cb, bool write) {
     ssize_t r;
     {
         mem::GuestSpan s(k.mem(), buf, n, write, !write);
-        r = write ? hostio::pwrite(hfd, s.data(), n, off) : hostio::pread(hfd, s.data(), n, off);
+        r = write ? fa::pwrite_at(hfd, s.data(), n, off) : hostio::pread(hfd, s.data(), n, off);
         if (!write) s.done(r);
     }
     if (!write && stats::on && r > 0) stats::fd_read(hfd, off, r);
@@ -1997,7 +1869,7 @@ Ret sys_aio_write(Kernel& k, const uint32_t* a) { return aio_submit(k, a[0], tru
 Ret sys_aio_error(Kernel& k, const uint32_t* a) {   // the request's errno as the return value
     std::lock_guard<std::mutex> g(aio_mu);
     auto it = aio_done.find({k.task().pid, a[0]});
-    return it == aio_done.end() ? Ret::fail(EINVAL) : Ret::ok(it->second.err);
+    return it == aio_done.end() ? Ret::fail(EINVAL) : Ret::ok(plat::darwin_errno(it->second.err));
 }
 Ret sys_aio_return(Kernel& k, const uint32_t* a) {   // collects (and forgets) the result
     std::lock_guard<std::mutex> g(aio_mu);
@@ -2135,6 +2007,18 @@ Ret sys_fsgetpath(Kernel& k, const uint32_t* a) {
 #ifdef IOS_USER_VFS_EXTERN
     (void)objid; (void)hostdir;
     return Ret::fail(ENOTSUP);
+#elif !defined(__APPLE__)
+    // No host call by id (open_by_handle_at needs privileges): the ids handed out, then a search (fa::IdPaths).
+    std::string h, g;
+    for (const std::string& d : {hostdir, k.vfs.overlay, k.vfs.root})
+        if (!d.empty() && fa::id_paths().remembered(d, objid, h)) break;
+    for (const std::string& d : {hostdir, k.vfs.overlay, k.vfs.root})
+        if (h.empty() && !d.empty()) fa::id_paths().find(d, objid, h);
+    if (h.empty()) return Ret::fail(ENOENT);
+    g = k.vfs.to_guest(h);
+    if (g.size() + 1 > a[1]) return Ret::fail(ENOSPC);
+    if (!k.mem().write(a[0], g.c_str(), g.size() + 1)) return Ret::fail(EFAULT);
+    return Ret::ok((uint32_t)g.size() + 1);
 #else
     // Only files inside the guest's tree: the rootfs or the overlay. They can sit on different host volumes (a
     // rootfs on an external disk), and both carry the fake mount's id: try the mount's own volume, then the other.

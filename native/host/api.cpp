@@ -3,17 +3,25 @@
 // as the band of rows that changed since the frame it has (or the whole frame when it has none).
 #include "api.h"
 
-#include <CommonCrypto/CommonDigest.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#ifdef __APPLE__
 #include <sys/event.h>
+#else
+#include <poll.h>
+#include <signal.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/syscall.h>
+#endif
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -23,19 +31,28 @@
 #include <thread>
 #include <vector>
 
+#include "hid/gps.h"
+#include "plat/crypto.h"
+
 namespace host::api {
 namespace {
 
 constexpr int kProtocol = 1;
 
 // ---- tiny JSON (requests are small flat objects; touches is an array of objects) ----
+// One object member. A std::pair holding the still incomplete J compiles with libc++ only.
+#ifdef __APPLE__
+template <class V> using Member = std::pair<std::string, V>;
+#else
+template <class V> struct Member { std::string first; V second; };
+#endif
 struct J {
     enum T { Null, Bool, Num, Str, Arr, Obj } t = Null;
     bool b = false;
     double n = 0;
     std::string s;
     std::vector<J> a;
-    std::vector<std::pair<std::string, J>> o;
+    std::vector<Member<J>> o;
     const J* get(const char* k) const {
         if (t != Obj) return nullptr;
         for (auto& kv : o)
@@ -131,10 +148,12 @@ struct Parser {
         else if (lit("false")) { v.t = J::Bool; }
         else if (lit("null")) {}
         else {
+            // strtod also reads "nan", "inf" and overflows to infinity: JSON has no such numbers.
+            if (*p != '-' && !(*p >= '0' && *p <= '9')) { ok = false; return v; }
             char* end = nullptr;
             std::string tmp(p, std::min<size_t>(e - p, 64));
             v.n = strtod(tmp.c_str(), &end);
-            if (end == tmp.c_str()) { ok = false; return v; }
+            if (end == tmp.c_str() || !std::isfinite(v.n)) { ok = false; return v; }
             v.t = J::Num;
             p += end - tmp.c_str();
         }
@@ -174,18 +193,22 @@ std::string base64(const unsigned char* d, size_t n) {
 
 std::string accept_key(const std::string& key) {
     std::string k = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    unsigned char h[CC_SHA1_DIGEST_LENGTH];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    CC_SHA1(k.data(), (CC_LONG)k.size(), h);
-#pragma clang diagnostic pop
+    uint8_t h[plat::crypto::kSha1Len];
+    plat::crypto::sha1(k.data(), k.size(), h);
     return base64(h, sizeof h);
 }
+
+// A client that has gone must give EPIPE, not SIGPIPE: per socket on Apple (SO_NOSIGPIPE in serve), per call elsewhere.
+#ifdef __APPLE__
+constexpr int kSendFlags = 0;
+#else
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
 
 bool send_all(int fd, const void* buf, size_t n) {
     const char* p = (const char*)buf;
     while (n) {
-        ssize_t w = ::send(fd, p, n, 0);
+        ssize_t w = ::send(fd, p, n, kSendFlags);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return false;
         p += w;
@@ -393,12 +416,21 @@ bool button_of(const std::string& s, host::Button& b) {
     return true;
 }
 
-bool vec3(const J& o, const char* k, float& x, float& y, float& z) {
+// One sensor: three numbers, each kept within `limit` (a finite double can be past a float, or past the HID
+// report's 16.16). Anything else, such as the null a JS client sends for NaN, leaves the sensor out.
+bool vec3(const J& o, const char* k, double limit, float& x, float& y, float& z) {
     const J* v = o.get(k);
     if (!v || v->t != J::Arr || v->a.size() < 3) return false;
-    x = (float)v->a[0].n, y = (float)v->a[1].n, z = (float)v->a[2].n;
+    for (int i = 0; i < 3; i++)
+        if (v->a[i].t != J::Num) return false;
+    x = (float)std::clamp(v->a[0].n, -limit, limit);
+    y = (float)std::clamp(v->a[1].n, -limit, limit);
+    z = (float)std::clamp(v->a[2].n, -limit, limit);
     return true;
 }
+
+// Whole numbers from the client (frame and touch ids): a double outside the integer's range cannot be converted.
+uint64_t whole(double v) { return (uint64_t)std::clamp(v, 0.0, 9007199254740992.0); }
 
 void reply(Client& c, const std::string& json) {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -417,7 +449,7 @@ void handle(Client& c, const std::string& text) {
     }
     if (op == "frame") {
         std::lock_guard<std::mutex> lk(g_mu);
-        c.after = (uint64_t)m.num("after", 0);
+        c.after = whole(m.num("after", 0));
         c.wantFrame = true;
         c.checkedSeq = ~0ull;   // look at the current frame at least once
         g_cv.notify_all();
@@ -426,9 +458,9 @@ void handle(Client& c, const std::string& text) {
         auto clampx = [](double v, int n) { return (int)std::clamp(v, 0.0, (double)n - 1); };
         if (const J* arr = m.get("touches"); arr && arr->t == J::Arr) {
             for (auto& t : arr->a)
-                pts.push_back({(uint64_t)t.num("id", 0), phase_of(t.str("phase")), clampx(t.num("x", 0), g_w), clampx(t.num("y", 0), g_h)});
+                pts.push_back({whole(t.num("id", 0)), phase_of(t.str("phase")), clampx(t.num("x", 0), g_w), clampx(t.num("y", 0), g_h)});
         } else {
-            pts.push_back({(uint64_t)m.num("id", 0), phase_of(m.str("phase")), clampx(m.num("x", 0), g_w), clampx(m.num("y", 0), g_h)});
+            pts.push_back({whole(m.num("id", 0)), phase_of(m.str("phase")), clampx(m.num("x", 0), g_w), clampx(m.num("y", 0), g_h)});
         }
         if (pts.empty()) return;
         if (g_hooks.input.touches) g_hooks.input.touches(pts);
@@ -439,13 +471,30 @@ void handle(Client& c, const std::string& text) {
         if (g_hooks.input.button) g_hooks.input.button(b, m.boolean("down", true));
     } else if (op == "motion") {
         host::MotionSample s;
-        s.hasAccel = vec3(m, "accel", s.ax, s.ay, s.az);
-        s.hasGyro = vec3(m, "gyro", s.gx, s.gy, s.gz);
-        s.hasMag = vec3(m, "mag", s.mx, s.my, s.mz);
+        s.hasAccel = vec3(m, "accel", 16, s.ax, s.ay, s.az);     // g
+        s.hasGyro = vec3(m, "gyro", 35, s.gx, s.gy, s.gz);       // rad/s (2000 degrees/s)
+        s.hasMag = vec3(m, "mag", 5000, s.mx, s.my, s.mz);       // microtesla
         if (g_hooks.input.motion) g_hooks.input.motion(s);
     } else if (op == "battery") {
         if (g_hooks.input.battery)
-            g_hooks.input.battery((int)m.num("percent", 100), m.boolean("charging", false), m.boolean("external", false));
+            g_hooks.input.battery((int)std::clamp(m.num("percent", 100), 0.0, 100.0), m.boolean("charging", false),
+                                  m.boolean("external", false));
+    } else if (op == "location") {
+        // {"lat":..,"lon":..[,"accuracy","alt","speed","course"]} sets the GPS fix, {"clear":true} takes it away.
+        gps::Fix f;
+        const bool clear = m.boolean("clear", false);
+        const J* lat = m.get("lat");
+        const J* lon = m.get("lon");
+        const bool placed = lat && lat->t == J::Num && lon && lon->t == J::Num;
+        if (placed) f.lat = lat->n, f.lon = lon->n;
+        f.accuracy = m.num("accuracy", f.accuracy);
+        f.alt = m.num("alt", f.alt);
+        f.speed = m.num("speed", f.speed);
+        f.course = m.num("course", f.course);
+        if (!gps::api_fix) reply(c, "{\"type\":\"error\",\"error\":\"no location here\"" + idf + "}");
+        else if (clear) gps::api_fix(nullptr);
+        else if (placed && gps::valid(f)) gps::api_fix(&f);
+        else reply(c, "{\"type\":\"error\",\"error\":\"bad location\"" + idf + "}");
     } else if (op == "png") {
         std::string path = m.str("path");
         bool ok = !path.empty() && path[0] == '/' && g_hooks.savePNG && g_hooks.savePNG(path);
@@ -533,7 +582,9 @@ std::string hello() {
 
 void serve(int fd) {
     int one = 1;
+#ifdef __APPLE__
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (!handshake(fd)) { close(fd); return; }
     auto c = std::make_shared<Client>();
@@ -566,8 +617,31 @@ void serve(int fd) {
     fprintf(stderr, "[api] client disconnected (%d)\n", g_nclients.load());
 }
 
+#ifndef __APPLE__
+// Returns when process `pid` has exited (kqueue's EVFILT_PROC knows no host pid off Apple). A pidfd on Linux; else,
+// and on Android (seccomp may kill pidfd_open), ask every 250 ms. Not PR_SET_PDEATHSIG: it follows the parent's
+// creating thread, and `pid` need not be our parent.
+void wait_exit(int pid) {
+    const bool child = getppid() == pid;   // a child is reparented the moment its parent dies, reaped or not
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SYS_pidfd_open)
+    const int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+    if (fd < 0 && errno == ESRCH) return;
+    if (fd >= 0) {
+        if (!child || getppid() == pid) {   // else it died before the open and the number may be another's
+            pollfd p{fd, POLLIN, 0};
+            while (poll(&p, 1, -1) < 0 && errno == EINTR) {}
+        }
+        close(fd);
+        return;
+    }
+#endif
+    while (child ? getppid() == pid : kill(pid, 0) == 0 || errno != ESRCH) usleep(250000);
+}
+#endif
+
 void watch_parent(int pid) {
     std::thread([pid] {
+#ifdef __APPLE__
         int kq = kqueue();
         struct kevent ev;
         EV_SET(&ev, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
@@ -577,6 +651,9 @@ void watch_parent(int pid) {
             struct kevent out;
             while (kevent(kq, nullptr, 0, &out, 1, nullptr) < 0 && errno == EINTR) {}
         }
+#else
+        wait_exit(pid);
+#endif
         fprintf(stderr, "ios-user: api parent %d exited\n", pid);
         if (g_hooks.quit) g_hooks.quit();
     }).detach();
@@ -598,6 +675,7 @@ public:
     bool savePNG(const std::string& p) override { return inner->savePNG(p); }
     void run() override { inner->run(); }
     void quit() override { inner->quit(); }
+    void motionWanted(int sensor, uint32_t us) override { inner->motionWanted(sensor, us); }
     uint64_t framesPresented() const override { return inner->framesPresented(); }
     uint64_t framesShown() const override { return inner->framesShown(); }
     bool latestFrame(std::vector<uint32_t>& out) override { return inner->latestFrame(out); }

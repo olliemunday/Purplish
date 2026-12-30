@@ -84,7 +84,7 @@ int list_entries(const Vfs& v, const std::string& g, std::vector<Ent>& out) {
                 struct stat t;
                 kind = stat(v.resolve(cg, "/", true).c_str(), &t) == 0 && S_ISDIR(t.st_mode) ? 'L' : 'l';
             }
-            out.push_back({nm, kind, S_ISREG(st.st_mode) ? (uint64_t)st.st_size : 0, (int64_t)st.st_mtimespec.tv_sec,
+            out.push_back({nm, kind, S_ISREG(st.st_mode) ? (uint64_t)st.st_size : 0, (int64_t)st.st_mtime,
                            !in_overlay(v, h)});
         }
         closedir(d);
@@ -113,19 +113,28 @@ void set_owner(const std::string& h, int fd, kern::GAttr owner, uint32_t mode, b
     kern::attr_store(h, fd, owner, dir, false);
 }
 
+// uchg and friends stop a remove on the Mac. Elsewhere the flags are only stored (fa::set_flags): nothing to clear.
+void clear_flags(const std::string& path) {
+#ifdef __APPLE__
+    lchflags(path.c_str(), 0);
+#else
+    (void)path;
+#endif
+}
+
 // Deletes a host tree the guest wrote (uchg flags and read-only dirs would stop a plain remove half way).
 int remove_host_tree(const std::string& path) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::exists(fs::symlink_status(path, ec))) return 0;
-    lchflags(path.c_str(), 0);
+    clear_flags(path);
     struct stat st;
     if (lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
         chmod(path.c_str(), 0755);
         for (auto it = fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied, ec);
              !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
             const std::string q = it->path().string();
-            lchflags(q.c_str(), 0);
+            clear_flags(q);
             if (it->is_directory(ec) && !it->is_symlink(ec)) chmod(q.c_str(), 0755);
         }
     }
@@ -160,13 +169,37 @@ int copy_bytes(const std::string& from, const std::string& to, mode_t mode, int*
 
 int do_remove(const Vfs& v, const std::string& path);
 
+#ifndef __APPLE__
+// Takes the names under overlay path `h` (guest `g`) one at a time: a name may hold the content of names that
+// stay (Vfs::unlink_file). Directories are left for remove_host_tree.
+int unlink_names(const Vfs& v, const std::string& g, const std::string& h) {
+    namespace fs = std::filesystem;
+    struct stat st;
+    if (lstat(h.c_str(), &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return v.unlink_file(g, h);
+    chmod(h.c_str(), 0755);
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(h, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        std::error_code te;
+        if (it->is_directory(te) && !it->is_symlink(te)) chmod(it->path().c_str(), 0755);
+        else names.push_back(it->path().string());
+    }
+    // A name not seen could hold the content of one that stays: remove nothing then.
+    if (ec) return ec.value() ? ec.value() : EIO;
+    for (auto& q : names)
+        if (int e = v.unlink_file(q.substr(v.overlay.size()), q)) return e;
+    return 0;
+}
+#endif
+
 // Copies guest `gs` to the new guest path `gd`. owner: guest owner for the copies (nullptr: keep the source's).
 int copy_guest(const Vfs& v, const std::string& gs, const std::string& gd, const kern::GAttr* owner) {
     std::string hs = v.resolve(gs, "/", false);
     struct stat st;
     if (lstat(hs.c_str(), &st) != 0) return errno;
     kern::GAttr a;
-    if (!(in_overlay(v, hs) && kern::attr_read(hs, -1, a))) a = {0, 0, (uint32_t)(st.st_mode & 07777)};
+    if (!(v.keeps_attr(hs) && kern::attr_read(hs, -1, a))) a = {0, 0, (uint32_t)(st.st_mode & 07777)};
     if (owner) { a.uid = owner->uid; a.gid = owner->gid; }
     std::string hd = v.resolve_write(gd, "/", false);
     if (S_ISLNK(st.st_mode)) {
@@ -199,8 +232,12 @@ int do_remove(const Vfs& v, const std::string& path) {
     struct stat st;
     if (lstat(h.c_str(), &st) != 0) return errno;
     bool lower = v.lower_exists(g);
-    if (in_overlay(v, h))
+    if (in_overlay(v, h)) {
+#ifndef __APPLE__
+        if (int e = unlink_names(v, g, h)) return e;
+#endif
         if (int e = remove_host_tree(h)) return e;
+    }
     if (lower) v.add_whiteout(g);   // hides the rootfs object and everything under it
     v.remove_opaque(g);
     return 0;
@@ -240,7 +277,11 @@ int do_move(const Vfs& v, const std::string& from, const std::string& to) {
         return do_remove(v, gf);
     }
     std::string ht = v.resolve_write(gt, "/", false);
+#ifdef __APPLE__
     if (rename(hf.c_str(), ht.c_str()) != 0) return errno;
+#else
+    if (int e = v.rename_file(gf, gt, hf, ht)) return e;
+#endif
     if (lower) v.add_whiteout(gf);   // the rootfs object at the old name stays hidden
     if (v.is_opaque(gf)) { v.remove_opaque(gf); v.add_opaque(gt); }
     else if (S_ISDIR(sf.st_mode)) {
@@ -332,6 +373,13 @@ int with_vfs(const char* root, const char* overlay, F f) {
 void guestfs_set_live(const kern::Vfs* v) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_live = v;
+}
+
+bool guestfs_is_live(const char* root, const char* overlay) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    std::unique_ptr<Vfs> own;
+    int err;
+    return g_live && open_vfs(root, overlay, own, err) == g_live;
 }
 
 extern "C" int purplish_fs_list(const char* root, const char* overlay, const char* dir, char** out, size_t* len) {

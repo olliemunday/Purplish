@@ -24,6 +24,11 @@
 // then writes output that host_out.cpp plays from the ring. Registry "is running" follows
 // start/stop. (An IOGeneralInterest kIOMessageServicePropertyChange made the HAL tear the device
 // down, so none is sent; the HAL only needs the timestamps to move.)
+#include "plat/clock.h"
+#include "plat/thread.h"
+#ifndef __APPLE__
+#include "plat/platform.h"
+#endif
 #include "audio/audio.h"
 #include "profile/profile.h"
 
@@ -320,7 +325,11 @@ struct CodecClient : UserClient {
         std::lock_guard<std::mutex> g(blocks_mu);
         void*& b = blocks[t];
         if (!b && mirrored(t)) b = mirrored_ring();
+#ifdef __APPLE__
         if (!b) b = aligned_alloc(16384, map_size(t)), memset(b, 0, map_size(t));
+#else   // map_shared aliases it, so it must be shared memory (and not a tagged malloc pointer): zero-filled pages
+        if (!b) b = kern::host_alloc((map_size(t) + plat::page_size() - 1) & ~(plat::page_size() - 1));
+#endif
         return b;
     }
     // iPhone OS 1.x's HAL hands an IOProc the address in the ring itself (IOA2_Stream::GetHWBuffer) and never splits a
@@ -374,19 +383,17 @@ struct CodecClient : UserClient {
         kern::HostTimebase tb{};
         mach_timebase_info(&tb);
         double ticks_per_frame = 1e9 / kRate * tb.denom / tb.numer;
-        uint64_t t0 = mach_absolute_time();
+        uint64_t t0 = plat::ticks();
         const uint64_t out0 = st[4];   // the HAL's output position (stale from an earlier run until it writes)
         running = true;
         clock = std::thread([this, st, ring, t0, ticks_per_frame, out0] {
-#ifdef __APPLE__
-            pthread_setname_np("audio clock");   // host thread name (perf top threads)
-#endif
+            plat::set_thread_name("audio clock");   // host thread name (perf top threads)
             for (uint64_t wrap = 0; running; wrap++) {
                 uint64_t when = t0 + (uint64_t)(wrap * kRingFrames * ticks_per_frame);
                 // Polls every 2 ms only while a mic-only start waits for the HAL's first output; otherwise it
                 // sleeps to the wrap (at most 50 ms a nap, so stop_io's join stays quick): one wakeup per
                 // ~20 ms instead of 500 a second.
-                for (uint64_t now; running && (now = mach_absolute_time()) < when;) {
+                for (uint64_t now; running && (now = plat::ticks()) < when;) {
                     if (!owns_out && st[4] != out0 && !audio::host::capture_starting()) take_output(ring, t0, ticks_per_frame);   // mic start that now plays too (once the host input is up)
                     const double left_ms = (double)(when - now) / ticks_per_frame * 1000.0 / kRate;
                     const double nap = owns_out ? std::min(left_ms, 50.0) : 2.0;

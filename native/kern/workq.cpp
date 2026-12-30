@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <TargetConditionals.h>
+#include "plat/platform.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -68,10 +69,10 @@ constexpr int kReducePoolSecs = 5;   // WQ_REDUCE_POOL_WINDOW_USECS
 // Host thread pressure: every guest thread is a host thread, and iOS caps an app's threads (iOS 9 boots
 // ~950 at peak, ~470 of them workqueue threads parked). Past the threshold a parked thread retires
 // after kPressureIdle instead of the 5 s window.
-int wq_pressure() {   // IOSUSER_WQ_PRESSURE=<host threads> (0 = off); iPhone host default 500
+int wq_pressure() {   // IOSUSER_WQ_PRESSURE=<host threads> (0 = off); phone-like host default 500
     static const int p = [] {
         const char* e = getenv("IOSUSER_WQ_PRESSURE");
-#if TARGET_OS_IPHONE
+#if PURPLISH_PHONE_HOST
         return e ? atoi(e) : 500;
 #else
         return e ? atoi(e) : 0;

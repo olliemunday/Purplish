@@ -1,6 +1,7 @@
 // iOS 6 (xnu-2107) BSD syscalls that iOS 4 does not have, and the numbers that moved.
 // Registered only by ios6_table() (kern/syscalls_ios6.cpp).
 #include "kern/kernel.h"
+#include "plat/errno_map.h"
 #include "profile/profile.h"
 
 #include <atomic>
@@ -17,7 +18,7 @@ using namespace ipc;
 BsdFn g_open = nullptr, g_close = nullptr, g_csops = nullptr;
 
 Ret sys_ok(Kernel&, const uint32_t*) { return Ret::ok(0); }
-Ret sys_einval(Kernel&, const uint32_t*) { return Ret::fail(22); }
+Ret sys_einval(Kernel&, const uint32_t*) { return Ret::fail(plat::errno_private(22)); }
 
 // settid(uid, gid) / gettid(uid*, gid*): per-thread override identity (xnu-2050 kern_prot.c), used by
 // pthread_setugid_np (fseventsd serves each client as that client's uid). Only recorded: file access
@@ -175,7 +176,7 @@ struct FilePort : ipc::KObject {
 // fileport_makeport(fd, *port)
 Ret sys_fileport_makeport(Kernel& k, const uint32_t* a) {
     FileRef f = k.task().fds.get((int)a[0]);
-    if (!f) return Ret::fail(9);
+    if (!f) return Ret::fail(plat::errno_private(9));
     auto fp = std::make_shared<FilePort>();
     fp->file = f;
     std::lock_guard<std::mutex> lk(k.ipc.mu);
@@ -191,13 +192,13 @@ Ret sys_fileport_makefd(Kernel& k, const uint32_t* a) {
     {
         std::lock_guard<std::mutex> lk(k.ipc.mu);
         Entry* e = k.task().space.find(a[0]);
-        if (!e || !e->port) return Ret::fail(22);
+        if (!e || !e->port) return Ret::fail(plat::errno_private(22));
         auto* fp = dynamic_cast<FilePort*>(e->port->kobj.get());
-        if (!fp) return Ret::fail(22);
+        if (!fp) return Ret::fail(plat::errno_private(22));
         f = fp->file;
     }
     int fd = k.task().fds.install(f);
-    return fd < 0 ? Ret::fail(24) : Ret::ok(fd);
+    return fd < 0 ? Ret::fail(plat::errno_private(24)) : Ret::ok(fd);
 }
 // __mac_syscall(policy, call, arg): no Sandbox kext, nothing is enforced.
 //   0 set_profile (a compiled profile: sandbox_init/sandbox_apply), 1 set_profile_builtin: accepted. sandboxd
@@ -263,10 +264,10 @@ Ret sys_mac_syscall_log(Kernel& k, const uint32_t* a) {
     if (a[1] != 2 && (cnt <= 8 || !(cnt & (cnt - 1))))
         fprintf(stderr, "[bsd] [%d] __mac_syscall(\"%s\", %u, 0x%x) lr=0x%08x #%d -> %s\n", k.task().pid, pol.c_str(), a[1], a[2],
                 k.cpu().reg(14), cnt, ok ? "ok" : "ENOSYS");
-    return ok ? Ret::ok(0) : Ret::fail(78);
+    return ok ? Ret::ok(0) : Ret::fail(plat::errno_private(78));
 }
 // fsctl: no filesystem controls here.
-Ret sys_fsctl_enotty(Kernel&, const uint32_t*) { return Ret::fail(25); }
+Ret sys_fsctl_enotty(Kernel&, const uint32_t*) { return Ret::fail(plat::errno_private(25)); }
 
 }  // namespace
 

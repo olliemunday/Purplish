@@ -1,10 +1,11 @@
 // encrcdsa (v2) and cdsaencr (v1, iPhone OS 1.x) block decryptor, IMG3 / 8900+IMG2 payload, hex helper.
 #include "ipsw.h"
-#include <CommonCrypto/CommonCryptor.h>
-#include <CommonCrypto/CommonHMAC.h>
+#include "../plat/crypto.h"
 #include <cstring>
 
 namespace ipsw {
+
+namespace crypto = plat::crypto;
 
 namespace {
 uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
@@ -25,12 +26,11 @@ struct EncDev : BlockDev {
         if (!src->read(doff + o, ct.data(), len)) return false;
         uint8_t be[4] = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n};
         uint8_t mac[20];
-        CCHmac(kCCHmacAlgSHA1, hmac, 20, be, 4, mac);
-        size_t moved = 0;
-        return CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, aes, 16, mac, ct.data(), bsize, out, bsize, &moved) == kCCSuccess;
+        crypto::hmac_sha1(hmac, 20, be, 4, mac);
+        return crypto::aes_cbc(false, aes, 16, mac, ct.data(), out, bsize);
     }
     bool read(uint64_t off, void* buf, size_t len) override {
-        if (off + len > dsize) return false;
+        if (len > dsize || off > dsize - len) return false;
         uint8_t* p = (uint8_t*)buf;
         std::vector<uint8_t> tmp(bsize);
         while (len) {
@@ -87,7 +87,7 @@ DevPtr open_encrcdsa(DevPtr src, const uint8_t key36[36], std::string* err) {
     d->bsize = be32(h + 0x34);
     d->dsize = be64(h + 0x38);
     d->doff = be64(h + 0x40);
-    if (d->bsize == 0 || d->bsize > (1u << 20) || d->doff + d->dsize > src->size()) { setErr(err, "bad encrcdsa header"); return nullptr; }
+    if (d->bsize == 0 || d->bsize > (1u << 20) || d->bsize % 16 || d->doff > src->size() || d->dsize > src->size() - d->doff) { setErr(err, "bad encrcdsa header"); return nullptr; }
     memcpy(d->aes, key36, 16);
     memcpy(d->hmac, key36 + 16, 20);
     return d;
@@ -117,13 +117,12 @@ bool im4p_payload(const std::vector<uint8_t>& img, const std::vector<uint8_t>& k
     p += len;
     for (int i = 0; i < 2; i++) { if (!hdr(0x16, len)) { setErr(err, "bad IM4P header"); return false; } p += len; }   // type, version
     if (!hdr(0x04, len)) { setErr(err, "no IM4P payload"); return false; }
-    const uint8_t* d = &img[p];
+    const uint8_t* d = img.data() + p;
     if (key.empty()) { out->assign(d, d + len); return true; }
     if (iv.size() != 16 || (key.size() != 16 && key.size() != 24 && key.size() != 32)) { setErr(err, "bad IM4P key/iv size"); return false; }
     size_t n = len & ~(size_t)15;
     out->assign(n, 0);
-    size_t moved = 0;
-    if (CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, key.data(), key.size(), iv.data(), d, n, out->data(), n, &moved) != kCCSuccess) {
+    if (!crypto::aes_cbc(false, key.data(), key.size(), iv.data(), d, out->data(), n)) {
         setErr(err, "IM4P decrypt failed"); return false;
     }
     out->insert(out->end(), d + n, d + len);
@@ -146,8 +145,7 @@ bool img3_payload(const std::vector<uint8_t>& img, const std::vector<uint8_t>& k
             if (iv.size() != 16 || (key.size() != 16 && key.size() != 24 && key.size() != 32)) { setErr(err, "bad IMG3 key/iv size"); return false; }
             size_t n = dlen & ~(size_t)15;   // only whole blocks are encrypted; a partial tail is stored plain
             out->assign(n, 0);
-            size_t moved = 0;
-            if (CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, key.data(), key.size(), iv.data(), d, n, out->data(), n, &moved) != kCCSuccess) {
+            if (!crypto::aes_cbc(false, key.data(), key.size(), iv.data(), d, out->data(), n)) {
                 setErr(err, "IMG3 decrypt failed"); return false;
             }
             out->insert(out->end(), d + n, d + dlen);
@@ -176,8 +174,7 @@ bool img2_payload(const std::vector<uint8_t>& file, std::vector<uint8_t>* out, s
             uint8_t iv[16] = {};
             size_t whole = n & ~(size_t)15;
             img2.assign(whole, 0);
-            size_t moved = 0;
-            if (CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, k837, 16, iv, d, whole, img2.data(), whole, &moved) != kCCSuccess) {
+            if (!crypto::aes_cbc(false, k837, 16, iv, d, img2.data(), whole)) {
                 setErr(err, "8900 decrypt failed"); return false;
             }
             img2.insert(img2.end(), d + whole, d + n);

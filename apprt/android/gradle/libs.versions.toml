@@ -1,0 +1,22 @@
+# The newest versions that build with SDK 36 (Compose 1.13, lifecycle 2.11 and activity 1.13 want SDK 37).
+[versions]
+agp = "9.5.3"
+kotlin = "2.5.0"
+composeBom = "2026.06.00"
+activity = "1.12.4"
+lifecycle = "2.10.0"
+icons = "1.7.8"
+
+[libraries]
+compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
+compose-ui = { module = "androidx.compose.ui:ui" }
+compose-foundation = { module = "androidx.compose.foundation:foundation" }
+compose-material3 = { module = "androidx.compose.material3:material3" }
+compose-icons = { module = "androidx.compose.material:material-icons-core", version.ref = "icons" }
+activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity" }
+lifecycle-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
+kotlin-gradle = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin" }
+
+[plugins]
+android = { id = "com.android.application", version.ref = "agp" }
+compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <mutex>
 
+#include "plat/clock.h"
 #include "hid.h"
 #include "profile/profile.h"
 
@@ -145,7 +146,7 @@ class HidImpl final : public Hid {
 public:
     explicit HidImpl(Config c) : cfg_(std::move(c)), st_(std::make_shared<State>()) {
         st_->trace = cfg_.trace;
-        if (!cfg_.clock) cfg_.clock = [] { return mach_absolute_time(); };
+        if (!cfg_.clock) cfg_.clock = [] { return plat::ticks(); };
         st_->clock = cfg_.clock;
         st_->v6 = cfg_.v6;
     }

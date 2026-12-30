@@ -21,6 +21,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#ifndef __APPLE__
+#include "kern/file_abi.h"
+#endif
 
 namespace stats {
 
@@ -72,7 +75,11 @@ inline void fd_read(int fd, int64_t off, int64_t n, bool shared_map = false) {
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return;
     char p[PATH_MAX];
+#ifdef __APPLE__
     if (fcntl(fd, F_GETPATH, p) != 0) return;
+#else
+    if (kern::fileabi::fd_path(fd, p) != 0) return;
+#endif
     if (off < 0) { off_t cur = lseek(fd, 0, SEEK_CUR); off = cur >= 0 ? cur - n : -1; }
     path_read(p, off, n, (uint64_t)st.st_size, shared_map);
 #endif

@@ -1,4 +1,5 @@
 #include "cpu/dynarmic_a32.h"
+#include "cpu/gl_hold.h"
 #include "kern/yield.h"
 
 #include <algorithm>
@@ -18,6 +19,12 @@
 #include <signal.h>
 #include <sys/ucontext.h>
 #include <sys/sysctl.h>
+#elif defined(__linux__) && defined(__aarch64__)
+#include <pthread.h>
+#include <signal.h>
+#include <sys/auxv.h>
+#include <ucontext.h>
+#include "plat/jitmem.h"   // jit_flush
 #endif
 
 #include <dynarmic/interface/A32/a32.h>
@@ -67,7 +74,19 @@ size_t free_monitor_slots() { std::lock_guard<std::mutex> g(g_slot_mu); return (
 // PURPLISH_SIGILL_RETRY / IOSUSER_SIGILL_RETRY=0: log only, then crash (both SIGILL and SIGTRAP below).
 // Root cause addressed in the dynarmic patch (Emit flushes a new block before RelinkForDescriptor publishes
 // it); this handler stays as the tripwire: a "[jit] SIGILL/SIGTRAP ... retrying" line means it happened again.
-#if defined(__APPLE__) && defined(__aarch64__)
+#if (defined(__APPLE__) || defined(__linux__)) && defined(__aarch64__)
+// The interrupted registers: Darwin's mcontext is a pointer, Linux's (and Android's) a struct.
+#ifdef __APPLE__
+#define HOST_PC(uc) ((uc)->uc_mcontext->__ss.__pc)
+#define HOST_LR(uc) ((uc)->uc_mcontext->__ss.__lr)
+#define HOST_X(uc, i) ((uc)->uc_mcontext->__ss.__x[i])
+static inline void flush_code(void* p, size_t n) { sys_icache_invalidate(p, n); }
+#else
+#define HOST_PC(uc) ((uc)->uc_mcontext.pc)
+#define HOST_LR(uc) ((uc)->uc_mcontext.regs[30])
+#define HOST_X(uc, i) ((uc)->uc_mcontext.regs[i])
+static inline void flush_code(void* p, size_t n) { plat::jit_flush(p, n); }
+#endif
 static std::atomic<uint64_t> g_sigill_last_pc{0};
 static bool g_sigill_retry = true;
 // SIGTRAP (phone, same class): dynarmic ends every block with BRK #0 after its terminal, whose last word is a
@@ -76,7 +95,7 @@ static bool g_sigill_retry = true;
 // just before it (the patched relocation): resume at pc-4 after flushing. Anything else: default action.
 static void sigill_handler(int sig, siginfo_t*, void* uc_) {
     auto* uc = static_cast<ucontext_t*>(uc_);
-    uint64_t pc = uc->uc_mcontext->__ss.__pc;
+    uint64_t pc = HOST_PC(uc);
     const uint32_t word = *reinterpret_cast<const volatile uint32_t*>(pc);
     bool recoverable = g_sigill_retry;
     uint32_t prev = 0;
@@ -97,16 +116,16 @@ static void sigill_handler(int sig, siginfo_t*, void* uc_) {
     char b[320];
     int n = snprintf(b, sizeof b, "[jit] %s at host pc %#llx (memory holds %08x, before it %08x) thread %s lr %#llx x0 %#llx x17 %#llx: %s\n",
                      sig == SIGTRAP ? "SIGTRAP" : "SIGILL", (unsigned long long)pc, word, prev, nm,
-                     (unsigned long long)uc->uc_mcontext->__ss.__lr, (unsigned long long)uc->uc_mcontext->__ss.__x[0],
-                     (unsigned long long)uc->uc_mcontext->__ss.__x[17],
+                     (unsigned long long)HOST_LR(uc), (unsigned long long)HOST_X(uc, 0),
+                     (unsigned long long)HOST_X(uc, 17),
                      again || !recoverable ? "fatal" : "stale icache: line flushed, retrying once");
     if (n > 0) write(2, b, (size_t)std::min(n, (int)sizeof b - 1));
     if (again || !recoverable) {
         signal(sig, SIG_DFL);   // returning re-executes the instruction: default action, crash report
         return;
     }
-    if (sig == SIGTRAP || after_bl) uc->uc_mcontext->__ss.__pc = pc -= 4;   // re-run the patched relocation (the B / BL)
-    sys_icache_invalidate(reinterpret_cast<void*>(pc & ~uint64_t(63)), 128);
+    if (sig == SIGTRAP || after_bl) HOST_PC(uc) = pc -= 4;   // re-run the patched relocation (the B / BL)
+    flush_code(reinterpret_cast<void*>(pc & ~uint64_t(63)), 128);
 }
 static void install_sigill_handler() {
     static const bool once = [] {
@@ -331,6 +350,7 @@ public:
 #else
             { GilHold gh_; hr = jit_->Run(); }
 #endif
+            glhold::drop();   // out of guest code: no GL context kept
             if (stop_) break;
             if (Has(hr, HaltReason::UserDefined1)) break;
             if (Has(hr, HaltReason::CodeMemoryLow)) {
@@ -344,6 +364,9 @@ public:
         }
     }
     void halt() override { stop_ = true; jit_->HaltExecution(); }
+#ifndef __APPLE__
+    void poke() override { jit_->HaltExecution(HaltReason::UserDefined3); }
+#endif
     uint32_t reg(int i) const override { return jit_->Regs()[i]; }
     void set_reg(int i, uint32_t v) override { jit_->Regs()[i] = v; }
     uint32_t cpsr() const override { return jit_->Cpsr(); }
@@ -693,6 +716,7 @@ static bool inline_excl_enabled() {
 static bool host_has_lse() {
     static const bool lse = [] {
         if (const char* e = env2("PURPLISH_JIT_EXCL_LSE", "IOSUSER_JIT_EXCL_LSE")) return atoi(e) != 0;
+#ifdef __APPLE__
         int v = 0;
         size_t n = sizeof(v);
         if (sysctlbyname("hw.optional.arm.FEAT_LSE", &v, &n, nullptr, 0) == 0) return v != 0;
@@ -700,6 +724,11 @@ static bool host_has_lse() {
         n = sizeof(v);
         if (sysctlbyname("hw.optional.armv8_1_atomics", &v, &n, nullptr, 0) == 0) return v != 0;
         return false;
+#elif defined(__linux__) && defined(__aarch64__)
+        return (getauxval(AT_HWCAP) & HWCAP_ATOMICS) != 0;
+#else
+        return false;
+#endif
     }();
     return lse;
 }

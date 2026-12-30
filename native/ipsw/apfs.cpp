@@ -2,6 +2,7 @@
 // Read-only, unencrypted volumes, no snapshots. Both B-trees (object map, filesystem) are walked whole, once.
 #include "ipsw.h"
 #include "decmpfs.h"
+#include "hosttree.h"
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -191,6 +192,9 @@ bool apfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const st
     struct Item { std::string rel; uint64_t id; uint64_t at; };
     std::vector<Item> items;
     std::vector<std::pair<std::string, mode_t>> dirfix;
+#ifndef __APPLE__
+    int widened = 0;   // entries whose guest mode is in an attribute (hosttree.h)
+#endif
     std::vector<std::pair<std::string, uint64_t>> todo{{"", 2}};
     std::set<uint64_t> seen;
     uint64_t total = 0;
@@ -253,7 +257,7 @@ bool apfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const st
         }
         if ((n.mode & S_IFMT) != S_IFREG) continue;   // devices, fifos, sockets: not needed
         auto first_path = linked.find(it.id);
-        if (first_path != linked.end() && ::link(first_path->second.c_str(), full.c_str()) == 0) {
+        if (first_path != linked.end() && use_host_links() && ::link(first_path->second.c_str(), full.c_str()) == 0) {
             st->hardlinks++;
             manifest(it.rel, n);
             continue;
@@ -274,7 +278,7 @@ bool apfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const st
             while (good && wrote < n.size) {
                 const size_t take = (size_t)std::min<uint64_t>(buf.size(), n.size - wrote);
                 if (!read_stream(a, ext, wrote, buf.data(), take)) { good = false; bad("read error"); }
-                else if (::write(fd, buf.data(), take) != (ssize_t)take) { good = false; bad("write error (disk full?)"); }
+                else if (const int e = write_all(fd, buf.data(), take)) { good = false; bad(std::string("write: ") + strerror(e)); }
                 else {
                     wrote += take;
                     if (cb && !cb(std::min(done + wrote, total), total)) { cancelled = true; good = false; }
@@ -282,7 +286,11 @@ bool apfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const st
             }
         }
         done += wrote;
+#ifdef __APPLE__
         ::fchmod(fd, (mode_t)((n.mode & 07777) | 0400));   // root-only files must stay readable to us
+#else
+        ::fchmod(fd, host_mode_keeping(full, fd, (mode_t)(n.mode & 07777), false, &widened));
+#endif
         ::close(fd);
         if (cancelled || (cb && !cb(std::min(done, total), total))) { cancelled = true; break; }
         if (!good) continue;
@@ -292,7 +300,13 @@ bool apfs_extract(DevPtr dev, uint64_t base, const std::string& outdir, const st
         manifest(it.rel, n);
     }
     if (man) fclose(man);
+#ifdef __APPLE__
     for (auto it = dirfix.rbegin(); it != dirfix.rend(); ++it) ::chmod(it->first.c_str(), it->second | 0500);
+#else   // as hfsplus.cpp
+    for (auto it = dirfix.rbegin(); it != dirfix.rend(); ++it)
+        ::chmod(it->first.c_str(), host_mode_keeping(it->first, -1, it->second, true, &widened));
+    if (widened && plat::xattr_set({outdir.c_str()}, kern::kWidenedXattr, "1", 1) != 0) { st->errors++; if (perr && perr->empty()) *perr = "cannot mark " + outdir; }
+#endif
     if (cancelled) return fail("cancelled");
     if (st->errors) { if (perr && perr->empty()) *perr = "some files failed"; return false; }
     return true;

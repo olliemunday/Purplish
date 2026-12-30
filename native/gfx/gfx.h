@@ -17,7 +17,17 @@
 #include "mem/guest_mem.h"   // ios-web: surfaces are MemObject frames (UserClientHost::map_object)
 #endif
 
+// GL bridge on an EGL host (native/gles/src/egl_present.h): until the presents made so far are in their surfaces'
+// memory. Before the host reads such memory or lets a guest read it, and not under Gfx::mu. Weak: absent elsewhere.
+#if defined(IOS_USER_GLES) && !defined(__APPLE__)
+extern "C" void gles_ios_settle(void) __attribute__((weak));
+static inline void settle_presents() { if (gles_ios_settle) gles_ios_settle(); }
+#else
+static inline void settle_presents() {}
+#endif
+
 namespace gfx {
+struct GpuFrame;
 
 // iPhone OS 1.x/2.x backlight: SpringBoard sets DisplayBrightnessFactor 0 on its HID services when it turns the
 // screen off (the lock screen then ignores touches until Home wakes it). Composes black while set.
@@ -118,11 +128,14 @@ uint32_t paceSerial(const Surface& s);
 
 // Latest composed frame: width x height, 32-bit 0xAARRGGBB words (memory order B,G,R,A).
 using PresentFn = std::function<void(const uint32_t* pixels, uint32_t width, uint32_t height)>;
+// The same with the frame still on the GPU (gpu_frame.h). False: not taken, present the pixels.
+using PresentFrameFn = std::function<bool(const std::shared_ptr<GpuFrame>& frame)>;
 // Guest clock for vsync timestamps: returns {now in guest mach ticks, ticks per second}.
 using ClockFn = std::function<std::pair<uint64_t, uint64_t>()>;
 
 struct Config {
     PresentFn present;      // called on the thread that issued SwapEnd
+    PresentFrameFn present_frame;   // optional
     ClockFn clock;          // default: host mach_absolute_time with the host timebase
     double vsyncHz = 60.0;
     uint32_t width = kScreenW, height = kScreenH;   // framebuffer size (device profile)

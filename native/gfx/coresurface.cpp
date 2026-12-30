@@ -10,8 +10,12 @@
 
 // GL bridge (native/gles): a written surface makes bound surface textures compare their memory
 // again. Weak: absent when the core is built without the bridge (IOS_USER_GLES=OFF).
+#ifdef IOS_USER_GLES
 extern "C" void gles_ios_surface_written(void) __attribute__((weak));
 static inline void surfaceWritten() { if (gles_ios_surface_written) gles_ios_surface_written(); }
+#else
+static inline void surfaceWritten() {}   // no gles/: a weak reference alone does not link on Apple
+#endif
 
 namespace gfx {
 namespace {
@@ -322,6 +326,7 @@ struct CoreSurfaceClient : UserClient {
             }
             case 2: {  // lock{id, options} -> info
                 if (stInSize < 8) return kIOReturnBadArgument;
+                settle_presents();
                 std::lock_guard<std::mutex> lk(g->mu);   // held as in the v3+ lock path (infoOut)
                 auto s = g->find(get32(in));
                 if (!s) return kIOReturnNotFound;
@@ -447,6 +452,8 @@ struct CoreSurfaceClient : UserClient {
             }
             case 2: case 4: {  // lock / lockPlane {id, options, x}
                 if (stInSize < 12) return kIOReturnBadArgument;
+                // Our guest GL library's own mark (gles/guest/it-gles/mbxshim.c): about to present over the whole surface.
+                if (get32(in + 4) != 0x40000000u) settle_presents();
                 std::lock_guard<std::mutex> lk(g->mu);
                 auto s = g->find(get32(in));
                 if (!s) return kIOReturnNotFound;

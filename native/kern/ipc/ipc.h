@@ -97,6 +97,12 @@ struct Port {
     uint32_t nsrequest_sync = 0;
     std::string label;                 // debug name ("bootstrap", "task", "reply"...)
     std::function<void()> on_destroy;  // e.g. mk_timer cleanup
+    // Name entries, in any task's space, that hold this port, and how many of them are send-once names (the only
+    // kind missing from Space::rev). Never less than the truth: destroy_port trusts them to stop looking. Whoever
+    // puts the port into an Entry or takes it out again calls these.
+    uint32_t names = 0, so_names = 0;
+    void named(bool send_once) { names++; so_names += send_once; }
+    void unnamed(bool send_once) { names--; so_names -= send_once; }
 };
 
 struct PortSet {
@@ -181,6 +187,7 @@ public:
     // gets MIG_SERVER_DIED instead of hanging. `used`: the right was consumed by delivery.
     void release(Right& r, bool used = false);
     void destroy_port(const PortRef& p);                  // receive right destroyed
+    void check_names(const Port& p, const char* when);     // IOSUSER_IPC_CHECK
     void drop_entry(Task& t, uint32_t name);              // remove the name entirely (mach_port_destroy)
     int32_t mod_refs(Task& t, uint32_t name, uint32_t right, int32_t delta);
     int32_t allocate(Task& t, uint32_t right, uint32_t& name, uint32_t want = 0);

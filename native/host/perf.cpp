@@ -35,6 +35,11 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <sys/sysctl.h>
+#else
+#include <time.h>
+#include <unistd.h>
+
+#include "plat/meminfo.h"
 #endif
 
 // GL host time (native/gles/src/host.cpp defines the strong one when the GL host is linked in; this weak
@@ -180,7 +185,7 @@ enum : uint32_t { kGuest = 0, kHost = 1, kWait = 2 };
 struct Acct {
     std::atomic<uint32_t> gen{0};
     std::atomic<bool> live{false};
-    std::atomic<uint32_t> mport{0};   // mach thread port: CPU time and name for the writer
+    std::atomic<uint32_t> mport{0};   // mach thread port, or Linux thread id: CPU time and name for the writer
     std::atomic<uint64_t> jit_ns{0}, jit_blocks{0}, jit_lock_ns{0}, presents{0}, swaps{0}, last_present{0}, last_swap{0};
     std::atomic<uint64_t> lock_by[kLockCauses] = {}, inval_req{0};   // jit_lock_ns by holder cause; Kernel::invalidate calls
     std::atomic<uint64_t> lookups{0}, lookup_hits{0};                 // dispatcher lookups, lookup cache hits
@@ -260,6 +265,8 @@ Acct* reg_acct() {
     a->reset();
 #ifdef __APPLE__
     a->mport.store(pthread_mach_thread_np(pthread_self()), std::memory_order_relaxed);
+#else
+    a->mport.store((uint32_t)gettid(), std::memory_order_relaxed);
 #endif
     a->gen.fetch_add(1, std::memory_order_release);
     a->live.store(true, std::memory_order_release);
@@ -781,7 +788,16 @@ private:
             for (char* q = out; *q; q++) if (*q == ' ') *q = '_';
         }
 #else
-        (void)a; (void)out; (void)n;
+        const uint32_t tid = a->mport.load(std::memory_order_relaxed);
+        if (!tid || !a->live.load(std::memory_order_relaxed)) return;
+        char path[48], name[32] = "";
+        snprintf(path, sizeof path, "/proc/self/task/%u/comm", tid);
+        FILE* f = fopen(path, "re");
+        if (!f) return;
+        if (fgets(name, sizeof name, f)) name[strcspn(name, "\n")] = 0;
+        fclose(f);
+        for (char* q = name; *q; q++) if (*q == ' ') *q = '_';
+        if (*name) snprintf(out, n, "%s", name);
 #endif
     }
 
@@ -794,7 +810,10 @@ private:
             return (uint64_t)(bi.user_time.seconds + bi.system_time.seconds) * 1000000000ull +
                    (uint64_t)(bi.user_time.microseconds + bi.system_time.microseconds) * 1000ull;
 #else
-        (void)a;
+        // The clock pthread_getcpuclockid gives for a thread, from its id: that call needs a thread known to be alive.
+        const uint32_t tid = a->mport.load(std::memory_order_relaxed);
+        timespec t;
+        if (tid && clock_gettime((clockid_t)(~tid << 3 | 6), &t) == 0) return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 #endif
         return 0;
     }
@@ -1577,9 +1596,14 @@ extern "C" double purplish_perf_t(void) { return perf::t_s(); }
 // Performance Monitor (host app): the app's phys_footprint and the JIT code cache in use. jit_size is the pool's size;
 // without a pool (Mac, no debugger) jit_used is the code space dynarmic has reserved (A32 + A64) and jit_size is 0.
 extern "C" void purplish_perf_usage(uint64_t* memory, uint64_t* jit_used, uint64_t* jit_size) {
+#ifdef __APPLE__
     task_vm_info_data_t ti;
     mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     *memory = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&ti, &n) == KERN_SUCCESS ? ti.phys_footprint : 0;
+#else
+    plat::MemInfo mi;
+    *memory = plat::mem_info(&mi) ? mi.footprint : 0;
+#endif
 #ifdef OAKNUT_DUAL_MAP
     size_t live = 0, hw = 0, size = 0;
     if (purplish_jit_pool_usage(&live, &hw, &size)) {

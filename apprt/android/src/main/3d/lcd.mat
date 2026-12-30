@@ -1,0 +1,51 @@
+// The phone's screen: the guest's picture as an LCD shows it. The same maths as lcdSurface in ui/Sources/Phone3D.swift:
+// crisp pixels (box-filtered nearest), the RGB stripes of the panel and the black rows between its pixels, each filtered
+// over a pixel of the host's screen. The rows come in once a guest pixel spans about 2 of those, the stripes once a
+// subpixel does; smaller, the picture is plain.
+material {
+    name : lcd,
+    parameters : [
+        { type : sampler2d, name : screen, precision : high },
+        { type : float2, name : size },    // the picture's pixels (0: the screen is off)
+        { type : float, name : lcd }       // 1: LCD Simulation
+    ],
+    requires : [ uv0 ],
+    shadingModel : unlit,
+    flipUV : false,
+    variantFilter : [ skinning, stereo, vsm, fog ]
+}
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        highp vec2 size = materialParams.size;
+        vec3 color = vec3(0.0);
+        if (size.x >= 1.0) {
+            highp vec2 p = getUV0() * size;
+            highp vec2 w = max(fwidth(p), vec2(1e-4));
+            if (materialParams.lcd < 0.5) {
+                color = texture(materialParams_screen, getUV0()).rgb;
+            } else {
+                // Smaller than the picture: the texture's own mip levels do the averaging.
+                highp vec2 crisp = floor(p) + 0.5 + clamp((fract(p) - 0.5) / w, -0.5, 0.5);
+                color = w.x < 1.0 ? textureLod(materialParams_screen, crisp / size, 0.0).rgb
+                                  : texture(materialParams_screen, getUV0()).rgb;
+                highp vec2 a = p - w * 0.5;
+                highp vec2 b = p + w * 0.5;
+                const highp float gx = 0.03;
+                const highp float gy = 0.08;
+                const highp float L = 1.0 / 3.0 - 2.0 * gx;
+                highp vec3 from = vec3(0.0, 1.0, 2.0) / 3.0 + gx;
+                highp vec3 c1 = floor(b.x) * L + clamp(vec3(fract(b.x)), from, from + L) - from;
+                highp vec3 c0 = floor(a.x) * L + clamp(vec3(fract(a.x)), from, from + L) - from;
+                vec3 stripes = min((c1 - c0) / (w.x * L), 1.5);
+                highp float r1 = floor(b.y) * (1.0 - 2.0 * gy) + clamp(fract(b.y), gy, 1.0 - gy) - gy;
+                highp float r0 = floor(a.y) * (1.0 - 2.0 * gy) + clamp(fract(a.y), gy, 1.0 - gy) - gy;
+                float rows = (r1 - r0) / (w.y * (1.0 - 2.0 * gy));
+                float ks = 1.0 - smoothstep(0.12, 0.22, w.x);
+                float kr = 1.0 - smoothstep(0.3, 0.55, w.y);
+                color = clamp(color * mix(vec3(1.0), stripes, ks) * mix(1.0, rows, kr), 0.0, 1.0);
+            }
+        }
+        material.baseColor = vec4(color, 1.0);
+    }
+}
