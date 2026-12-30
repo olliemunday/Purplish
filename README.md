@@ -5,14 +5,14 @@
 <h1 align="center">Purplish</h1>
 
 <p align="center">
-  <b>Classic iOS, running on your iPhone.</b><br>
+  <b>Classic iOS on your iPhone, Android phone or Mac.</b><br>
   <sub>iPhone OS 1 to iOS 10</sub>
 </p>
 
 <br>
 
 Purplish brings back the iPhone as it used to be. It boots real iOS inside an
-app on a modern iPhone, from the very first iPhone OS 1.0 to iOS 10, as an
+app on a modern iPhone, an Android phone or a Mac, from the very first iPhone OS 1.0 to iOS 10, as an
 old iPhone, iPod touch or iPad: the lock
 screen, the Home screen, the built-in apps and the App Store games of the time.
 
@@ -120,6 +120,8 @@ list. Some are early bring-up.
 
 ## Requirements
 
+### iPhone and iPad
+
 - iPhone or iPad on **iOS 17.4 or later**, or **iOS 16** with the TrollStore release or, on a rootless
   jailbreak (palera1n, Dopamine), the `.deb` installed with Sileo
 - JIT, which Purplish needs to run. Use one of:
@@ -135,6 +137,21 @@ on an iPhone 15 Pro or newer. Older devices may hit problems. If yours does,
 please [open an issue](https://github.com/olliemunday/Purplish/issues) so it
 can be fixed.
 
+### Android (beta)
+
+- Android 11 or later on a 64-bit ARM phone
+- No JIT setup. Open `Purplish-<version>.apk` from the
+  [releases page](https://github.com/olliemunday/Purplish/releases) on the phone and
+  allow the install when Android asks
+
+The Android app has everything the iPhone app has except AR View. Siri needs a
+speech recognition service on the phone. It is new and has been tested on one
+phone so far, a Pixel 8a.
+
+### Mac
+
+- macOS 14 or later on Apple silicon
+
 ## Building
 
 To build the iPhone app yourself, see [BUILDING.md](BUILDING.md). In short:
@@ -145,9 +162,7 @@ cd Purplish
 apprt/ios/build.sh install
 ```
 
-There is also an **Android** app, for arm64 phones with Android 11 or later. It has everything the iPhone app has
-except AR View, and needs no JIT helper. It is new and has been tested on one phone, a Pixel 8a. There is no
-ready-made download yet: [BUILDING-ANDROID.md](BUILDING-ANDROID.md) explains how to build it.
+To build the Android app, see [BUILDING-ANDROID.md](BUILDING-ANDROID.md).
 
 ## App not working?
 
