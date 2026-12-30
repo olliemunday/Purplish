@@ -102,7 +102,13 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     /** iOS 6 to 8 draw at up to 120 a second, from their next start. */
     var hz120 by mutableStateOf(prefs.getBoolean("hz120", false))
         private set
-    fun hz120(on: Boolean) { hz120 = on; keep("hz120", on) }
+    fun hz120(on: Boolean) { hz120 = on; keep("hz120", on); sendOptions() }
+
+    /** With 120 Hz: a made picture between each two of a game that is held to 60. */
+    var framegen by mutableStateOf(prefs.getBoolean("framegen", false))
+        private set
+    fun framegen(on: Boolean) { framegen = on; keep("framegen", on); sendOptions() }
+
     fun guestHz(version: String) = if (hz120 && version.substringBefore('.').toIntOrNull() in 6..8) 120 else 60
 
     /** iOS 6 has an iPhone 6's screen while it is shown Adaptive, from its next start. */
@@ -208,7 +214,8 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     }
     private fun sendOptions() = core.setOptions(mapOf("upscale" to sharpness, "fps" to (if (showFps) "1" else "0"),
         "monitor" to (if (showMonitor) "1" else "0"), "finger" to (if (fingerKnown) "1" else "0"),
-        "adaptive" to (if (stageFailed || display == "adaptive") "1" else "0")))
+        "adaptive" to (if (stageFailed || display == "adaptive") "1" else "0"),
+        "framegen" to (if (framegen && hz120) "1" else "0")))
 
     // ---- where the person is: "list", "add:<id>", "file:<uri>", "job", "manage:<id>", "phone:<id>", "settings:<page>"
     //      While an iOS runs its phone is what the app shows: "phone" is then always next to "list", under all else.

@@ -37,6 +37,7 @@ ANativeWindow* g_window;                  // g_life
 bool g_active = true;                     // g_life
 bool g_in_call = false;                   // g_life
 bool g_sharp = true;                      // g_life
+bool g_framegen = false;   // g_life
 float g_stops = 0.2f;                     // g_life
 std::atomic<bool> g_monitor{false};
 bool g_stopping;                          // g_life: iOS is shutting down, its GL calls have to return
@@ -67,6 +68,7 @@ void attach(Renderer* r, const host::DisplayCallbacks& cb, int width, int height
     }
     r->set_active(g_active);
     r->set_upscale(g_sharp, g_stops);
+    r->set_framegen(g_framegen);
     r->set_window(g_window);
     if (ringer >= 0 && cb.button) cb.button(host::Button::Ringer, ringer != 0);
     if (percent >= 0 && cb.battery) cb.battery(percent, charging, external);
@@ -225,8 +227,12 @@ void purplish_app_set_option(const char* name, const char* value) {
     if (n == "monitor") g_monitor = v == "1";
     if (n == "finger") purplish_touch_id_known(v != "0");
     if (n == "adaptive") purplish_set_adaptive(v == "1");   // iOS 6 High Resolution; the launcher says it before the boot
-    if (n != "upscale") return;
     std::lock_guard<std::mutex> life(g_life);
+    if (n == "framegen") {
+        g_framegen = v == "1";
+        if (g_renderer) g_renderer->set_framegen(g_framegen);
+    }
+    if (n != "upscale") return;
     if (v == "smooth") g_sharp = false;
     else if (v == "low") g_sharp = true, g_stops = 1.0f;
     else if (v == "medium") g_sharp = true, g_stops = 0.2f;

@@ -30,6 +30,7 @@
 #include <utility>
 
 #include "host/display.h"
+#include "host/framegen_gl.h"
 #include "host/sensors_android.h"
 #include "gfx/gpu_frame.h"
 #include "host/upscale_gl.h"
@@ -38,6 +39,7 @@
 #include "plat/android/screen_logic.h"
 
 extern "C" void purplish_host_vsync(uint64_t ts_ns);   // gfx/clcd.cpp
+extern "C" uint64_t purplish_paced_present_age_ns();     // gfx/clcd.cpp: since a game held to 60 Hz presented
 extern "C" double purplish_vsync_hz();                 // gfx/clcd.cpp: the guest panel's rate now
 
 namespace host {
@@ -105,6 +107,10 @@ public:
     void present(const uint32_t* px, int stride) override {
         {
             std::lock_guard<std::mutex> lk(frame_mu_);
+            if (skips_repeats() && !kept_ && stride == w_ && !memcmp(frames_[latest_].data(), px, (size_t)w_ * h_ * 4)) {
+                presented_++;
+                return;
+            }
             const int i = reading_ >= 0 ? 1 - reading_ : latest_;   // never the frame being uploaded
             uint32_t* to = frames_[i].data();
             if (stride == w_) memcpy(to, px, (size_t)w_ * h_ * 4);
@@ -112,7 +118,7 @@ public:
                 for (int y = 0; y < h_; y++) memcpy(to + (size_t)y * w_, px + (size_t)y * stride, (size_t)w_ * 4);
             latest_ = i;
             kept_ = nullptr;
-            seq_++;
+            seq_++, arrived_ = mono_ns();
             if (!lit_.load(std::memory_order_relaxed))
                 for (uint32_t p : frames_[i])
                     if (p & 0x00f0f0f0u) {
@@ -132,8 +138,12 @@ public:
         {
             std::lock_guard<std::mutex> lk(frame_mu_);
             if ((int)f->width != w_ || (int)f->height != h_) return false;
+            if (skips_repeats() && kept_ && kept_->done == f->done) {
+                presented_++;
+                return true;
+            }
             old = std::exchange(kept_, f);
-            seq_++;
+            seq_++, arrived_ = mono_ns();
         }
         presented_++;
         dirty_ = true;
@@ -187,8 +197,11 @@ public:
         dirty_ = true;
         if (showing_.load()) ALooper_wake(looper_);
     }
+    void set_framegen(bool on) override { framegen_wanted_ = on; }
 
 private:
+    // backboardd at 120 Hz shows each frame of a game at 60 twice: the motion is between the ones that differ.
+    bool skips_repeats() const { return framegen_wanted_ && purplish_paced_present_age_ns() < 100000000ull; }
     bool newest(std::vector<uint32_t>& out, int& w, int& h) {
         std::shared_ptr<gfx::GpuFrame> f;
         {
@@ -211,6 +224,7 @@ private:
     static void on_frame(int64_t t, void* data) {
         Screen* s = static_cast<Screen*>(data);
         s->posted_ = false;
+        s->panel_ns_ = t - s->last_callback_, s->last_callback_ = t;
         if (!s->ticking_) return;
         s->post();
         s->callbacks_++;
@@ -295,13 +309,16 @@ private:
             show(window_ != nullptr && active);
             if (showing_) {
                 const bool fresh = dirty_.exchange(false);
-                if (fresh || redraw > 0) {
+                if (fresh || redraw > 0 || (real_due_ && mono_ns() >= real_due_)) {
                     if (redraw > 0) redraw--;
                     draw();
                 }
             }
             if (log_ns_) log_line();
-            ALooper_pollOnce(showing_ && redraw > 0 ? 0 : -1, nullptr, nullptr, nullptr);
+            log_framegen();
+            int wait = showing_ && redraw > 0 ? 0 : -1;
+            if (showing_ && real_due_ && wait < 0) wait = (int)std::max<int64_t>(0, (real_due_ - mono_ns() + 999999) / 1000000);
+            ALooper_pollOnce(wait, nullptr, nullptr, nullptr);
         }
         drop_egl();
         if (window_) ANativeWindow_release(window_);
@@ -324,8 +341,11 @@ private:
             eglDestroyContext(dpy_, context_);
         }
         context_ = EGL_NO_CONTEXT;
-        tex_ = program_ = 0;
+        tex_ = program_ = older_ = 0;
         upscale_.lost();
+        framegen_.lost();
+        older_w_ = older_h_ = 0;
+        real_due_ = 0, made_fence_ = nullptr;
         frame_program_ = frame_fbo_ = frame_tex_ = 0;
         can_take_ = -1;
         tex_w_ = tex_h_ = 0;
@@ -385,12 +405,14 @@ private:
         if (!ok) return false;
         program_ = p;
         glUseProgram(p);
-        glGenTextures(1, &tex_);
-        glBindTexture(GL_TEXTURE_2D, tex_);
-        for (auto [name, value] : {std::pair{GL_TEXTURE_MIN_FILTER, GL_LINEAR}, std::pair{GL_TEXTURE_MAG_FILTER, GL_LINEAR},
-                                   std::pair{GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE},
-                                   std::pair{GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE}})
-            glTexParameteri(GL_TEXTURE_2D, (GLenum)name, value);
+        for (GLuint* t : {&older_, &tex_}) {
+            glGenTextures(1, t);
+            glBindTexture(GL_TEXTURE_2D, *t);
+            for (auto [name, value] : {std::pair{GL_TEXTURE_MIN_FILTER, GL_LINEAR}, std::pair{GL_TEXTURE_MAG_FILTER, GL_LINEAR},
+                                       std::pair{GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE},
+                                       std::pair{GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE}})
+                glTexParameteri(GL_TEXTURE_2D, (GLenum)name, value);
+        }
         glEnableVertexAttribArray(0);
         return true;
     }
@@ -505,21 +527,29 @@ private:
             fprintf(stderr, "[screen] check: frame %llu, %zu of %zu pixels differ; %llu frames differ so far\n",
                     (unsigned long long)checked_, bad, got.size(), (unsigned long long)checked_bad_);
     }
-    void upload() {
+    // The frame shown now becomes the older one, and what comes goes into the other texture.
+    void turn_over() {
+        std::swap(tex_, older_), std::swap(tex_w_, older_w_), std::swap(tex_h_, older_h_);
+        older_id_ = uploaded_;
+        glBindTexture(GL_TEXTURE_2D, tex_);
+    }
+    // The newest frame into tex_, which is bound. False: it is there already.
+    bool upload(bool keep_older) {
         int i, w, h;
         uint64_t seq;
         std::shared_ptr<gfx::GpuFrame> f;
         release_drawn(2);
         {
             std::lock_guard<std::mutex> lk(frame_mu_);
-            if (seq_ == uploaded_) return;
-            if ((f = kept_)) seq = seq_, w = w_, h = h_;
+            if (seq_ == uploaded_) return false;
+            if ((f = kept_)) seq = seq_, w = w_, h = h_, taken_ = arrived_;
         }
+        if (keep_older) turn_over();
         if (f) {
             if (draw_frame(f, w, h)) {
                 uploaded_ = seq;
                 kept_drawn_++;
-                return;
+                return true;
             }
             // Not expected: the pixels instead, and no more such frames.
             if (can_take_ == 1) fprintf(stderr, "[screen] a frame on the GPU could not be drawn (0x%x)\n", glGetError());
@@ -534,7 +564,7 @@ private:
         {
             std::lock_guard<std::mutex> lk(frame_mu_);
             i = reading_ = latest_;
-            seq = seq_, w = w_, h = h_;
+            seq = seq_, w = w_, h = h_, taken_ = arrived_;
         }
         if (w != tex_w_ || h != tex_h_) {
             glTexImage2D(GL_TEXTURE_2D, 0, tex_format_, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, frames_[i].data());
@@ -549,6 +579,35 @@ private:
         cv_frame_.notify_all();
         uploaded_ = seq;
         uploads_++;
+        return true;
+    }
+    // Frame generation: only with a game held to 60 Hz on a screen that shows twice as many. The made picture goes out
+    // at once and the frame itself half a gap after it came, as in host/upscale.mm: 8 ms later than without.
+    bool generating() {
+        if (!framegen_wanted_ || !es3_ || purplish_paced_present_age_ns() >= 100000000ull) return false;
+        const int64_t now = mono_ns(), panel = panel_ns_;
+        if (panel <= 0 || panel > 9500000 || now < framegen_rest_) return false;
+        return framegen_.ready();
+    }
+    // The picture between the last two frames, 0: none, show the frame.
+    GLuint make_between(int64_t before) {
+        const int64_t gap = taken_ - before;
+        if (made_fence_) {   // was the last one ready before the frame after it was due?
+            made_late_ += glClientWaitSync(made_fence_, 0, 0) == GL_TIMEOUT_EXPIRED;
+            glDeleteSync(made_fence_);
+            made_fence_ = nullptr;
+            if (++made_checked_ == 60) {
+                if (made_late_ >= 30) {
+                    framegen_rest_ = mono_ns() + 10000000000;
+                    fprintf(stderr, "[framegen] %d of 60 too late: the GPU is busy, off for 10 s\n", made_late_);
+                }
+                made_late_ = made_checked_ = 0;
+            }
+        }
+        if (gap < 11000000 || gap > 34000000 || older_w_ != tex_w_ || older_h_ != tex_h_ || !tex_w_) return 0;
+        const GLuint t = framegen_.between(older_, older_id_, tex_, uploaded_, tex_w_, tex_h_, tex_format_);
+        if (t) gap_ns_ = gap_ns_ ? (gap_ns_ * 7 + gap) / 8 : gap;
+        return t;
     }
     void draw() {
         if (!ensure_egl()) return;   // tried again with the next frame or window
@@ -563,21 +622,30 @@ private:
         const bool scale = (w != from_w || h != from_h) && es3_ && upscale_.ready();   // the 3D view asks for 1:1
         const bool sharp = host::UpscaleGl::wants_sharp(sharp_, from_w, from_h, w, h);
         const GLint format = scale ? host::UpscaleGl::format(sharp) : GL_RGBA;
-        if (format != tex_format_) tex_format_ = format, tex_w_ = tex_h_ = 0, uploaded_ = 0;   // the picture again
+        if (format != tex_format_) tex_format_ = format, tex_w_ = tex_h_ = older_w_ = older_h_ = 0, uploaded_ = 0;   // the picture again
         if (can_take_ < 0) can_take_ = make_frame_program();
         glBindTexture(GL_TEXTURE_2D, tex_);
-        upload();
+        const bool generate = generating();
+        const int64_t before = taken_;
+        const bool fresh = upload(generate);
+        if (fresh) game_frames_ += generate, unseen_ += real_due_ != 0;   // the next frame came before the last one's turn
+        GLuint shown = fresh && generate ? make_between(before) : 0;
+        const bool made = shown != 0;
+        real_due_ = made ? taken_ + gap_ns_ / 2 : 0;
+        if (!made) shown = tex_;
         static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
         if (scale) {
             glDisableVertexAttribArray(0);
-            upscale_.draw(tex_, tex_w_, tex_h_, w, h, sharp, stops_);
+            upscale_.draw(shown, tex_w_, tex_h_, w, h, sharp, stops_);
         } else {
+            glBindTexture(GL_TEXTURE_2D, shown);
             glUseProgram(program_);
             glViewport(0, 0, w, h);
             glEnableVertexAttribArray(0);
             glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
+        if (made) made_fence_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), made_++;
         if (!eglSwapBuffers(dpy_, surface_)) {
             fail("eglSwapBuffers");   // a lost context, or the window's surface is gone: made anew
             if (++retries_ <= 3) dirty_ = true, ALooper_wake(looper_);
@@ -595,6 +663,14 @@ private:
             dirty_ = true;
             ALooper_wake(looper_);
         }
+    }
+    void log_framegen() {
+        const int64_t now = mono_ns();
+        if (!game_frames_ || now - framegen_logged_ < 5000000000) return;
+        if (framegen_logged_)
+            fprintf(stderr, "[framegen] %dx%d: %d of %d frames got a made one before them, %d real ones left out\n", tex_w_, tex_h_, made_,
+                    game_frames_, unseen_);
+        framegen_logged_ = now, made_ = game_frames_ = unseen_ = 0;
     }
     void log_line() {
         const int64_t now = mono_ns();
@@ -618,10 +694,13 @@ private:
     int latest_ = 0, reading_ = -1;
     std::shared_ptr<gfx::GpuFrame> kept_;   // the newest frame, when it is on the GPU: frames_ has an older one
     uint64_t seq_ = 1;
+    int64_t arrived_ = 0;   // when seq_ came
     std::atomic<uint64_t> presented_{0}, shown_{0};
     std::atomic<bool> lit_{false}, dirty_{false}, showing_{false}, takes_{false};
     std::atomic<bool> sharp_{true};
     std::atomic<float> stops_{0.2f};
+    std::atomic<bool> framegen_wanted_{false};
+    std::atomic<int64_t> panel_ns_{0};   // between the last two callbacks of the real screen
 
     // the app's side: mu_
     std::mutex mu_;
@@ -640,6 +719,15 @@ private:
     EGLSurface surface_ = EGL_NO_SURFACE;
     GLuint program_ = 0, tex_ = 0;
     host::UpscaleGl upscale_;
+    host::FramegenGl framegen_;
+    GLuint older_ = 0;   // the frame before tex_'s, while frames are made
+    int older_w_ = 0, older_h_ = 0;
+    uint64_t older_id_ = 0;
+    int64_t taken_ = 0;                  // when the frame in tex_ came
+    int64_t gap_ns_ = 0, real_due_ = 0;  // a made picture is shown: when tex_ is to follow, else 0
+    int64_t framegen_rest_ = 0, framegen_logged_ = 0;
+    GLsync made_fence_ = nullptr;
+    int made_ = 0, game_frames_ = 0, unseen_ = 0, made_late_ = 0, made_checked_ = 0;
     using Target = void (*)(GLenum, void*);
     using Wait = EGLint (*)(EGLDisplay, void*, EGLint);
     Target target_ = nullptr;
@@ -670,6 +758,7 @@ private:
     ALooper* tick_looper_ = nullptr;
     int64_t log_ns_ = 0, logged_ = 0;
     bool posted_ = false;           // tick thread
+    int64_t last_callback_ = 0;     // tick thread
     purplish_app::Pacer pacer_;     // tick thread
 };
 

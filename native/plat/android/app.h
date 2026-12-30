@@ -43,6 +43,7 @@ PURPLISH_APP void purplish_app_set_active(bool active);
 PURPLISH_APP void purplish_app_in_call(bool call);
 // A setting that applies at once, at any time; an unknown name or value is ignored.
 //   upscale: smooth, low, medium or high (the last three: FSR, by sharpness). At the start: medium.
+//   framegen: 1 to show a made picture between two frames of a game that iOS's 120 Hz screen holds to 60.
 //   monitor: 1 to have memory, jitUsed and jitSize in the status, else 0.
 PURPLISH_APP void purplish_app_set_option(const char* name, const char* value);
 PURPLISH_APP void purplish_app_trim_memory(int level);   // ComponentCallbacks2's level

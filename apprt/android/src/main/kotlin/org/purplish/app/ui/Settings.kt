@@ -136,6 +136,10 @@ private fun Graphics(model: AppModel) {
         Section("Experimental", "iOS 6, 7 and 8, on a display that can do it. Used from the next start of iOS. Games that need 60 stay at 60.") {
             SwitchLine("120Hz Refresh", model.hz120, { model.hz120(it) })
             Divide()
+            if (model.hz120) {
+                SwitchLine("Frame Generation", model.framegen, { model.framegen(it) }, "Games held to 60 Hz shown at 120 Hz")
+                Divide()
+            }
             SwitchLine("iOS 6 High Resolution", model.hiRes6, { model.hiRes6(it) }, "An iPhone 6's screen while iOS 6 is shown Adaptive")
         }
     }
