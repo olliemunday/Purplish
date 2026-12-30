@@ -148,6 +148,34 @@ under the MIT licence:
 > COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 > OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+### Jetpack Compose, AndroidX, Kotlin
+
+- Where: the Android app's own code (`classes.dex`) and `META-INF`; fetched by Gradle, not in git:
+  `apprt/android/build.gradle.kts`
+- Source: https://github.com/androidx/androidx and https://android.googlesource.com/platform/frameworks/support
+  (Compose, Material 3, Activity, Lifecycle, Core, Window and the other `androidx` libraries they need),
+  https://github.com/JetBrains/kotlin (standard library 2.5.0), https://github.com/Kotlin/kotlinx.coroutines (1.9.0),
+  https://github.com/Kotlin/kotlinx.serialization (1.7.3), https://github.com/JetBrains/java-annotations,
+  https://github.com/google/guava (`listenablefuture`) and https://github.com/jspecify/jspecify. All unmodified apart
+  from what the release build's code shrinker removes.
+- Copyright The Android Open Source Project; JetBrains s.r.o. and Kotlin contributors; The Guava Authors; The JSpecify
+  Authors
+- Licence: Apache-2.0 (`legal/Apache-2.0.txt`)
+
+### JSON for Modern C++
+
+- Where: compiled into `libpurplish.so`; not in git (Homebrew's `nlohmann-json`)
+- Source: https://github.com/nlohmann/json (3.12.0)
+- Copyright 2013 - 2025 Niels Lohmann
+- Licence: MIT, the text under "Filament" above
+
+### LLVM libc++
+
+- Where: linked into the Android app's native libraries, from the Android NDK
+- Source: https://github.com/llvm/llvm-project
+- Licence: Apache-2.0 with LLVM Exceptions (`legal/Apache-2.0.txt`; the exceptions lift its conditions for code that a
+  compiler embeds in a program)
+
 ### FFmpeg
 
 - Where: libavcodec, libavutil; `external-sources/ffmpeg`, not in git; Android build
