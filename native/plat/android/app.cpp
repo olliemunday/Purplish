@@ -1,5 +1,6 @@
 // app.h: the running core's side of the app. The window, input, state and status here; drawing is
 // host/display_android.cpp, motion and location host/sensors_android.cpp, installs app_install.cpp.
+#include "cpu/jit_pcache.h"
 #include "plat/android/app.h"
 
 #include <android/native_window.h>
@@ -180,6 +181,9 @@ void purplish_app_set_active(bool active) {
     g_active = active;
     g_actives++;
     if (!active) {
+        // A recording of precompiled system code that has run for 2 minutes is kept from here on: Android may end the
+        // app any time now. It sorts and writes some hundred MB.
+        std::thread([] { cpu::jit_pcache_checkpoint(120); }).detach();
         if (g_renderer) g_renderer->set_active(false);
 #ifdef IOS_USER_GLES
         close_gl_later(g_actives);

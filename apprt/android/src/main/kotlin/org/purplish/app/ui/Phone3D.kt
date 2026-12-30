@@ -162,6 +162,7 @@ fun StagePhone(model: AppModel, view: StageView, kind: PhoneKind, ios: Ios?, pag
             view.show(if (free) Stage.Mode.FREE else Stage.Mode.PHONE, Stage.Place(kind.spec, look.model, body))
             view.stage.light(page is PhonePage.Live)
             view.stage.simulateLcd(model.lcd)
+            view.stage.guestHz = model.guestHz(ios?.version ?: "")
             view.stage.silent(model.silent)
         }
         // The parts for TalkBack: places without a touch of their own, the view under them has that.

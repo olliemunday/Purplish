@@ -82,6 +82,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
     private val lcdMaterial = material("lcd")
     private val glassMaterial = material("glass")
     private val glass: MaterialInstance = glassMaterial.createInstance()
+    private val soft = Soft(engine, material("soft"))
     private val grading: ColorGrading
     private val light = EntityManager.get().create()
     private val studio: Texture
@@ -176,11 +177,14 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
             override fun onNativeWindowChanged(surface: Surface) {
                 chain?.let { engine.destroySwapChain(it) }
                 chain = engine.createSwapChain(surface, swapChainFlags)
-                surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                onto = surface
+                rate = 0f
+                setRate()
                 redraw()
             }
             override fun onDetachedFromSurface() {
                 display.detach()
+                onto = null
                 chain?.let {
                     engine.destroySwapChain(it)
                     engine.flushAndWait()   // the surface goes when this returns
@@ -196,6 +200,23 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
                 redraw()
             }
         }
+    }
+
+    /** What the guest draws a second. A phone that stands still shows no more than that; one that is moved about has all
+     *  that the display can do, as on the iPhone (setRate in Phone3D.swift). */
+    var guestHz = 60
+        set(v) {
+            field = v
+            setRate()
+        }
+    private var onto: Surface? = null
+    private var rate = 0f
+    private fun setRate() {
+        val want = if (mode == Mode.PHONE) guestHz.toFloat() else 120f
+        val s = onto ?: return
+        if (want == rate || !s.isValid) return
+        rate = want
+        s.setFrameRate(want, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
     }
 
     fun attach(to: SurfaceView, on: Display?) {
@@ -267,6 +288,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         if (middle?.place?.model != place.model) phone?.lcd?.let(::dark)
         val shift = sides.firstOrNull { (it.shift > 0) == (moved > 0) }?.shift ?: 0f
         this.mode = mode
+        setRate()
         target.set(place.body)
         val m = Slot(place, load(place.model), 0f)
         middle = m
@@ -370,18 +392,21 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         redraw()
     }
 
-    /** The phone comes in small and springs to its size, once it can be seen at all. */
+    /** The phone comes in small, faint and out of focus, and springs to its size, once it can be seen at all. */
     private val size = Tween(1f)
+    private val focus = Tween(1f)
     private var entering = false
     fun enter() {
         entering = true
         size.set(0.42f)
+        focus.set(0f)
         if (seenOne) spring()
         redraw()
     }
     private fun spring() {
         entering = false
         size.go(1f, 1.7f, Curves.spring(8.5f * 1.7f, 0.5f))
+        focus.go(1f, 0.9f, { it })
     }
 
     /** When the first phone has been drawn, which can take seconds: the graphics driver makes its programs then. */
@@ -540,6 +565,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
             yaw.set(yaw.value + idle.value)   // from where it has swayed to
             idle.set(0f)
         }
+        touched = System.nanoTime()
         yaw.set(yaw.value + dyaw)
         pitch.set((pitch.value + dpitch).coerceIn(-1.3f, 1.3f))
         redraw()
@@ -547,6 +573,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
 
     /** by above 1: closer. */
     fun zoom(by: Float) {
+        touched = System.nanoTime()
         zoom = (zoom / by).coerceIn(0.45f, 2.5f)
         put(glide = false)
     }
@@ -577,7 +604,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         Matrix.rotateM(m, 0, y * 180 / PI.toFloat(), 0f, 1f, 0f)
     }
 
-    private val tweens = listOf(px, py, pz, yaw, pitch, slide, idle, size)
+    private val tweens = listOf(px, py, pz, yaw, pitch, slide, idle, size, focus)
     private val matrix = FloatArray(16)
     private fun matrix(): FloatArray {
         Matrix.setIdentityM(matrix, 0)
@@ -601,10 +628,43 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
     }
 
     /** Whether a phone of the row reaches into the view: the others are not in the scene at all. */
-    private fun seen(s: Slot): Boolean {
+    private fun seen(s: Slot): Boolean {   // at rest none, however wide the view is
         val x = s.place.body.centerX() + s.shift + slide.value
         val half = s.place.body.width() * 0.6f
-        return mode == Mode.PICKER && (slide.value != 0f || width >= 600 * dp) && x + half > 0 && x - half < width
+        return mode == Mode.PICKER && slide.value != 0f && x + half > 0 && x - half < width
+    }
+
+    /** A phone that leaves the view fades instead of being cut off at its edge: all there until a third of it is outside,
+     *  gone when a seventh is left (carouselFX in Phone3D.swift). */
+    private fun fade(s: Slot): Float {
+        val w = s.place.body.width() / width
+        val from = maxOf(0f, (1 - w) / 2) + 0.35f * w
+        val t = ((kotlin.math.abs(s.place.body.centerX() + s.shift + slide.value - width / 2f) / width - from) / (0.5f * w)).coerceIn(0f, 1f)
+        return 1 - t * t * (3 - 2 * t)
+    }
+
+    /** Into [soft], what is to be seen of each phone now, and the blur's radius in pixels. null: all is sharp and there. */
+    private fun softness(): Float? {
+        val m = middle ?: return null
+        val coming = focus.value
+        val there = minOf(1f, 2 * coming)
+        soft.fades.fill(there)
+        soft.between[0] = 0f
+        soft.between[1] = 1f
+        if (mode == Mode.PICKER && slide.value != 0f) {
+            soft.fades[1] *= fade(m)
+            val x = m.place.body.centerX() + slide.value
+            val half = m.place.body.width() / 2
+            for (s in sides) {
+                val i = if (s.shift < 0) 0 else 2
+                // The neighbours come out of the dark as the row begins to move.
+                soft.fades[i] *= fade(s) * minOf(1f, kotlin.math.abs(slide.value) / (0.12f * kotlin.math.abs(s.shift)))
+                val gap = kotlin.math.abs(s.shift) - half - s.place.body.width() / 2
+                soft.between[i / 2] = (x + (half + gap / 2) * (if (i == 0) -1 else 1)) / width
+            }
+        }
+        val radius = 22f / 3 * dp * (1 - coming) * (1 - coming)
+        return radius.takeIf { it >= 0.5f || soft.fades.any { f -> f < 0.999f } }
     }
 
     // ---- places on the phone
@@ -676,6 +736,10 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
     private var posted = false
     private var running = false
     private var last = 0L
+    private var due = 0L         // when the next one is wanted at 60 a second
+    private var refused = 0      // by Filament, as the GPU is behind
+    private var touched = 0L     // when a finger last turned or zoomed it
+    private var softFrames = 0   // since the last one that was
     private var drawn = 0L
     private var told = 0L
     private var toldDrawn = 0L
@@ -703,7 +767,10 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         posted = false
         val chain = chain
         if (!running || chain == null) return
-        if (now - last < 14_000_000) {   // 60 a second is all the guest has; twice that only costs it time
+        // No more than the guest has: that only costs it time. Its sway alone does not need more either.
+        val quick = if (mode == Mode.PHONE) guestHz > 60
+            else swiping || slide.busy || size.busy || yaw.busy || pz.busy || now - touched < 200_000_000
+        if (!quick && now < due - 4_000_000) {
             posted = true
             Choreographer.getInstance().postFrameCallback(this)
             return
@@ -733,21 +800,26 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         if (moving) owed = 1
         if (owed > 0) {
             if (renderer.beginFrame(chain, now)) {
-                renderer.render(view)
+                val radius = softness()
+                if (radius == null) renderer.render(view) else soft.draw(renderer, view, radius)
+                softFrames = if (radius == null) softFrames + 1 else 0
+                if (softFrames == 120) soft.drop()
                 renderer.endFrame()
                 owed--
                 drawn++
                 if (stats && now - last in 60_000_000..3_000_000_000 && slide.value != 0f) Log.i(TAG, "waited ${(now - last) / 1_000_000} ms")
                 last = now
+                due = maxOf(due + 16_666_667, now)   // 60 on average on a 90 Hz display too
                 if (middle != null && !seenOne && first == null) first = engine.createFence()
-            }
+            } else refused++
             posted = true
             Choreographer.getInstance().postFrameCallback(this)
         }
         if (stats && now - told > 2_000_000_000) {
             val copies = guest?.copies ?: 0
-            if (told > 0) Log.i(TAG, "%.1f frames a second, %.1f pictures".format((drawn - toldDrawn) * 1e9 / (now - told),
-                (copies - toldCopies) * 1e9 / (now - told)))
+            if (told > 0) Log.i(TAG, "%.1f frames a second, %.1f pictures, %d refused".format((drawn - toldDrawn) * 1e9 / (now - told),
+                (copies - toldCopies) * 1e9 / (now - told), refused))
+            refused = 0
             told = now
             toldDrawn = drawn
             toldCopies = copies
@@ -765,6 +837,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         }
         loaded.clear()
         artTexture?.let(engine::destroyTexture)
+        soft.destroy()
         engine.destroyMaterialInstance(glass)
         engine.destroy()   // and all that is left in it
         gl.release()

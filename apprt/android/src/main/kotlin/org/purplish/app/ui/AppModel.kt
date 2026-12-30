@@ -11,6 +11,8 @@ import android.os.Build
 import android.provider.OpenableColumns
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -92,6 +94,35 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     fun jitCache(mb: Int) { jitCache = mb; prefs.edit().putInt("jitCache", mb).apply() }
     var perfLog by mutableStateOf(prefs.getBoolean("perfLog", false))
         private set
+    /** iOS 6 to 8 draw at up to 120 a second, from their next start. */
+    var hz120 by mutableStateOf(prefs.getBoolean("hz120", false))
+        private set
+    fun hz120(on: Boolean) { hz120 = on; keep("hz120", on) }
+    fun guestHz(version: String) = if (hz120 && version.substringBefore('.').toIntOrNull() in 6..8) 120 else 60
+
+    /** Translated system code is kept for later starts: for all, and for one iOS that differs. */
+    var precompile by mutableStateOf(prefs.getBoolean("pcache", false))
+        private set
+    fun precompile(on: Boolean) { precompile = on; keep("pcache", on) }
+    private val precompileOf = mutableStateMapOf<String, Boolean>().apply {
+        for ((k, v) in prefs.all) if (k.startsWith("pcache:") && v is Boolean) put(k.substringAfter(':'), v)
+    }
+    fun precompiles(id: String) = precompileOf[id] ?: precompile
+    fun precompile(id: String, on: Boolean) {
+        if (on == precompile) precompileOf.remove(id) else precompileOf[id] = on   // the same as for all: follows it
+        prefs.edit().apply { if (on == precompile) remove("pcache:$id") else putBoolean("pcache:$id", on) }.apply()
+    }
+
+    /** Where OpenSSH in that iOS is to be reached on this device. */
+    private val sshPorts = mutableStateMapOf<String, Int>().apply {
+        for ((k, v) in prefs.all) if (k.startsWith("ssh:") && v is Int) put(k.substringAfter(':'), v)
+    }
+    fun sshPort(id: String) = sshPorts[id] ?: SSH_PORT
+    fun sshPort(id: String, port: Int) {
+        sshPorts[id] = port
+        prefs.edit().putInt("ssh:$id", port).apply()
+    }
+
     fun perfLog(on: Boolean) { perfLog = on; keep("perfLog", on) }
 
     /** What the phone's screen shows while this iOS starts, or with progress while it is restored. */
@@ -317,6 +348,47 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         return p
     }
 
+    fun deletePrecompiled(id: String) = act { tool.deletePrecompiled(id) }
+
+    // ---- jailbreak: native/ipsw/jailbreak.cpp
+
+    /** The iOS that Cydia is being downloaded for, "" for none, and how far that is. */
+    var jailbreaking by mutableStateOf("")
+        private set
+    var jailbreakProgress by mutableFloatStateOf(0f)
+        private set
+    /** Why the last one failed, and for which iOS. */
+    var jailbreakError by mutableStateOf<Pair<String, String>?>(null)
+        private set
+
+    /** It goes in while iOS is off: one that runs is started again for it. */
+    fun jailbreak(id: String) {
+        if (jailbreaking.isNotEmpty()) return
+        jailbreaking = id
+        jailbreakProgress = 0f
+        jailbreakError = null
+        viewModelScope.launch {
+            val far = launch {
+                while (true) {
+                    delay(250)
+                    jailbreakProgress = tool.jailbreakProgress()
+                }
+            }
+            val p = tool.jailbreak(id)
+            far.cancel()
+            jailbreaking = ""
+            if (p != null) jailbreakError = id to p.message else if (runningId == id) startAgain(id)
+            refresh()
+        }
+    }
+
+    fun safeMode(id: String) = act { tool.safeMode(id).also { if (it == null) startAgain(id) } }
+
+    private suspend fun startAgain(id: String) {
+        whenOff(id) { null }
+        if (runningId.isEmpty()) boot(id)
+    }
+
     // ---- the phone that iOS is being put on (RestoreScreen)
 
     /** The iOS that is just done: the bar stays full for a moment, then it starts. */
@@ -473,6 +545,9 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
                 if (ios != null) put("white", if (artOf(ios).white) "1" else "0")
                 if (jitCache > 0) put("jitCache", "$jitCache")
                 if (perfLog) put("perfLog", "1")
+                if (precompiles(id)) put("pcache", "1")
+                if (hz120) put("hz120", "1")   // the core looks at the version itself
+                if (sshPort(id) != SSH_PORT) put("sshPort", "${sshPort(id)}")
             })
             core.status.value?.let { heard(it) }
             booting = false
@@ -807,6 +882,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         const val SAW_RUN = "sawRun"
         const val LIT = "lit"
         const val RESTARTING = "Restarting iOS"
+        const val SSH_PORT = 2222   // native/kern/bsd_net.cpp has the same
     }
 }
 

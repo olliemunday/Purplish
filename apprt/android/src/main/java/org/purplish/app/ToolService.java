@@ -758,6 +758,36 @@ public class ToolService extends Service {
         }
 
         @Override
+        public String deletePrecompiled(String device) {
+            return change("delete-precompiled", device);
+        }
+
+        private File jailbreakFile() {
+            return new File(getCacheDir(), "jailbreak.permille");
+        }
+
+        @Override
+        public String jailbreak(String device) {
+            jailbreakFile().delete();
+            return change("jailbreak", device, "--status", jailbreakFile().getPath());
+        }
+
+        @Override
+        public float jailbreakProgress() {
+            String s = readText(jailbreakFile());
+            try {
+                return s == null || s.trim().isEmpty() ? 0 : Integer.parseInt(s.trim()) / 1000f;
+            } catch (NumberFormatException e) {   // read while it was written
+                return 0;
+            }
+        }
+
+        @Override
+        public String safeMode(String device) {
+            return change("safemode", device);
+        }
+
+        @Override
         public void files(String device, String[] words, String out) {
             try {
                 call(List.of("--out", out, "files", device), words);
@@ -767,12 +797,14 @@ public class ToolService extends Service {
         }
 
         /** An erase or delete: refused for the iOS a job works on (a picked file not yet recognised: any). */
-        private String change(String what, String device) {
+        private String change(String what, String device, String... more) {
             if (device == null) return error("unsupported", "Purplish does not know this iOS.", "no device");
             JSONObject o = json(jobText());
             if (busy() && o != null && (device.equals(o.optString("device")) || o.optString("device").isEmpty()))
                 return busyError();
-            String answer = ask(what, device);
+            List<String> words = new ArrayList<>(List.of(what, device));
+            words.addAll(List.of(more));
+            String answer = ask(words.toArray(new String[0]));
             JSONObject a = json(answer);
             return a != null && a.optString("code").isEmpty() ? null : answer;
         }

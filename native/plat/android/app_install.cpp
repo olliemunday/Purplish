@@ -263,6 +263,8 @@ void worker() {
 
 }  // namespace
 
+void jbme_event_boot(const std::string& overlay, const std::string& rootfs, const std::string& state) __attribute__((weak));   // jbme_event.cpp
+
 void purplish_app_before_boot(const char* overlay, const char* package, const char* work_dir) {
     State& s = state();
     std::lock_guard<std::mutex> lk(s.mu);
@@ -277,6 +279,7 @@ void purplish_app_before_boot(const char* overlay, const char* package, const ch
     boot.overlay = overlay;
     boot.rootfs = std::string(package) + "/rootfs";
     if (access((boot.rootfs + "/usr/sbin/syslogd").c_str(), F_OK) != 0) boot.rootfs = package;
+    if (jbme_event_boot) jbme_event_boot(boot.overlay, boot.rootfs, std::string(work_dir) + "/state");
     boot.os_version = ipa_guest_os_version(boot.rootfs);
     if (boot.os_version.empty())
         return off("Apps cannot be added to this iOS: its version cannot be read.", "");

@@ -69,6 +69,9 @@ import java.util.concurrent.TimeUnit;
  *   white          "1": iOS 7 and later start with a black logo on white, "0": white on black
  *   jitCache       MB for translated code (without it: by this device's memory)
  *   perfLog        "1": frame times and more into files/log/perf.log
+ *   pcache         "1": keep translated system code for later starts
+ *   hz120          "1": the guest's screen runs at 120 Hz (iOS 6 to 8)
+ *   sshPort        where the guest's port 22 is to be reached
  * and, in debuggable builds only:
  *   api            boolean: serve the test API on 127.0.0.1:7341; also headless then
  *   headless       boolean: --headless or not, when "api" should not decide it
@@ -422,7 +425,7 @@ public class CoreService extends Service {
         boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         if (!debuggable) {
             Bundle allowed = new Bundle();
-            for (String name : new String[] {"fw", "package", "gl", "white", "jitCache", "perfLog"})
+            for (String name : new String[] {"fw", "package", "gl", "white", "jitCache", "perfLog", "pcache", "hz120", "sshPort"})
                 if (options.getString(name) != null) allowed.putString(name, options.getString(name));
             if (options.getBoolean("restarted")) allowed.putBoolean("restarted", true);
             options = allowed;
@@ -467,6 +470,9 @@ public class CoreService extends Service {
             setenv("IOSUSER_PERF", "1");
             setenv("IOSUSER_PERF_LOG", new File(logs, "perf.log").getPath());
         }
+        if (options.getString("pcache") != null) setenv("PURPLISH_PCACHE", options.getString("pcache"));
+        if (options.getString("hz120") != null) setenv("PURPLISH_VSYNC_HZ", "120");
+        if (options.getString("sshPort") != null) setenv("PURPLISH_SSH_PORT", options.getString("sshPort"));
         for (String k : options.keySet())
             if (k.startsWith("env.")) setenv(k.substring(4), options.getString(k, ""));
 

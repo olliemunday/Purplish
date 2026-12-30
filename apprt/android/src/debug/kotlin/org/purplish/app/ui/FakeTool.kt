@@ -206,6 +206,24 @@ class FakeTool(private val scenario: String, private val fileAnswer: String) : T
         return null
     }
 
+    private fun change(device: String, how: (Ios) -> Ios): Problem? {
+        devices = devices.map { if (it.id == device) how(it) else it }
+        return null
+    }
+    override suspend fun deletePrecompiled(device: String) = change(device) {
+        it.copy(precompiledBytes = 0, packageBytes = it.packageBytes - it.precompiledBytes)
+    }
+    private var got = 0f
+    override suspend fun jailbreak(device: String): Problem? {
+        for (i in 0..20) {
+            got = i / 20f
+            delay(150)
+        }
+        return change(device) { it.copy(jailbreak = Ios.INSTALLED) }
+    }
+    override suspend fun jailbreakProgress() = got
+    override suspend fun safeMode(device: String) = change(device) { it.copy(safeModeQueued = true) }
+
     override suspend fun deleteIos(device: String): Problem? {
         devices = devices.map {
             if (it.id != device) it

@@ -48,6 +48,11 @@ std::string catalog_json(const Host& h, const std::string& job_status_file);
 Failure erase_data(const Host& h, const Device& d);    // the user's data; refused while the iOS is in use
 Failure delete_ios(const Host& h, const Device& d);    // package, user data, unfinished download
 Failure delete_ipsw(const Host& h, const Device& d);   // the kept or partial IPSW
+// Cydia (iPhone OS 1.x: Installer) is downloaded and put in at the next start; how far it is (0 to 1) goes into
+// progress_file, if one is given.
+Failure jailbreak_device(const Host& h, const Device& d, const std::string& progress_file);
+Failure safe_mode_next(const Host& h, const Device& d);
+Failure delete_precompiled(const Host& h, const Device& d);
 // After a process that ran a job was killed: a half built package and a half copied file go. No job may be running.
 void tidy(const Host& h);
 

@@ -219,6 +219,10 @@ class RealTool(private val context: Context) : Tool {
 
     override suspend fun eraseUserData(device: String): Problem? = problem { it.eraseUserData(device) }
     override suspend fun deleteIos(device: String): Problem? = problem { it.deleteIos(device) }
+    override suspend fun deletePrecompiled(device: String): Problem? = problem { it.deletePrecompiled(device) }
+    override suspend fun jailbreak(device: String): Problem? = problem { it.jailbreak(device) }
+    override suspend fun jailbreakProgress(): Float = call { it.jailbreakProgress() } ?: 0f
+    override suspend fun safeMode(device: String): Problem? = problem { it.safeMode(device) }
     override suspend fun deleteIpsw(device: String): Problem? = problem { it.deleteIpsw(device) }
 
     override suspend fun files(device: String, words: List<String>, out: String) {

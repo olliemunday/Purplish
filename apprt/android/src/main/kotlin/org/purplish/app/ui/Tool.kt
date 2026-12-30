@@ -22,6 +22,11 @@ interface Tool {
     suspend fun dismiss()
     suspend fun eraseUserData(device: String): Problem?
     suspend fun deleteIos(device: String): Problem?
+    suspend fun deletePrecompiled(device: String): Problem?
+    /** Returns when it is downloaded; it goes in at the next start. */
+    suspend fun jailbreak(device: String): Problem?
+    suspend fun jailbreakProgress(): Float
+    suspend fun safeMode(device: String): Problem?
     suspend fun deleteIpsw(device: String): Problem?
     /** The files of an iOS that does not run: words as in native/kern/guest_files.h, the answer in the file out. */
     suspend fun files(device: String, words: List<String>, out: String)
@@ -46,6 +51,7 @@ data class Ios(
     val state: String = NONE, val buildable: Boolean = true, val why: String = "",
     val packageBytes: Long = 0, val userBytes: Long = 0, val userData: Boolean = false,
     val partialBytes: Long = 0, val savedIpswBytes: Long = 0,
+    val precompiledBytes: Long = 0, val jailbreak: String = NONE, val safeModeQueued: Boolean = false, val jailbreakError: String = "",
 ) {
     val name: String get() = deviceName(board, product)
     val title: String get() = "$name, iOS $version"
@@ -63,6 +69,8 @@ data class Ios(
         const val READY = "ready"
         const val RUNNING = "running"
         const val BROKEN = "broken"
+        const val QUEUED = "queued"         // the jailbreak: goes in at the next start
+        const val INSTALLED = "installed"
 
         fun of(o: JSONObject) = Ios(
             id = o.optString("id"), board = o.optString("board"), product = o.optString("product"),
@@ -71,7 +79,9 @@ data class Ios(
             state = o.optString("state", NONE), buildable = o.optBoolean("buildable", true), why = o.optString("why"),
             packageBytes = o.optLong("packageBytes"), userBytes = o.optLong("userBytes"),
             userData = o.optBoolean("userData"), partialBytes = o.optLong("partialBytes"),
-            savedIpswBytes = o.optLong("savedIpswBytes"))
+            savedIpswBytes = o.optLong("savedIpswBytes"), precompiledBytes = o.optLong("precompiledBytes"),
+            jailbreak = o.optString("jailbreak", NONE), safeModeQueued = o.optBoolean("safeModeQueued"),
+            jailbreakError = o.optString("jailbreakError"))
     }
 }
 

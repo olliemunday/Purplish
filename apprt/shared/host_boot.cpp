@@ -154,8 +154,11 @@ void apply_jailbreak(const Host& h, const Device& d, const Layout& l, BootPlan* 
     const jb::Outcome r = jb::apply(f);
     if (f.install) {
         unlink(l.jailbreak_flag.c_str());
+        unlink(l.jailbreak_error.c_str());
         if (!r.ok) {
             plan->jailbreak_error = r.error;
+            std::string ignored;
+            write_file(l.jailbreak_error, r.error, &ignored);
             h.say("jailbreak failed: " + r.error);
         } else h.say("jailbroken: " + std::to_string(r.files) + " files");
     }

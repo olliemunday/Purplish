@@ -45,7 +45,7 @@ struct Layout {
     std::string package;   // rootfs, DeviceTree.bin, overlay-base
     std::string rootfs, devicetree, overlay_base;
     std::string state;     // overlay and flags: the package itself, or <state_dir>/external/<device> for an external one
-    std::string overlay, erase_flag, jailbreak_flag, safemode_flag, primed_stamp, pcache;
+    std::string overlay, erase_flag, jailbreak_flag, jailbreak_error, safemode_flag, primed_stamp, pcache;
 };
 // external: a ready-made package folder that is never written into (a developer's own).
 Layout layout(const Host& h, const Device& d, const std::string& external = "");
@@ -80,6 +80,7 @@ struct Status {
     PackageState state = PackageState::Missing;
     bool user_data = false;   // the phone's overlay is there
     bool busy = false;        // booted, being built or deleted
+    std::string jailbreak_error;   // why the last queued one was not put in, "" when it was or none was
     bool erase_queued = false, safe_mode_queued = false;
     JailbreakState jailbreak = JailbreakState::None;
     uint64_t partial_download = 0;   // bytes of an unfinished IPSW download

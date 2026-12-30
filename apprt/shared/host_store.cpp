@@ -58,6 +58,7 @@ Layout layout(const Host& h, const Device& d, const std::string& external) {
     l.overlay = l.state + "/overlay";
     l.erase_flag = l.state + "/.erase";
     l.jailbreak_flag = l.state + "/.jailbreak";
+    l.jailbreak_error = l.state + "/.jailbreak-error";
     l.safemode_flag = l.state + "/.safemode";
     l.primed_stamp = l.state + "/overlay.primed";
     l.pcache = l.state + "/jit.pcache";
@@ -206,6 +207,7 @@ Status status(const Host& h, const Device& d) {
     s.safe_mode_queued = is_file(l.safemode_flag);
     if (is_file(l.jailbreak_flag)) s.jailbreak = JailbreakState::Queued;
     else if (!s.erase_queued && is_dir(l.overlay) && ipsw::overlay_jailbroken(l.overlay)) s.jailbreak = JailbreakState::Installed;
+    if (s.jailbreak == JailbreakState::None) read_file(l.jailbreak_error, &s.jailbreak_error);
     s.partial_download = file_size(download_path(h, d) + ".part");
     const int fd = open(n.lock.c_str(), O_RDWR | O_CLOEXEC);
     if (fd >= 0) {

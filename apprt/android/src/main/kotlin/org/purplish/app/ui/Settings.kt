@@ -133,6 +133,9 @@ private fun Graphics(model: AppModel) {
             Divide()
             SwitchLine("Performance Monitor", model.showMonitor, { model.showMonitor(it) }, "Memory and translated code")
         }
+        Section("Experimental", "iOS 6, 7 and 8, on a display that can do it. Used from the next start of iOS. Games that need 60 stay at 60.") {
+            SwitchLine("120Hz Refresh", model.hz120, { model.hz120(it) })
+        }
     }
 }
 
@@ -147,6 +150,10 @@ private fun Jit(model: AppModel) {
             Choose(listOf(0 to "Automatic ($auto MB)") + listOf(128, 192, 256, 384, 512, 768, 1024).map {
                 it to if (it > 2 * auto) "$it MB (may not fit)" else "$it MB"
             }, model.jitCache) { model.jitCache(it) }
+        }
+        Section("Default for All Devices", "Keeps translated system code after the first start, so later starts use less CPU. It can " +
+            "take some hundred MB for each iOS. Each device can override this.") {
+            SwitchLine("Precompiled System Code", model.precompile, { model.precompile(it) })
         }
         Section("Diagnostics", "Records frame times and work on translated code, from the next start of iOS. Share Log has " +
             "it with the rest. Turn it off when done: it costs some speed.") {

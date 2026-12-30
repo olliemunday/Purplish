@@ -266,12 +266,19 @@ int main(int argc, char** argv) {
         fprintf(stderr, "purplish: job %s\n", end.c_str());
         return end == "done" ? 0 : end == "failed" ? 1 : 130;
     }
-    if (cmd == "erase-data" || cmd == "delete" || cmd == "delete-ipsw") {
+    // With --out: for a front end, answered as JSON.
+    if (cmd == "erase-data" || cmd == "delete" || cmd == "delete-ipsw" || cmd == "delete-precompiled" ||
+        (!out.empty() && !cancel && (cmd == "jailbreak" || cmd == "safemode"))) {
         Device which;
         Failure f;
         if (args.size() < 2 || !find_device(args[1], &which))
             f = {"unsupported", "Purplish does not know this iOS.", "unknown device"};
-        else f = cmd == "delete" ? delete_ios(h, which) : cmd == "erase-data" ? erase_data(h, which) : delete_ipsw(h, which);
+        else f = cmd == "delete"               ? delete_ios(h, which)
+                 : cmd == "erase-data"         ? erase_data(h, which)
+                 : cmd == "delete-precompiled" ? delete_precompiled(h, which)
+                 : cmd == "jailbreak"          ? jailbreak_device(h, which, job.status_file)
+                 : cmd == "safemode"           ? safe_mode_next(h, which)
+                                               : delete_ipsw(h, which);
         if (!f.ok()) fprintf(stderr, "purplish: %s: %s\n", cmd.c_str(), f.detail.c_str());
         return reply(out, failure_json(f));
     }

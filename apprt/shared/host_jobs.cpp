@@ -1,4 +1,5 @@
 #include "host_jobs.h"
+#include "host_boot.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -560,7 +561,10 @@ uint64_t system_bytes(const Host& h, const Layout& l) {
                              std::to_string((long long)st.st_mtime) + "." + std::to_string((long long)st.st_ino);
     KeyValues kept = read_env_file(file);
     if (const std::string* v = find_value(kept, key)) return strtoull(v->c_str(), nullptr, 10);
-    const uint64_t all = tree_bytes(l.package), own = tree_bytes(l.overlay), n = all > own ? all - own : 0;
+    uint64_t own = tree_bytes(l.overlay);
+    for (const char* part : {"", ".tmp"})
+        if (is_file(l.pcache + part)) own += file_size(l.pcache + part);   // translated code comes and goes
+    const uint64_t all = tree_bytes(l.package), n = all > own ? all - own : 0;
     std::string err;
     set_env_value(file, key, std::to_string(n), &err);
     return n;
@@ -710,10 +714,12 @@ std::string catalog_json(const Host& h, const std::string& job_status_file) {
                             : partial                             ? "partial"
                                                                   : "none";
         if (active && job_device == d.id) state = job_stage == "download" || job_stage == "verify" ? "downloading" : "building";
-        uint64_t system = 0, user = 0;
+        uint64_t system = 0, user = 0, precompiled = 0;
         if (here && state != "building") {
             user = tree_bytes(l.overlay);
             system = system_bytes(h, l);
+            for (const char* part : {"", ".tmp"})
+                if (is_file(l.pcache + part)) precompiled += file_size(l.pcache + part);
         }
         const uint64_t have = std::min(saved ? d.ipsw_size : partial, d.ipsw_size);
         if (!first) j += ',';
@@ -732,7 +738,11 @@ std::string catalog_json(const Host& h, const std::string& job_status_file) {
         json_text(j, "state", state);
         json_bool(j, "buildable", d.unbuildable.empty());
         json_text(j, "why", d.unbuildable);
-        json_number(j, "packageBytes", system + user);
+        json_number(j, "packageBytes", system + user + precompiled);
+        json_number(j, "precompiledBytes", precompiled);
+        json_text(j, "jailbreak", s.jailbreak == JailbreakState::Installed ? "installed" : s.jailbreak == JailbreakState::Queued ? "queued" : "none");
+        json_bool(j, "safeModeQueued", s.safe_mode_queued);
+        json_text(j, "jailbreakError", s.jailbreak_error);
         json_number(j, "userBytes", user);
         json_bool(j, "userData", s.user_data);
         json_number(j, "partialBytes", partial);
@@ -755,6 +765,35 @@ Failure delete_ios(const Host& h, const Device& d) {
     if (erase_device(h, d, &err) != Erase::Refused) return Failure();
     if (status(h, d).busy) return fail("running", "Shut this iOS down first.", err);
     return fail("failed", "The iOS could not be deleted.", err);
+}
+
+Failure jailbreak_device(const Host& h, const Device& d, const std::string& progress_file) {
+    std::string err, ignored;
+    int shown = -1;
+    const bool ok = request_jailbreak(h, d, "", [&](const Progress& p) {
+        const int permille = (int)(p.fraction * 1000);
+        if (!progress_file.empty() && permille != shown) write_file(progress_file, std::to_string(shown = permille), &ignored);
+        return true;
+    }, &err);
+    if (ok) return Failure();
+    if (d.os.rfind("ios1.1", 0) == 0) return fail("unsupported", err + ".", err);
+    return fail("failed", std::string(d.os.rfind("ios1.", 0) == 0 ? "Installer" : "Cydia") +
+                              " could not be downloaded. Check the connection and try again.", err);
+}
+
+Failure safe_mode_next(const Host& h, const Device& d) {
+    std::string err;
+    if (request_safe_mode(h, d, &err)) return Failure();
+    return fail("failed", "Safe Mode could not be set.", err);
+}
+
+Failure delete_precompiled(const Host& h, const Device& d) {
+    DeviceLock lock(h, d);
+    if (!lock.held()) return fail("running", "Shut this iOS down first.", lock.error());
+    const std::string file = layout(h, d).pcache;
+    for (const std::string& p : {file, file + ".tmp"})
+        if (unlink(p.c_str()) != 0 && errno != ENOENT) return fail("failed", "The file could not be deleted.", p + ": " + strerror(errno));
+    return Failure();
 }
 
 Failure delete_ipsw(const Host& h, const Device& d) {

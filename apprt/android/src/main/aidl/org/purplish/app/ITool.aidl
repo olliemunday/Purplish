@@ -80,6 +80,15 @@ interface ITool {
     String deleteIos(String device);
     /** The kept or partial IPSW of one device goes. */
     String deleteIpsw(String device);
+    /** The kept translated system code. */
+    String deletePrecompiled(String device);
+
+    /** Downloads Cydia (iPhone OS 1.x: Installer), which takes a while; it goes in at the next start of that iOS. The
+     *  answer as from the others. progress: 0 to 1, of the one under way. */
+    String jailbreak(String device);
+    float jailbreakProgress();
+    /** Without Substrate's tweaks at the next start. */
+    String safeMode(String device);
 
     /** The files of an iOS that does not run: words as in native/kern/guest_files.h, the answer in a file. */
     void files(String device, in String[] words, String answer);
