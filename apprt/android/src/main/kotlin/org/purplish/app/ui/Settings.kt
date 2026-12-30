@@ -10,6 +10,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -19,6 +20,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import android.app.ActivityManager
+import android.os.Build
+import androidx.compose.runtime.rememberCoroutineScope
+import java.io.RandomAccessFile
+import java.nio.channels.Channels
+import java.util.Date
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /** ui/Sources/Pages.swift for Android. page: "" is the first one; "notice:<name>" and "text:<file>" are below About. */
@@ -26,6 +36,7 @@ import java.io.File
 fun SettingsScreen(model: AppModel, page: String) = when (page.substringBefore(':')) {
     "graphics" -> Graphics(model)
     "interface" -> Interface(model)
+    "jit" -> Jit(model)
     "storage" -> Storage(model)
     "about" -> About(model)
     "notice" -> NoticePage(model, page.substringAfter(':'))
@@ -36,25 +47,36 @@ fun SettingsScreen(model: AppModel, page: String) = when (page.substringBefore('
 @Composable
 private fun Start(model: AppModel) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pick = rememberPicker(model::picked)
     // The device this is about: the running one, else the one the first screen shows.
     val ios = model.catalog?.find(model.runningId) ?: model.pickedKind?.let(model::iosOf)
     Page("Settings", onBack = model::pop) {
         if (ios != null && (ios.onPhone || ios.id == model.runningId)) Section {
-            Line("${ios.name} ${ios.version} Settings", "Files, storage, erase", onClick = { model.push("manage:${ios.id}") }, opens = true)
+            Line("${ios.name} ${ios.version} Settings", "Files, reset, erase", onClick = { model.push("manage:${ios.id}") }, opens = true)
+        }
+        // Nothing of it is here yet: the other way to get it than the first screen's button.
+        if (ios != null && !ios.onPhone && model.runningId.isEmpty()) Section {
+            Line("Restore from IPSW File", "When you already have Apple's file", onClick = pick, opens = true)
         }
         if (model.hasGps) Section {   // the running iOS has a GPS
             SwitchLine("Location", model.location, { model.toggleLocation() }, "Let iOS use this device's location")
         }
         Section {
-            Line("Interface", "How the phone is shown, buttons", onClick = { model.push("settings:interface") }, opens = true)
+            Line("Interface", "How the phone is shown at first, buttons", onClick = { model.push("settings:interface") }, opens = true)
             Divide()
             Line("Graphics", "Upscaling, frames per second", onClick = { model.push("settings:graphics") }, opens = true)
             Divide()
-            Line("Storage", onClick = { model.push("settings:storage") }, opens = true)
+            Line("JIT", "Memory for translated code", onClick = { model.push("settings:jit") }, opens = true)
+            Divide()
+            Line("Storage", "What is installed, IPSW files", onClick = { model.push("settings:storage") }, opens = true)
         }
-        Section(footer = "The log has what iOS and Purplish did in the last run. It can name your apps and files.") {
+        Section(footer = "The log has what iOS and Purplish did in the last runs. It can name your apps and files.") {
             Line("Share Log", onClick = {
-                if (!shareLog(context)) model.notice = AppModel.Notice("There is no log yet", "Start an iOS first.")
+                scope.launch {
+                    val log = withContext(Dispatchers.IO) { packLog(context) }
+                    if (log == null) model.notice = AppModel.Notice("There is no log yet", "Start an iOS first.") else shareLog(context, log)
+                }
             })
         }
         Section {
@@ -79,13 +101,12 @@ private fun Interface(model: AppModel) {
     Page("Interface", onBack = model::pop) {
         if (model.stageFailed) Section(footer = "The 3D view did not start on this device, so the flat one is used.") {
             Line("Try the 3D View Again", onClick = model::tryStageAgain)
-        } else Section("Phone", when (model.display) {
+        } else Section("Start In", when (model.startIn) {
             "fit" -> "The whole phone in 3D, never bigger than the real one."
             "real" -> "The phone in 3D at its real size. What does not fit runs off the top."
-            "free" -> "The phone in 3D, to turn with a finger and zoom with two."
             else -> "The screen of the phone alone, as big as there is room for."
-        }) { Choose(displays, model.display) { model.display(it) } }
-        Section(footer = "Hidden buttons are in the menu.") {
+        } + " The phone's menu changes it while iOS runs.") { Choose(displays.filter { it.first != "free" }, model.startIn) { model.startIn(it) } }
+        Section("Adaptive", "Hidden buttons are in the menu.") {
             SwitchLine("Hide Buttons", model.hideButtons, { model.hideButtons(it) }, "Only Home and the menu stay")
             Divide()
             SwitchLine("Centre Screen", model.centreScreen, { model.centreScreen(it) }, "iOS in the middle of the display")
@@ -104,7 +125,7 @@ private fun Graphics(model: AppModel) {
         if (sharp) Section("Sharpness") {
             Choose(listOf("low" to "Low", "medium" to "Medium", "high" to "High"), model.sharpness) { model.sharpness(it) }
         }
-        if (model.display != "adaptive") Section(footer = "The pixels of the phone's screen, seen from close by.") {
+        if (!model.stageFailed) Section(footer = "The 3D view draws the pixels of the phone's screen, seen from close by.") {
             SwitchLine("LCD Simulation", model.lcd, { model.lcd(it) })
         }
         Section("Debug", "GL is what iOS draws with its 3D graphics, Screen what it shows.") {
@@ -115,11 +136,38 @@ private fun Graphics(model: AppModel) {
     }
 }
 
+/** As the iPhone app's page, without what only an iPhone needs. */
+@Composable
+private fun Jit(model: AppModel) {
+    val context = LocalContext.current
+    val auto = remember { automaticJit(context) }
+    Page("JIT", onBack = model::pop) {
+        Section("JIT Cache", "Memory for translated code. Bigger means fewer slowdowns in big games. It is used from the next " +
+            "start of iOS.") {
+            Choose(listOf(0 to "Automatic ($auto MB)") + listOf(128, 192, 256, 384, 512, 768, 1024).map {
+                it to if (it > 2 * auto) "$it MB (may not fit)" else "$it MB"
+            }, model.jitCache) { model.jitCache(it) }
+        }
+        Section("Diagnostics", "Records frame times and work on translated code, from the next start of iOS. Share Log has " +
+            "it with the rest. Turn it off when done: it costs some speed.") {
+            SwitchLine("Performance Log", model.perfLog, { model.perfLog(it) })
+        }
+    }
+}
+
+/** The steps of native/cpu/dual_map.cpp (PoolState::setup). */
+private fun automaticJit(context: Context): Int {
+    val info = ActivityManager.MemoryInfo().also { context.getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
+    val gb = (info.totalMem + (512L shl 20)) shr 30
+    return if (gb >= 6) 512 else if (gb >= 3) 384 else if (gb >= 2) 256 else 128
+}
+
 @Composable
 private fun Storage(model: AppModel) {
     val catalog = model.catalog
     val pick = rememberPicker(model::picked)
     val mine = catalog?.devices.orEmpty().filter { it.totalBytes > 0 }.sortedByDescending { it.totalBytes }
+    LaunchedEffect(Unit) { model.refresh() }
     Page("Storage", onBack = model::pop) {
         if (model.job.active || model.job.state == Job.FAILED) JobBanner(model)   // while iOS runs the first screen is not there to show it
         if (mine.isEmpty()) Note("No iOS is installed.", Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp))
@@ -127,7 +175,7 @@ private fun Storage(model: AppModel) {
             Section(footer = if (catalog == null) "" else "${size(catalog.freeBytes)} free on this device") {
                 Line("Total", end = { Note(size(mine.sumOf { it.totalBytes })) })
             }
-            Section(footer = "Your settings, apps and data in an iOS are part of its size. Open one to erase or delete it.") {
+            Section(footer = "Your settings, apps and data in an iOS are part of its size. Open one to reset or erase it.") {
                 mine.forEachIndexed { i, ios ->
                     if (i > 0) Divide()
                     Line(ios.name, "iOS ${ios.version}", onClick = { model.push("manage:${ios.id}") }, opens = true,
@@ -135,8 +183,14 @@ private fun Storage(model: AppModel) {
                 }
             }
         }
+        if (catalog != null) Section("Restoring", "A kept IPSW file takes as much space again as its download. That iOS can then be " +
+            "restored again with no download.") {
+            SwitchLine("Download Only on Wi-Fi", catalog.wifiOnly, { model.setWifiOnly(it) })
+            Divide()
+            SwitchLine("Keep IPSW Files", model.keepIpsw, model::keep)
+        }
         Section(footer = "An IPSW file you already have. Purplish finds out which device it is for.") {
-            Line("Add from IPSW File", onClick = pick, opens = true)
+            Line("Restore from IPSW File", onClick = pick, opens = true)
         }
     }
 }
@@ -265,12 +319,31 @@ object Notices {
 private fun version(context: Context): String =
     context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
 
-/** The last run's log, handed to whatever app the person picks. false: there is none. */
-private fun shareLog(context: Context): Boolean {
-    val log = File(context.filesDir, "log/core.log")
-    if (log.length() == 0L) return false
+/** The last run's log and the one before it, in a file of its own with what it ran on. null: there is none. */
+private fun packLog(context: Context): File? {
+    val dir = File(context.filesDir, "log")
+    val runs = listOf("core.log" to "", "core.1.log" to "previous run", "perf.log" to "perf.log")
+        .map { (name, title) -> File(dir, name) to title }.filter { it.first.length() > 0 }
+    if (runs.none { it.second.isEmpty() }) return null
+    val out = File(dir, "Purplish-log.txt")
+    out.outputStream().use { to ->
+        to.write(("Purplish ${version(context)}\nHost: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n" +
+            "Saved: ${Date()}\n\n").toByteArray())
+        for ((file, title) in runs) {
+            if (title.isNotEmpty()) to.write("\n\n===== $title =====\n".toByteArray())
+            RandomAccessFile(file, "r").use { from ->
+                from.seek(maxOf(0, from.length() - LOG_PART))   // the end matters
+                Channels.newInputStream(from.channel).copyTo(to)
+            }
+        }
+    }
+    return out
+}
+private const val LOG_PART = 4L shl 20
+
+/** To whatever app the person picks. */
+private fun shareLog(context: Context, log: File) {
     val uri = FileProvider.getUriForFile(context, context.packageName + ".files", log)
     context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain")
         .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share Log"))
-    return true
 }

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "host/perf.h"
 #include "net/net.h"
 #include "net/net_util.h"
 #include "plat/hostinfo.h"
@@ -20,6 +21,7 @@ extern "C" int purplish_core_main(int argc, char** argv) {
         return v && *v;
     };
     purplish_app::core_starting();
+    perf::init();   // the library was loaded, and its static initializers run, before the app set the environment
     // Android has no /usr/share/zoneinfo, /etc/localtime or /etc/resolv.conf.
     if (set("PURPLISH_ZONEINFO")) net::util::set_zone_source(getenv("PURPLISH_ZONEINFO"));
     else fprintf(stderr, "[android] PURPLISH_ZONEINFO not set: no time zone rules for the online stand-ins\n");

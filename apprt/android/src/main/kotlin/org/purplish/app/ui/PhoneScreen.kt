@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.view.WindowInsets as AndroidInsets
 import android.view.WindowInsetsController
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,7 +39,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -62,7 +62,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -171,7 +173,7 @@ fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
         // What is under the menu or a question is not there for TalkBack.
         if (stage != null && kind != null) Box(Modifier.fillMaxSize()
             .then(if (covered) Modifier.clearAndSetSemantics {} else Modifier)) {
-            StagePhone(model, stage, kind, page, status, gw to gh, deaths) { menu = true }
+            StagePhone(model, stage, kind, ios, page, status, gw to gh, deaths) { menu = true }
         } else BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout)
             .then(if (covered) Modifier.clearAndSetSemantics {} else Modifier)) {
             val density = LocalDensity.current
@@ -197,7 +199,7 @@ fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
                 key(deaths) {
                     AndroidView({ surface }, Modifier.fillMaxSize())
                 }
-                if (page !is PhonePage.Live) Cover(model, page)
+                if (page !is PhonePage.Live) Cover(model, page, ios, gw to gh)
                 else if (status != null && (model.showFps || model.showMonitor)) Badge(model, status)
             }
             // A hairline where the guest's black would run into the background.
@@ -256,19 +258,23 @@ fun PhoneScreen(model: AppModel, id: String, view: StageView?) {
     } }
 }
 
-/** Over the screen while there is none to see: starting, stopping, stopped. */
+/** Over the flat screen while iOS has none to see: the Apple logo as it starts, black, or how it ended. */
 @Composable
-fun Cover(model: AppModel, page: PhonePage) {
+fun Cover(model: AppModel, page: PhonePage, ios: Ios? = null, panel: Pair<Int, Int>? = null) {
+    if (page is PhonePage.Waiting) {
+        val art = if (page.logo && ios != null) model.artOf(ios, panel = panel) else null
+        val context = LocalContext.current
+        val picture = remember(art) { art?.draw(context)?.asImageBitmap() }
+        val said = Modifier.fillMaxSize().background(Color.Black).semantics {
+            contentDescription = page.text
+            liveRegion = LiveRegionMode.Polite
+        }
+        if (picture == null) Box(said) else Image(picture, null, said, contentScale = ContentScale.FillBounds)
+        return
+    }
     Column(Modifier.fillMaxSize().background(Color.Black).verticalScroll(rememberScrollState()).padding(24.dp),
         Arrangement.Center, Alignment.CenterHorizontally) {
         when (page) {
-            is PhonePage.Waiting -> {
-                HomeGlyph(Ink, 40)
-                Spacer(Modifier.height(24.dp))
-                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp, color = Ink)
-                Spacer(Modifier.height(16.dp))
-                Text(page.text, style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center)
-            }
             is PhonePage.Ended -> {
                 Text(page.title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge,
                     textAlign = TextAlign.Center)
@@ -278,7 +284,7 @@ fun Cover(model: AppModel, page: PhonePage) {
                 Spacer(Modifier.height(8.dp))
                 OtherButton("Back to Devices", model::pop, Modifier.widthIn(max = 280.dp))
             }
-            PhonePage.Live -> {}
+            else -> {}
         }
     }
 }
@@ -369,7 +375,7 @@ private fun HomeKey(model: AppModel, side: Dp) {
 }
 
 @Composable
-private fun SleepKey(model: AppModel) {
+fun SleepKey(model: AppModel) {
     HardKey(model, Core.POWER, "Sleep/Wake", Modifier.size(48.dp)) { down ->
         Box(Modifier.fillMaxSize().clip(CircleShape).background(if (down) KeyDown else Key), Alignment.Center) {
             Icon(Icons.Filled.Lock, null, Modifier.size(20.dp), tint = Ink)

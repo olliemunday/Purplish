@@ -19,14 +19,15 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job as Coroutine
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.purplish.app.stage.BootArt
 import org.purplish.app.stage.Look
 import org.purplish.app.stage.PhoneKind
 import org.purplish.app.stage.Phones
 
 /** What the phone screen shows. */
 sealed interface PhonePage {
-    /** iOS is coming up: nothing to see yet. */
-    data class Waiting(val text: String) : PhonePage
+    /** Nothing of iOS to see yet, or no more. logo: it is coming up, and the phone shows the Apple logo; else it is black. */
+    data class Waiting(val text: String, val logo: Boolean) : PhonePage
     data object Live : PhonePage
     data class Ended(val title: String, val text: String) : PhonePage
 }
@@ -61,7 +62,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         private set
 
     /** How the running phone is shown: in 3D as "fit" (Best Fit), "real" (Real Size) or "free", or "adaptive": its screen
-     *  alone, as big as there is room for. */
+     *  alone, as big as there is room for. Each start of iOS begins with [startIn]. */
     var display by mutableStateOf(prefs.getString("display", null) ?: "fit")
         private set
     var lcd by mutableStateOf(prefs.getBoolean("lcd", true))
@@ -80,6 +81,25 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     }
 
     fun display(to: String) { display = to; prefs.edit().putString("display", to).apply() }
+    /** Settings > Interface > Start In: not "free". */
+    var startIn by mutableStateOf(prefs.getString("startIn", null) ?: "fit")
+        private set
+    fun startIn(to: String) { startIn = to; prefs.edit().putString("startIn", to).apply() }
+
+    /** MB for translated code, 0: as much as suits this device. And the performance log. Both from the next start of iOS. */
+    var jitCache by mutableStateOf(prefs.getInt("jitCache", 0))
+        private set
+    fun jitCache(mb: Int) { jitCache = mb; prefs.edit().putInt("jitCache", mb).apply() }
+    var perfLog by mutableStateOf(prefs.getBoolean("perfLog", false))
+        private set
+    fun perfLog(on: Boolean) { perfLog = on; keep("perfLog", on) }
+
+    /** What the phone's screen shows while this iOS starts, or with progress while it is restored. */
+    fun artOf(ios: Ios, progress: Float? = null, panel: Pair<Int, Int>? = null): BootArt {
+        val kind = Phones.of(ios.board)
+        val px = kind?.spec?.let { it.pxW to it.pxH } ?: panel ?: (640 to 960)
+        return BootArt.of(ios.board, ios.version, kind?.let(::lookOf), px.first, px.second, progress)
+    }
     fun lcd(on: Boolean) { lcd = on; keep("lcd", on) }
 
     private var looks by mutableStateOf(prefs.all.filterKeys { it.startsWith("look.") }.mapValues { "${it.value}" })
@@ -191,6 +211,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     fun welcome() {
         prefs.edit().putBoolean("welcomed", true).apply()
         welcomed = true
+        askNotifications()   // here, so that the question does not cover the first restore
     }
 
     var keepIpsw by mutableStateOf(prefs.getBoolean("keepIpsw", false))
@@ -205,7 +226,10 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         viewModelScope.launch {
             val c = tool.list()
             listFailed = c == null
-            if (c != null) catalog = c
+            if (c != null) {
+                if (catalog == null && job.active) c.find(job.device)?.let(::pick)   // the job was heard of before the list
+                catalog = c
+            }
         }
     }
 
@@ -226,25 +250,40 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     private var starting = false
 
     /** Downloads (or carries on) and builds; the progress screen follows. */
+    fun restore(ios: Ios) {
+        // What stands in the way has a page of its own; else the one tap is all, with what Settings > Storage says.
+        if (ios.needBytes > (catalog?.freeBytes ?: Long.MAX_VALUE)) push("add:${ios.id}") else download(ios.id)
+    }
+
     fun download(id: String) {
         if (starting) return   // a second tap while the first is on its way
         if (askMemory(id) { download(id) }) return
         starting = true
         askNotifications()   // the job's progress is a notification
-        act(then = { if (route == "add:$id") replace("job") else push("job") }) {
-            tool.startDownload(id, keepIpsw).also { starting = false }
+        act(then = { if (route == "add:$id") replace("job") else if (route != "job") push("job") }) {
+            coming = id
+            tool.startDownload(id, keepIpsw).also { starting = false; if (it != null) coming = "" }
         }
     }
 
-    fun buildFile(uri: Uri) {
+    /** device: which iOS the file has, when that is known. */
+    fun buildFile(uri: Uri, device: String = "") {
         if (starting) return
         starting = true
         askNotifications()
-        act(then = { replace("job") }) { tool.startFile(uri).also { starting = false } }
+        act(then = { replace("job") }) {
+            coming = device
+            tool.startFile(uri).also { starting = false; if (it != null) coming = "" }
+        }
     }
 
+    /** The file the person has chosen here, to restore from: it is built as soon as it is known to be one. */
+    var chosen: Uri? = null
+
     /** A file from the system picker: keep the right to read it, so that the job outlives the app's screens. */
-    fun picked(uri: Uri) {
+    fun picked(uri: Uri) = picked(uri, here = true)
+    private fun picked(uri: Uri, here: Boolean) {
+        chosen = if (here) uri else null
         try {
             getApplication<Application>().contentResolver.takePersistableUriPermission(uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -257,8 +296,62 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     fun cancelJob() = act { tool.cancel(); null }
     fun resumeJob() = act { tool.resume() }
     fun dismissJob() = act(then = { if (route == "job") pop() }) { tool.dismiss(); null }
-    fun eraseUserData(id: String) = act { tool.eraseUserData(id) }
-    fun deleteIos(id: String) = act(then = { if (route == "manage:$id") pop() }) { tool.deleteIos(id) }
+    fun eraseUserData(id: String) = act { whenOff(id) { tool.eraseUserData(id) } }
+    fun deleteIos(id: String) = act(then = { if (route == "manage:$id") pop() }) { whenOff(id) { tool.deleteIos(id) } }
+
+    /** Shuts that iOS down first if it runs. Its process lets go of the files a moment after it is said to have ended. */
+    private suspend fun whenOff(id: String, change: suspend () -> Problem?): Problem? {
+        if (runningId != id) return change()
+        shutDown()
+        for (i in 1..150) {
+            if (runningId != id) break
+            delay(200)
+        }
+        if (runningId == id) return null   // shutDown() has said it
+        var p = change()
+        for (i in 1..20) {
+            if (p?.code != "running" && p?.code != "busy") break
+            delay(500)
+            p = change()
+        }
+        return p
+    }
+
+    // ---- the phone that iOS is being put on (RestoreScreen)
+
+    /** The iOS that is just done: the bar stays full for a moment, then it starts. */
+    var restoreFull by mutableStateOf("")
+        private set
+    /** The app can be seen. */
+    var front = false
+
+    /** The iOS that is being restored, when a phone can show it: not while another one runs, or with no 3D view. */
+    val restoring: Ios?
+        get() = catalog?.find(restoreFull.ifEmpty { coming.ifEmpty { if (job.active) job.device else "" } })
+            ?.takeIf { !stageFailed && runningId.isEmpty() && Phones.of(it.board) != null }
+    val restoreProgress: Float get() = if (restoreFull.isNotEmpty()) 1f else if (job.active) job.fraction else 0f
+
+    /** What a job that was just asked for is going to be about, until it says so itself. */
+    private var coming by mutableStateOf("")
+
+    private fun restored(id: String) {
+        restoreFull = id
+        viewModelScope.launch {
+            delay(900)
+            restoreFull = ""
+            val go = front && route == "job"
+            if (route == "job") home()
+            tool.dismiss()
+            refresh()
+            if (go) boot(id)   // as a real one does
+        }
+    }
+
+    /** A job that has ended with nobody looking: back to the devices, where a failed one says why. */
+    fun leaveJob() {
+        home()
+        if (job.state != Job.FAILED) act { tool.dismiss(); null }
+    }
     fun deleteIpsw(id: String) = act { tool.deleteIpsw(id) }
 
     // ---- the core: the one iOS that runs
@@ -296,6 +389,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         }
         if (running != id && askMemory(id) { boot(id) }) return
         catalog?.find(id)?.let(::pick)   // the first screen comes back to it
+        if (running != id) display(startIn)
         showPhone(id, false)
         if (running == id) return
         start(id)
@@ -345,7 +439,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         // Any app may send this: only what it can itself hand over, never a path in this app's own folders.
         if (uri.scheme != "content" || uri.authority?.startsWith(getApplication<Application>().packageName) == true) return
         val name = nameOf(uri)
-        if (name.endsWith(".ipsw", ignoreCase = true)) picked(uri)
+        if (name.endsWith(".ipsw", ignoreCase = true)) picked(uri, here = false)
         else opened = Opened(uri, if (name.endsWith(".ipa", ignoreCase = true)) name.dropLast(4) else name)
     }
 
@@ -373,7 +467,13 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         endBetween()
         askNotifications()
         viewModelScope.launch {
-            val ok = core.start(id)
+            val ios = catalog?.find(id)
+            val ok = core.start(id, buildMap {
+                // iOS draws its own boot picture after ours: in the same colours.
+                if (ios != null) put("white", if (artOf(ios).white) "1" else "0")
+                if (jitCache > 0) put("jitCache", "$jitCache")
+                if (perfLog) put("perfLog", "1")
+            })
             core.status.value?.let { heard(it) }
             booting = false
             if (!ok && status?.running != true) startFailed = true
@@ -385,19 +485,19 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
             val s = status
             val version = catalog?.find(route.substringAfter("phone:", ""))?.version
             val starting = when {
-                restarting -> "Restarting iOS"
+                restarting -> RESTARTING
                 version == null -> "Starting iOS"
                 else -> "Starting iOS $version"
             }
             return when {
-                booting -> PhonePage.Waiting(starting)
+                booting -> PhonePage.Waiting(starting, logo = true)
                 startFailed -> PhonePage.Ended("iOS did not start", "Try again. If it keeps failing, restart this app.")
-                s == null -> PhonePage.Waiting(if (sawRun && !restarting) "Reconnecting" else starting)
-                s.running && s.phase == "ended" -> PhonePage.Waiting("Shutting down")
-                s.running && shuttingDown -> PhonePage.Waiting("Shutting down")
+                s == null -> (sawRun && !restarting).let { PhonePage.Waiting(if (it) "Reconnecting" else starting, logo = !it) }
+                s.running && s.phase == "ended" -> PhonePage.Waiting("Shutting down", logo = false)
+                // iOS shows itself how it shuts down.
                 s.running && (s.phase == "running" || litPid == s.pid) -> PhonePage.Live
-                s.running -> PhonePage.Waiting(starting)
-                between != null -> PhonePage.Waiting(if (restarting) "Restarting iOS" else between!!)
+                s.running -> PhonePage.Waiting(if (shuttingDown) "Shutting down" else starting, logo = true)
+                between != null -> (if (restarting) RESTARTING else between!!).let { PhonePage.Waiting(it, logo = it == RESTARTING) }
                 else -> ended(s.exit)
             }
         }
@@ -481,10 +581,11 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
             shuttingDown = false
             if (hasPhone) {
                 when {
-                    s.exitAsked && sawRun -> { sawRun = false; endBetween(); leavePhone() }
+                    // Turned off here, or in iOS itself.
+                    (s.exitAsked || s.exit == "exit status 0") && sawRun -> { sawRun = false; endBetween(); leavePhone() }
                     booting -> {}
                     // The service starts the iOS again by itself.
-                    sawRun && s.restarting -> startBetween("Restarting iOS", 30_000)
+                    sawRun && s.restarting -> startBetween(RESTARTING, 30_000)
                     sawRun && s.exit.isEmpty() -> startBetween("Reconnecting", 20_000)
                     !sawRun && !startFailed && s.exit.isEmpty() -> leavePhone()   // restored after everything was gone
                     else -> endBetween()
@@ -646,7 +747,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         if (missing.isNotEmpty()) ask = ask + missing
     }
 
-    /** At the first boot, never again, and the boot does not wait for the answer. */
+    /** After the first page, else at the first download or boot; never again, and nothing waits for the answer. */
     private fun askNotifications() {
         if (Build.VERSION.SDK_INT < 33 || prefs.getBoolean("notificationsAsked", false)) return
         prefs.edit().putBoolean("notificationsAsked", true).apply()
@@ -673,7 +774,14 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
             tool.job.collect {
                 // Another device's iOS is on its way now: that is the one to look at.
                 if (it.active && it.device != job.device) catalog?.find(it.device)?.let(::pick)
+                val before = job
                 job = it
+                if (it.active && it.device.isNotEmpty() || !it.active && before.active) coming = ""
+                if (it.state == Job.DONE && before.active && before.device == it.device && route == "job" && front &&
+                    !stageFailed && runningId.isEmpty() && catalog?.find(it.device)?.let { d -> Phones.of(d.board) } != null)
+                    restored(it.device)
+                // The app is opened while one is on its way.
+                if (fresh && !starting && it.active && !before.exists && stack == listOf("list") && !stageFailed) push("job")
                 val key = "${it.state} ${it.stage} ${it.device}"
                 if (key != last) refresh()   // the list's states follow the job's
                 last = key
@@ -698,6 +806,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         const val STACK = "stack"
         const val SAW_RUN = "sawRun"
         const val LIT = "lit"
+        const val RESTARTING = "Restarting iOS"
     }
 }
 

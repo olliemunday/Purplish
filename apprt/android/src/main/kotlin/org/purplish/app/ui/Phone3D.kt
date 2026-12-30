@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -29,7 +31,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
@@ -83,11 +87,17 @@ class StageRoom(val width: Float, val height: Float, val top: Float, val bottom:
     companion object {
         /** dp under the picker's panel: a swipe up from the edge does not begin on its button. */
         const val PANEL_GAP = 8
+        const val RESTORE_FOOT = 84
     }
 
-    fun free(spec: PhoneSpec): RectF {
+    fun free(spec: PhoneSpec) = floating(spec, 30 * dp)
+
+    /** While iOS is put on it: with a line and a button under it. */
+    fun restore(spec: PhoneSpec) = floating(spec, RESTORE_FOOT * dp)
+
+    private fun floating(spec: PhoneSpec, under: Float): RectF {
         val head = top + 50 * dp
-        val foot = height - max(bottom, 10 * dp) - 30 * dp
+        val foot = height - max(bottom, 10 * dp) - under
         val h = max(120 * dp, min((foot - head) * 0.88f, (safe - 80 * dp) * spec.bodyH / spec.bodyW))
         val w = h * spec.bodyW / spec.bodyH
         val x = left + (safe - w) / 2
@@ -130,8 +140,8 @@ fun rememberStage(model: AppModel): StageView? {
 
 /** The running phone in 3D. */
 @Composable
-fun StagePhone(model: AppModel, view: StageView, kind: PhoneKind, page: PhonePage, status: Status?, panel: Pair<Int, Int>,
-               deaths: Int, openMenu: () -> Unit) {
+fun StagePhone(model: AppModel, view: StageView, kind: PhoneKind, ios: Ios?, page: PhonePage, status: Status?,
+               panel: Pair<Int, Int>, deaths: Int, openMenu: () -> Unit) {
     val density = LocalDensity.current
     val cut = WindowInsets.displayCutout
     val room = rememberRoom()
@@ -143,7 +153,12 @@ fun StagePhone(model: AppModel, view: StageView, kind: PhoneKind, page: PhonePag
         val free = model.display == "free"
         val body = if (free) room.free(kind.spec) else room.real(kind.spec, model.display == "fit")
         val look = model.lookOf(kind)
+        // The logo stays behind the first pictures of iOS, which can take a moment to get here; a phone that is only looked
+        // at again never shows it.
+        val logo = remember(deaths) { mutableStateOf(false) }
         SideEffect {
+            if (page !is PhonePage.Live) logo.value = page is PhonePage.Waiting && page.logo
+            view.stage.art(if (logo.value && ios != null) model.artOf(ios) else null)
             view.show(if (free) Stage.Mode.FREE else Stage.Mode.PHONE, Stage.Place(kind.spec, look.model, body))
             view.stage.light(page is PhonePage.Live)
             view.stage.simulateLcd(model.lcd)
@@ -156,7 +171,10 @@ fun StagePhone(model: AppModel, view: StageView, kind: PhoneKind, page: PhonePag
             body.top + (kind.spec.screenTop + kind.spec.screenH) * k)
         fun at(r: RectF) = Modifier.offset { IntOffset(r.left.roundToInt(), r.top.roundToInt()) }
             .size(with(density) { r.width().toDp() }, with(density) { r.height().toDp() })
-        Box(at(screen).semantics { contentDescription = "iOS screen" })
+        Box(at(screen).semantics {
+            contentDescription = if (page is PhonePage.Waiting) page.text else "iOS screen"
+            liveRegion = LiveRegionMode.Polite
+        })
         val home = kind.spec.homeD * k / 2
         val homeY = body.top + kind.spec.homeY * k
         Box(at(RectF(body.centerX() - home, homeY - home, body.centerX() + home, homeY + home))
@@ -177,12 +195,17 @@ fun StagePhone(model: AppModel, view: StageView, kind: PhoneKind, page: PhonePag
             Box(at(RectF(r).apply { inset(-less, -less) }).keyFor(model, button, name, twice = false))
         }
 
-        if (page !is PhonePage.Live) Box(if (free) Modifier.align(Alignment.Center).size(320.dp, 420.dp) else at(screen)) {
+        if (page is PhonePage.Ended) Box(if (free) Modifier.align(Alignment.Center).size(320.dp, 420.dp) else at(screen)) {
             Cover(model, page)
-        } else if (status != null && (model.showFps || model.showMonitor)) Box(Modifier.windowInsetsPadding(cut)) {
+        } else if (page is PhonePage.Live && status != null && (model.showFps || model.showMonitor)) Box(Modifier.windowInsetsPadding(cut)) {
             Badge(model, status)
         }
-        Box(Modifier.align(Alignment.TopEnd).windowInsetsPadding(cut).padding(top = 8.dp, end = 16.dp)) { MenuKey(openMenu) }
+        Row(Modifier.align(Alignment.TopEnd).windowInsetsPadding(cut).padding(top = 8.dp, end = 16.dp),
+            Arrangement.spacedBy(10.dp)) {
+            MenuKey(openMenu)
+            // Real Size on a short display: the phone's own button is beyond the edge.
+            if (model.display == "real" && body.top < cut.getTop(density)) SleepKey(model)
+        }
         if (free) Text("Drag to turn · Pinch to zoom · Double-tap to reset", Modifier.align(Alignment.BottomCenter)
             .windowInsetsPadding(cut).padding(bottom = 10.dp), color = Color.White.copy(alpha = 0.45f), fontSize = 12.sp)
     }

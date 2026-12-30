@@ -11,6 +11,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -39,7 +40,7 @@ fun AddScreen(model: AppModel, id: String) {
     Page("iOS ${ios.version}", onBack = model::pop, subtitle = "${ios.name} · build ${ios.build}",
         bottom = if (!ios.buildable) null else ({
             MainButton(when {
-                have -> "Build"
+                have -> "Restore iOS ${ios.version}"
                 ios.partialBytes > 0 -> "Resume Download"
                 else -> "Download $bytes from Apple"
             }, { model.download(id) }, enabled = !short)
@@ -83,6 +84,13 @@ fun FileScreen(model: AppModel, uri: Uri) {
     val ios = found?.let { model.catalog?.find(it.device) }
     val name = found?.let { ios?.name ?: deviceName("", it.product) } ?: ""
     val short = found != null && !found.ready && found.needBytes > found.freeBytes
+    val go = found != null && !found.ready && !short && model.chosen == uri   // chosen here to restore from it: that is what comes next
+    LaunchedEffect(go) {
+        if (go) {
+            model.chosen = null
+            model.buildFile(uri, found?.device ?: "")
+        }
+    }
     val title = when {
         answer == null -> "Reading the file"
         found != null -> "iOS ${found.version}"
@@ -102,7 +110,7 @@ fun FileScreen(model: AppModel, uri: Uri) {
             when {
                 answer == null -> OtherButton("Cancel", model::pop)
                 found?.ready == true -> MainButton("Power On", { model.home(); model.boot(found.device) })
-                found != null -> MainButton("Add iOS ${found.version}", { model.buildFile(uri) }, enabled = !short)
+                found != null -> MainButton("Restore iOS ${found.version}", { model.buildFile(uri, found.device) }, enabled = !short)
                 problem?.code == "cannot-tell" -> {
                     MainButton("Continue", { model.buildFile(uri) })
                     Spacer(Modifier.height(8.dp))

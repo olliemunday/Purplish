@@ -74,6 +74,8 @@ find "$here/src/main/java" "$B/aidl" -name '*.java' -print0 |
 (cd "$B/classes" && find . -name '*.class' -print0 | xargs -0 "$BT/d8" --min-api 30 --lib "$JAR" --output "$B/dex")
 GUEST=${PURPLISH_GUEST_PREBUILT:-$HOME/Developer/ios-linux-guest-prebuilt}/guest
 mkdir -p "$B/assets/legal"   # Settings > About
+mkdir -p "$B/assets/boot"    # the Apple logo on the phone while iOS starts or is restored
+cp "$here"/../../ui/{boot.jpeg,boot7.png} "$B/assets/boot/"
 cp "$native"/../{THIRD_PARTY_NOTICES.md,LICENSE,native/gles/vendor/COPYING,legal/*.txt} "$B/assets/legal/"
 if [ -d "$GUEST" ]; then
     mkdir -p "$B/assets/guest"

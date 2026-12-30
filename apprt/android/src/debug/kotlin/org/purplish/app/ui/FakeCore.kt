@@ -56,8 +56,8 @@ class FakeCore(private val scenario: String, private val tool: FakeTool) : Core 
         Status(phase, panel.first, panel.second, lit, wanted, "", id.replace(':', '-'),
             true, pid, install = install)
 
-    override suspend fun start(fw: String): Boolean {
-        say("start $fw")
+    override suspend fun start(fw: String, how: Map<String, String>): Boolean {
+        say("start $fw $how")
         id = fw
         pid++
         tool.setRunning(id, true)

@@ -121,13 +121,13 @@ class RealCore(private val context: Context) : Core {
         withContext(Dispatchers.IO) { call { it.files(words.toTypedArray(), out) } }
     }
 
-    override suspend fun start(fw: String): Boolean {
+    override suspend fun start(fw: String, how: Map<String, String>): Boolean {
         // A process that just died is bound again within moments.
         for (i in 0 until 50) {
             if (core != null) break
             kotlinx.coroutines.delay(100)
         }
-        val options = Bundle().apply { putString("fw", fw.replace(':', '-')) }
+        val options = Bundle().apply { putString("fw", fw.replace(':', '-')); how.forEach { (n, v) -> putString(n, v) } }
         if (call { it.start(options) } != true) return false
         call { state.value = Status.of(it.status()) }
         return true

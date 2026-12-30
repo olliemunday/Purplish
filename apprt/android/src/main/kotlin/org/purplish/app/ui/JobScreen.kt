@@ -33,13 +33,34 @@ fun stageName(stage: String): String = when (stage) {
     else -> "Working"
 }
 
-/** The job in a few words, for a row. */
-@Composable
-fun jobLine(job: Job): String = when (job.state) {
+fun jobWords(job: Job): String = when (job.state) {
     Job.WAITING_WIFI -> "Waiting for Wi-Fi"
     Job.WAITING_NETWORK -> "Waiting for a network"
     Job.PAUSED -> "Paused"
-    else -> "${stageName(job.stage)}, ${(job.fraction * 100).roundToInt()}%"
+    else -> stageName(job.stage)
+}
+
+/** The job in a few words, for a row. */
+fun jobLine(job: Job): String =
+    jobWords(job) + if (job.state == Job.RUNNING) ", ${(job.fraction * 100).roundToInt()}%" else ""
+
+/** "" when it is not known. */
+fun timeLeft(job: Job): String {
+    if (job.state != Job.RUNNING || job.total <= 0 || job.speed <= 0 || job.stage != "download" && job.stage != "copy") return ""
+    val seconds = (job.total - job.done).coerceAtLeast(0) / job.speed
+    return when {
+        seconds < 60 -> "under a minute left"
+        seconds < 3600 -> "${(seconds + 59) / 60} min left"
+        else -> "${seconds / 3600} h ${seconds / 60 % 60} min left"
+    }
+}
+
+@Composable
+fun StopJob(model: AppModel, close: () -> Unit) {
+    val job = model.job
+    Confirm("Stop adding ${if (job.version.isEmpty()) "iOS" else "iOS ${job.version}"}?",
+        if (job.kind == "download") "What was downloaded stays, so it can go on later." else "Nothing is kept of it.",
+        "Stop", model::cancelJob, close, no = "Go On")
 }
 
 /** "412 MB of 780 MB, 6.2 MB a second, 1 min left": what of it is known. */
@@ -47,14 +68,9 @@ fun jobLine(job: Job): String = when (job.state) {
 private fun amounts(job: Job): String {
     if (job.total <= 0 || job.stage == "overlay") return ""
     val parts = mutableListOf("${size(job.done)} of ${size(job.total)}")
-    if (job.speed > 0 && (job.stage == "download" || job.stage == "copy")) {
+    timeLeft(job).takeIf { it.isNotEmpty() }?.let { left ->
         parts += "${size(job.speed)} a second"
-        val seconds = (job.total - job.done).coerceAtLeast(0) / job.speed
-        parts += when {
-            seconds < 60 -> "under a minute left"
-            seconds < 3600 -> "${(seconds + 59) / 60} min left"
-            else -> "${seconds / 3600} h ${seconds / 60 % 60} min left"
-        }
+        parts += left
     }
     return parts.joinToString(" · ")
 }
@@ -113,12 +129,7 @@ fun JobScreen(model: AppModel) {
             LinearProgressIndicator(progress = { job.fraction },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp),
                 gapSize = 0.dp, drawStopIndicator = {})
-            val heading = when (job.state) {
-                Job.WAITING_WIFI -> "Waiting for Wi-Fi"
-                Job.WAITING_NETWORK -> "Waiting for a network"
-                Job.PAUSED -> "Paused"
-                else -> stageName(job.stage)
-            }
+            val heading = jobWords(job)
             Text(heading, words.semantics { liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.titleMedium)
             // The tool's sentence, unless it only says the heading again.
@@ -136,7 +147,5 @@ fun JobScreen(model: AppModel) {
             }
         }
     }
-    if (stopping) Confirm("Stop adding $what?",
-        if (job.kind == "download") "What was downloaded stays, so it can go on later." else "Nothing is kept of it.",
-        "Stop", model::cancelJob, { stopping = false }, no = "Go On")
+    if (stopping) StopJob(model) { stopping = false }
 }

@@ -71,7 +71,7 @@ class StageView(context: Context, private val core: Core, private val press: (In
         stage.show(mode, place, left, right, moved)
         moved = 0
         // A swipe from the edge of iOS's own screen is iOS's.
-        val r = if (mode == Stage.Mode.PICKER) null else stage.screenBounds()
+        val r = if (mode == Stage.Mode.PICKER || mode == Stage.Mode.RESTORE) null else stage.screenBounds()
         systemGestureExclusionRects = if (r == null) emptyList() else listOf(Rect().also(r::round))
     }
 
@@ -127,11 +127,16 @@ class StageView(context: Context, private val core: Core, private val press: (In
 
     private fun grabAt(finger: Int, x: Float, y: Float, time: Long): Grab {
         if (stage.mode == Stage.Mode.PICKER) return if (stage.hasSides) Grab.Swipe else Grab.Nothing
+        if (stage.mode == Stage.Mode.RESTORE) return grabFree(x, y, time)
         if (hits(x, y, band = false)) return Grab.Screen
         stage.keyAt(x, y, 0f, 0f)?.let { hold(finger, it); return Grab.Buttons }
         if (hits(x, y, band = true)) return Grab.Screen
         stage.keyAt(x, y, 18 * dp, 3 * dp)?.let { hold(finger, it); return Grab.Buttons }
-        if (stage.mode != Stage.Mode.FREE) return Grab.Nothing
+        return if (stage.mode == Stage.Mode.FREE) grabFree(x, y, time) else Grab.Nothing
+    }
+
+    /** Beside all that does something: the phone turns, or goes back to its place at a double tap. */
+    private fun grabFree(x: Float, y: Float, time: Long): Grab {
         if (time - tapped < ViewConfiguration.getDoubleTapTimeout() && hypot(x - lastX, y - lastY) < 40 * dp) {
             tapped = 0
             stage.reset()

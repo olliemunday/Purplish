@@ -63,7 +63,7 @@ class AppActivity : ComponentActivity() {
     private fun App() {
         val phone = model.route.startsWith("phone:")
         val stage = if (model.welcomed && !model.stageFailed) rememberStage(model) else null
-        val onStage = phone || stage != null && model.route == "list"
+        val onStage = phone || stage != null && (model.route == "list" || model.route == "job" && model.restoring != null)
         val dark = isSystemInDarkTheme() || onStage   // around the phone it is always dark
         // A phone stays upright there, so that tilting it turns iOS (by the sensors) and not Android's window.
         LaunchedEffect(onStage) {
@@ -105,7 +105,15 @@ class AppActivity : ComponentActivity() {
                 when (route.substringBefore(':')) {
                     "add" -> AddScreen(model, arg)
                     "file" -> FileScreen(model, android.net.Uri.parse(arg))
-                    "job" -> JobScreen(model)
+                    "job" -> {
+                        val ios = model.restoring
+                        val job = model.job
+                        if (stage != null && ios != null) RestoreScreen(model, stage, ios)
+                        // Ended while nobody looked: back to the devices, unless it never said what it was for.
+                        else if (stage != null && model.runningId.isEmpty() && job.exists && !job.active &&
+                            model.catalog?.find(job.device) != null) LaunchedEffect(Unit) { model.leaveJob() }
+                        else JobScreen(model)
+                    }
                     "manage" -> ManageScreen(model, arg)
                     "phone" -> PhoneScreen(model, arg, stage)
                     "settings" -> SettingsScreen(model, arg)
@@ -134,12 +142,14 @@ class AppActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         model.core.setActive(true)
+        model.front = true
         model.refresh()
     }
 
     override fun onStop() {
         model.releaseButtons()
         model.core.setActive(false)
+        model.front = false
         model.stageWorks()
         super.onStop()
     }

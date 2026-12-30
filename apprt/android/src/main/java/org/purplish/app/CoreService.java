@@ -66,6 +66,9 @@ import java.util.concurrent.TimeUnit;
  *   fw             firmware folder name under files/fw and files/ov (default "ios6.1.4-n41ap")
  *   package        a package folder instead ("@files@" is files/)
  *   gl             "on" or "off"
+ *   white          "1": iOS 7 and later start with a black logo on white, "0": white on black
+ *   jitCache       MB for translated code (without it: by this device's memory)
+ *   perfLog        "1": frame times and more into files/log/perf.log
  * and, in debuggable builds only:
  *   api            boolean: serve the test API on 127.0.0.1:7341; also headless then
  *   headless       boolean: --headless or not, when "api" should not decide it
@@ -419,7 +422,7 @@ public class CoreService extends Service {
         boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         if (!debuggable) {
             Bundle allowed = new Bundle();
-            for (String name : new String[] {"fw", "package", "gl"})
+            for (String name : new String[] {"fw", "package", "gl", "white", "jitCache", "perfLog"})
                 if (options.getString(name) != null) allowed.putString(name, options.getString(name));
             if (options.getBoolean("restarted")) allowed.putBoolean("restarted", true);
             options = allowed;
@@ -457,6 +460,13 @@ public class CoreService extends Service {
         // The API listens on 127.0.0.1, which every app on the device can reach: a new secret for every start.
         String token = newToken();
         setenv("PURPLISH_API_TOKEN", token);
+        // From the app's own screens. white: iOS 7 and later draw a black logo on white.
+        if (options.getString("white") != null) setenv("IOSUSER_DEVICE_COLOR_POLICY", options.getString("white"));
+        if (options.getString("jitCache") != null) setenv("IOSUSER_JIT_POOL_MB", options.getString("jitCache"));
+        if (options.getString("perfLog") != null) {
+            setenv("IOSUSER_PERF", "1");
+            setenv("IOSUSER_PERF_LOG", new File(logs, "perf.log").getPath());
+        }
         for (String k : options.keySet())
             if (k.startsWith("env.")) setenv(k.substring(4), options.getString(k, ""));
 

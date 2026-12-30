@@ -1,5 +1,5 @@
-// host/perf.h off Apple: the profiler is off (host/perf.cpp uses Mach, os_signpost and sysctl).
-// Every entry point exists and does nothing; `on` stays false. Owner: the lead.
+// host/perf.h for the small test programs (plat/tests), which have no JIT for host/perf.cpp to count: every entry point
+// exists and does nothing; `on` stays false.
 #include <cstddef>
 
 #include "host/perf.h"

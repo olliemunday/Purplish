@@ -6,11 +6,14 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -54,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -91,6 +95,7 @@ fun Picker(model: AppModel, view: StageView) {
     Lean(view.stage)
     DisposableEffect(view) {
         view.stage.light(false)
+        view.stage.art(null)
         view.onHeading = { heading = it }
         onDispose {
             view.release()
@@ -116,15 +121,23 @@ fun Picker(model: AppModel, view: StageView) {
         }
     }
 
+    // The panel waits under the edge and comes up while the phone still settles.
+    val up = remember { Animatable(1f) }
+    val first = remember { !view.ready }
+    LaunchedEffect(view.ready) {
+        if (!view.ready) return@LaunchedEffect
+        delay(if (first) 850 else 250)
+        up.animateTo(0f, spring(dampingRatio = 0.8f, stiffness = 130f))
+    }
+
     Box(Modifier.fillMaxSize()) {
-        // The first phone takes a moment: the graphics driver has its programs to make.
-        var late by remember { mutableStateOf(false) }
-        LaunchedEffect(Unit) { delay(600); late = true }
-        if (late && !view.ready) CircularProgressIndicator(Modifier.align(Alignment.Center).size(24.dp), strokeWidth = 2.dp)
+        Awaited(view)
 
         val catalog = model.catalog
         val job = model.job
-        Column(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.safeDrawing)
+        Column(Modifier.align(Alignment.BottomCenter).graphicsLayer {
+            translationY = up.value * (size.height + 60.dp.toPx())
+        }.windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(start = 16.dp, end = 16.dp, bottom = StageRoom.PANEL_GAP.dp).widthIn(max = 420.dp).fillMaxWidth()) {
             // One that is not this device's: a file not recognised yet, or the person has gone on to another.
             val banner = (job.active || job.state == Job.FAILED) && job.device != kindAt(0)?.let(model::iosOf)?.id
@@ -164,6 +177,14 @@ fun Picker(model: AppModel, view: StageView) {
             }
         }
     }
+}
+
+/** The first phone takes a moment: the graphics driver has its programs to make. */
+@Composable
+fun BoxScope.Awaited(view: StageView) {
+    var late by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { delay(600); late = true }
+    if (late && !view.ready) CircularProgressIndicator(Modifier.align(Alignment.Center).size(24.dp), strokeWidth = 2.dp)
 }
 
 private val chip = Color.White.copy(alpha = 0.12f)
@@ -250,16 +271,16 @@ private fun Action(model: AppModel, ios: Ios) {
         ios.state == Ios.RUNNING || ios.id == model.runningId -> MainButton("Power On", {}, enabled = false)   // for a moment: the phone comes
         ios.state == Ios.READY -> MainButton("Power On", { model.boot(ios.id) })
         ios.state == Ios.BROKEN -> MainButton("Manage", { model.push("manage:${ios.id}") })
-        ios.state == Ios.DOWNLOADED -> MainButton("Build iOS ${ios.version}", { model.download(ios.id) })
-        ios.state == Ios.PARTIAL || ios.partialBytes > 0 -> MainButton("Resume Download", { model.download(ios.id) })
+        ios.state == Ios.DOWNLOADED -> MainButton("Restore iOS ${ios.version}", { model.restore(ios) })
+        ios.state == Ios.PARTIAL || ios.partialBytes > 0 -> MainButton("Resume Restore", { model.restore(ios) })
         ios.onPhone -> MainButton("Manage", { model.push("manage:${ios.id}") })
-        else -> MainButton("Restore iOS ${ios.version}", { model.push("add:${ios.id}") }, enabled = ios.buildable)
+        else -> MainButton("Restore iOS ${ios.version}", { model.restore(ios) }, enabled = ios.buildable)
     }
 }
 
 /** The phone leans with the hand that holds this device, a little less than it, and comes back when the hand is still. */
 @Composable
-private fun Lean(stage: Stage) {
+fun Lean(stage: Stage) {
     val context = LocalContext.current
     DisposableEffect(stage) {
         val sensors = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager

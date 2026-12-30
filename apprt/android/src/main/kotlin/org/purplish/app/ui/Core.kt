@@ -10,8 +10,9 @@ interface Core {
     val status: StateFlow<Status?>
     fun connect()
     fun close()
-    /** fw: the tool's id of the iOS. false: refused (one runs already, or Android would not start the service). */
-    suspend fun start(fw: String): Boolean
+    /** fw: the tool's id of the iOS. how: options of this run, by CoreService's names. false: refused (one runs already,
+     *  or Android would not start the service). */
+    suspend fun start(fw: String, how: Map<String, String> = emptyMap()): Boolean
     /** Counts the core processes that have died. The next one needs a new Surface, so a new view. */
     val deaths: StateFlow<Int>
     /** The surface that is drawn into from now on. */

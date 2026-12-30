@@ -38,6 +38,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -n "$KIND" ] || usage
+[ -z "$IPSW" ] || NAME=$(basename "$IPSW")
 
 export PORT=${PORT:-5660} AVD=${AVD:-purplish-apptest-$KIND}
 export OUT=${OUT:-$HOME/Developer/ios-android-apptest}
@@ -292,10 +293,33 @@ skip_setup() {
         sh_ "test -f $f && cat /data/local/tmp/buddy.plist > $f && echo ok" | grep -q ok
 }
 
-boot_checks() {
+# The file from Android's picker; the restore starts at once. It takes seconds on a fast Mac.
+restore() {
+    tap 'Restore from IPSW File' || die "the picker opens"
     find_touch || fail "the emulator's touchscreen is found"
+    if ! finger_tap "$NAME" 5; then
+        tap 'Show roots' 5 && tap 'Downloads' 5 && finger_tap "$NAME" 10
+    fi
+    result "the picked IPSW is recognised, and the restore shows on its device" wait_for 'Restoring iOS 6.1.6.*|Adding iOS.*' 30
+    shot 04-restoring
+}
+job_ended() {   # job_ended <seconds>: true when it went well
+    local end=$((SECONDS + $1)) said=
+    while [ $SECONDS -lt $end ]; do
+        said=$(A logcat -d -s purplish-tool | grep -o 'job ended: .*' | tail -1)
+        [ -z "$said" ] || break
+        sleep 2
+    done
+    case $said in *' done'*) ;; *) return 1 ;; esac
+}
 
-    start_guest "first start"
+boot_checks() {
+    restore
+    result "the restore ends well" job_ended 1800
+    wait_for 'iOS screen' 60 && find_guest || die "iOS starts by itself after the restore"
+    wait_lit boot 600 || die "first start: iOS shows a picture" "see $SHOTS/boot.png"
+    pass "first start: iOS shows a picture"
+    sleep 5
     wake; shot setup; gswipe 105 861 610 861 300; sleep 5; shot language
     changed_by "touch: slide to set up" setup language 20
     shut_down "first start"
@@ -417,6 +441,9 @@ sh_ "mkdir -p $DATA/files/state && echo PURPLISH_URL_PREFIX=http://127.0.0.1:9/ 
     die "downloads are pointed away from Apple" "not an image that allows adb root?"
 shot 01-first-run
 tap Continue
+if [ "$(sh_ getprop ro.build.version.sdk)" -ge 33 ]; then
+    result "notifications are asked for after the first page" tap 'Allow|ALLOW' 10
+fi
 result "the devices are there to pick from" wait_for 'Restore iOS 6.*' 30
 shot 01-picker
 if [ $FLAT = 1 ]; then
@@ -424,7 +451,7 @@ if [ $FLAT = 1 ]; then
     sh_ input keyevent BACK; sleep 1; sh_ input keyevent BACK; sleep 1
 fi
 tap Settings && tap Storage
-result "a file can be added in Settings > Storage" wait_for 'Add from IPSW File' 30
+result "a file can be restored from in Settings > Storage" wait_for 'Restore from IPSW File' 30
 result "nothing is installed yet" wait_for 'No iOS is installed.*' 5
 shot 02-storage
 
@@ -439,32 +466,15 @@ for f in 'Test App.ipa' 'Not an App.ipa'; do
     A push "$SHOTS/$f" "/sdcard/Download/$f" >/dev/null || die "the test IPA goes into Download"
 done
 
-tap 'Add from IPSW File' || die "the picker opens"
-find_touch || fail "the emulator's touchscreen is found"
-if ! finger_tap "$NAME" 5; then
-    tap 'Show roots' 5 && tap 'Downloads' 5 && finger_tap "$NAME" 10
+if [ "$PHASE" = build ]; then
+    restore
+    sh_ input keyevent HOME   # from behind the app does not start iOS at the end
+    result "the restore ends well" job_ended 1800
+    sh_ monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+    echo "$KIND: $FAILS failed, built and not booted"; exit $((FAILS > 0))
 fi
-result "the picked IPSW is recognised" wait_for 'Add iOS 6.1.6' 60
-shot 03-picked
-tap 'Add iOS 6.1.6' || die "the build starts"
-tap 'Allow|ALLOW' 3 >/dev/null 2>&1 && pass "notifications are asked for the job" || true
-seen=0
-end=$((SECONDS + 1800))
-while [ $SECONDS -lt $end ]; do
-    screen=$(ui)
-    case $screen in
-    *'is ready'*) break ;;
-    *'Could not add'*) break ;;
-    *%\"*) [ $seen = 1 ] || { shot 04-building; seen=1; } ;;
-    esac
-    sleep 2
-done
-[ $seen = 1 ] && pass "the build shows its progress" || fail "the build shows its progress"
-result "the build ends ready" has 'iOS 6.1.6 is ready'
-shot 05-ready
-[ "$PHASE" != build ] || { echo "$KIND: $FAILS failed, built and not booted"; exit $((FAILS > 0)); }
 
-"$ROOT/tools/bootlock.sh" "$SELF" "$KIND" --phase boot
+"$ROOT/tools/bootlock.sh" "$SELF" "$KIND" --ipsw "$IPSW" --phase boot
 FAILS=$((FAILS + $?))
 
 if A logcat -d | grep -E "FATAL EXCEPTION|ANR in $PKG" >"$SHOTS/crashes.log"; then

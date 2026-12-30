@@ -1,6 +1,7 @@
 package org.purplish.app.stage
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.PointF
 import android.graphics.RectF
 import android.opengl.Matrix
@@ -54,8 +55,11 @@ private const val TAG = "PurplishStage"
  * The camera sits at the origin and looks down -z. Places on the screen are pixels of the view, y down.
  */
 class Stage(private val context: Context) : Choreographer.FrameCallback {
-    /** PICKER: a row of phones to look through. FREE: turned and zoomed by hand. */
-    enum class Mode { PICKER, PHONE, FREE }
+    /** PICKER: a row of phones to look through. RESTORE: iOS is being put on the phone, which floats in the middle and can
+     *  be turned. FREE: turned and zoomed by hand. */
+    enum class Mode { PICKER, RESTORE, PHONE, FREE }
+    /** The phone moves a little by itself, and with the hand that holds this device. */
+    private val floats: Boolean get() = mode == Mode.PICKER || mode == Mode.RESTORE
 
     companion object {
         const val FOV = 30.0
@@ -255,6 +259,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         if (same && placed) return
         val glide = placed && mode != this.mode
         if (glide && mode != Mode.FREE) {
+            held = false
             zoom = 1f
             straighten(0.7f)
         }
@@ -342,7 +347,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         sway()
     }
     private fun sway() {
-        if (mode != Mode.PICKER || !sways || swiping) {
+        if (!floats || !sways || swiping || held) {
             idle.go(0f, 0.6f)
             redraw()
             return
@@ -350,7 +355,10 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         if (!idle.busy || idle.to == 0f) swayTo(0.28f)
         redraw()
     }
-    private fun swayTo(a: Float): Unit = idle.go(a, if (idle.value == 0f) 2.5f else 3.5f) { if (mode == Mode.PICKER && sways) swayTo(-a) }
+    private fun swayTo(a: Float): Unit = idle.go(a, if (idle.value == 0f) 2.5f else 3.5f) { if (floats && sways && !held) swayTo(-a) }
+
+    /** A finger turns the phone, or has turned it: it stays as it was put until [reset]. */
+    private var held = false
 
     /** The picker leans with the hand that holds the device: radians about the x and y axes. */
     private var leanX = 0f
@@ -422,6 +430,49 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         showPicture()
     }
 
+    /** What the screen shows while the guest's picture is not to be seen; null: nothing. */
+    fun art(a: BootArt?) {
+        if (art == a) return
+        art = a
+        draw()
+        showPicture()
+    }
+    private var art: BootArt? = null
+    private var artDrawn: BootArt? = null
+    private var artTexture: Texture? = null
+    private var artBitmap: Bitmap? = null
+    private var artPixels: ByteBuffer? = null
+    private var artBusy = false   // Filament still reads artPixels
+
+    private fun draw() {
+        val a = art ?: return
+        if (artBusy || a == artDrawn) return
+        var t = artTexture
+        if (t == null || t.getWidth(0) != a.width || t.getHeight(0) != a.height) {
+            phone?.lcd?.let(::dark)
+            t?.let(engine::destroyTexture)
+            t = Texture.Builder().width(a.width).height(a.height).levels(0xff).sampler(Texture.Sampler.SAMPLER_2D)
+                .format(Texture.InternalFormat.SRGB8_A8).usage(Texture.Usage.DEFAULT or Texture.Usage.GEN_MIPMAPPABLE).build(engine)
+            artTexture = t
+            artBitmap = null
+            artPixels = ByteBuffer.allocateDirect(a.width * a.height * 4)
+        }
+        val b = artBitmap?.let { a.draw(context, it) } ?: a.draw(context).also { artBitmap = it }
+        val pixels = checkNotNull(artPixels)
+        b.copyPixelsToBuffer(pixels.rewind() as ByteBuffer)
+        pixels.rewind()
+        artBusy = true
+        artDrawn = a
+        t.setImage(engine, 0, Texture.PixelBufferDescriptor(pixels, Texture.Format.RGBA, Texture.Type.UBYTE, main) {
+            artBusy = false
+            if (running && art != null && art != artDrawn) {   // it has gone on since
+                draw()
+                showPicture()
+            }
+        })
+        t.generateMipmaps(engine)
+    }
+
     private fun dark(lcd: MaterialInstance) {
         lcd.setParameter("screen", black, clamped)
         lcd.setParameter("size", 0f, 0f)
@@ -434,6 +485,10 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         if (g != null && i >= 0 && lit) {
             lcd.setParameter("screen", pictures[i], clamped)
             lcd.setParameter("size", g.width.toFloat(), g.height.toFloat())
+        } else if (art != null && artTexture != null) {
+            // The size is the panel's, whatever the art was drawn at: its pixels are what LCD Simulation shows.
+            lcd.setParameter("screen", checkNotNull(artTexture), clamped)
+            lcd.setParameter("size", checkNotNull(art).pxW.toFloat(), checkNotNull(art).pxH.toFloat())
         } else dark(lcd)
         lcd.setParameter("lcd", if (simulate) 1f else 0f)
         redraw()
@@ -480,6 +535,11 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
 
     /** By hand, in radians. */
     fun turn(dyaw: Float, dpitch: Float) {
+        if (!held) {
+            held = true
+            yaw.set(yaw.value + idle.value)   // from where it has swayed to
+            idle.set(0f)
+        }
         yaw.set(yaw.value + dyaw)
         pitch.set((pitch.value + dpitch).coerceIn(-1.3f, 1.3f))
         redraw()
@@ -492,9 +552,11 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
     }
 
     fun reset() {
+        held = false
         zoom = 1f
         straighten(0.45f)
         put(glide = true)
+        sway()
     }
 
     private var silent = false
@@ -521,7 +583,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
         Matrix.setIdentityM(matrix, 0)
         val p = middle?.place ?: return matrix
         Matrix.translateM(matrix, 0, px.value + slide.value * p.spec.units / target.height() * zoom, py.value, pz.value)
-        if (mode == Mode.PICKER) turned(matrix, leanX, leanY)
+        if (floats) turned(matrix, leanX, leanY)
         Matrix.scaleM(matrix, 0, size.value, size.value, size.value)
         turned(matrix, pitch.value, yaw.value + idle.value)
         return matrix
@@ -623,7 +685,10 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
     /** Not while the app is out of sight. */
     fun run(on: Boolean) {
         running = on
-        if (on) redraw()
+        if (!on) return
+        draw()
+        showPicture()
+        redraw()
     }
 
     fun redraw() {
@@ -699,6 +764,7 @@ class Stage(private val context: Context) : Choreographer.FrameCallback {
             engine.destroyMaterialInstance(it.lcd)
         }
         loaded.clear()
+        artTexture?.let(engine::destroyTexture)
         engine.destroyMaterialInstance(glass)
         engine.destroy()   // and all that is left in it
         gl.release()
