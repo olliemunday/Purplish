@@ -26,6 +26,8 @@
 #include "store_server.h"
 #include "store_shim.h"
 
+extern "C" int purplish_screen_mode(unsigned* w, unsigned* h) __attribute__((weak));   // native/profile/profile.cpp; not in the tool
+
 namespace seed_apps {
 namespace {
 
@@ -208,11 +210,34 @@ bool unrestrict_installd(const Boot& b) {
     return !mis_shim_rename(s) || put_file(dir.fd, "installd", nullptr, s, 0755);
 }
 
+// iOS 6 with a panel of another size (native/profile/profile.cpp, PURPLISH_SCREEN and PURPLISH_SCREEN_ADAPTIVE):
+// fullscreen.dylib (apprt/ios/guest/fullscreen.c) tells every app's UIKit its size in points. native/main.cpp
+// g_set_screen rewrites the end of the rule when the panel changes, so an old rule goes by its start.
+void seed_fullscreen(const Boot& b, int major) {
+    static const std::string rule = ".app/:DYLD_INSERT_LIBRARIES=/usr/lib/purplish/fullscreen.dylib,PURPLISH_FS_PT=";
+    const char* cur = getenv("IOSUSER_EXEC_ENV");
+    const std::string all = cur ? cur : "";
+    for (size_t at = 0; at < all.size();) {
+        const size_t end = std::min(all.find(';', at), all.size());
+        const std::string part = all.substr(at, end - at);
+        if (part.compare(0, rule.size(), rule) == 0) set_exec_rule(part, false);
+        at = end + 1;
+    }
+    unsigned w = 0, h = 0;
+    const int mode = major == 6 && purplish_screen_mode ? purplish_screen_mode(&w, &h) : 0;
+    if (!mode) return;
+    // 2: the panel is the device's own until Adaptive is on, and so are the apps
+    const std::string now = rule + (mode == 1 ? std::to_string(w / 2) + "x" + std::to_string(h / 2) : "0x0");
+    seed_dylib(b, "fullscreen", "fullscreen.dylib", {now.c_str()});
+    logf("fullscreen: apps at %ux%u points%s", w / 2, h / 2, mode == 1 ? "" : " (when Adaptive)");
+}
+
 void seed_shims(const Boot& b, bool armv6) {
     for (const char* r : {kAppCompatRule, kTlsShimRule, kTlsShimAptRule, kJbmeRule, kJbmeSbRule, kCydiaUiRule, kMisShimRule, kStoreShimRule})
         set_exec_rule(r, false);
     const std::string& v = b.os_version;
     const int major = atoi(v.c_str());
+    seed_fullscreen(b, major);
     if (major >= 3 && major <= 6) seed_dylib(b, "cydiaui", "cydiaui.dylib", {kCydiaUiRule});
     // tlsshim and the iOS 4 jbme are armv7 only: dyld would kill what they are put into on an armv6 guest.
     if (major == 4 && !armv6) {

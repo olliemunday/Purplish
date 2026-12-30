@@ -80,9 +80,14 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
     fun tryStageAgain() {
         stageWorks()
         stageFailed = false
+        sendOptions()
     }
 
-    fun display(to: String) { display = to; prefs.edit().putString("display", to).apply() }
+    fun display(to: String) {
+        display = to
+        prefs.edit().putString("display", to).apply()
+        sendOptions()
+    }
     /** Settings > Interface > Start In: not "free". */
     var startIn by mutableStateOf(prefs.getString("startIn", null) ?: "fit")
         private set
@@ -99,6 +104,11 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         private set
     fun hz120(on: Boolean) { hz120 = on; keep("hz120", on) }
     fun guestHz(version: String) = if (hz120 && version.substringBefore('.').toIntOrNull() in 6..8) 120 else 60
+
+    /** iOS 6 has an iPhone 6's screen while it is shown Adaptive, from its next start. */
+    var hiRes6 by mutableStateOf(prefs.getBoolean("hiRes6", false))
+        private set
+    fun hiRes6(on: Boolean) { hiRes6 = on; keep("hiRes6", on) }
 
     /** Translated system code is kept for later starts: for all, and for one iOS that differs. */
     var precompile by mutableStateOf(prefs.getBoolean("pcache", false))
@@ -197,7 +207,8 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
         sharpness(if (on) prefs.getString("sharpnessBefore", null) ?: "medium" else "smooth")
     }
     private fun sendOptions() = core.setOptions(mapOf("upscale" to sharpness, "fps" to (if (showFps) "1" else "0"),
-        "monitor" to (if (showMonitor) "1" else "0"), "finger" to (if (fingerKnown) "1" else "0")))
+        "monitor" to (if (showMonitor) "1" else "0"), "finger" to (if (fingerKnown) "1" else "0"),
+        "adaptive" to (if (stageFailed || display == "adaptive") "1" else "0")))
 
     // ---- where the person is: "list", "add:<id>", "file:<uri>", "job", "manage:<id>", "phone:<id>", "settings:<page>"
     //      While an iOS runs its phone is what the app shows: "phone" is then always next to "list", under all else.
@@ -547,6 +558,7 @@ class AppModel(app: Application, private val saved: SavedStateHandle) : AndroidV
                 if (perfLog) put("perfLog", "1")
                 if (precompiles(id)) put("pcache", "1")
                 if (hz120) put("hz120", "1")   // the core looks at the version itself
+                if (hiRes6) put("hiRes6", "1")
                 if (sshPort(id) != SSH_PORT) put("sshPort", "${sshPort(id)}")
             })
             core.status.value?.let { heard(it) }

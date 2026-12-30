@@ -71,6 +71,7 @@ import java.util.concurrent.TimeUnit;
  *   perfLog        "1": frame times and more into files/log/perf.log
  *   pcache         "1": keep translated system code for later starts
  *   hz120          "1": the guest's screen runs at 120 Hz (iOS 6 to 8)
+ *   hiRes6         "1": iOS 6 has a 750x1334 screen while the UI shows it Adaptive (option "adaptive")
  *   sshPort        where the guest's port 22 is to be reached
  * and, in debuggable builds only:
  *   api            boolean: serve the test API on 127.0.0.1:7341; also headless then
@@ -425,7 +426,7 @@ public class CoreService extends Service {
         boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         if (!debuggable) {
             Bundle allowed = new Bundle();
-            for (String name : new String[] {"fw", "package", "gl", "white", "jitCache", "perfLog", "pcache", "hz120", "sshPort"})
+            for (String name : new String[] {"fw", "package", "gl", "white", "jitCache", "perfLog", "pcache", "hz120", "hiRes6", "sshPort"})
                 if (options.getString(name) != null) allowed.putString(name, options.getString(name));
             if (options.getBoolean("restarted")) allowed.putBoolean("restarted", true);
             options = allowed;
@@ -472,6 +473,7 @@ public class CoreService extends Service {
         }
         if (options.getString("pcache") != null) setenv("PURPLISH_PCACHE", options.getString("pcache"));
         if (options.getString("hz120") != null) setenv("PURPLISH_VSYNC_HZ", "120");
+        if (options.getString("hiRes6") != null) setenv("PURPLISH_SCREEN_ADAPTIVE", "750x1334");
         if (options.getString("sshPort") != null) setenv("PURPLISH_SSH_PORT", options.getString("sshPort"));
         for (String k : options.keySet())
             if (k.startsWith("env.")) setenv(k.substring(4), options.getString(k, ""));
