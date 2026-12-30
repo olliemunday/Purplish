@@ -668,7 +668,7 @@ Ret kevent_on(Kernel& k, int kqfd, uint32_t* a, int lay, uint32_t qflags) {
                     continue;
                 }
             }
-            uint64_t ident = (uint32_t)hev[i].ident;
+            uint64_t ident = hev[i].ident;   // whole: 64-bit launchd names a job's respawn timer by the job's address
             if (fd_filter(hev[i].filter)) {
                 int g = -1;
                 std::unique_lock<std::mutex> gl(g_mu);   // held to the stale delete: the fd number must not be registered again between
