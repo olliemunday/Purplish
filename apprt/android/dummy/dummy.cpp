@@ -214,6 +214,13 @@ void purplish_app_set_active(bool active) {
     fflush(stdout);
 }
 
+uint64_t purplish_app_speech_wait(void) {   // nobody speaks to it
+    for (;;) pause();
+}
+size_t purplish_app_speech_pcm(uint64_t, int16_t*, size_t) { return 0; }
+bool purplish_app_speech_wanted(uint64_t) { return false; }
+void purplish_app_speech_heard(uint64_t, const char*, const char*) {}
+
 void purplish_app_trim_memory(int level) {
     std::lock_guard<std::mutex> lk(g_app_mu);
     g_trim = level;

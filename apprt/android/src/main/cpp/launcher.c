@@ -49,7 +49,8 @@ struct start {
 
 #define APP_FUNCTIONS(X) \
     X(set_window) X(touches) X(button) X(motion) X(battery) X(location) X(location_clear) X(rotation) X(wanted) X(set_active) \
-    X(in_call) X(set_option) X(trim_memory) X(status) X(before_boot) X(install_ipa) X(install_status) X(shut_down)
+    X(in_call) X(set_option) X(trim_memory) X(status) X(before_boot) X(install_ipa) X(install_status) X(shut_down) \
+    X(speech_wait) X(speech_pcm) X(speech_wanted) X(speech_heard)
 #define DECLARE(name) __typeof__(&purplish_app_##name) name;
 static struct { APP_FUNCTIONS(DECLARE) } g_app;   // written once, before g_loaded
 #undef DECLARE
@@ -458,4 +459,34 @@ JNI(void, nativeLocationClear) {
         g_kept.location = 2;
         pthread_mutex_unlock(&g_app_lock);
     }
+}
+
+// Siri's speech (Speech.java). 0 while the library is not loaded: asked again.
+JNI(jlong, nativeSpeechWait) {
+    (void)env;
+    return atomic_load(&g_loaded) ? (jlong)g_app.speech_wait() : 0;
+}
+
+JNI(jshortArray, nativeSpeechPcm, jlong id) {
+    const size_t n = g_app.speech_pcm((uint64_t)id, NULL, 0);
+    jshortArray a = (*env)->NewShortArray(env, (jsize)n);
+    jshort *to = a && n ? (*env)->GetShortArrayElements(env, a, NULL) : NULL;
+    if (!to) return a;
+    g_app.speech_pcm((uint64_t)id, to, n);
+    (*env)->ReleaseShortArrayElements(env, a, to, 0);
+    return a;
+}
+
+JNI(jboolean, nativeSpeechWanted, jlong id) {
+    (void)env;
+    return g_app.speech_wanted((uint64_t)id);
+}
+
+// text: UTF-8, ending with 0
+JNI(void, nativeSpeechHeard, jlong id, jbyteArray text, jstring error) {
+    jbyte *t = (*env)->GetByteArrayElements(env, text, NULL);
+    char *e = dup_jstring(env, error);
+    if (t) g_app.speech_heard((uint64_t)id, (const char *)t, e);
+    free(e);
+    if (t) (*env)->ReleaseByteArrayElements(env, text, t, JNI_ABORT);
 }

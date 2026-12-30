@@ -19,5 +19,9 @@
     purplish_app_install_status;
     purplish_app_shut_down;
     purplish_app_rotation;
+    purplish_app_speech_wait;
+    purplish_app_speech_pcm;
+    purplish_app_speech_wanted;
+    purplish_app_speech_heard;
   local: *;
 };

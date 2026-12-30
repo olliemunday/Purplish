@@ -130,6 +130,10 @@ public class CoreService extends Service {
     static native void nativeLocation(double lat, double lon, double accuracy, double alt, double speed, double course);
     static native void nativeLocationClear();
     static native void nativeRotation(int r);
+    static native long nativeSpeechWait();
+    static native short[] nativeSpeechPcm(long id);
+    static native boolean nativeSpeechWanted(long id);
+    static native void nativeSpeechHeard(long id, byte[] text, String error);
 
     // One per process, like the run: the service object itself can be destroyed and made again while there is none.
     private static boolean claimed;           // a start was accepted; guarded by CoreService.class
@@ -430,6 +434,12 @@ public class CoreService extends Service {
                 if (options.getString(name) != null) allowed.putString(name, options.getString(name));
             if (options.getBoolean("restarted")) allowed.putBoolean("restarted", true);
             options = allowed;
+        } else {   // files/debug.env: NAME=value lines, as env.NAME options for the real UI's starts too
+            File more = new File(getFilesDir(), "debug.env");
+            if (more.isFile())
+                for (String line : Files.readAllLines(more.toPath()))
+                    if (line.indexOf('=') > 0)
+                        options.putString("env." + line.substring(0, line.indexOf('=')), line.substring(line.indexOf('=') + 1));
         }
         awaitPrevious();   // the last run's record is replaced by this run's
         RunRecord.running(this, options);
@@ -500,6 +510,7 @@ public class CoreService extends Service {
                 known ? overlay : null, known ? new File(root).getParent() : null, known ? files.getPath() : null);
         if (rc != 0) throw new IOException("nativeStart: errno " + rc);
         started = true;
+        Speech.start(this);
         main.post(this::watch);
         Log.i(TAG, "core: started in pid " + Process.myPid() + (port > 0 ? ", with the API" : ""));
         pushStatus();

@@ -47,6 +47,14 @@ PURPLISH_APP void purplish_app_in_call(bool call);
 PURPLISH_APP void purplish_app_set_option(const char* name, const char* value);
 PURPLISH_APP void purplish_app_trim_memory(int level);   // ComponentCallbacks2's level
 
+// Siri: what the user said, for the app's speech recognition. _wait blocks until there is something (from the first call
+// on Siri has a recognizer) and gives its number; _pcm copies up to n samples (16 kHz, mono) and returns how many there
+// are; _heard answers, text "" with the reason; _wanted turns false when Siri has given up on it (15 s).
+PURPLISH_APP uint64_t purplish_app_speech_wait(void);
+PURPLISH_APP size_t purplish_app_speech_pcm(uint64_t id, int16_t* out, size_t n);
+PURPLISH_APP bool purplish_app_speech_wanted(uint64_t id);
+PURPLISH_APP void purplish_app_speech_heard(uint64_t id, const char* text, const char* error);
+
 // One JSON object, always whole: {"phase":"starting|booting|running|ended","width":640,"height":1136,"lit":true,
 // "frames":123,"presented":120,"wanted":1,"error":""}. Returns its length, or what it needs if n is too small.
 PURPLISH_APP size_t purplish_app_status(char* buf, size_t n);
