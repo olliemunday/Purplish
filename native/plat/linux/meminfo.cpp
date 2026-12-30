@@ -34,6 +34,8 @@ constexpr auto kPssMaxAge = std::chrono::seconds(30);
 constexpr auto kPssGapNear = std::chrono::milliseconds(500), kPssGapFar = std::chrono::milliseconds(2000);
 constexpr uint64_t kPssStepNear = 4ull << 20, kPssStepFar = 32ull << 20;
 constexpr int64_t kPssNear = 1536ll << 20;
+// Android's policy keeps apps out of /sys/fs/cgroup and logs every try, so one refusal ends the trying.
+bool g_cgroup_refused = false;
 
 bool read_file(const std::string& path, std::string* out) {
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -77,6 +79,7 @@ bool number(const std::string& path, uint64_t* v) {
 // Bytes still free under the tightest memory limit from the process's cgroup up to the root; -1 = no limit seen.
 // Page cache that can be dropped (inactive_file) is not counted as used.
 int64_t cgroup_headroom() {
+    if (g_cgroup_refused) return -1;
     std::string self;
     if (!read_file(g_proc + "/self/cgroup", &self)) return -1;
     int64_t best = -1;
@@ -103,6 +106,9 @@ int64_t cgroup_headroom() {
                 used -= std::min(used, inactive);
                 const int64_t free = max > used ? (int64_t)(max - used) : 0;
                 if (best < 0 || free < best) best = free;
+            } else if (best < 0 && access(d.c_str(), X_OK) && errno == EACCES) {
+                g_cgroup_refused = true;
+                return -1;
             }
             if (dir.empty()) break;
             const size_t slash = dir.rfind('/');
@@ -126,6 +132,7 @@ void meminfo_test_roots(const char* proc, const char* cgroup) {
     g_proc = proc ? proc : "/proc";
     g_cgroup = cgroup ? cgroup : "/sys/fs/cgroup";
     g_pss_at = {};
+    g_cgroup_refused = false;
 }
 
 void set_ram_limit(uint64_t bytes) { g_limit.store(bytes, std::memory_order_relaxed); }
