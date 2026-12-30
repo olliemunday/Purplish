@@ -6615,6 +6615,12 @@ static int gles_ios_mode = -1;
 static unsigned gles_ios_verified;
 
 
+/* ES has no 16-bit normalized textures (EXT_texture_norm16 is optional), so off Apple's EAGL these two surface formats
+ * live in 8-bit textures: the iPhone 5's mediaserverd binds both when the Camera opens. */
+#if defined(GLES_HOST_EAGL) && !defined(__APPLE__)
+#define GLES_SURFACE_DEEP_AS_8BIT
+#endif
+
 static unsigned gles_surface_bpp(uint32_t fmt)
 {
     switch (fmt) {
@@ -6627,6 +6633,9 @@ static unsigned gles_surface_bpp(uint32_t fmt)
     case GLES_SURFACE_A8: case GLES_SURFACE_L8:             return 1;
 #ifndef GLES_HOST_EAGL
     case GLES_SURFACE_ARGB64: case GLES_SURFACE_RGBA16F:    return 8;
+    case GLES_SURFACE_AG32:                               return 4;
+#elif defined(GLES_SURFACE_DEEP_AS_8BIT)
+    case GLES_SURFACE_ARGB64:                             return 8;
     case GLES_SURFACE_AG32:                               return 4;
 #endif
     default:                                                return 0;
@@ -7058,6 +7067,24 @@ static int gles_surface_upload_1(GLESSurface *s, uint32_t fmt, uint8_t *pixels)
         }
         glfmt = GL_LUMINANCE_ALPHA;
         type = GL_UNSIGNED_SHORT;
+        break;
+#elif defined(GLES_SURFACE_DEEP_AS_8BIT)
+    case GLES_SURFACE_ARGB64:
+        /* Big-endian A,R,G,B: the first byte of each is the high one. */
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            const uint8_t *p = pixels + i * 8;
+            const uint8_t v[4] = { p[2], p[4], p[6], p[0] };
+            memcpy(pixels + i * 4, v, sizeof(v));
+        }
+        glfmt = GL_RGBA;
+        break;
+    case GLES_SURFACE_AG32:
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            uint8_t *p = pixels + i * 4;
+            const uint8_t v[4] = { p[2], p[2], p[2], p[0] };
+            memcpy(p, v, sizeof(v));
+        }
+        glfmt = GL_RGBA;
         break;
 #endif
     case GLES_SURFACE_ARGB32:
@@ -7555,6 +7582,8 @@ static int64_t gles_sync_surface_1(CPUState *cpu)
 #ifndef GLES_HOST_EAGL
         && s->format != GLES_SURFACE_ARGB64 && s->format != GLES_SURFACE_AG32 &&
         s->format != GLES_SURFACE_RGBA16F
+#elif defined(GLES_SURFACE_DEEP_AS_8BIT)
+        && s->format != GLES_SURFACE_ARGB64 && s->format != GLES_SURFACE_AG32
 #endif
 #if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_ANGLE)
         && s->format != 0x34323076 && s->format != 0x34323066
@@ -8026,6 +8055,16 @@ static int gles_surface_writeback_1(CPUState *cpu, GLuint texture, GLESSurface *
                 stw_be_p(p + 4, v[1]);
                 stw_be_p(p + 6, v[2]);
             }
+        }
+    }
+#elif defined(GLES_SURFACE_DEEP_AS_8BIT)
+    if (s->format == GLES_SURFACE_ARGB64 || s->format == GLES_SURFACE_AG32) {
+        for (size_t i = (size_t)s->width * s->height; i-- > 0;) {   /* backwards: it grows in place */
+            uint8_t v[4], *p = pixels + i * bpp;                    /* B, G, R, A */
+            memcpy(v, pixels + i * 4, sizeof(v));
+            p[0] = p[1] = v[3];
+            p[2] = p[3] = v[2];
+            if (s->format == GLES_SURFACE_ARGB64) p[4] = p[5] = v[1], p[6] = p[7] = v[0];
         }
     }
 #endif
