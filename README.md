@@ -145,6 +145,10 @@ cd Purplish
 apprt/ios/build.sh install
 ```
 
+There is also an **Android** app, for arm64 phones with Android 11 or later. It has everything the iPhone app has
+except AR View, and needs no JIT helper. It is new and has been tested on one phone, a Pixel 8a. There is no
+ready-made download yet: [BUILDING-ANDROID.md](BUILDING-ANDROID.md) explains how to build it.
+
 ## App not working?
 
 [Open an issue](https://github.com/olliemunday/Purplish/issues) and tell us

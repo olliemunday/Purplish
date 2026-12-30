@@ -59,6 +59,7 @@ CLAUDE.local.md
 !LICENSE.md
 !/README.md
 !/BUILDING.md
+!/BUILDING-ANDROID.md
 /dev.sh
 /native/gles/tests/
 /apprt/ios/run.sh

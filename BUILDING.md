@@ -1,6 +1,7 @@
 # Building Purplish for iPhone
 
 This covers the iPhone and iPad app. The Mac app (`apprt/mac`) is not finished and is not covered here.
+For the Android app see [BUILDING-ANDROID.md](BUILDING-ANDROID.md).
 
 Everything the build needs is in this repo or in its git submodules, which pin the third-party source code to
 exact commits. Builds write their output to `~/Developer/ios-*` folders. You can delete those

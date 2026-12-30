@@ -1,3 +1,5 @@
+import java.util.Properties
+
 buildscript { dependencies { classpath(libs.kotlin.gradle) } }   // the Android plugin's own Kotlin, at this version
 plugins {
     alias(libs.plugins.android)
@@ -9,6 +11,15 @@ val out = providers.environmentVariable("PURPLISH_APP_OUT").orNull
     ?: throw GradleException("Build with tools/android-app.sh: it sets PURPLISH_APP_OUT and stages the libraries.")
 layout.buildDirectory = file("$out/gradle")
 
+// One version for every Purplish app: the iPhone app's.
+val info = providers.fileContents(layout.projectDirectory.file("../ios/Info.plist")).asText.get()
+fun plist(key: String) = Regex("<key>$key</key>\\s*<string>([^<]+)</string>").find(info)!!.groupValues[1]
+
+// The release key (BUILDING-ANDROID.md): storeFile, storePassword, keyAlias, keyPassword. Without it, the debug key.
+val signing = providers.environmentVariable("PURPLISH_ANDROID_SIGNING").orNull?.let { path ->
+    Properties().apply { file(path).inputStream().use { load(it) } }
+}
+
 android {
     namespace = "org.purplish.app"
     compileSdk = 36
@@ -17,8 +28,8 @@ android {
         applicationId = "org.purplish.app"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = plist("CFBundleVersion").toInt()
+        versionName = plist("CFBundleShortVersionString")
     }
     lint { checkReleaseBuilds = false }   // lint is a download of its own
     sourceSets.getByName("main") {   // staged by apprt/android/build.sh
@@ -28,11 +39,19 @@ android {
     signingConfigs.getByName("debug") {
         providers.environmentVariable("KEYSTORE").orNull?.let { storeFile = file(it) }
     }
+    signing?.let { key ->
+        signingConfigs.create("release") {
+            storeFile = file(key.getProperty("storeFile"))
+            storePassword = key.getProperty("storePassword")
+            keyAlias = key.getProperty("keyAlias")
+            keyPassword = key.getProperty("keyPassword")
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard.pro")
-            signingConfig = signingConfigs.getByName("debug")   // until there is a release key
+            signingConfig = signingConfigs.getByName(if (signing != null) "release" else "debug")
         }
     }
     buildFeatures { compose = true; aidl = true }

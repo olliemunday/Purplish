@@ -85,8 +85,10 @@ if [ -d "$GUEST" ]; then
 else
     echo "no guest helpers at $GUEST: the APK has none (tools/prebuild-guest.sh makes them)" >&2
 fi
+version() { plutil -extract "$1" raw "$here/../ios/Info.plist"; }   # one version for every Purplish app
 "$BT/aapt2" link -o "$B/unsigned.apk" --manifest "$here/src/main/AndroidManifest.xml" -I "$JAR" -A "$B/assets" \
-    --min-sdk-version 30 --target-sdk-version 36 --debug-mode
+    --min-sdk-version 30 --target-sdk-version 36 --debug-mode \
+    --version-code "$(version CFBundleVersion)" --version-name "$(version CFBundleShortVersionString)"
 (cd "$B/dex" && zip -q "$B/unsigned.apk" classes*.dex)
 (cd "$B/apk" && zip -q -0 -r "$B/unsigned.apk" lib)   # stored, so that either extractNativeLibs setting loads
 "$BT/zipalign" -f -P 16 4 "$B/unsigned.apk" "$B/aligned.apk"
