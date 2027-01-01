@@ -2161,7 +2161,11 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         std::string text = inband(0, nullptr);
         ValueRef md = parse_xml(text);
         std::vector<Entry*> found = md ? match(*md) : std::vector<Entry*>{};
-        if (k_.trace || found.empty()) fprintf(stderr, "[iokit] %s_bin(%zu bytes) -> %zu\n", mid == 2880 ? "get_matching_service" : "get_matching_services", text.size(), found.size());
+        if (k_.trace || found.empty()) {
+            std::string shown;   // the key and class names in the binary plist
+            for (char c : text) if (c >= 0x20 && c < 0x7f) shown += c; else if (!shown.empty() && shown.back() != ' ') shown += ' ';
+            fprintf(stderr, "[iokit] %s_bin(%zu bytes: %s) -> %zu\n", mid == 2880 ? "get_matching_service" : "get_matching_services", text.size(), shown.c_str(), found.size());
+        }
         Reply r(m);
         if (mid == 2881) r.port(send(new_iter(std::move(found))));
         else if (found.empty()) r.port(Right{});
