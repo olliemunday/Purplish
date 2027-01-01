@@ -1221,6 +1221,14 @@ int nt_errno(NTSTATUS s) {
     static const auto conv = (ULONG(NTAPI*)(NTSTATUS))(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError");
     return win_errno(conv(s));
 }
+std::string posix_path(const std::wstring& win) {
+    std::wstring w(win.size() + 32768, 0);
+    w.resize(GetFullPathNameW(win.c_str(), (DWORD)w.size(), w.data(), nullptr));
+    while (w.size() > 3 && w.back() == L'\\') w.pop_back();
+    if (w.size() == 3) w.pop_back();
+    if (!w.empty()) w[0] = towupper(w[0]);
+    return unixy(L"\\??\\" + w);
+}
 std::wstring native(const char* path) {
     std::wstring out;
     with(AT_FDCWD, path, true, [&](Path& p) -> int64_t {

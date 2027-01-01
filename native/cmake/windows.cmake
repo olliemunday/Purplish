@@ -21,13 +21,19 @@ file(GLOB _lx CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../plat/win/lx_*.cpp"
 add_library(purplish_posix STATIC ${_lx})
 target_include_directories(purplish_posix PRIVATE "${CMAKE_CURRENT_LIST_DIR}/..")
 target_compile_options(purplish_posix PRIVATE -Wall -Wno-unused-function)
-target_link_libraries(purplish_posix PUBLIC ws2_32 iphlpapi ntdll onecore psapi bcrypt winmm)
+target_link_libraries(purplish_posix PUBLIC ws2_32 iphlpapi ntdll onecore psapi bcrypt winmm shell32)
+target_link_options(purplish_posix INTERFACE -Wl,--wrap=main -static-libstdc++)   # lx_host.cpp; and one copy of libc++
 
 # The Linux files are shared; only guest memory, JIT memory and host facts have a Windows version.
 list(FILTER SRC_PLAT EXCLUDE REGEX "plat/linux/(alias|jitmem|meminfo|hostinfo)\\.cpp$")
 file(GLOB _win RELATIVE "${CMAKE_CURRENT_LIST_DIR}/.." CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../plat/win/*.cpp")
 list(FILTER _win EXCLUDE REGEX "plat/win/lx_")
 list(APPEND SRC_PLAT ${_win})
+# libc++'s own std::filesystem, built for POSIX (compat/__config). It comes before libc++.a, so it is the one linked.
+file(GLOB _fs RELATIVE "${CMAKE_CURRENT_LIST_DIR}/.." "${CMAKE_CURRENT_LIST_DIR}/../plat/win/libcxx_fs/*.cpp")
+list(APPEND SRC_PLAT ${_fs})
+list(TRANSFORM _fs PREPEND "${CMAKE_CURRENT_LIST_DIR}/../")
+set_source_files_properties(${_fs} PROPERTIES COMPILE_OPTIONS "-std=c++23;-D_LIBCPP_BUILDING_LIBRARY;-w")
 option(PURPLISH_SDL "SDL3 window and sound (the toolchain's SDL3 package)" ON)
 if (PURPLISH_SDL)
     find_package(SDL3 REQUIRED)

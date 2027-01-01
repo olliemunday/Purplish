@@ -231,6 +231,7 @@ int64_t file_pwrite(Obj* o, const void* b, size_t n, int64_t off);
 HANDLE file_handle(Obj* o);               // null: not a disk file
 int make_socket_node(const char* path, uint32_t mode, uint64_t* ino);   // bind() of a local socket
 int node_id(const char* path, uint32_t* mode, uint64_t* ino);           // follows links
+std::string posix_path(const std::wstring& win);   // "C:\\x", "x\\y" -> "/x", "/cwd/x/y"
 std::wstring native(const char* path);    // "C:\..." for system calls that want one
 int nt_errno(NTSTATUS s);
 int win_errno(DWORD e);
