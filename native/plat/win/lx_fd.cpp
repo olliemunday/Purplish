@@ -477,7 +477,8 @@ int lx_epoll_pwait(int ep, lx_epoll_event* ev, int n, int ms, const lx_sigset_t*
     if (t.pending.load() & ~*mask) { t.pending &= *mask; r = -EINTR; }
     else r = ep_wait(ep, ev, n, ms);
     t.mask = old;
-    if (--t.waiting == 0) t.intr = 0;
+    // A signal that came too late to end this wait stays pending under the old mask. SIGUSR2 is the only one sent.
+    if (--t.waiting == 0 && t.intr.exchange(0) && r != -EINTR) t.pending |= old & 1ull << (SIGUSR2 - 1);
     return (int)ret(r);
 }
 int lx_eventfd(unsigned v, int fl) {

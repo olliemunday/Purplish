@@ -38,6 +38,7 @@ int main() { puts("jit_test: skipped (built without IOS_USER_DUAL_MAP)"); return
 #include <dynarmic/interface/exclusive_monitor.h>
 
 #ifdef _WIN32   // x64: no pool, the classic page table (flags in the low bits), exclusives through the callbacks
+#define setenv set_env
 static int setenv(const char* k, const char* v, int) { return _putenv_s(k, v); }
 static const char* purplish_jit_mode() { return "x64"; }
 #else

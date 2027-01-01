@@ -82,6 +82,7 @@ struct InetSock : Obj, SockOps {
     std::atomic<int> err{0};
     std::atomic<unsigned> fired{0};
     std::atomic<bool> shut_r{false}, shut_w{false};
+    std::atomic<bool> reset{false};   // the connection broke and `err` had it: from here on end of file and EPIPE
     bool bound = false, any_bound = false, loop_only = false;
     bool want_dst = false, want_info = false, want_ttl = false, want_tc = false, want_hop = false, want_time = false, old_info = false, old_hop = false;
     Lock mu;
@@ -94,7 +95,9 @@ struct InetSock : Obj, SockOps {
         stream = t == SOCK_STREAM;
         u_long on = 1;
         ioctlsocket(s, W_FIONBIO, &on);
-        DWORD off = 0, got;
+        DWORD off = 0, got, hops = 64;   // Windows starts at 128
+        if (d == AF_INET) ::setsockopt(s, IPPROTO_IP, W_IP_TTL, (char*)&hops, sizeof hops);
+        else ::setsockopt(s, IPPROTO_IPV6, W_IPV6_UNICAST_HOPS, (char*)&hops, sizeof hops);
         if (!stream) WSAIoctl(s, SIO_UDP_CONNRESET, &off, sizeof off, nullptr, 0, &got, nullptr, nullptr);
     }
     ~InetSock() override {
@@ -134,6 +137,14 @@ struct InetSock : Obj, SockOps {
             }
             state.compare_exchange_strong(st, Connected);
         }
+        if (stream && st == Connected && !reset && (r & (W_POLLERR | W_POLLHUP))) {   // closed, or reset?
+            char c;
+            if (::recv(s, &c, 1, W_MSG_PEEK) < 0) {
+                const int e = WSAGetLastError();
+                if ((e == WSAECONNRESET || e == WSAECONNABORTED || e == WSAETIMEDOUT) && !reset.exchange(true)) err = wsa_errno(e);
+            }
+        }
+        if (stream && reset) m |= POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM | POLLRDHUP | POLLHUP | (err ? POLLERR : 0);
         if ((m & POLLERR) && stream) m |= POLLHUP;
         if ((m & POLLRDHUP) && shut_w) m |= POLLHUP;
         return m;
@@ -420,8 +431,8 @@ struct InetSock : Obj, SockOps {
             case SO_PROTOCOL: return num(proto ? proto : stream ? IPPROTO_TCP : IPPROTO_UDP);
             case SO_ACCEPTCONN: return num(state == Listening);
             case SO_ERROR:
-                if (state == Connecting) ask();
-                if (!err) fetch_err();
+                if (stream ? state == Connecting || state == Connected : false) ask();
+                if (!err && !stream) fetch_err();
                 return num(err.exchange(0));
             case SO_PEERCRED: {
                 const lx_ucred c{0, ~0u, ~0u};
@@ -573,6 +584,10 @@ struct InetSock : Obj, SockOps {
             else if (tl) r = WSASendTo(s, b.data(), (DWORD)b.size(), &got, wf, (sockaddr*)&to, tl, nullptr, nullptr);
             else r = WSASend(s, b.data(), (DWORD)b.size(), &got, wf, nullptr, nullptr);
             if (r && WSAGetLastError() == WSAEFAULT && tries < 3 && settled(b, false)) continue;
+            if (r && w.Control.len && WSAGetLastError() != WSAEWOULDBLOCK && WSAGetLastError() != WSAEMSGSIZE) {
+                w.Control.len = 0;   // no such source or interface here: the default route
+                continue;
+            }
             break;
         }
         const int e = r ? WSAGetLastError() : 0;
@@ -581,6 +596,7 @@ struct InetSock : Obj, SockOps {
         if (!e) return got;
         if (!stream && e == WSAECONNRESET) return -ECONNREFUSED;
         if (stream && (e == WSAECONNABORTED || e == WSAENOTCONN)) return -EPIPE;
+        if (stream && e == WSAECONNRESET && reset.exchange(true)) return -EPIPE;
         return -wsa_errno(e);
     }
 
@@ -653,6 +669,7 @@ struct InetSock : Obj, SockOps {
             if (!stream && e == WSAECONNRESET) return -ECONNREFUSED;
             if (!stream && e == WSAEINVAL) return -EAGAIN;
             if (stream && e == WSAESHUTDOWN) return 0;
+            if (stream && (e == WSAECONNRESET || e == WSAECONNABORTED) && reset.exchange(true)) return 0;
             return -wsa_errno(e);
         }
         if (bounce) {

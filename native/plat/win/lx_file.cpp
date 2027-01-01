@@ -234,7 +234,7 @@ int nt_open(const std::wstring& name, HANDLE root, ACCESS_MASK access, ULONG dis
     IO_STATUS_BLOCK io;
     NTSTATUS s;
     for (int tries = 0;; tries++) {
-        s = NtCreateFile(out, access | SYNCHRONIZE, &n.oa, &io, nullptr, FILE_ATTRIBUTE_NORMAL,
+        s = NtCreateFile(out, access | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_EA, &n.oa, &io, nullptr, FILE_ATTRIBUTE_NORMAL,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, disp,
                          opts | FILE_SYNCHRONOUS_IO_NONALERT, const_cast<Ea*>(ea), ea ? sizeof *ea : 0);
         if (s != kSharing || tries >= 50) break;
@@ -557,7 +557,7 @@ struct File : Obj {
     std::string name() override {
         if (memfd) return "/memfd:x (deleted)";
         const std::wstring now = handle_path(h);
-        return now.empty() ? unixy(nt) + " (deleted)" : unixy(now);
+        return now.empty() || now.find(L"\\$Extend\\$Deleted") != now.npos ? unixy(nt) + " (deleted)" : unixy(now);
     }
     bool pollable() override { return false; }
     bool writable() const { return (flags & O_ACCMODE) != O_RDONLY; }
@@ -750,7 +750,7 @@ int64_t do_open(int dirfd, const char* s, int fl, uint32_t mode, Opened& o) {
 int open_fd(int dirfd, const char* s, int fl, uint32_t mode) {
     Opened o;
     const int64_t r = do_open(dirfd, s, fl, mode, o);
-    if (r < 0) return (int)r;
+    if (r < 0) return r == -EISDIR && (fl & O_CREAT) && (fl & O_EXCL) ? -EEXIST : (int)r;
     const bool ce = fl & O_CLOEXEC;
     if (o.special == ProcFd) {
         Ref f = get(o.fd);

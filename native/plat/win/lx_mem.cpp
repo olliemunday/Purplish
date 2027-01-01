@@ -475,6 +475,11 @@ bool alias_discard(void* rw, size_t len) {
             a = it->first + it->second.len;
         }
     }
+    for (uint64_t a = (uint64_t)rw, e = a + len; a < e;) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery((void*)a, &mi, sizeof mi) || !(mi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))) { errno = EACCES; return false; }
+        a = (uint64_t)mi.BaseAddress + mi.RegionSize;
+    }
     memset(rw, 0, len);
     return true;
 }

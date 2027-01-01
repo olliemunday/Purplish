@@ -35,6 +35,8 @@ using Bytes = std::vector<uint8_t>;
 static bool g_no_link = false;   // Android's app sandbox refuses link()
 #ifdef __GLIBC__
 extern "C" int link(const char* a, const char* b) noexcept {
+#elif defined(_WIN32)   // link() cannot be replaced there; the copy is not tried
+static int unused_link(const char* a, const char* b) {
 #else
 extern "C" int link(const char* a, const char* b) {
 #endif

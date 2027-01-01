@@ -68,6 +68,13 @@ int lx_sigaction(int sig, const struct lx_sigaction* sa, struct lx_sigaction* ol
     if (sa) g_act[sig] = *sa;
     return 0;
 }
+// For a std::thread of this toolchain, whose native handle is Windows' own.
+uintptr_t lx_pthread_of(void* handle) {
+    const DWORD tid = GetThreadId(handle);
+    HoldShared g(threads().mu);
+    for (auto& [pth, t] : threads().by_pth) if (t->tid == tid) return pth;
+    return 0;
+}
 int lx_pthread_kill(uintptr_t th, int sig) {
     HoldShared g(threads().mu);
     auto it = threads().by_pth.find(th);
@@ -228,7 +235,7 @@ int64_t lx_sysconf(int name) {
     return ret(-EINVAL);
 }
 int lx_getpagesize(void) { return 4096; }
-int lx_usleep(unsigned us) { sleep_ns((int64_t)us * 1000); return 0; }
+int lx_usleep(unsigned us) { me(); sleep_ns((int64_t)us * 1000); return 0; }
 unsigned lx_sleep(unsigned s) { sleep_ns((int64_t)s * 1000000000); return 0; }
 
 // ---- terminals: none ----

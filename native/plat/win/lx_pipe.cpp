@@ -253,6 +253,16 @@ struct UnixSock : Obj, SockOps {
         return to ? 0 : -ECONNREFUSED;
     }
     int64_t bind(const lx_sockaddr* a, uint32_t l) override {
+        if (a && l == 2 && a->sa_family == AF_UNIX) {   // autobind: five hex digits of its own choice
+            static std::atomic<uint32_t> next{0};
+            lx_sockaddr_un u{};
+            u.sun_family = AF_UNIX;
+            for (int i = 0; i < 0x100000; i++) {
+                snprintf(u.sun_path + 1, 6, "%05x", next++ & 0xfffff);
+                if (const int64_t r = bind((const lx_sockaddr*)&u, 8); r != -EADDRINUSE) return r;
+            }
+            return -ENOSPC;
+        }
         if (!a || l <= 2 || l > sizeof(lx_sockaddr_un) + 1 || a->sa_family != AF_UNIX) return -EINVAL;
         { HoldShared g(g_ux); if (!c->addr.empty()) return -EINVAL; }
         const lx_sockaddr_un* u = (const lx_sockaddr_un*)a;

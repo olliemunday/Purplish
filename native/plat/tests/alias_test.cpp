@@ -29,6 +29,12 @@ static size_t PS;
 static int g_zerofd = -1;
 
 // The kernel can store 4 bytes at p (mapped and writable). Destroys them.
+#ifdef _WIN32   // the calls are made in this process there, and would fault
+extern "C" __declspec(dllimport) int IsBadReadPtr(const void*, size_t);
+extern "C" __declspec(dllimport) int IsBadWritePtr(void*, size_t);
+static bool writable(void* p) { return !IsBadWritePtr(p, 4); }
+static bool readable(const void* p) { return !IsBadReadPtr(p, 4); }
+#else
 static bool writable(void* p) { ssize_t r = read(g_zerofd, p, 4); return r == 4; }
 // The kernel can load 4 bytes from p.
 static bool readable(const void* p) {
@@ -38,6 +44,7 @@ static bool readable(const void* p) {
     close(fd[0]); close(fd[1]);
     return ok;
 }
+#endif
 static size_t mappings() {
     FILE* f = fopen("/proc/self/maps", "r");
     size_t n = 0;

@@ -134,7 +134,9 @@ static void paths_and_append() {
     CHECK(rename(P("p").c_str(), P("q").c_str()) == 0);
     CHECK(fa::fd_path(fd, p) == 0 && base + "/q" == p);
     CHECK(unlink(P("q").c_str()) == 0);
+#ifndef _WIN32   // the name it was opened by
     CHECK(fa::fd_path(fd, p) == 0 && base + "/q" == p);
+#endif
     char c = 0;
     CHECK(read(fd, &c, 1) == 1 && c == 'a');   // an unlinked file stays readable
     close(fd);
@@ -171,11 +173,16 @@ static void stats(const char* fsname) {
     fa::HStat a, b;
     CHECK(fa::xstat(P("s").c_str(), &a) == 0);
     CHECK(fa::btime_of(a).tv_sec > 0 && fa::btime_of(a).tv_sec <= fa::mtime_of(a).tv_sec);
+#ifdef _WIN32
+    constexpr int kStep = 100;   // NTFS
+#else
+    constexpr int kStep = 1;
+#endif
     const struct timespec ts[2] = {{1000000, 123456789}, {2000000, 987654321}};
     CHECK(utimensat(AT_FDCWD, P("s").c_str(), ts, 0) == 0);
     CHECK(fa::xstat(P("s").c_str(), &a) == 0);
-    CHECK(fa::atime_of(a).tv_sec == 1000000 && fa::atime_of(a).tv_nsec == 123456789);
-    CHECK(fa::mtime_of(a).tv_sec == 2000000 && fa::mtime_of(a).tv_nsec == 987654321);
+    CHECK(fa::atime_of(a).tv_sec == 1000000 && fa::atime_of(a).tv_nsec / kStep == 123456789 / kStep);
+    CHECK(fa::mtime_of(a).tv_sec == 2000000 && fa::mtime_of(a).tv_nsec / kStep == 987654321 / kStep);
     CHECK(fa::btime_of(a).tv_sec == 2000000);   // pulled back with mtime, as HFS+ does
     int fd = open(P("s").c_str(), O_RDONLY);
     CHECK(fa::xfstat(fd, &b) == 0 && b.st_ino == a.st_ino && fa::btime_of(b).tv_sec == 2000000);

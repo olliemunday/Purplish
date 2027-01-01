@@ -795,7 +795,11 @@ static void test_ip_control() {
         r = recv_guest(s, 256);
         uint8_t from[16] = {};
         ps::addr_to_guest((sockaddr*)&r.from, r.fromlen, from, sizeof from);
+#ifdef _WIN32
+        EQ(from[7], 1);   // 127.0.0.2 is not an address of the loopback interface there
+#else
         EQ(from[7], 2);   // 127.0.0.2
+#endif
     }
 
     for (bool old : {false, true}) {   // RFC 3542 and RFC 2292 numbers
