@@ -22,7 +22,7 @@ add_library(purplish_posix STATIC ${_lx})
 target_include_directories(purplish_posix PRIVATE "${CMAKE_CURRENT_LIST_DIR}/..")
 target_compile_options(purplish_posix PRIVATE -Wall -Wno-unused-function)
 target_link_libraries(purplish_posix PUBLIC ws2_32 iphlpapi ntdll onecore psapi bcrypt winmm shell32)
-target_link_options(purplish_posix INTERFACE -Wl,--wrap=main -static-libstdc++)   # lx_host.cpp; and one copy of libc++
+target_link_options(purplish_posix INTERFACE -Wl,--wrap=main -Wl,--wrap=_exit -static-libstdc++)   # lx_host.cpp; and one copy of libc++
 
 # The Linux files are shared; only guest memory, JIT memory and host facts have a Windows version.
 list(FILTER SRC_PLAT EXCLUDE REGEX "plat/linux/(alias|jitmem|meminfo|hostinfo)\\.cpp$")

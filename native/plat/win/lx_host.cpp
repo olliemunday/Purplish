@@ -8,10 +8,12 @@
 
 #include <atomic>
 #include <clocale>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "plat/hostinfo.h"
@@ -188,8 +190,19 @@ static std::string argument(const std::wstring& w) {
     return lx::utf8(w.data(), at) + lx::posix_path(w.substr(at));
 }
 
+// stderr is unbuffered in the UCRT: a write to the file for every piece of every line, and the kernel logs while it
+// holds its big lock. Buffer it and write it out ten times a second, and before the process ends in any way.
+static void buffer_log() {
+    setvbuf(stderr, nullptr, _IOFBF, 1 << 18);
+    signal(SIGABRT, [](int) { fflush(stderr); });
+    std::thread([] { for (;;) { Sleep(100); fflush(stderr); } }).detach();
+}
+extern "C" void __real__exit(int);
+extern "C" void __wrap__exit(int code) { fflush(stderr); __real__exit(code); }
+
 extern "C" int __wrap_main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
+    buffer_log();
     int n = 0;
     if (wchar_t** w = CommandLineToArgvW(GetCommandLineW(), &n)) {
         static std::vector<std::string> text;
