@@ -1050,6 +1050,47 @@ void scene_es1_surface() {
     es1_answers();
 }
 
+// Two vertex array objects recorded once and drawn by binding alone, as Where's My Water draws its water: each
+// must bring back its own ES 1.1 arrays, and the default object its own.
+void scene_es1_vao() {
+    Surf out = es1_surface(0, 0, 0);
+    const uint8_t colors[2][16] = {{255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255},
+                                   {0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255}};
+    uint32_t vao[2];
+    gl(GLES_ID_glDisable, {TEXTURE_2D});
+    gl(GLES_ID_glColor4f, {F(0), F(0), F(1), F(1)});
+    for (int i = 0; i < 2; i++) {
+        vao[i] = gen(GLES_ID_glGenVertexArraysOES);
+        gl(GLES_ID_glBindVertexArrayOES, {vao[i]});
+        const float x = 4 + 40.0f * i, v[] = {x, 4, x + 32, 4, x, 36, x + 32, 36};
+        uint32_t vbo = gen(GLES_ID_glGenBuffers);
+        gl(GLES_ID_glBindBuffer, {0x8892, vbo});
+        gl(GLES_ID_glBufferData, {0x8892, sizeof v + 16, 0, 0x88E8});
+        gl(GLES_ID_glBufferSubData, {0x8892, 0, sizeof v, garr(v)});
+        gl(GLES_ID_glBufferSubData, {0x8892, sizeof v, 16, garr(colors[i])});
+        gl(GLES_ID_glEnableClientState, {VERTEX_ARRAY});
+        gl(GLES_ID_glEnableClientState, {COLOR_ARRAY});
+        gl(GLES_ID_glVertexPointer, {2, FLOAT, 0, 0});
+        gl(GLES_ID_glColorPointer, {4, UBYTE, 0, sizeof v});
+    }
+    gl(GLES_ID_glBindBuffer, {0x8892, 0});
+    gl(GLES_ID_glBindVertexArrayOES, {0});
+    const float v[] = {84, 4, 116, 4, 84, 36, 116, 36};
+    gl(GLES_ID_glEnableClientState, {VERTEX_ARRAY});
+    gl(GLES_ID_glVertexPointer, {2, FLOAT, 0, garr(v)});
+    for (uint32_t name : {vao[0], vao[1], 0u}) {
+        gl(GLES_ID_glBindVertexArrayOES, {name});
+        gl(GLES_ID_glDrawArrays, {TRIANGLE_STRIP, 0, 4});
+    }
+    es1_done("es1_vao", out);
+    const uint32_t want[] = {0xFF0000, 0x00FF00, 0x0000FF};
+    for (uint32_t i = 0; i < 3; i++) {
+        uint32_t seen = 0;
+        for (uint32_t y : {20u, out.h - 1 - 20u}) seen |= rd32(out.va + (y * out.w + 20 + 40 * i) * 4) & 0xFFFFFF;
+        if (seen != want[i]) printf("es1_vao: square %u is %06x, not %06x\n", i, seen, want[i]), g_errors++;
+    }
+}
+
 int render(const char* dir) {
     g_outdir = dir;
     g_mem.assign(kMemSize, 0);
@@ -1087,7 +1128,7 @@ int render(const char* dir) {
         gl(GLES_ID_glDisable, {DITHER});
         scenes_es1();
         // Each on a context of its own, so none starts with another's state.
-        for (auto* scene : {scene_es1_env, scene_es1_light, scene_es1_misc, scene_es1_surface}) {
+        for (auto* scene : {scene_es1_env, scene_es1_light, scene_es1_misc, scene_es1_surface, scene_es1_vao}) {
             qc(GLES_OP_DELETE_CONTEXT, g_ctx, {});
             g_ctx = (uint32_t)qc(GLES_OP_NEW_CONTEXT, 0, {g1, 1});
             gl(GLES_ID_glDisable, {DITHER});

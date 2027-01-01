@@ -1,7 +1,8 @@
 // host/display.h on SDL3: the window of the Linux front end (Android reuses it), matching the Mac CLI window
 // (display.mm). The guest frame is letterboxed at the surface's real pixel size and shown with vsync.
 // Left mouse = one finger; Alt- or Ctrl-drag = two fingers mirrored around the centre, with Shift = two-finger
-// pan. Real touch screens send their own fingers. Keys: h Home, p lock, + / - volume, m ringer switch,
+// pan. The wheel pinches around the pointer: up spreads two fingers, down closes them.
+// Real touch screens send their own fingers. Keys: h Home, p lock, + / - volume, m ringer switch,
 // Ctrl+Left / Ctrl+Right turn the device a quarter (as the Mac app's Rotate), Ctrl+Q close.
 // The accelerometer and gyroscope follow the turning, and a lean: right-drag or the arrow keys (springs back),
 // Shift+right-drag to look around (stays), c to hold the device straight again.
@@ -46,6 +47,8 @@ constexpr uint64_t kForceCloseMs = 1000;
 constexpr uint64_t kRetryMs = 500;
 constexpr double kDragLean = 0.25 * std::numbers::pi / 180;    // right-drag: radians per window unit
 constexpr double kKeyRoll = 35 * std::numbers::pi / 180, kKeyAway = 30 * std::numbers::pi / 180;
+constexpr uint64_t kPinchMs = 16, kPinchHoldMs = 250;    // wheel: a step of the fingers, and how long they rest after
+constexpr double kPinchNotch = 0.18;                     // the spread's growth (natural log) per notch
 constexpr uint32_t kStreamUs = 100000;   // a guest that asks for readings this often follows them: send all
 
 class SdlDisplay final : public Display {
@@ -161,6 +164,7 @@ public:
         SDL_Event e;
         if (!script_.empty()) run_script(), wait_ms = std::min(wait_ms, kScriptWaitMs);
         if (const uint64_t ms = feed_ms()) wait_ms = std::min(wait_ms, (int)ms);
+        if (pinching()) wait_ms = std::min(wait_ms, (int)kPinchMs / 2);
         const bool due = redraw_ && visible() && SDL_GetTicks() >= retry_at_;   // else waiting is no loss
         if (SDL_WaitEventTimeout(&e, due ? 0 : wait_ms)) {
             // Bounded, so a flood of input cannot hold back drawing.
@@ -170,6 +174,7 @@ public:
             }
         }
         flush_touches();
+        pinch_step();
         follow_app();
         feed_motion();
         if (quit_) return false;
@@ -405,6 +410,7 @@ private:
         size(w, h);
         if (ph == TouchPhase::Began) {
             if (!inside || mouse_down_) return;
+            end_pinch();
             mouse_down_ = true;
             const SDL_Keymod m = SDL_GetModState();
             two_ = (m & (SDL_KMOD_ALT | SDL_KMOD_CTRL)) != 0;
@@ -423,6 +429,66 @@ private:
         }
         flush_touches();
         send(pts);
+    }
+
+    // The wheel as a pinch: two fingers either side of the pointer that glide apart or together. At the end of their
+    // room they lift and start over, so a long scroll is several pinches, as on a real screen.
+    bool pinching() const { return pinch_down_ || pinch_left_ != 0; }
+    void wheel(const SDL_MouseWheelEvent& e) {
+        int x, y, w, h;
+        if (mouse_down_ || e.y == 0 || !mouse_to_picture(e.mouse_x, e.mouse_y, x, y)) return;
+        pinch_left_ = std::clamp(pinch_left_ + e.y * kPinchNotch, -3.0, 3.0);
+        pinch_rest_at_ = SDL_GetTicks() + kPinchHoldMs;
+        if (pinch_down_) return;
+        // Along the axis with more room, away from the edges, where iOS has gestures of its own.
+        size(w, h);
+        const auto room = [](int at, int n) { return std::min(at, n - 1 - at) - n / 16; };
+        pinch_flat_ = room(x, w) > room(y, h);
+        const int n = pinch_flat_ ? w : h;
+        int& at = pinch_flat_ ? x : y;
+        at = std::clamp(at, n / 4, n - 1 - n / 4);
+        pinch_x_ = x, pinch_y_ = y;
+        pinch_room_ = std::min(room(at, n), std::min(w, h) / 2);
+    }
+    void send_pinch(TouchPhase ph) {
+        int w, h;
+        size(w, h);
+        const int half = (int)std::lround(pinch_half_), dx = pinch_flat_ ? half : 0, dy = pinch_flat_ ? 0 : half;
+        const auto point = [&](uint64_t id, int s) {
+            return TouchPoint{id, ph, std::clamp(pinch_x_ + s * dx, 0, w - 1), std::clamp(pinch_y_ + s * dy, 0, h - 1)};
+        };
+        flush_touches();
+        send({point(0, -1), point(1, 1)});
+    }
+    void lift_pinch() {
+        if (pinch_down_) send_pinch(TouchPhase::Ended);
+        pinch_down_ = false;
+    }
+    void end_pinch() { lift_pinch(), pinch_left_ = 0; }
+    void pinch_step() {
+        const uint64_t now = SDL_GetTicks();
+        if (!pinching() || now < pinch_at_) return;
+        pinch_at_ = now + kPinchMs;
+        if (!pinch_down_) {
+            pinch_half_ = pinch_room_ * (pinch_left_ > 0 ? 0.25 : 1.0);
+            pinch_down_ = true;
+            return send_pinch(TouchPhase::Began);
+        }
+        if (pinch_left_ == 0) {
+            if (now >= pinch_rest_at_) lift_pinch();
+            return;
+        }
+        const double by = std::abs(pinch_left_) < 0.01 ? pinch_left_ : pinch_left_ * 0.25;
+        const double half = pinch_half_ * std::exp(by);
+        if (half > pinch_room_ * 1.001 || half < pinch_room_ * 0.2) {
+            lift_pinch();
+            pinch_at_ = now + 2 * kPinchMs;
+            return;
+        }
+        pinch_left_ -= by;
+        pinch_half_ = half;
+        pinch_rest_at_ = now + kPinchHoldMs;
+        send_pinch(TouchPhase::Moved);
     }
 
     void finger(TouchPhase ph, const SDL_TouchFingerEvent& f) {
@@ -585,6 +651,7 @@ private:
     }
     void release_guest_input() {
         flush_touches();
+        end_pinch();
         std::vector<TouchPoint> pts;
         if (mouse_down_) {
             int w, h;
@@ -716,6 +783,7 @@ private:
         SDL_PushEvent(&e);
     }
     // mouse down|up|move X Y      (picture pixels)     wmouse down|up|move X Y   (window units)
+    // wheel X Y NOTCHES           (picture pixels)
     // finger down|up|move ID X Y  (picture pixels)     key down|up NAME          mod none|alt|ctrl|shift|alt+shift
     // event focuslost|focusgained|minimize|restore|occluded|devicelost|close|quit
     // window minimize|restore|hide|show|destroy|size W H
@@ -739,6 +807,13 @@ private:
                 e.button.windowID = window_id_, e.button.which = 1, e.button.button = cmd == "rmouse" ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
                 e.button.down = a == "down", e.button.x = x, e.button.y = y;
             }
+            SDL_PushEvent(&e);
+        } else if (cmd == "wheel") {
+            double gx = 0, gy = 0, by = 0;
+            in >> gx >> gy >> by;
+            if (!picture_to_window(gx, gy, e.wheel.mouse_x, e.wheel.mouse_y)) return;
+            e.type = SDL_EVENT_MOUSE_WHEEL;
+            e.wheel.windowID = window_id_, e.wheel.which = 1, e.wheel.y = (float)by;
             SDL_PushEvent(&e);
         } else if (cmd == "finger") {
             unsigned long long id = 0;
@@ -825,6 +900,7 @@ private:
             case SDL_EVENT_MOUSE_MOTION:
                 if (e.motion.which != SDL_TOUCH_MOUSEID && !pointer(e)) mouse(TouchPhase::Moved, e.motion.x, e.motion.y);
                 break;
+            case SDL_EVENT_MOUSE_WHEEL: if (e.wheel.which != SDL_TOUCH_MOUSEID) wheel(e.wheel); break;
             case SDL_EVENT_FINGER_DOWN: finger(TouchPhase::Began, e.tfinger); break;
             case SDL_EVENT_FINGER_MOTION: finger(TouchPhase::Moved, e.tfinger); break;
             case SDL_EVENT_FINGER_UP:
@@ -880,6 +956,10 @@ private:
     SDL_Texture* texture_ = nullptr;
     bool mouse_down_ = false, two_ = false, pan_ = false;
     int mouse_x_ = 0, mouse_y_ = 0, pan_dx_ = 0;
+    bool pinch_down_ = false, pinch_flat_ = false;
+    int pinch_x_ = 0, pinch_y_ = 0;
+    double pinch_left_ = 0, pinch_half_ = 0, pinch_room_ = 0;   // log of the scale still to go; finger to centre, and its most
+    uint64_t pinch_at_ = 0, pinch_rest_at_ = 0;
     uint32_t held_ = 0;   // bit per Button
     bool hidden_ = false, silent_ = false, closing_ = false;
     uint64_t closing_at_ = 0, tilt_until_ = 0, tilt_at_ = 0;

@@ -226,6 +226,29 @@ void check_window(const char* dir) {
             CHECK(a.id == 0 && b.id == 1 && b.x == wx && b.y == wy, "%s: %d,%d and %d,%d", pan ? "pan" : "pinch", a.x, a.y, b.x, b.y);
         }
     }
+    for (const int notches : {2, -2, 12}) {   // the last is more than one pinch has room for
+        log.clear();
+        SDL_Event e{};
+        e.type = SDL_EVENT_MOUSE_WHEEL;
+        e.wheel.which = 1, e.wheel.y = (float)notches;
+        e.wheel.mouse_x = 200, e.wheel.mouse_y = 200;
+        SDL_PushEvent(&e);
+        for (const uint64_t end = SDL_GetTicks() + 1500; SDL_GetTicks() < end;) host::sdl_pump(*d, 5);
+        int began = 0, ended = 0, widest = 0;
+        double scale = 1, from = 0, last = 0;
+        bool two = true;
+        for (const auto& call : log.touches) {
+            if (call.size() != 2 || call[0].id == call[1].id) { two = false; break; }
+            const double gap = std::hypot(call[1].x - call[0].x, call[1].y - call[0].y);
+            if (call[0].phase == TouchPhase::Began) began++, from = gap;
+            else if (call[0].phase == TouchPhase::Ended) ended++, scale *= last / from;
+            else widest = std::max(widest, (int)std::abs(gap - last));
+            last = gap;
+        }
+        CHECK(two && began == ended && (notches == 12 ? began > 1 : began == 1), "wheel %d: %d began, %d ended", notches, began, ended);
+        CHECK(std::abs(std::log(scale) - notches * 0.18) < 0.15, "wheel %d scaled by %f", notches, scale);
+        CHECK(widest > 0 && widest < 80, "wheel %d: a step of %d", notches, widest);
+    }
     log.clear();
     finger(SDL_EVENT_FINGER_DOWN, 100, 0.5f, 0.5f);
     finger(SDL_EVENT_FINGER_DOWN, 200, 0.25f, 0.25f);
