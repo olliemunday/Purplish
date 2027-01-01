@@ -1587,6 +1587,14 @@ int lx_symlinkat(const char* target, int dir, const char* path) {
 int lx_symlink(const char* target, const char* path) { return lx_symlinkat(target, AT_FDCWD, path); }
 ssize_t lx_readlinkat(int dir, const char* path, char* out, size_t n) {
     std::string to;
+    if (path && !strcmp(path, "/proc/self/exe")) {
+        wchar_t w[1024];
+        const DWORD len = GetModuleFileNameW(nullptr, w, 1024);
+        to = posix_path(std::wstring(w, len));
+        n = std::min(n, to.size());
+        memcpy(out, to.data(), n);
+        return (ssize_t)n;
+    }
     const int64_t r = with(dir, path, false, [&](Path& p) -> int64_t {
         if (p.special == ProcFd) {
             Ref o = get(p.fd);
