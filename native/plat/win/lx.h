@@ -152,6 +152,11 @@ typedef unsigned useconds_t;
 #endif
 
 // ---- structs ----
+#ifdef LX_IMPL   // macros of the Windows headers
+#undef s_addr
+#undef s6_addr
+#undef s6_words
+#endif
 struct lx_stat {
     uint64_t st_dev, st_ino, st_nlink;
     uint32_t st_mode, st_uid, st_gid, pad0;
@@ -430,6 +435,7 @@ LXFN(void, freeifaddrs, (struct lx_ifaddrs* p));
 int lx_sigaction(int sig, const struct lx_sigaction* sa, struct lx_sigaction* old);
 LXFN(int, kill, (int pid, int sig));
 int lx_pthread_kill(uintptr_t th, int sig);
+int lx_thread_times(uintptr_t th, uint64_t* user_us, uint64_t* sys_us);   // CPU time of a live thread
 int lx_pthread_sigmask(int how, const lx_sigset_t* set, lx_sigset_t* old);
 LXFN(int, gettid, (void));
 LXFN(int, getpid, (void));

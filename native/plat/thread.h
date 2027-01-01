@@ -46,6 +46,8 @@ inline bool thread_cpu_times(pthread_t th, uint64_t* user_us, uint64_t* sys_us) 
     if (plat_thread_info(pthread_mach_thread_np(th), 3 /* THREAD_BASIC_INFO */, bi, &n) != 0) return false;
     *user_us = (uint64_t)(uint32_t)bi[0] * 1000000 + (uint32_t)bi[1];
     *sys_us = (uint64_t)(uint32_t)bi[2] * 1000000 + (uint32_t)bi[3];
+#elif defined(_WIN32)
+    return lx_thread_times((uintptr_t)th, user_us, sys_us) == 0;
 #else
     // The thread's clock id is the kernel's: the low two bits pick user + system ticks (0), user ticks (1)
     // or the exact total (2, what pthread_getcpuclockid returns). The ticks only give the split.
