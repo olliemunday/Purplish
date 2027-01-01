@@ -274,6 +274,7 @@ int main() {
         std::ifstream f(o + "/usr/libexec/installd", std::ios::binary);
         CHECK(std::string(std::istreambuf_iterator<char>(f), {}) == std::string("a__RESTRICX\0__restricx\0z", 24), "iOS 9: installd");
         CHECK(install(ipa("a64.ipa", "a64", macho(kArm64, 0, false))).empty(), "iOS 9: a 64-bit app");
+        CHECK(install(ipa("half.ipa", "half", fat({macho(kArm, 9, false), macho(kArm64, 0, true)}))).empty(), "iOS 9: only the 32-bit slice is decrypted");
         const std::string rules = getenv("IOSUSER_EXEC_ENV") ? getenv("IOSUSER_EXEC_ENV") : "";
         CHECK(rules.find("/usr/libexec/installd:") != std::string::npos && rules.find("itunesstored:") != std::string::npos, "iOS 9: rules");
         unlink((guest + "/misshim.guest").c_str());
