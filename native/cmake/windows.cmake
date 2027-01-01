@@ -15,11 +15,19 @@ set(PURPLISH_COMPAT_DIR
     "${CMAKE_CURRENT_LIST_DIR}/../plat/win/compat"
     "${CMAKE_CURRENT_LIST_DIR}/../plat/linux/compat")
 
-# The Linux files with no Windows version of their own are shared.
-list(FILTER SRC_PLAT EXCLUDE REGEX "plat/linux/(alias|jitmem|meminfo|clock|hostinfo|errno_map|xattr|sock_abi|kqueue)\\.cpp$")
-file(GLOB _win RELATIVE "${CMAKE_CURRENT_LIST_DIR}/.." CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../plat/win/*.cpp")
-list(APPEND SRC_PLAT ${_win})
+# The POSIX layer itself (plat/win/lx_*.cpp): the one part that sees <windows.h> and no compat header. Linked whole,
+# because it also replaces a few C library functions (fopen, rename, remove).
+file(GLOB _lx CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../plat/win/lx_*.cpp")
+add_library(purplish_posix STATIC ${_lx})
+target_include_directories(purplish_posix PRIVATE "${CMAKE_CURRENT_LIST_DIR}/..")
+target_compile_options(purplish_posix PRIVATE -Wall -Wno-unused-function)
+target_link_libraries(purplish_posix PUBLIC ws2_32 iphlpapi ntdll onecore psapi bcrypt winmm)
 
+# The Linux files are shared; only guest memory, JIT memory and host facts have a Windows version.
+list(FILTER SRC_PLAT EXCLUDE REGEX "plat/linux/(alias|jitmem|meminfo|hostinfo)\\.cpp$")
+file(GLOB _win RELATIVE "${CMAKE_CURRENT_LIST_DIR}/.." CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../plat/win/*.cpp")
+list(FILTER _win EXCLUDE REGEX "plat/win/lx_")
+list(APPEND SRC_PLAT ${_win})
 option(PURPLISH_SDL "SDL3 window and sound (the toolchain's SDL3 package)" ON)
 if (PURPLISH_SDL)
     find_package(SDL3 REQUIRED)

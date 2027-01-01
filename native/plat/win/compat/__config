@@ -1,0 +1,7 @@
+// Makes std::filesystem::path narrow and POSIX-shaped, as the core expects: libc++'s own POSIX code (../libcxx_fs)
+// then runs on the layer. Nothing else in the headers depends on these two.
+#pragma once
+#include_next <__config>
+#undef _LIBCPP_WIN32API
+#undef _LIBCPP_HAS_OPEN_WITH_WCHAR
+#define _LIBCPP_HAS_OPEN_WITH_WCHAR 0

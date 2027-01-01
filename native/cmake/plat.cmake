@@ -7,7 +7,9 @@ if (NOT APPLE)
     target_link_libraries(purplish_plat PUBLIC purplish_mbedtls PkgConfig::CURL PkgConfig::FFMPEG
         PkgConfig::SQLITE BZip2::BZip2 ZLIB::ZLIB nlohmann_json::nlohmann_json Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(purplish_plat PRIVATE -Wall -Wno-unused-parameter)
-    if (NOT ANDROID AND NOT WIN32)
+    if (WIN32)
+        target_link_libraries(purplish_plat PUBLIC "$<LINK_LIBRARY:WHOLE_ARCHIVE,purplish_posix>")
+    elseif (NOT ANDROID)
         target_link_libraries(purplish_plat PUBLIC rt util)   # part of bionic
     endif()
 endif()
@@ -15,6 +17,9 @@ endif()
 # Every plat/tests/*.cpp is its own program: `ninja <name>` (never part of the default build).
 # host/ pieces a test needs it includes by adding them to PLAT_TEST_<name>_SOURCES in <name>.cmake.
 file(GLOB _tests CONFIGURE_DEPENDS "${_native}/plat/tests/*.cpp")
+if (WIN32)   # arm64 code
+    list(FILTER _tests EXCLUDE REGEX "/jit_fastmem_test\\.cpp$")
+endif()
 foreach(_t ${_tests})
     get_filename_component(_n "${_t}" NAME_WE)
     include("${_native}/plat/tests/${_n}.cmake" OPTIONAL)

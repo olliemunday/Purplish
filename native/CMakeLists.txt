@@ -12,7 +12,9 @@ if (WIN32)
     # Windows x64 (MinGW clang, plat/win). dynarmic's dual map is arm64 only: every guest thread owns its code there.
     set(_dual_map_default OFF)
     add_compile_options(-march=x86-64-v2)   # SSE4.2 and cmpxchg16b
-    add_compile_definitions(_WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include cstdlib>")   # dynarmic's x64 backend
+    add_compile_definitions(_WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A00000C NOMINMAX WIN32_LEAN_AND_MEAN
+        EGL_NO_PLATFORM_SPECIFIC_TYPES)   # no <windows.h> in <EGL/egl.h>
 else()
     set(_dual_map_default ${_port_default})
 endif()

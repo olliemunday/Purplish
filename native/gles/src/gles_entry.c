@@ -20,7 +20,7 @@ int gles_compat_trace;
 /* ---- serialisation: gles-host.c is one global renderer (gh, context tables) ---- */
 #ifdef __EMSCRIPTEN__   /* ios-web: one cooperative thread, the lock is never contended (pthread stubs) */
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
-#elif !defined(__APPLE__)   /* glibc's and bionic's name for it */
+#elif !defined(__APPLE__) && !defined(_WIN32)   /* glibc's and bionic's name for it */
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
 #endif
 static pthread_mutex_t gles_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;

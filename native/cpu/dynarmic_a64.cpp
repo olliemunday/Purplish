@@ -20,6 +20,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef __x86_64__
+#include <immintrin.h>
+#endif
+
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -400,9 +404,15 @@ public:
             const uint8_t* p = mem_.ptr((uint32_t)a);
 #endif
             if (p) {
+#ifdef __x86_64__   // aligned 16-byte moves are single-copy atomic on every CPU with AVX
+                A64::Vector v;
+                _mm_storeu_si128((__m128i*)v.data(), _mm_load_si128((const __m128i*)p));
+                return v;
+#else
                 uint64_t lo, hi;
                 asm volatile("ldp %0, %1, [%2]" : "=r"(lo), "=r"(hi) : "r"(p) : "memory");
                 return {lo, hi};
+#endif
             }
         }
         return {rd<uint64_t>(a), rd<uint64_t>(a + 8)};
@@ -421,7 +431,11 @@ public:
             uint8_t* p = mem_.ptr((uint32_t)a);
 #endif
             if (p) {
+#ifdef __x86_64__
+                _mm_store_si128((__m128i*)p, _mm_loadu_si128((const __m128i*)v.data()));
+#else
                 asm volatile("stp %0, %1, [%2]" :: "r"(v[0]), "r"(v[1]), "r"(p) : "memory");
+#endif
                 return;
             }
         }
