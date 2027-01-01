@@ -824,6 +824,88 @@ static void seed_activation_identity(const std::string& overlay) {
 #endif
 }
 
+// iOS 3.1.3: the same identity, for boot time. Its lockdownd (7E18) looks for the activation key pair only in the
+// keychain (load_identity: SecItemCopyMatching, same class, label and group as on iOS 6) and saves one only from an
+// Apple-signed activation record. Hacktivated it finds none, so _load_activation_keypair makes an RSA-1024 pair on
+// every boot and never keeps it: 1.4 to 4.8 G guest instructions, most of the boot. An activated device has the identity.
+// keychain-2-debug.db is tversion 3 here: attributes are stored as they are (strings as TEXT, data as BLOB; securityd
+// compares them that way) and only the value is sealed, as IV(16) + value + SHA-1(value) + PKCS#7 padding. securityd
+// encrypts that with the device's UID key 0x835 through IOAESAccelerator; with no such service (kern/iokit, before
+// iOS 9) it stores it in the clear and calls the file "-debug". On a brand-new overlay this runs from the next boot on.
+#ifdef SEED_SQLITE
+static bool kc3_insert(sqlite3* db, const char* table, const std::vector<KcCol>& cols, const unsigned char* val, size_t len) {
+    std::string blob(16, '\0');
+    arc4random_buf(blob.data(), 16);
+    blob.append((const char*)val, len);
+    uint8_t h[plat::crypto::kSha1Len];
+    plat::crypto::sha1(val, len, h);
+    blob.append((const char*)h, sizeof h);
+    const size_t pad = 16 - blob.size() % 16;
+    blob.append(pad, (char)pad);
+
+    std::string names, qs;
+    for (const KcCol& c : cols) names += c.name, names += ',', qs += "?,";
+    std::string sql = std::string("INSERT INTO ") + table + "(" + names + "data) VALUES(" + qs + "?)";
+    sqlite3_stmt* s = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &s, nullptr) != SQLITE_OK) return false;
+    int i = 1;
+    for (const KcCol& c : cols) {
+        if (c.v.type == Type::Integer) sqlite3_bind_int64(s, i++, c.v.i);
+        else if (c.v.type == Type::String) sqlite3_bind_text(s, i++, c.v.s.data(), (int)c.v.s.size(), SQLITE_TRANSIENT);
+        else sqlite3_bind_blob(s, i++, c.v.s.data(), (int)c.v.s.size(), SQLITE_TRANSIENT);
+    }
+    sqlite3_bind_blob(s, i, blob.data(), (int)blob.size(), SQLITE_TRANSIENT);
+    const bool ok = sqlite3_step(s) == SQLITE_DONE;
+    sqlite3_finalize(s);
+    return ok;
+}
+#endif
+
+static void seed_activation_identity_ios3(const std::string& overlay) {
+#ifdef SEED_SQLITE
+    if (strcmp(profile::os().build, "7E18")) return;
+    if (const char* v = getenv("IOSUSER_NO_ACTIVATION_IDENTITY"); v && !strcmp(v, "1")) return;
+    const std::string path = overlay + "/private/var/Keychains/keychain-2-debug.db";
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) return;
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) { sqlite3_close(db); return; }
+    auto has_row = [&](const char* sql) {   // true on any error too: then nothing is written
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, sql, -1, &q, nullptr) != SQLITE_OK) return true;
+        const int rc = sqlite3_step(q);
+        sqlite3_finalize(q);
+        return rc != SQLITE_DONE;
+    };
+    // An identity already there (ours or a real one) stays.
+    if (has_row("SELECT 1 FROM tversion WHERE version<>3") ||
+        has_row("SELECT 1 FROM cert WHERE labl='com.apple.lockdown.identity.activation' AND agrp='lockdown-identities'")) {
+        sqlite3_close(db);
+        return;
+    }
+    const uint8_t* c = kActIdentityCert;   // offsets: seed_activation_identity
+    auto data = [](const uint8_t* p, size_t n) { return Value::data(p, n); };
+    auto n = [](int v) { return Value(v); };
+    const Value pkh = data(c + 323, 20), labl = "com.apple.lockdown.identity.activation", agrp = "lockdown-identities";
+    const std::vector<KcCol> crow = {
+        {"ctyp", n(3)}, {"cenc", n(3)}, {"labl", labl}, {"subj", data(c + 116, 30)}, {"issr", data(c + 52, 30)},
+        {"slnr", data(c + 15, 20)}, {"skid", pkh}, {"pkhh", pkh}, {"agrp", agrp}};
+    const std::vector<KcCol> krow = {
+        {"kcls", n(1)}, {"labl", labl}, {"perm", n(1)}, {"priv", n(1)}, {"modi", n(1)}, {"klbl", pkh}, {"type", n(42)},
+        {"bsiz", n(1024)}, {"esiz", n(1024)}, {"sens", n(0)}, {"asen", n(0)}, {"extr", n(1)}, {"next", n(0)},
+        {"encr", n(0)}, {"decr", n(1)}, {"drve", n(1)}, {"sign", n(1)}, {"vrfy", n(0)}, {"snrc", n(0)}, {"vyrc", n(0)},
+        {"wrap", n(0)}, {"unwp", n(1)}, {"agrp", agrp}};
+    sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr);
+    const bool ok = kc3_insert(db, "cert", crow, c, kActIdentityCert_len) &&
+                    kc3_insert(db, "keys", krow, kActIdentityKey, kActIdentityKey_len);
+    sqlite3_exec(db, ok ? "COMMIT" : "ROLLBACK", nullptr, nullptr, nullptr);
+    fprintf(stderr, "[seed] keychain: activation identity %s\n", ok ? "added" : "NOT added");
+    sqlite3_close(db);
+#else
+    (void)overlay;
+#endif
+}
+
 // iOS 9: activation without Apple's server, by Apple's own path for development devices. mobileactivationd asks
 // MobileGestalt "ShouldHactivate" and, when true, short-circuits the activation state to Activated ("Hactivation is
 // enabled"). The answer comes from MobileGestalt's per-board table (false for every shipping board), but a cached
@@ -973,6 +1055,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_assistant(overlay);
     seed_truststore(overlay);
     seed_activation_identity(overlay);
+    seed_activation_identity_ios3(overlay);
     seed_ios9_hactivate(overlay);
     seed_device_color(overlay);
     seed_ios10_dt_templates(overlay);
