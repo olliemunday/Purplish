@@ -492,6 +492,7 @@ int64_t do_write(HANDLE h, const void* b, size_t n, int64_t off) {   // off < 0:
 
 struct File : Obj {
     HANDLE h;
+    HANDLE dir_lock = nullptr;   // flock() of a directory, which Windows cannot lock: a stream of it is locked instead
     std::wstring nt;   // as opened
     bool dir, memfd = false;
     Lock pos_mu;
@@ -503,6 +504,7 @@ struct File : Obj {
             Info i;
             if (lookup(h, i) == 0 && i.links == 0) emit((uint64_t)i.id, IN_DELETE_SELF);
         }
+        if (dir_lock) CloseHandle(dir_lock);
         CloseHandle(h);
     }
     uint64_t file_id() {
@@ -1417,12 +1419,21 @@ int lx_flock(int fd, int op) {
     v.OffsetHigh = 0x40000000;
     const int what = op & ~LOCK_NB;
     if (what != LOCK_SH && what != LOCK_EX && what != LOCK_UN) return ret(-EINVAL);
-    UnlockFileEx(f->h, 0, 1, 0, &v);
+    HANDLE h = f->h;
+    if (f->dir) {
+        Hold g(f->pos_mu);
+        if (!f->dir_lock) {
+            const int r = nt_open(f->nt + L":lxlock", nullptr, GENERIC_READ, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, &f->dir_lock);
+            if (r < 0) return f->dir_lock = nullptr, ret(r == kNoParent ? -ENOENT : r);
+        }
+        h = f->dir_lock;
+    }
+    UnlockFileEx(h, 0, 1, 0, &v);
     if (what == LOCK_UN) return 0;
     for (;;) {
         OVERLAPPED w{};
         w.OffsetHigh = 0x40000000;
-        if (LockFileEx(f->h, LOCKFILE_FAIL_IMMEDIATELY | (what == LOCK_EX ? LOCKFILE_EXCLUSIVE_LOCK : 0), 0, 1, 0, &w)) return 0;
+        if (LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY | (what == LOCK_EX ? LOCKFILE_EXCLUSIVE_LOCK : 0), 0, 1, 0, &w)) return 0;
         const DWORD e = GetLastError();
         if (e != ERROR_LOCK_VIOLATION && e != ERROR_IO_PENDING) return ret(win_errno(e));
         if (op & LOCK_NB) return ret(-EAGAIN);
