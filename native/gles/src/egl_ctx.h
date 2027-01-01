@@ -42,6 +42,13 @@ bool gles_egl_es1(void);
 bool gles_egl_keep(void);
 /* This thread lets go of its context, if it has one (vendor/gles-host-eagl2.c.inc). Needs no lock. */
 void gles_host_thread_release(void);
+/* The one GL device of a host whose contexts share its state (Windows; elsewhere these do nothing). All GL is done
+ * holding it. Taking it binds this thread's context again if another has been bound since. Nests. */
+void gles_egl_device_lock(void);
+void gles_egl_device_unlock(void);
+/* Around a wait for another thread that needs the device: lets all of this thread's hold go, and takes it back. */
+int gles_egl_device_leave(void);
+void gles_egl_device_back(int depth);
 /* eglGetProcAddress, for extension functions; NULL before the first context if EGL will not start. */
 void *gles_egl_proc(const char *name);
 
@@ -57,4 +64,10 @@ void gles_egl_surface_unlock(void *surface, bool readonly);
 
 #ifdef __cplusplus
 }
+struct gles_egl_device_yield {
+    int depth = gles_egl_device_leave();
+    gles_egl_device_yield() = default;
+    gles_egl_device_yield(const gles_egl_device_yield&) = delete;
+    ~gles_egl_device_yield() { gles_egl_device_back(depth); }
+};
 #endif

@@ -1,5 +1,6 @@
 /* See egl_present.h. License: GPL-2.0-or-later (links against qemu-ios's gles-host.c; see vendor/COPYING). */
 #include "egl_present.h"
+#include "egl_ctx.h"
 
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -50,6 +51,11 @@ Egl& egl() {
     static Egl& e = *new Egl;
     return e;
 }
+
+struct Device {
+    Device() { gles_egl_device_lock(); }
+    ~Device() { gles_egl_device_unlock(); }
+};
 
 struct Slot {
     void* image = nullptr;
@@ -113,7 +119,9 @@ struct Worker {
 Worker& w = *new Worker;
 
 bool Worker::use(void* ctx) {
+#ifndef _WIN32   // there another context's binding takes this one's state away
     if (current == ctx) return true;
+#endif
     if (!gles_egl_worker_current(ctx)) {
         static unsigned said;
         if (said++ < 8) fprintf(stderr, "[gles-present] worker context refused: 0x%x\n", eglGetError());
@@ -125,6 +133,7 @@ bool Worker::use(void* ctx) {
 }
 
 void Worker::forget(void* ctx) {
+    Device dev;
     auto it = own.find(ctx);
     if (it != own.end()) {
         if (it->second.fbo && use(ctx)) glDeleteFramebuffers(1, &it->second.fbo);
@@ -138,7 +147,11 @@ void Worker::forget(void* ctx) {
 
 void Worker::present(Item& it) {
     const GLESPresentJob& j = it.job;
+    Device dev;
     if (!use(it.ctx)) return;
+#ifdef _WIN32   // one queue for all contexts: the read comes after the drawing anyway
+    if (it.fence) glDeleteSync(it.fence), it.fence = nullptr;
+#endif
     if (it.fence) {
         while (glClientWaitSync(it.fence, 0, 1000000000ull) == GL_TIMEOUT_EXPIRED) {}
         glDeleteSync(it.fence);
@@ -263,6 +276,7 @@ bool read_frame(const Item& from, uint32_t* out) {
     it.job.pixels = (uint8_t*)out;
     it.job.stride = (it.turned ? it.job.height : it.job.width) * 4;
     it.hold = nullptr;
+    gles_egl_device_yield yield;
     std::unique_lock<std::mutex> l(w.mu);
     if (auto f = w.forgot.find(it.ctx); f != w.forgot.end() && f->second > it.born) return false;   // its app is gone
     w.items.push_back(std::move(it));
@@ -406,6 +420,7 @@ void gles_egl_presents_settle(void) {
     const uint64_t want = gles_egl_presents_taken();
     if (gles_egl_present_done(want)) return;
     Sleep s;
+    gles_egl_device_yield yield;   // the worker needs it
     std::unique_lock<std::mutex> l(w.mu);
     w.finished.wait(l, [&] { return gles_egl_present_done(want); });
 }
@@ -420,6 +435,7 @@ void gles_ios_settle_for(const void* opaque) {
 void gles_ios_settle(void) { gles_ios_settle_for(nullptr); }
 
 void gles_egl_presents_forget(void* ctx) {
+    gles_egl_device_yield yield;
     std::unique_lock<std::mutex> l(w.mu);
     if (!w.started) return;
     Item it;

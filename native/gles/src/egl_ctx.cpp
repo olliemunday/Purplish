@@ -30,6 +30,12 @@
  * JIT's). Anything new that can block a thread in guest code or in a GL call must call glhold::drop() first.
  * PURPLISH_GL_EGL_KEEP=0: every call lets go when the lock is released, as before.
  *
+ * Windows. ANGLE on D3D11 keeps one state per device, and all contexts are on one device: a context that becomes
+ * current forgets what the last one had set, and a context that stayed current elsewhere is not told (its next draw
+ * had no program and read a null pointer). So there all GL is under one more lock (gles_egl_device_lock), the
+ * presents' thread too, and a kept context is bound again when another has been bound since. It comes after the
+ * bridge's lock, and who waits for another thread while holding it lets it go (gles_egl_device_yield).
+ *
  * EGL has no sharegroup object: a group here is a context that is never made current, which every
  * context of the group shares with, so the group's objects outlive any one context.
  *
@@ -72,6 +78,20 @@ constexpr uint32_t kContextTag = 0x45474c43, kGroupTag = 0x45474c47;   // gles_e
 
 struct Context;
 struct Thread;
+
+#ifdef _WIN32
+constexpr bool kOneDeviceState = true;
+#else
+constexpr bool kOneDeviceState = false;
+#endif
+std::mutex& g_dev_mu = *new std::mutex;
+const void* g_dev_bound = nullptr;   // the Context or Worker bound last, if it still is somewhere (under g_dev_mu)
+thread_local int t_dev_depth = 0;
+
+struct DeviceHold {
+    DeviceHold() { gles_egl_device_lock(); }
+    ~DeviceHold() { gles_egl_device_unlock(); }
+};
 
 // Who has a context of a group current. Leaf locks: nothing else is taken under them. Never destroyed, as threads
 // let go of their contexts while the process ends.
@@ -171,6 +191,21 @@ bool choose_config(const Display& d, bool es2, EGLConfig* out) {
     return true;
 }
 
+// eglMakeCurrent for `who` (nullptr: of nothing). The device is held.
+bool bind(EGLSurface surface, EGLContext ctx, const void* who) {
+    const EGLDisplay dpy = display().dpy;
+    if (kOneDeviceState) {
+        // Binding what this thread has current already does nothing, so it goes first.
+        if (who && g_dev_bound != who && eglGetCurrentContext() == ctx)
+            eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        g_dev_bound = nullptr;
+    }
+    if (!eglMakeCurrent(dpy, surface, surface, ctx)) return false;
+    if (kOneDeviceState) g_dev_bound = who;
+    return true;
+}
+bool bind_none() { return bind(EGL_NO_SURFACE, EGL_NO_CONTEXT, nullptr); }
+
 struct Thread {
     Context* current = nullptr;
     bool used = false;
@@ -198,6 +233,11 @@ void hold(Thread& t, Group* g) {
 
 // Until no other thread has a context of `g` current. Only the owner of the bridge's lock waits here.
 void take(Group* g) {
+    {
+        std::lock_guard<std::mutex> l(g_hold_mu);
+        if (!g->holder || g->holder == &t_thread) return;
+    }
+    gles_egl_device_yield yield;   // the holder needs the device to let go
     std::unique_lock<std::mutex> l(g_hold_mu);
     if (!g->holder || g->holder == &t_thread) return;
     const auto since = std::chrono::steady_clock::now();
@@ -218,7 +258,7 @@ void take(Group* g) {
 void flush_released(Context* c) {
     c->group->unflushed = nullptr;
     if (c->lost) return;
-    if (eglMakeCurrent(display().dpy, c->surface, c->surface, c->ctx)) glFlush();
+    if (bind(c->surface, c->ctx, c)) glFlush();
     else fprintf(stderr, "[gles-egl] pending work of a released context not flushed: 0x%x\n", eglGetError());
 }
 
@@ -231,7 +271,9 @@ void leaving(Context* c) {
 
 Thread::~Thread() {
     if (!used) return;
+    DeviceHold dev;
     leaving(current);
+    g_dev_bound = nullptr;
     eglReleaseThread();   // before the group is given up: another thread may bind it at once
     hold(*this, nullptr);
 }
@@ -455,13 +497,14 @@ void* gles_egl_create(bool es2, void* sharegroup, void** sharegroup_out) {
 }
 
 bool gles_egl_set_current(void* ctx) {
+    DeviceHold dev;
     Context* c = static_cast<Context*>(ctx);
     if (!c) {
         if (!t_thread.used) return true;
         leaving(t_thread.current);
         t_thread.current = nullptr;
         gles_es1 = nullptr;
-        const bool ok = eglMakeCurrent(display().dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        const bool ok = bind_none();
         hold(t_thread, nullptr);   // after: another thread may bind it at once
         return ok;
     }
@@ -470,7 +513,7 @@ bool gles_egl_set_current(void* ctx) {
     t_thread.used = true;
     if (t_thread.current != c) leaving(t_thread.current);
     if (c->group->unflushed && c->group->unflushed != c) flush_released(c->group->unflushed);
-    if (!eglMakeCurrent(display().dpy, c->surface, c->surface, c->ctx)) {
+    if (!bind(c->surface, c->ctx, c)) {
         EGLint e = eglGetError();
         if (e == EGL_CONTEXT_LOST) c->lost = true;
         static std::atomic<unsigned> said{0};
@@ -496,8 +539,9 @@ bool gles_egl_set_current(void* ctx) {
 
 bool gles_egl_worker_current(void* worker) {
     auto* k = static_cast<Group::Worker*>(worker);
-    if (k) return eglMakeCurrent(display().dpy, k->surface, k->surface, k->ctx);
-    return eglMakeCurrent(display().dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    DeviceHold dev;
+    if (k && kOneDeviceState && g_dev_bound == k) return true;
+    return k ? bind(k->surface, k->ctx, k) : bind_none();
 }
 
 void* gles_egl_worker_context(void) {
@@ -532,7 +576,9 @@ bool gles_egl_current_es1(void) { return t_thread.current && !t_thread.current->
 
 void gles_egl_release_thread(void) {
     if (!t_thread.used) return;
+    DeviceHold dev;
     leaving(t_thread.current);
+    g_dev_bound = nullptr;
     eglReleaseThread();
     hold(t_thread, nullptr);
     t_thread.current = nullptr;
@@ -563,7 +609,7 @@ void gles_egl_release(void* obj) {
         Context* before = t_thread.current;
         t_thread.used = true;
         flush_released(c);
-        eglMakeCurrent(d.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        bind_none();
         hold(t_thread, nullptr);
         t_thread.current = nullptr;
         if (before && before != c) gles_egl_set_current(before);
@@ -573,6 +619,30 @@ void gles_egl_release(void* obj) {
     group_unref(c->group);
     c->tag = 0;
     delete c;
+}
+
+void gles_egl_device_lock(void) {
+    if (!kOneDeviceState || t_dev_depth++) return;
+    g_dev_mu.lock();
+    Context* c = t_thread.current;
+    if (c && !c->lost && g_dev_bound != c && !bind(c->surface, c->ctx, c)) c->lost = eglGetError() == EGL_CONTEXT_LOST;
+}
+void gles_egl_device_unlock(void) {
+    if (!kOneDeviceState || --t_dev_depth) return;
+    g_dev_mu.unlock();
+}
+int gles_egl_device_leave(void) {
+    const int depth = t_dev_depth;
+    if (depth) {
+        t_dev_depth = 0;
+        g_dev_mu.unlock();
+    }
+    return depth;
+}
+void gles_egl_device_back(int depth) {
+    if (!depth) return;
+    gles_egl_device_lock();
+    t_dev_depth = depth;
 }
 
 bool gles_egl_es1(void) { return es1_mode() != Es1::kNone; }

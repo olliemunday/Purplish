@@ -35,6 +35,8 @@ static __thread int gles_mu_depth;
 
 #ifdef GLES_HOST_EGL
 void gles_host_thread_release(void);   /* vendor/gles-host-eagl2.c.inc */
+void gles_egl_device_lock(void);       /* egl_ctx.h */
+void gles_egl_device_unlock(void);
 #endif
 
 extern void (*gles_wait_hook)(int begin);   /* src/host.cpp */
@@ -75,6 +77,9 @@ static void gles_mu_lock(void)
 {
     gles_mu_take();
     gles_mu_depth++;
+#ifdef GLES_HOST_EGL
+    gles_egl_device_lock();
+#endif
 }
 
 #ifdef GLES_HOST_EGL
@@ -86,6 +91,7 @@ static void gles_mu_unlock(void)
     gles_mu_depth--;
 #ifdef GLES_HOST_EGL
     if (!gles_mu_depth) gles_host_thread_leave();   /* an EGL context is current on one thread at a time */
+    gles_egl_device_unlock();
 #endif
     pthread_mutex_unlock(&gles_mu);
 }
