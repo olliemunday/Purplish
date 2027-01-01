@@ -105,8 +105,9 @@ void restore(uint64_t at, uint64_t skip, uint64_t len, const std::vector<Run>& r
         if (a < b && r.prot) VirtualProtect((void*)(at + a - skip), b - a, r.prot, &was);
     }
 }
-// [at, at+len) becomes placeholders (holes stay holes). Returns the bytes that are placeholders now.
-uint64_t punch(uint64_t at, uint64_t len) {
+using Spans = std::vector<std::pair<uint64_t, uint64_t>>;   // address, length
+// [at, at+len) becomes placeholders (holes stay holes), one for each span in `made`. Returns their bytes.
+uint64_t punch(uint64_t at, uint64_t len, Spans* made = nullptr) {
     auto& m = pieces();
     const uint64_t end = at + len;
     auto it = m.upper_bound(at);
@@ -150,31 +151,28 @@ uint64_t punch(uint64_t at, uint64_t len) {
             again(e, pe);
         }
         done += e - s;
+        if (made) made->push_back({s, e - s});
     }
     return done;
 }
-void release(uint64_t at, uint64_t len) {   // placeholders in [at, at+len) go back to the system
-    for (uint64_t a = at; a < at + len;) {
-        MEMORY_BASIC_INFORMATION m;
-        if (!VirtualQuery((void*)a, &m, sizeof m)) break;
-        const uint64_t e = (uint64_t)m.BaseAddress + m.RegionSize;
-        if (m.State == MEM_RESERVE) {
-            // VirtualQuery joins neighbours of one reservation: ask for the allocation's own pieces
-            if (!VirtualFree((void*)a, 0, kRelease)) { report("cannot release", a, e - a); a = e; continue; }
-            continue;   // what is left at `a` is free now
-        }
-        a = e;
-    }
+// Placeholders go back to the system. Each is freed once, by its own address: the heap can take an address the moment it
+// is free, so looking at what is there afterwards (VirtualQuery) and freeing that would free the heap's new block.
+void release(const Spans& v) {
+    for (auto& [a, n] : v) if (!VirtualFree((void*)a, 0, kRelease)) report("cannot release", a, n);
+}
+void release_joined(uint64_t at, uint64_t len) {   // [at, at+len) is placeholders only, split anyhow
+    VirtualFree((void*)at, len, kRelease | kCoalesce);   // fails when it is one already
+    release({{at, len}});
 }
 // Fills [at, at+sum of len) with `want`, in order. The range must be placeholders only.
 int fill_all(uint64_t at, uint64_t len, const std::vector<std::pair<Piece, int>>& want, bool many) {
     if (many) VirtualFree((void*)at, len, kRelease | kCoalesce);   // fails when it is one already
     uint64_t a = at, left = len;
     for (auto& [p, prot] : want) {
-        if (left > p.len && !split(a, p.len)) { const int e = report("cannot split", a, p.len); release(at, len); return e; }
+        if (left > p.len && !split(a, p.len)) { const int e = report("cannot split", a, p.len); punch(at, a - at); release_joined(at, len); return e; }
         if (const int e = fill(a, p, prot)) {
             punch(at, a - at);
-            release(at, len);
+            release_joined(at, len);
             return e;
         }
         a += p.len;
@@ -189,11 +187,12 @@ int64_t place(void* at, uint64_t len, const std::vector<std::pair<Piece, int>>& 
         const int e = fill_all((uint64_t)at, len, want, false);
         return e ? e : (int64_t)at;
     }
-    if (punch((uint64_t)at, len) != len) {   // holes: only whole free 64K units could be had
+    Spans made;
+    if (punch((uint64_t)at, len, &made) != len) {   // holes: only whole free 64K units could be had
         MEMORY_BASIC_INFORMATION m;
         if (VirtualQuery(at, &m, sizeof m) && m.State == MEM_FREE && m.RegionSize >= len &&
             api().alloc(GetCurrentProcess(), at, len, kReserve | kPlaceholder, PAGE_NOACCESS, nullptr, 0)) {
-        } else { release((uint64_t)at, len); return -ENOMEM; }
+        } else { release(made); return -ENOMEM; }
     }
     const int e = fill_all((uint64_t)at, len, want, true);
     return e ? e : (int64_t)at;
@@ -378,8 +377,9 @@ void* lx_mmap(void* at, size_t n, int prot, int flags, int fd, lx_off_t off) {
 int lx_munmap(void* p, size_t n) {
     if (!n || ((uintptr_t)p & (kPage - 1))) return ret(-EINVAL);
     Change c;
-    punch((uint64_t)p, up(n));
-    release((uint64_t)p, up(n));
+    Spans made;
+    punch((uint64_t)p, up(n), &made);
+    release(made);
     return 0;
 }
 int lx_mprotect(void* p, size_t n, int prot) {
