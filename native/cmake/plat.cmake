@@ -7,7 +7,7 @@ if (NOT APPLE)
     target_link_libraries(purplish_plat PUBLIC purplish_mbedtls PkgConfig::CURL PkgConfig::FFMPEG
         PkgConfig::SQLITE BZip2::BZip2 ZLIB::ZLIB nlohmann_json::nlohmann_json Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(purplish_plat PRIVATE -Wall -Wno-unused-parameter)
-    if (NOT ANDROID)
+    if (NOT ANDROID AND NOT WIN32)
         target_link_libraries(purplish_plat PUBLIC rt util)   # part of bionic
     endif()
 endif()
