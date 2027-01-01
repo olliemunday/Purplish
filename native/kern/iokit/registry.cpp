@@ -261,17 +261,17 @@ namespace {
 // Callers only take `mu` (a leaf lock), so send_async is safe from any thread, including one that
 // holds a module mutex the guest-side externalMethod path also takes, or Ipc::mu itself.
 struct AsyncSender {
-    struct Item { PortRef port; int32_t id; std::vector<uint8_t> body; };
+    struct Item { PortRef port; int32_t id; std::vector<uint8_t> body; bool must; };   // must: ignore the queue limit
     std::mutex mu;
     std::condition_variable cv;
     std::deque<Item> q;
     ipc::Ipc* ipc = nullptr;
     bool started = false;
     uint64_t sent = 0, dropped = 0;
-    void push(PortRef p, int32_t id, const void* b, size_t n) {
+    void push(PortRef p, int32_t id, const void* b, size_t n, bool must = false) {
         std::lock_guard<std::mutex> g(mu);
-        if (q.size() > 256) { dropped++; return; }
-        q.push_back({std::move(p), id, std::vector<uint8_t>((const uint8_t*)b, (const uint8_t*)b + n)});
+        if (q.size() > 256 && !must) { dropped++; return; }
+        q.push_back({std::move(p), id, std::vector<uint8_t>((const uint8_t*)b, (const uint8_t*)b + n), must});
 #ifdef IOS_USER_COOPERATIVE
         // S9: drain from a scheduler timer due now (clock 0 + when 0 = the current steady time).
         if (!started) { started = true; timerq::run_at(0, [] { return (uint64_t)0; }, [this](uint64_t) -> uint64_t { drain(); return 0; }); }
@@ -302,7 +302,7 @@ struct AsyncSender {
         bool full;
         {
             std::lock_guard<std::mutex> g(ipc->mu);
-            full = it.port->dead || it.port->queue.size() >= std::max<uint32_t>(it.port->qlimit, 1);
+            full = it.port->dead || (!it.must && it.port->queue.size() >= std::max<uint32_t>(it.port->qlimit, 1));
         }
         return !full && ipc->send_from_host(it.port, PORT_SEND, it.id, it.body.data(), it.body.size());
     }
@@ -322,6 +322,21 @@ struct AsyncSender {
 #endif
 };
 AsyncSender& async_sender() { static AsyncSender* s = new AsyncSender; return *s; }  // never destroyed
+
+// IOUserClient::sendAsyncResult64: OSNotificationHeader {size, type, reference[8]}, then IOAsyncCompletionContent
+// {result, args[]}. The reference and argument words are 64-bit for a 64-bit caller, else 32-bit.
+std::vector<uint8_t> async_completion_body(bool is64, const std::array<uint64_t, 8>& ref, int32_t result, const uint64_t* args, uint32_t n) {
+    std::vector<uint8_t> b;
+    auto u32 = [&](uint32_t v) { b.insert(b.end(), (const uint8_t*)&v, (const uint8_t*)&v + 4); };
+    auto word = [&](uint64_t v) { u32((uint32_t)v); if (is64) u32((uint32_t)(v >> 32)); };
+    n = std::min<uint32_t>(n, 16);
+    u32(4 + n * (is64 ? 8 : 4));
+    u32(150);   // kIOAsyncCompletionNotificationType
+    for (uint64_t v : ref) word(v);
+    u32((uint32_t)result);
+    for (uint32_t i = 0; i < n; i++) word(args[i]);
+    return b;
+}
 
 struct ExtraService { std::string name; std::vector<std::string> classes; std::string xml; std::vector<std::string> hidden_from; };
 std::vector<ExtraService>& extra_services() { static std::vector<ExtraService> v; return v; }
@@ -1960,6 +1975,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         simple(0);
         break;
     }
+    case 2866:    // io_connect_async_method(port desc: wake port; NDR, u32 count, u64 reference[count], then as 2865)
     case 2865: {  // io_connect_method
         // 32-bit iOS 4 layout (checked against the device trace, gfx/CONTRACTS.md "MIG framing"):
         // Request: NDR, selector, scalar_inputCnt, u64 scalar_input[cnt], inband_inputCnt, inband_input[round4],
@@ -1968,6 +1984,21 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         if (!conn || !conn->client) { simple(kIOReturnBadArgument); break; }
         uint32_t off = q.args_off();
         auto rd = [&](uint32_t o) { return m.u32(o); };
+        AsyncReply async;
+        if (m.id == 2866) {
+            uint32_t nref = rd(off);
+            Desc* d = q.desc(0);
+            if (nref > async.reference.size() || !d || !d->right.port) { simple(kIOReturnBadArgument); break; }
+            for (uint32_t i = 0; i < nref; i++) async.reference[i] = (uint64_t)rd(off + 4 + 8 * i) | ((uint64_t)rd(off + 8 + 8 * i) << 32);
+            off += 4 + 8 * nref;
+            async.send = [port = d->right.port, ipcp = &k_.ipc, is64 = sender.mem->is64](const std::array<uint64_t, 8>& ref, int32_t result,
+                                                                                         const uint64_t* args, uint32_t n) {
+                std::vector<uint8_t> b = async_completion_body(is64, ref, result, args, n);
+                auto& s = async_sender();
+                s.ipc = ipcp;
+                s.push(port, 53 /* kOSNotificationMessageID */, b.data(), b.size(), true);
+            };
+        }
         uint32_t selector = rd(off), nsin = std::min<uint32_t>(rd(off + 4), 16);
         if (perf::on) perf::set_call_key(perf::kKeyIokit | perf::intern(conn->service->name.c_str()) << 8 | (selector & 0xff));
         off += 8;
@@ -2018,8 +2049,10 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
             caller = f.host.get();
         }
         conn->client->caller = caller;
-        int kr = conn->client->externalMethod(selector, sin, nsin, bin.data(), bin.size(), sout, &nsout, bout.data(), &bout_size);
+        int kr = async ? conn->client->asyncMethod(std::move(async), selector, sin, nsin, bin.data(), bin.size(), sout, &nsout, bout.data(), &bout_size)
+                       : conn->client->externalMethod(selector, sin, nsin, bin.data(), bin.size(), sout, &nsout, bout.data(), &bout_size);
         conn->client->caller = nullptr;
+        if (m.id == 2866 && kr) fprintf(stderr, "[iokit] async method %u on %s -> 0x%x\n", selector, conn->service->name.c_str(), (uint32_t)kr);
         if (k_.trace) fprintf(stderr, "[iokit] connect_method(%s, sel %u, %u scalars in, %zu bytes in) -> 0x%x, %u scalars, %zu bytes\n",
                               conn->service->name.c_str(), selector, nsin, bin.size(), (uint32_t)kr, nsout, bout_size);
         if (kr) { simple(kr); break; }
@@ -2049,7 +2082,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         rep = r.build();
         break;
     }
-    case 2866: case 2872: {  // io_connect_async_method / method_var_output: not unpacked yet
+    case 2872: {  // io_connect_method_var_output: not unpacked yet
         fprintf(stderr, "[iokit] %s on %s -> kIOReturnUnsupported\n", k_.mig_name(m.id), conn ? conn->service->name.c_str() : "?");
         simple(kIOReturnUnsupported);
         break;

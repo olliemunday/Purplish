@@ -146,12 +146,12 @@ static const Device kDevices[] = {
     // 2 cores, 1.85 GHz, 3 MB L2), 1715 mAh. From the DT: compatible N71AP, pmu,d2255, audio-control,cs42l71 + cs35l19,
     // arm-io,s8000. AppleCS42L71Audio is confirmed by the 13G36 shared cache ("codecctl AppleCS42L71Audio dump"). GUESSES (not read
     // from the kernelcache; none for 13G36 here): AppleD2255PMUPowerSource (the AppleD<pmu,dNNNN>PMUPowerSource pattern), model number
-    // MKQJ2, dev_model N71DEV, L2 size; AppleVXD390 is the n51 PLACEHOLDER (A9 decode is not VXD). Speaker/Voice/
+    // MKQJ2, dev_model N71DEV, L2 size. AppleD5500 is the class the 13G36 decoder plugins (H264H8, MP4VH8) match. Speaker/Voice/
     // Reference audio_extra is the n51 PLACEHOLDER with the CS42L71 codec. hw.cpufamily CPUFAMILY_ARM_TWISTER 0x92fb37c8.
     // cpu_subtype 0 as n61 (the 64-bit rows never read it).
     {"n71ap", "N71AP", "iPhone8,1", "N71AP", "N71DEV", "MKQJ2", "B", "s8000", "RELEASE_ARM64_S8000",
      750, 1334, 2048, 3145728, "AppleD2255PMUPowerSource", 1715, nullptr,
-     "arm64", 0, 0x92fb37c8, 1850000000, "AppleCS42L71Audio", "AppleVXD390",
+     "arm64", 0, 0x92fb37c8, 1850000000, "AppleCS42L71Audio", "AppleD5500",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L71Audio:Voice:glob=ap2v/ap2d "
      "AppleCS42L71Audio:Reference:glob=ap2x", 2, "Codec", true, nullptr, true, false, true},
 };
