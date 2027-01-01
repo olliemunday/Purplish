@@ -47,6 +47,8 @@ struct DisplayCallbacks {
     std::function<void()> closed;  // window closed / app quitting
 };
 
+struct AppTurns;   // host/app_turns.h
+
 class Display {
 public:
     // headless = true: no window; frames are only kept for savePNG().
@@ -73,6 +75,8 @@ public:
     // The guest's sensor report interval (its HID services' ReportInterval; 0 = nobody listening). The iPhone app
     // runs each CoreMotion sensor only while the guest wants it, at that rate. sensor: 0 accel, 1 gyro, 2 compass.
     virtual void motionWanted(int sensor, uint32_t us) {}
+    // Another app (or the home screen) came to the front, and how it wants the device held. Any thread.
+    virtual void appInFront(const AppTurns&) {}
 };
 
 // Host apps (iPhone, Mac): CoreLocation -> gps::set_fix (host/location.mm).

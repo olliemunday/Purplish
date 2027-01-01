@@ -42,6 +42,7 @@
 #include "gfx/gpu_frame.h"
 #include "bio/mesa.h"
 #include "hid/hid.h"
+#include "host/app_turns.h"
 #include "host/display.h"
 #ifdef PURPLISH_SDL
 #include "host/display_sdl.h"
@@ -426,6 +427,34 @@ static uint64_t mapped_guest_pages(const mem::GuestMem& m) {
     for (uint8_t b : p) n += (b & mem::Mapped) != 0;
     return n;
 }
+// The bundle of the app on screen, "" for the home or lock screen. iOS 7+ puts it in jetsam's foreground band
+// (memorystatus_control); before that SpringBoard suspends the others, and the last one started is it.
+static std::string app_in_front(kern::Kernel& k, int os_major) {
+    std::string best;
+    int best_pid = 0;
+    std::lock_guard<std::mutex> g(k.ipc.mu);
+    for (auto& tp : k.tasks) {
+        const size_t cut = tp->exe.rfind('/');
+        if (tp->zombie || tp->exiting || tp->pid_suspended || tp->pid < best_pid || cut == std::string::npos) continue;
+        const std::string dir = tp->exe.substr(0, cut);
+        if (dir.size() < 4 || dir.compare(dir.size() - 4, 4, ".app")) continue;
+        const bool user = dir.find("/mobile/Applications/") != std::string::npos || dir.find("/Bundle/Application/") != std::string::npos;
+        if (!user && dir.rfind("/Applications/", 0)) continue;
+        if (os_major >= 7 ? tp->jetsam_prio != 10 : !user) continue;
+        best = dir, best_pid = tp->pid;
+    }
+    return best;
+}
+static host::AppTurns app_turns(const std::string& root, const std::string& overlay, const std::string& bundle) {
+    char* text = nullptr;
+    size_t n = 0;
+    plat::plist::Value v;
+    if (purplish_fs_read(root.c_str(), overlay.c_str(), (bundle + "/Info.plist").c_str(), 4 << 20, &text, &n)) return {};
+    const bool ok = plat::plist::parse(text, n, &v);
+    purplish_fs_free(text);
+    return ok ? host::turns_of(v) : host::AppTurns{};
+}
+
 #ifdef IOSUSER_SOFTMEM
 // Soft-table memory: no host page per guest page to query, so report guest mapped pages per live task
 // plus the global frame pool (the real private memory) and the host footprint.
@@ -1504,6 +1533,7 @@ int main(int argc, char** argv) {
         int png_n = 0;
         auto touch = [&](hid::Phase p, int x, int y) { hidDev->touch(p, x, y); };
         unsigned intervalTick = 0;
+        std::string front = "?", front_seen = "?";
         bool motionOn = false;   // script `motion`: resend the held sample every glue tick (50 Hz)
         float motionV[9] = {};
         // N fingers moving together from (x0,y0) to (x1,y1) each over ms: one HID frame per step.
@@ -1543,6 +1573,17 @@ int main(int argc, char** argv) {
                     hidDev->setReportInterval(s, us);
                     disp->motionWanted((int)s, us);   // iPhone app: run that CoreMotion sensor only while wanted
                 }
+            }
+            if (intervalTick % 10 == 0) {   // 0.2 s; twice the same, as bands change one by one
+                std::string now = app_in_front(k, atoi(profile::os().version));
+                if (now == front_seen && now != front) {
+                    front = now;
+                    host::AppTurns t = host::home_screen_turns();
+                    if (!front.empty()) t = app_turns(root, overlay, front);
+                    fprintf(stderr, "[front] %s: turns 0x%x first %d\n", front.empty() ? "home screen" : front.c_str(), t.can, t.first);
+                    disp->appInFront(t);
+                }
+                front_seen = std::move(now);
             }
             if (motionOn) {
                 hidDev->motion(hid::Sensor::Accel, motionV[0], motionV[1], motionV[2]);
