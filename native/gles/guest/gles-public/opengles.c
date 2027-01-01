@@ -1716,7 +1716,7 @@ FE_UNUSED(GLCSetProfilerStorage)
 FE_UNUSED(GLCSetCompilationPerformanceCallback)   /* 7.x */
 
 typedef signed char BOOL;
-typedef unsigned NSUInteger;
+typedef unsigned long NSUInteger;   /* 64-bit on arm64: it places the stack arguments of texImageIOSurface: */
 @class NSString;
 
 __attribute__((objc_root_class))
