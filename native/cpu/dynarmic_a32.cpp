@@ -734,6 +734,9 @@ static bool host_has_lse() {
 }
 
 static bool share_enabled() {
+#if !defined(__aarch64__)
+    return false;   // shared code spaces are the arm64 backend's; the x64 one has a cache per Jit
+#endif
     static const bool on = [] {
         // Default on everywhere. Per-thread code caches made every new guest thread recompile all the code it ran:
         // ~6-9 ms on its first pass through a cold path, long enough to open real lock-order races in guest code
@@ -801,7 +804,9 @@ void DynarmicA32::setup(mem::GuestMem& m) {
         cfg.callbacks = this;
         cfg.coprocessors[15] = cp15_;
         jit_ = new_jit(cfg);
-        if (cfg.page_table) jit_->SetPageTable(cfg.page_table);
+#if defined(__aarch64__)
+        if (cfg.page_table) jit_->SetPageTable(cfg.page_table);   // x64 takes it from cfg
+#endif
         return;
     }
     std::shared_ptr<TaskShared> ts;

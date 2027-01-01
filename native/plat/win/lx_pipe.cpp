@@ -582,6 +582,7 @@ struct UnixSock : Obj, SockOps {
     int64_t ioctl(unsigned long req, void* arg) override {
         if (req != FIONREAD && req != SIOCOUTQ) return Obj::ioctl(req, arg);
         HoldShared g(g_ux);
+        if (c->state == Core::Listening) return -EINVAL;   // kqueue.cpp tells listeners by this
         if (req == FIONREAD) *(int*)arg = (int)(stream ? c->bytes : c->in.empty() ? 0 : c->in.front().data.size());
         else *(int*)arg = stream && c->peer ? (int)c->peer->bytes : 0;
         return 0;

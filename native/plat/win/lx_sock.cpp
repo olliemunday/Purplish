@@ -214,7 +214,7 @@ struct InetSock : Obj, SockOps {
             if (state == Connecting) ask();
             if (state == Connected) return -EISCONN;
             if (state == Connecting) return -EALREADY;
-            if (state == Listening) return -EINVAL;
+            if (state == Listening) return -EINVAL;   // kqueue.cpp tells listeners by this
         }
         if (any_addr(w)) make_loopback(w);
         DWORD got;
@@ -732,6 +732,7 @@ struct InetSock : Obj, SockOps {
     }
     int64_t ioctl(unsigned long req, void* arg) override {
         if (req == FIONREAD) {
+            if (state == Listening) return -EINVAL;   // kqueue.cpp tells listeners by this
             u_long n = 0;
             if (state != Idle || !stream) ioctlsocket(s, W_FIONREAD, &n);
             *(int*)arg = (int)std::min<u_long>(n, 0x7fffffff);
