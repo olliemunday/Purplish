@@ -3,6 +3,7 @@
 // Display clients (AppleCLCD, IOCoreSurfaceRoot) are plugged in by registering a factory
 // for the service class (the gfx/ module provides the real ones; stubs live in registry.cpp).
 #pragma once
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -67,11 +68,28 @@ struct UserClientHost {
     std::function<void(uint32_t msg_type, const void* arg, size_t n)> send_interest_held;
 };
 
+// Where an IOConnectCallAsync*Method caller wants its completions: the wake port and the reference words it sent.
+// complete() queues one kOSNotificationMessageID message {result, args} to it. Unlike send_async it is never
+// dropped (xnu's sendAsyncResult64 doesn't honour the queue limit either), and completions keep their order.
+// Same locking rules as send_async. The object may outlive the connection.
+struct AsyncReply {
+    // kIOAsyncCalloutFuncIndex 1, kIOAsyncCalloutRefconIndex 2. Some clients pass these two as method input and leave
+    // the reference zero (xnu: the driver calls setAsyncReference64), so the handler may fill them in.
+    std::array<uint64_t, 8> reference{};
+    std::function<void(const std::array<uint64_t, 8>& reference, int32_t result, const uint64_t* args, uint32_t n)> send;
+    void complete(int32_t result, const uint64_t* args, uint32_t n) const { send(reference, result, args, n); }   // at most 16 args
+    explicit operator bool() const { return (bool)send; }
+};
+
 struct UserClient {
     virtual ~UserClient() = default;
     virtual int externalMethod(uint32_t selector, const uint64_t* scalarIn, uint32_t nScalarIn, const void* structIn,
                                size_t structInSize, uint64_t* scalarOut, uint32_t* nScalarOut, void* structOut,
                                size_t* structOutSize) = 0;
+    // The same through io_connect_async_method. Keep `reply` for as long as completions are due.
+    virtual int asyncMethod(AsyncReply reply, uint32_t selector, const uint64_t* scalarIn, uint32_t nScalarIn, const void* structIn,
+                            size_t structInSize, uint64_t* scalarOut, uint32_t* nScalarOut, void* structOut,
+                            size_t* structOutSize) { return kIOReturnUnsupported; }
     // Map memory type `type` into the guest: set *addr (guest address) and *size.
     virtual int mapMemory(uint32_t type, uint32_t* addr, uint32_t* size) { return kIOReturnUnsupported; }
     virtual void setNotificationPort(uint32_t type) {}

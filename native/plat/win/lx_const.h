@@ -1,0 +1,833 @@
+// Linux (asm-generic) numbers for the POSIX layer. Written by hand-kept table in gen_const.py; do not edit.
+#pragma once
+// fcntl
+#undef O_RDONLY
+#define O_RDONLY 0
+#undef O_WRONLY
+#define O_WRONLY 1
+#undef O_RDWR
+#define O_RDWR 2
+#undef O_ACCMODE
+#define O_ACCMODE 3
+#undef O_CREAT
+#define O_CREAT 0100
+#undef O_EXCL
+#define O_EXCL 0200
+#undef O_NOCTTY
+#define O_NOCTTY 0400
+#undef O_TRUNC
+#define O_TRUNC 01000
+#undef O_APPEND
+#define O_APPEND 02000
+#undef O_NONBLOCK
+#define O_NONBLOCK 04000
+#undef O_NDELAY
+#define O_NDELAY 04000
+#undef O_DSYNC
+#define O_DSYNC 010000
+#undef O_SYNC
+#define O_SYNC 04010000
+#undef O_RSYNC
+#define O_RSYNC 04010000
+#undef O_ASYNC
+#define O_ASYNC 020000
+#undef O_DIRECT
+#define O_DIRECT 040000
+#undef O_LARGEFILE
+#define O_LARGEFILE 0100000
+#undef O_DIRECTORY
+#define O_DIRECTORY 0200000
+#undef O_NOFOLLOW
+#define O_NOFOLLOW 0400000
+#undef O_CLOEXEC
+#define O_CLOEXEC 02000000
+#undef O_PATH
+#define O_PATH 010000000
+#undef F_DUPFD
+#define F_DUPFD 0
+#undef F_GETFD
+#define F_GETFD 1
+#undef F_SETFD
+#define F_SETFD 2
+#undef F_GETFL
+#define F_GETFL 3
+#undef F_SETFL
+#define F_SETFL 4
+#undef F_GETLK
+#define F_GETLK 5
+#undef F_SETLK
+#define F_SETLK 6
+#undef F_SETLKW
+#define F_SETLKW 7
+#undef F_SETOWN
+#define F_SETOWN 8
+#undef F_GETOWN
+#define F_GETOWN 9
+#undef F_OFD_GETLK
+#define F_OFD_GETLK 36
+#undef F_OFD_SETLK
+#define F_OFD_SETLK 37
+#undef F_OFD_SETLKW
+#define F_OFD_SETLKW 38
+#undef F_DUPFD_CLOEXEC
+#define F_DUPFD_CLOEXEC 1030
+#undef F_SETPIPE_SZ
+#define F_SETPIPE_SZ 1031
+#undef F_GETPIPE_SZ
+#define F_GETPIPE_SZ 1032
+#undef FD_CLOEXEC
+#define FD_CLOEXEC 1
+#undef F_RDLCK
+#define F_RDLCK 0
+#undef F_WRLCK
+#define F_WRLCK 1
+#undef F_UNLCK
+#define F_UNLCK 2
+#undef AT_FDCWD
+#define AT_FDCWD (-100)
+#undef AT_SYMLINK_NOFOLLOW
+#define AT_SYMLINK_NOFOLLOW 0x100
+#undef AT_REMOVEDIR
+#define AT_REMOVEDIR 0x200
+#undef AT_EACCESS
+#define AT_EACCESS 0x200
+#undef AT_SYMLINK_FOLLOW
+#define AT_SYMLINK_FOLLOW 0x400
+#undef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#undef LOCK_SH
+#define LOCK_SH 1
+#undef LOCK_EX
+#define LOCK_EX 2
+#undef LOCK_NB
+#define LOCK_NB 4
+#undef LOCK_UN
+#define LOCK_UN 8
+#undef SEEK_DATA
+#define SEEK_DATA 3
+#undef SEEK_HOLE
+#define SEEK_HOLE 4
+#undef F_OK
+#define F_OK 0
+#undef X_OK
+#define X_OK 1
+#undef W_OK
+#define W_OK 2
+#undef R_OK
+#define R_OK 4
+#undef FALLOC_FL_KEEP_SIZE
+#define FALLOC_FL_KEEP_SIZE 1
+#undef FALLOC_FL_PUNCH_HOLE
+#define FALLOC_FL_PUNCH_HOLE 2
+#undef POSIX_FADV_NORMAL
+#define POSIX_FADV_NORMAL 0
+#undef POSIX_FADV_RANDOM
+#define POSIX_FADV_RANDOM 1
+#undef POSIX_FADV_SEQUENTIAL
+#define POSIX_FADV_SEQUENTIAL 2
+#undef POSIX_FADV_WILLNEED
+#define POSIX_FADV_WILLNEED 3
+#undef POSIX_FADV_DONTNEED
+#define POSIX_FADV_DONTNEED 4
+// stat
+#undef S_IFMT
+#define S_IFMT 0170000
+#undef S_IFSOCK
+#define S_IFSOCK 0140000
+#undef S_IFLNK
+#define S_IFLNK 0120000
+#undef S_IFREG
+#define S_IFREG 0100000
+#undef S_IFBLK
+#define S_IFBLK 0060000
+#undef S_IFDIR
+#define S_IFDIR 0040000
+#undef S_IFCHR
+#define S_IFCHR 0020000
+#undef S_IFIFO
+#define S_IFIFO 0010000
+#undef S_ISUID
+#define S_ISUID 04000
+#undef S_ISGID
+#define S_ISGID 02000
+#undef S_ISVTX
+#define S_ISVTX 01000
+#undef S_IRWXU
+#define S_IRWXU 0700
+#undef S_IRUSR
+#define S_IRUSR 0400
+#undef S_IWUSR
+#define S_IWUSR 0200
+#undef S_IXUSR
+#define S_IXUSR 0100
+#undef S_IRWXG
+#define S_IRWXG 070
+#undef S_IRGRP
+#define S_IRGRP 040
+#undef S_IWGRP
+#define S_IWGRP 020
+#undef S_IXGRP
+#define S_IXGRP 010
+#undef S_IRWXO
+#define S_IRWXO 07
+#undef S_IROTH
+#define S_IROTH 04
+#undef S_IWOTH
+#define S_IWOTH 02
+#undef S_IXOTH
+#define S_IXOTH 01
+#undef UTIME_NOW
+#define UTIME_NOW 0x3fffffff
+#undef UTIME_OMIT
+#define UTIME_OMIT 0x3ffffffe
+#undef STATX_BTIME
+#define STATX_BTIME 0x800
+#undef STATX_BASIC_STATS
+#define STATX_BASIC_STATS 0x7ff
+#undef DT_UNKNOWN
+#define DT_UNKNOWN 0
+#undef DT_FIFO
+#define DT_FIFO 1
+#undef DT_CHR
+#define DT_CHR 2
+#undef DT_DIR
+#define DT_DIR 4
+#undef DT_BLK
+#define DT_BLK 6
+#undef DT_REG
+#define DT_REG 8
+#undef DT_LNK
+#define DT_LNK 10
+#undef DT_SOCK
+#define DT_SOCK 12
+// mman
+#undef PROT_NONE
+#define PROT_NONE 0
+#undef PROT_READ
+#define PROT_READ 1
+#undef PROT_WRITE
+#define PROT_WRITE 2
+#undef PROT_EXEC
+#define PROT_EXEC 4
+#undef MAP_SHARED
+#define MAP_SHARED 1
+#undef MAP_PRIVATE
+#define MAP_PRIVATE 2
+#undef MAP_FIXED
+#define MAP_FIXED 0x10
+#undef MAP_ANONYMOUS
+#define MAP_ANONYMOUS 0x20
+#undef MAP_ANON
+#define MAP_ANON 0x20
+#undef MAP_NORESERVE
+#define MAP_NORESERVE 0x4000
+#undef MAP_POPULATE
+#define MAP_POPULATE 0x8000
+#undef MAP_STACK
+#define MAP_STACK 0x20000
+#undef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#undef MAP_FAILED
+#define MAP_FAILED ((void*)-1)
+#undef MADV_NORMAL
+#define MADV_NORMAL 0
+#undef MADV_RANDOM
+#define MADV_RANDOM 1
+#undef MADV_SEQUENTIAL
+#define MADV_SEQUENTIAL 2
+#undef MADV_WILLNEED
+#define MADV_WILLNEED 3
+#undef MADV_DONTNEED
+#define MADV_DONTNEED 4
+#undef MADV_FREE
+#define MADV_FREE 8
+#undef MADV_REMOVE
+#define MADV_REMOVE 9
+#undef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 14
+#undef MADV_NOHUGEPAGE
+#define MADV_NOHUGEPAGE 15
+#undef MADV_DONTDUMP
+#define MADV_DONTDUMP 16
+#undef MADV_COLD
+#define MADV_COLD 20
+#undef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#undef MS_ASYNC
+#define MS_ASYNC 1
+#undef MS_INVALIDATE
+#define MS_INVALIDATE 2
+#undef MS_SYNC
+#define MS_SYNC 4
+#undef MFD_CLOEXEC
+#define MFD_CLOEXEC 1
+#undef MREMAP_MAYMOVE
+#define MREMAP_MAYMOVE 1
+#undef MREMAP_FIXED
+#define MREMAP_FIXED 2
+// sockets
+#undef AF_UNSPEC
+#define AF_UNSPEC 0
+#undef AF_UNIX
+#define AF_UNIX 1
+#undef AF_LOCAL
+#define AF_LOCAL 1
+#undef AF_INET
+#define AF_INET 2
+#undef AF_INET6
+#define AF_INET6 10
+#undef AF_NETLINK
+#define AF_NETLINK 16
+#undef AF_PACKET
+#define AF_PACKET 17
+#undef PF_UNSPEC
+#define PF_UNSPEC 0
+#undef PF_UNIX
+#define PF_UNIX 1
+#undef PF_LOCAL
+#define PF_LOCAL 1
+#undef PF_INET
+#define PF_INET 2
+#undef PF_INET6
+#define PF_INET6 10
+#undef SOCK_STREAM
+#define SOCK_STREAM 1
+#undef SOCK_DGRAM
+#define SOCK_DGRAM 2
+#undef SOCK_RAW
+#define SOCK_RAW 3
+#undef SOCK_RDM
+#define SOCK_RDM 4
+#undef SOCK_SEQPACKET
+#define SOCK_SEQPACKET 5
+#undef SOCK_CLOEXEC
+#define SOCK_CLOEXEC 02000000
+#undef SOCK_NONBLOCK
+#define SOCK_NONBLOCK 04000
+#undef SOMAXCONN
+#define SOMAXCONN 4096
+#undef SOL_SOCKET
+#define SOL_SOCKET 1
+#undef SO_DEBUG
+#define SO_DEBUG 1
+#undef SO_REUSEADDR
+#define SO_REUSEADDR 2
+#undef SO_TYPE
+#define SO_TYPE 3
+#undef SO_ERROR
+#define SO_ERROR 4
+#undef SO_DONTROUTE
+#define SO_DONTROUTE 5
+#undef SO_BROADCAST
+#define SO_BROADCAST 6
+#undef SO_SNDBUF
+#define SO_SNDBUF 7
+#undef SO_RCVBUF
+#define SO_RCVBUF 8
+#undef SO_KEEPALIVE
+#define SO_KEEPALIVE 9
+#undef SO_OOBINLINE
+#define SO_OOBINLINE 10
+#undef SO_LINGER
+#define SO_LINGER 13
+#undef SO_REUSEPORT
+#define SO_REUSEPORT 15
+#undef SO_PASSCRED
+#define SO_PASSCRED 16
+#undef SO_PEERCRED
+#define SO_PEERCRED 17
+#undef SO_RCVLOWAT
+#define SO_RCVLOWAT 18
+#undef SO_SNDLOWAT
+#define SO_SNDLOWAT 19
+#undef SO_RCVTIMEO
+#define SO_RCVTIMEO 20
+#undef SO_SNDTIMEO
+#define SO_SNDTIMEO 21
+#undef SO_BINDTODEVICE
+#define SO_BINDTODEVICE 25
+#undef SO_ATTACH_FILTER
+#define SO_ATTACH_FILTER 26
+#undef SO_TIMESTAMP
+#define SO_TIMESTAMP 29
+#undef SO_ACCEPTCONN
+#define SO_ACCEPTCONN 30
+#undef SO_PROTOCOL
+#define SO_PROTOCOL 38
+#undef SO_DOMAIN
+#define SO_DOMAIN 39
+#undef SCM_RIGHTS
+#define SCM_RIGHTS 1
+#undef SCM_CREDENTIALS
+#define SCM_CREDENTIALS 2
+#undef SCM_TIMESTAMP
+#define SCM_TIMESTAMP 29
+#undef MSG_OOB
+#define MSG_OOB 1
+#undef MSG_PEEK
+#define MSG_PEEK 2
+#undef MSG_DONTROUTE
+#define MSG_DONTROUTE 4
+#undef MSG_CTRUNC
+#define MSG_CTRUNC 8
+#undef MSG_TRUNC
+#define MSG_TRUNC 0x20
+#undef MSG_DONTWAIT
+#define MSG_DONTWAIT 0x40
+#undef MSG_EOR
+#define MSG_EOR 0x80
+#undef MSG_WAITALL
+#define MSG_WAITALL 0x100
+#undef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0x4000
+#undef MSG_CMSG_CLOEXEC
+#define MSG_CMSG_CLOEXEC 0x40000000
+#undef SHUT_RD
+#define SHUT_RD 0
+#undef SHUT_WR
+#define SHUT_WR 1
+#undef SHUT_RDWR
+#define SHUT_RDWR 2
+#undef IPPROTO_IP
+#define IPPROTO_IP 0
+#undef IPPROTO_ICMP
+#define IPPROTO_ICMP 1
+#undef IPPROTO_IGMP
+#define IPPROTO_IGMP 2
+#undef IPPROTO_TCP
+#define IPPROTO_TCP 6
+#undef IPPROTO_UDP
+#define IPPROTO_UDP 17
+#undef IPPROTO_IPV6
+#define IPPROTO_IPV6 41
+#undef IPPROTO_ICMPV6
+#define IPPROTO_ICMPV6 58
+#undef IPPROTO_RAW
+#define IPPROTO_RAW 255
+#undef IP_TOS
+#define IP_TOS 1
+#undef IP_TTL
+#define IP_TTL 2
+#undef IP_HDRINCL
+#define IP_HDRINCL 3
+#undef IP_OPTIONS
+#define IP_OPTIONS 4
+#undef IP_RECVOPTS
+#define IP_RECVOPTS 6
+#undef IP_PKTINFO
+#define IP_PKTINFO 8
+#undef IP_RECVTTL
+#define IP_RECVTTL 12
+#undef IP_ORIGDSTADDR
+#define IP_ORIGDSTADDR 20
+#undef IP_RECVORIGDSTADDR
+#define IP_RECVORIGDSTADDR 20
+#undef IP_MULTICAST_IF
+#define IP_MULTICAST_IF 32
+#undef IP_MULTICAST_TTL
+#define IP_MULTICAST_TTL 33
+#undef IP_MULTICAST_LOOP
+#define IP_MULTICAST_LOOP 34
+#undef IP_ADD_MEMBERSHIP
+#define IP_ADD_MEMBERSHIP 35
+#undef IP_DROP_MEMBERSHIP
+#define IP_DROP_MEMBERSHIP 36
+#undef IPV6_2292PKTINFO
+#define IPV6_2292PKTINFO 2
+#undef IPV6_2292HOPLIMIT
+#define IPV6_2292HOPLIMIT 8
+#undef IPV6_UNICAST_HOPS
+#define IPV6_UNICAST_HOPS 16
+#undef IPV6_MULTICAST_IF
+#define IPV6_MULTICAST_IF 17
+#undef IPV6_MULTICAST_HOPS
+#define IPV6_MULTICAST_HOPS 18
+#undef IPV6_MULTICAST_LOOP
+#define IPV6_MULTICAST_LOOP 19
+#undef IPV6_ADD_MEMBERSHIP
+#define IPV6_ADD_MEMBERSHIP 20
+#undef IPV6_JOIN_GROUP
+#define IPV6_JOIN_GROUP 20
+#undef IPV6_DROP_MEMBERSHIP
+#define IPV6_DROP_MEMBERSHIP 21
+#undef IPV6_LEAVE_GROUP
+#define IPV6_LEAVE_GROUP 21
+#undef IPV6_V6ONLY
+#define IPV6_V6ONLY 26
+#undef IPV6_RECVPKTINFO
+#define IPV6_RECVPKTINFO 49
+#undef IPV6_PKTINFO
+#define IPV6_PKTINFO 50
+#undef IPV6_RECVHOPLIMIT
+#define IPV6_RECVHOPLIMIT 51
+#undef IPV6_HOPLIMIT
+#define IPV6_HOPLIMIT 52
+#undef IPV6_RECVTCLASS
+#define IPV6_RECVTCLASS 66
+#undef IPV6_TCLASS
+#define IPV6_TCLASS 67
+#undef TCP_NODELAY
+#define TCP_NODELAY 1
+#undef TCP_MAXSEG
+#define TCP_MAXSEG 2
+#undef TCP_CORK
+#define TCP_CORK 3
+#undef TCP_KEEPIDLE
+#define TCP_KEEPIDLE 4
+#undef TCP_KEEPINTVL
+#define TCP_KEEPINTVL 5
+#undef TCP_KEEPCNT
+#define TCP_KEEPCNT 6
+#undef TCP_INFO
+#define TCP_INFO 11
+#undef TCP_USER_TIMEOUT
+#define TCP_USER_TIMEOUT 18
+#undef TCP_FASTOPEN
+#define TCP_FASTOPEN 23
+#undef TCP_ESTABLISHED
+#define TCP_ESTABLISHED 1
+#undef TCP_SYN_SENT
+#define TCP_SYN_SENT 2
+#undef TCP_SYN_RECV
+#define TCP_SYN_RECV 3
+#undef TCP_FIN_WAIT1
+#define TCP_FIN_WAIT1 4
+#undef TCP_FIN_WAIT2
+#define TCP_FIN_WAIT2 5
+#undef TCP_TIME_WAIT
+#define TCP_TIME_WAIT 6
+#undef TCP_CLOSE
+#define TCP_CLOSE 7
+#undef TCP_CLOSE_WAIT
+#define TCP_CLOSE_WAIT 8
+#undef TCP_LAST_ACK
+#define TCP_LAST_ACK 9
+#undef TCP_LISTEN
+#define TCP_LISTEN 10
+#undef TCP_CLOSING
+#define TCP_CLOSING 11
+#undef INADDR_ANY
+#define INADDR_ANY 0u
+#undef INADDR_LOOPBACK
+#define INADDR_LOOPBACK 0x7f000001u
+#undef INADDR_BROADCAST
+#define INADDR_BROADCAST 0xffffffffu
+#undef INADDR_NONE
+#define INADDR_NONE 0xffffffffu
+#undef INET_ADDRSTRLEN
+#define INET_ADDRSTRLEN 16
+#undef INET6_ADDRSTRLEN
+#define INET6_ADDRSTRLEN 46
+#undef IFF_UP
+#define IFF_UP 1
+#undef IFF_BROADCAST
+#define IFF_BROADCAST 2
+#undef IFF_LOOPBACK
+#define IFF_LOOPBACK 8
+#undef IFF_RUNNING
+#define IFF_RUNNING 0x40
+#undef IFF_MULTICAST
+#define IFF_MULTICAST 0x1000
+#undef IFNAMSIZ
+#define IFNAMSIZ 16
+#undef IF_NAMESIZE
+#define IF_NAMESIZE 16
+// poll
+#undef POLLIN
+#define POLLIN 1
+#undef POLLPRI
+#define POLLPRI 2
+#undef POLLOUT
+#define POLLOUT 4
+#undef POLLERR
+#define POLLERR 8
+#undef POLLHUP
+#define POLLHUP 0x10
+#undef POLLNVAL
+#define POLLNVAL 0x20
+#undef POLLRDNORM
+#define POLLRDNORM 0x40
+#undef POLLRDBAND
+#define POLLRDBAND 0x80
+#undef POLLWRNORM
+#define POLLWRNORM 0x100
+#undef POLLWRBAND
+#define POLLWRBAND 0x200
+#undef POLLRDHUP
+#define POLLRDHUP 0x2000
+#undef EPOLLIN
+#define EPOLLIN 1u
+#undef EPOLLPRI
+#define EPOLLPRI 2u
+#undef EPOLLOUT
+#define EPOLLOUT 4u
+#undef EPOLLERR
+#define EPOLLERR 8u
+#undef EPOLLHUP
+#define EPOLLHUP 0x10u
+#undef EPOLLRDNORM
+#define EPOLLRDNORM 0x40u
+#undef EPOLLRDBAND
+#define EPOLLRDBAND 0x80u
+#undef EPOLLWRNORM
+#define EPOLLWRNORM 0x100u
+#undef EPOLLWRBAND
+#define EPOLLWRBAND 0x200u
+#undef EPOLLRDHUP
+#define EPOLLRDHUP 0x2000u
+#undef EPOLLONESHOT
+#define EPOLLONESHOT (1u<<30)
+#undef EPOLLET
+#define EPOLLET (1u<<31)
+#undef EPOLL_CLOEXEC
+#define EPOLL_CLOEXEC 02000000
+#undef EPOLL_CTL_ADD
+#define EPOLL_CTL_ADD 1
+#undef EPOLL_CTL_DEL
+#define EPOLL_CTL_DEL 2
+#undef EPOLL_CTL_MOD
+#define EPOLL_CTL_MOD 3
+#undef EFD_CLOEXEC
+#define EFD_CLOEXEC 02000000
+#undef EFD_NONBLOCK
+#define EFD_NONBLOCK 04000
+#undef EFD_SEMAPHORE
+#define EFD_SEMAPHORE 1
+#undef TFD_CLOEXEC
+#define TFD_CLOEXEC 02000000
+#undef TFD_NONBLOCK
+#define TFD_NONBLOCK 04000
+#undef TFD_TIMER_ABSTIME
+#define TFD_TIMER_ABSTIME 1
+#undef IN_ACCESS
+#define IN_ACCESS 1
+#undef IN_MODIFY
+#define IN_MODIFY 2
+#undef IN_ATTRIB
+#define IN_ATTRIB 4
+#undef IN_CLOSE_WRITE
+#define IN_CLOSE_WRITE 8
+#undef IN_CLOSE_NOWRITE
+#define IN_CLOSE_NOWRITE 0x10
+#undef IN_OPEN
+#define IN_OPEN 0x20
+#undef IN_MOVED_FROM
+#define IN_MOVED_FROM 0x40
+#undef IN_MOVED_TO
+#define IN_MOVED_TO 0x80
+#undef IN_CREATE
+#define IN_CREATE 0x100
+#undef IN_DELETE
+#define IN_DELETE 0x200
+#undef IN_DELETE_SELF
+#define IN_DELETE_SELF 0x400
+#undef IN_MOVE_SELF
+#define IN_MOVE_SELF 0x800
+#undef IN_UNMOUNT
+#define IN_UNMOUNT 0x2000
+#undef IN_Q_OVERFLOW
+#define IN_Q_OVERFLOW 0x4000
+#undef IN_IGNORED
+#define IN_IGNORED 0x8000
+#undef IN_ONLYDIR
+#define IN_ONLYDIR 0x1000000
+#undef IN_DONT_FOLLOW
+#define IN_DONT_FOLLOW 0x2000000
+#undef IN_MASK_ADD
+#define IN_MASK_ADD 0x20000000
+#undef IN_ISDIR
+#define IN_ISDIR 0x40000000
+#undef IN_ONESHOT
+#define IN_ONESHOT 0x80000000u
+#undef IN_CLOEXEC
+#define IN_CLOEXEC 02000000
+#undef IN_NONBLOCK
+#define IN_NONBLOCK 04000
+// ioctl
+#undef FIONREAD
+#define FIONREAD 0x541B
+#undef FIONBIO
+#define FIONBIO 0x5421
+#undef FIONCLEX
+#define FIONCLEX 0x5450
+#undef FIOCLEX
+#define FIOCLEX 0x5451
+#undef FIOASYNC
+#define FIOASYNC 0x5452
+#undef TIOCOUTQ
+#define TIOCOUTQ 0x5411
+#undef SIOCOUTQ
+#define SIOCOUTQ 0x5411
+#undef TIOCGWINSZ
+#define TIOCGWINSZ 0x5413
+#undef TIOCSWINSZ
+#define TIOCSWINSZ 0x5414
+#undef TCGETS
+#define TCGETS 0x5401
+#undef SIOCGIFCONF
+#define SIOCGIFCONF 0x8912
+#undef SIOCGIFFLAGS
+#define SIOCGIFFLAGS 0x8913
+#undef SIOCGIFADDR
+#define SIOCGIFADDR 0x8915
+#undef SIOCGIFBRDADDR
+#define SIOCGIFBRDADDR 0x8919
+#undef SIOCGIFNETMASK
+#define SIOCGIFNETMASK 0x891b
+#undef SIOCGIFMTU
+#define SIOCGIFMTU 0x8921
+// xattr, rename, misc
+#undef XATTR_CREATE
+#define XATTR_CREATE 1
+#undef XATTR_REPLACE
+#define XATTR_REPLACE 2
+#undef RENAME_NOREPLACE
+#define RENAME_NOREPLACE 1
+#undef RENAME_EXCHANGE
+#define RENAME_EXCHANGE 2
+#undef RLIMIT_CPU
+#define RLIMIT_CPU 0
+#undef RLIMIT_FSIZE
+#define RLIMIT_FSIZE 1
+#undef RLIMIT_DATA
+#define RLIMIT_DATA 2
+#undef RLIMIT_STACK
+#define RLIMIT_STACK 3
+#undef RLIMIT_CORE
+#define RLIMIT_CORE 4
+#undef RLIMIT_RSS
+#define RLIMIT_RSS 5
+#undef RLIMIT_NPROC
+#define RLIMIT_NPROC 6
+#undef RLIMIT_NOFILE
+#define RLIMIT_NOFILE 7
+#undef RLIMIT_MEMLOCK
+#define RLIMIT_MEMLOCK 8
+#undef RLIMIT_AS
+#define RLIMIT_AS 9
+#undef RLIM_INFINITY
+#define RLIM_INFINITY (~0ull)
+#undef RUSAGE_SELF
+#define RUSAGE_SELF 0
+#undef RUSAGE_CHILDREN
+#define RUSAGE_CHILDREN (-1)
+#undef RUSAGE_THREAD
+#define RUSAGE_THREAD 1
+#undef PRIO_PROCESS
+#define PRIO_PROCESS 0
+#undef PRIO_PGRP
+#define PRIO_PGRP 1
+#undef PRIO_USER
+#define PRIO_USER 2
+#undef WNOHANG
+#define WNOHANG 1
+#undef WUNTRACED
+#define WUNTRACED 2
+#undef PR_SET_PDEATHSIG
+#define PR_SET_PDEATHSIG 1
+#undef PR_SET_NAME
+#define PR_SET_NAME 15
+#undef PR_SET_TIMERSLACK
+#define PR_SET_TIMERSLACK 29
+#undef _SC_CLK_TCK
+#define _SC_CLK_TCK 2
+#undef _SC_OPEN_MAX
+#define _SC_OPEN_MAX 4
+#undef _SC_PAGESIZE
+#define _SC_PAGESIZE 30
+#undef _SC_PAGE_SIZE
+#define _SC_PAGE_SIZE 30
+#undef _SC_NPROCESSORS_CONF
+#define _SC_NPROCESSORS_CONF 83
+#undef _SC_NPROCESSORS_ONLN
+#define _SC_NPROCESSORS_ONLN 84
+#undef _SC_PHYS_PAGES
+#define _SC_PHYS_PAGES 85
+#undef _SC_AVPHYS_PAGES
+#define _SC_AVPHYS_PAGES 86
+#undef RTLD_LAZY
+#define RTLD_LAZY 1
+#undef RTLD_NOW
+#define RTLD_NOW 2
+#undef RTLD_LOCAL
+#define RTLD_LOCAL 0
+#undef RTLD_GLOBAL
+#define RTLD_GLOBAL 0x100
+#undef RTLD_NOLOAD
+#define RTLD_NOLOAD 4
+#undef RTLD_DEFAULT
+#define RTLD_DEFAULT ((void*)0)
+#undef RTLD_NEXT
+#define RTLD_NEXT ((void*)-1)
+#undef NCCS
+#define NCCS 32
+#undef TCSANOW
+#define TCSANOW 0
+#undef TCSADRAIN
+#define TCSADRAIN 1
+#undef TCSAFLUSH
+#define TCSAFLUSH 2
+#undef ICANON
+#define ICANON 2
+#undef ECHO
+#define ECHO 010
+#undef ISIG
+#define ISIG 1
+#undef VMIN
+#define VMIN 6
+#undef VTIME
+#define VTIME 5
+#undef SIG_BLOCK
+#define SIG_BLOCK 0
+#undef SIG_UNBLOCK
+#define SIG_UNBLOCK 1
+#undef SIG_SETMASK
+#define SIG_SETMASK 2
+#undef SA_SIGINFO
+#define SA_SIGINFO 4
+#undef SA_NOCLDSTOP
+#define SA_NOCLDSTOP 1
+#undef SA_NOCLDWAIT
+#define SA_NOCLDWAIT 2
+#undef SA_ONSTACK
+#define SA_ONSTACK 0x08000000
+#undef SA_RESTART
+#define SA_RESTART 0x10000000
+#undef SA_NODEFER
+#define SA_NODEFER 0x40000000
+#undef SA_RESETHAND
+#define SA_RESETHAND 0x80000000
+#undef SIGHUP
+#define SIGHUP 1
+#undef SIGQUIT
+#define SIGQUIT 3
+#undef SIGTRAP
+#define SIGTRAP 5
+#undef SIGBUS
+#define SIGBUS 7
+#undef SIGKILL
+#define SIGKILL 9
+#undef SIGUSR1
+#define SIGUSR1 10
+#undef SIGUSR2
+#define SIGUSR2 12
+#undef SIGPIPE
+#define SIGPIPE 13
+#undef SIGALRM
+#define SIGALRM 14
+#undef SIGCHLD
+#define SIGCHLD 17
+#undef SIGCONT
+#define SIGCONT 18
+#undef SIGSTOP
+#define SIGSTOP 19
+#undef SIGTSTP
+#define SIGTSTP 20
+#undef SIGURG
+#define SIGURG 23
+#undef SIGWINCH
+#define SIGWINCH 28
+#undef SIGIO
+#define SIGIO 29
+#undef SIGSYS
+#define SIGSYS 31

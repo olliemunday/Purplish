@@ -17,12 +17,14 @@ int main() {
     unsetenv("PURPLISH_REGION");
     unsetenv("LC_ALL");
     unsetenv("LC_MESSAGES");
+#ifndef _WIN32   // the region of the Windows user
     setenv("LANG", "en_GB.UTF-8", 1);
     CHECK(plat::time_zone() == "Europe/Paris");
     CHECK(plat::dns_servers().size() == 2 && plat::dns_servers()[0] == "9.9.9.9");
     CHECK(plat::country_code() == "GB");
     setenv("LANG", "C.UTF-8", 1);
     CHECK(plat::country_code().empty());
+#endif
     unsetenv("PURPLISH_TZ");
     setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0", 1);   // a POSIX rule, not a zone name
     CHECK(plat::time_zone() != getenv("TZ"));

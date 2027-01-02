@@ -1094,6 +1094,12 @@ std::string ipa_check_binary(const std::string& path, IpaCpu cpu, const std::str
         if (arm64) return name + " is built for 64-bit devices only. This iPhone is 32-bit.";
         return name + " has no code for an iPhone processor.";
     }
+    if (best->encrypted && best->cputype == 0x0100000c) {   // the 32-bit one runs then (loader::has_arm64_slice)
+        const Slice* best32 = nullptr;
+        for (const Slice& s : slices)
+            if (s.cputype == 12 && slice_rank(s, cpu) > (best32 ? slice_rank(*best32, cpu) : 0)) best32 = &s;
+        if (best32) best = best32;
+    }
     if (best->encrypted)
         return name + " is encrypted: it still has the App Store's copy protection. Only a decrypted IPA can be installed.";
     return "";

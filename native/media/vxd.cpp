@@ -24,6 +24,9 @@
 // 88 B, words 0..5 as above ([8] = a second output slot, only with a debug pref). The bitstream surface
 // is bound as slot 0x80. Out structs are unchanged. iOS 5.0's AppleVXD390Framework passes a 172-byte sel 0
 // struct instead: bitstream surface id [18], config address [22], length + NAL size [23]. VXD-NOTES.md has the details.
+//
+// AppleD5500 (iPhone 6s / A9, and its AppleD5500 decoder plugins H264H8/MP4VH8.videodecoder) works differently: frames and
+// results both live in the bitstream surface and a frame is reported done by an async completion. See D5500Client.
 #include "gfx/gfx.h"
 #include "kern/iokit/user_client.h"
 #include "media/h264_host.h"
@@ -36,6 +39,7 @@ using gfx::kIOReturnUnsupported;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -54,7 +58,7 @@ struct VxdClient : UserClient {
     std::shared_ptr<gfx::Gfx> g;
     bool v390 = false;   // AppleVXD390 struct layout (see top)
     uint32_t codec = 0, width = 0, height = 0;
-    uint32_t slots[64] = {};  // slot -> IOSurface id
+    uint32_t slots[0x81] = {};  // slot -> IOSurface id (VXD390 and D5500 bind the bitstream surface as 0x80)
     std::unique_ptr<h264::Decoder> dec;
     uint64_t decoded = 0, failed = 0;
 
@@ -119,7 +123,7 @@ struct VxdClient : UserClient {
 
     // Copy an NV12 picture into the IOSurface bound to `slot` (NV12 planes per its plane info).
     void writeSlot(uint32_t slot, const h264::Frame& f) {
-        if (!g || slot >= 64 || !slots[slot]) return;
+        if (!g || slot >= std::size(slots) || !slots[slot]) return;
         std::lock_guard<std::mutex> lk(g->mu);
         auto s = g->find(slots[slot]);
         if (!s || !s->hasHost() || s->planes.size() < 2) {
@@ -144,6 +148,25 @@ struct VxdClient : UserClient {
         }
         s->seed++;
         g->writeState(*s);
+    }
+
+    // Decode one frame as the guest's decoder plugins pass it (H.264 or MPEG-4 Part 2) into `slot`'s surface.
+    bool decodeTo(uint32_t slot, const std::vector<uint8_t>& au) {
+        h264::Frame f;
+        if (codec == 2) {
+            if (!decode(au, &f)) return false;
+        } else if (codec == 1) {
+            // [VOS/VO/VOL headers] VOP 00 00 01 AF (the wrapper's end marker). The decoder gets the VOP alone.
+            size_t n = au.size();
+            if (n >= 4 && au[n - 4] == 0 && au[n - 3] == 0 && au[n - 2] == 1 && au[n - 1] == 0xaf) n -= 4;
+            size_t vop = findVop(au.data(), n);
+            if (!dec && vop > 0 && vop < n) openMP4V(au.data(), vop);
+            if (!dec || vop >= n) return false;
+            if (!decode(std::vector<uint8_t>(au.begin() + vop, au.begin() + n), &f)) return false;
+        } else return false;
+        writeSlot(slot, f);
+        decoded++;
+        return true;
     }
 
     bool readGuest(uint32_t a, std::vector<uint8_t>& out, uint32_t n) {
@@ -185,11 +208,11 @@ struct VxdClient : UserClient {
                 return kIOReturnSuccess;
             }
             case 3:
-                if (sinSize >= 8 && w[0] < 64) slots[w[0]] = w[1];
+                if (sinSize >= 8 && w[0] < std::size(slots)) slots[w[0]] = w[1];
                 if (o && outMax >= 4) { o[0] = 0; *soutSize = 4; }
                 return kIOReturnSuccess;
             case 4:
-                if (sinSize >= 4 && w[0] < 64) slots[w[0]] = 0;
+                if (sinSize >= 4 && w[0] < std::size(slots)) slots[w[0]] = 0;
                 if (o && outMax >= 4) { o[0] = 0; *soutSize = 4; }
                 return kIOReturnSuccess;
             case 2: {
@@ -203,27 +226,7 @@ struct VxdClient : UserClient {
                     if (warned++ < 4) fprintf(stderr, "[vxd] second output slot %u ignored\n", w[8]);
                 }
                 std::vector<uint8_t> au;
-                if (codec == 2 && readGuest(w[0], au, w[1])) {
-                    h264::Frame f;
-                    if (decode(au, &f)) {
-                        writeSlot(slot, f);
-                        decoded++;
-                    }
-                } else if (codec == 1 && readGuest(w[0], au, w[1])) {
-                    // [VOS/VO/VOL headers] VOP 00 00 01 AF (the wrapper's end marker). The decoder gets the VOP alone.
-                    size_t n = au.size();
-                    if (n >= 4 && au[n - 4] == 0 && au[n - 3] == 0 && au[n - 2] == 1 && au[n - 1] == 0xaf) n -= 4;
-                    size_t vop = findVop(au.data(), n);
-                    if (!dec && vop > 0 && vop < n) openMP4V(au.data(), vop);
-                    if (dec && vop < n) {
-                        std::vector<uint8_t> frame(au.begin() + vop, au.begin() + n);
-                        h264::Frame f;
-                        if (decode(frame, &f)) {
-                            writeSlot(slot, f);
-                            decoded++;
-                        }
-                    }
-                }
+                if (readGuest(w[0], au, w[1])) decodeTo(slot, au);
                 // The host decoder keeps its own reference frames, so the slot is free once the framework hands it on.
                 o[1] = 1;
                 o[2] = slot;
@@ -245,6 +248,118 @@ struct VxdClient : UserClient {
         return kIOReturnUnsupported;
     }
     void setNotificationPort(uint32_t type, uint32_t ref) override { fprintf(stderr, "[vxd] setNotificationPort type=%u ref=%x\n", type, ref); }
+};
+
+// AppleD5500, from the disassembly of iOS 9.3.5's H264H8 / MP4VH8.videodecoder (all struct methods):
+//   sel 8  async, at open: in {callback, context} (pointers). The driver puts them in the completion's reference.
+//   sel 0  create: in 0xf8 B {[0] w, [1] h, [2] config length | NAL length size << 24, [3] NAL length size, byte 0x10 codec
+//          (1 = MPEG-4 Part 2, 2 = H.264, 3 = HEVC), ..., [0x22] bitstream surface id}. The config (length-prefixed SPS/PPS)
+//          is at the start of the bitstream surface. out 0x40 B: [0] DPB size (output pool = out[0] + 3 slots).
+//   sel 3 / 4  bind {slot, surface id} / unbind {slot}, as VXD.
+//   sel 2  decode: in 0x840 B {[0] size, [1] frame number, [2] output slot, [3] second output slot or -1, [4] offset of the frame
+//          in the bitstream surface, [5] ring size, ..., byte 0x24 encrypted}. out 0x3d0 B: [0x22] decode, [0x23] decrypt error.
+//   sel 1  destroy: out 0x84 B {u16 slots to display, u16 slots to release, ...}.
+// The bitstream surface is [ring of frames, `ring size` bytes][result records, 0x3d0 bytes each]. A frame is done when the
+// completion {frame number, error, record index} arrives; the guest then reads that record: u16 [3] count + u16 [4..] slots to
+// release, word [0x25] slot to display, [0x27]/[0x28] offset and size of the frame, which it gives back to the ring (checked
+// against the oldest one). It waits for every frame to come back before sel 1, so each sel 2 must be completed.
+struct D5500Client : VxdClient {
+    static constexpr uint32_t kRecord = 0x3d0, kRecords = 64;
+    uint32_t bitstream = 0, records = 0;   // surface id; completions so far
+    kern::iokit::AsyncReply done;
+
+    explicit D5500Client(std::shared_ptr<gfx::Gfx> gg) : VxdClient(std::move(gg), false) {}
+
+    // n bytes at `off` of the bitstream surface, or null. g->mu held.
+    uint8_t* stream(uint32_t off, uint32_t n) {
+        auto s = g ? g->find(bitstream) : nullptr;
+        if (!s || !s->hasHost() || (uint64_t)off + n > s->stateOff) return nullptr;
+        return s->hostBase() + off;
+    }
+    bool readStream(uint32_t off, uint32_t n, std::vector<uint8_t>& out) {
+        if (!g || !n) return false;
+        std::lock_guard<std::mutex> lk(g->mu);
+        const uint8_t* p = stream(off, n);
+        if (!p) return false;
+        out.assign(p, p + n);
+        return true;
+    }
+
+    void complete(const uint32_t* w, bool ok) {
+        uint32_t index = records++ % kRecords;
+        bool put = false;
+        if (g) {
+            std::lock_guard<std::mutex> lk(g->mu);
+            if (uint8_t* r = (uint64_t)w[5] + kRecord * kRecords <= UINT32_MAX ? stream(w[5] + index * kRecord, kRecord) : nullptr) {
+                memset(r, 0, kRecord);
+                uint16_t* h = (uint16_t*)r;
+                uint32_t* d = (uint32_t*)r;
+                h[3] = 1;                    // the host decoder keeps its own references: release the slot at once
+                h[4] = (uint16_t)w[2];
+                d[0x25] = w[2];
+                d[0x27] = w[4];
+                d[0x28] = w[0];
+                put = true;
+            }
+        }
+        static int warned;
+        if ((!put || !done) && warned++ < 4) fprintf(stderr, "[d5500] frame %u can't be completed (record %d, callback %d)\n", w[1], put, (bool)done);
+        if (!put || !done) return;
+        const uint64_t args[3] = {w[1], ok ? 0u : 1u, index};
+        done.complete(kIOReturnSuccess, args, 3);
+    }
+
+    int asyncMethod(kern::iokit::AsyncReply reply, uint32_t sel, const uint64_t*, uint32_t, const void* sin, size_t sinSize, uint64_t*,
+                    uint32_t* nout, void*, size_t* soutSize) override {
+        if (nout) *nout = 0;
+        if (soutSize) *soutSize = 0;
+        if (sel != 8) return kIOReturnUnsupported;
+        for (size_t i = 0, n = sinSize / 2; i < 2 && (n == 4 || n == 8); i++) memcpy(&reply.reference[1 + i], (const uint8_t*)sin + i * n, n);
+        done = std::move(reply);
+        return kIOReturnSuccess;
+    }
+
+    int externalMethod(uint32_t sel, const uint64_t* in, uint32_t nin, const void* sin, size_t sinSize, uint64_t* out, uint32_t* nout,
+                       void* sout, size_t* soutSize) override {
+        if (sel == 3 || sel == 4) return VxdClient::externalMethod(sel, in, nin, sin, sinSize, out, nout, sout, soutSize);
+        const uint32_t* w = (const uint32_t*)sin;
+        if (trace() || sel == 0) {
+            fprintf(stderr, "[d5500] selector %u struct=%zu soutMax=%zu |", sel, sinSize, soutSize ? *soutSize : 0);
+            for (size_t i = 0; sin && i + 4 <= sinSize && i < (sel == 0 ? 0x90u : 0x28u); i += 4) fprintf(stderr, " %x", w[i / 4]);
+            fprintf(stderr, "\n");
+        }
+        if (nout) *nout = 0;
+        size_t outMax = soutSize ? *soutSize : 0;
+        size_t outSize = std::min<size_t>(outMax, sel == 0 ? 0x40 : sel == 1 ? 0x84 : sel == 2 ? 0x3d0 : 4);
+        if (soutSize) *soutSize = outSize;
+        uint32_t* o = (uint32_t*)sout;
+        if (o) memset(o, 0, outSize);
+        if (sel == 0) {
+            if (sinSize < 0x8c || outSize < 4) return gfx::kIOReturnBadArgument;
+            closeSession();
+            width = w[0];
+            height = w[1];
+            codec = w[4] & 0xff;
+            bitstream = w[0x22];
+            std::vector<uint8_t> cfg;
+            if (codec == 2) {
+                if (!readStream(0, w[2] & 0xffffff, cfg) || !openH264(cfg, w[2] >> 24 == 2 ? 2 : 4)) return kIOReturnUnsupported;
+            } else if (codec != 1) {       // MPEG-4: the config arrives with the first frame
+                fprintf(stderr, "[d5500] codec %u not decoded on the host\n", codec);
+                return kIOReturnUnsupported;
+            }
+            o[0] = 4;
+        } else if (sel == 1) {
+            fprintf(stderr, "[d5500] destroy after %llu decoded frames (%llu failed)\n", (unsigned long long)decoded, (unsigned long long)failed);
+            decoded = failed = 0;
+            closeSession();
+        } else if (sel == 2) {
+            if (sinSize < 0x28) return gfx::kIOReturnBadArgument;
+            std::vector<uint8_t> au;
+            complete(w, readStream(w[4], w[0], au) && decodeTo(w[2], au));
+        }
+        return kIOReturnSuccess;
+    }
 };
 
 // PurplishVideoDecoder: the host side of media/guest/purplishvd.c, the VideoToolbox decoder plugin iPhone OS 1.x-3.x
@@ -397,10 +512,11 @@ void registerUserClients(std::shared_ptr<gfx::Gfx> g) {
     }
     const char* cls = profile::dev().vxd_class;   // nullptr: no video decoder service
     if (!cls) return;
-    bool is390 = !strcmp(cls, "AppleVXD390");     // otherwise AppleVXD375
+    bool is390 = !strcmp(cls, "AppleVXD390"), d5500 = !strcmp(cls, "AppleD5500");   // otherwise AppleVXD375
     kern::iokit::register_service(cls, {cls}, "<dict></dict>");
-    kern::iokit::register_user_client(cls, [g, is390](const std::string&, uint32_t type) {
+    kern::iokit::register_user_client(cls, [g, is390, d5500](const std::string&, uint32_t type) -> std::unique_ptr<UserClient> {
         fprintf(stderr, "[vxd] open type %u\n", type);
+        if (d5500) return std::make_unique<D5500Client>(g);
         return std::make_unique<VxdClient>(g, is390);
     });
 }

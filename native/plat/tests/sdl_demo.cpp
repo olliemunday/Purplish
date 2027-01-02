@@ -20,7 +20,9 @@
 #include <vector>
 
 #include "audio/out_device.h"
+#include "host/app_turns.h"
 #include "host/display_sdl.h"
+#include "host/panel_sdl.h"
 
 namespace {
 
@@ -224,6 +226,29 @@ void check_window(const char* dir) {
             CHECK(a.id == 0 && b.id == 1 && b.x == wx && b.y == wy, "%s: %d,%d and %d,%d", pan ? "pan" : "pinch", a.x, a.y, b.x, b.y);
         }
     }
+    for (const int notches : {2, -2, 12}) {   // the last is more than one pinch has room for
+        log.clear();
+        SDL_Event e{};
+        e.type = SDL_EVENT_MOUSE_WHEEL;
+        e.wheel.which = 1, e.wheel.y = (float)notches;
+        e.wheel.mouse_x = 200, e.wheel.mouse_y = 200;
+        SDL_PushEvent(&e);
+        for (const uint64_t end = SDL_GetTicks() + 1500; SDL_GetTicks() < end;) host::sdl_pump(*d, 5);
+        int began = 0, ended = 0, widest = 0;
+        double scale = 1, from = 0, last = 0;
+        bool two = true;
+        for (const auto& call : log.touches) {
+            if (call.size() != 2 || call[0].id == call[1].id) { two = false; break; }
+            const double gap = std::hypot(call[1].x - call[0].x, call[1].y - call[0].y);
+            if (call[0].phase == TouchPhase::Began) began++, from = gap;
+            else if (call[0].phase == TouchPhase::Ended) ended++, scale *= last / from;
+            else widest = std::max(widest, (int)std::abs(gap - last));
+            last = gap;
+        }
+        CHECK(two && began == ended && (notches == 12 ? began > 1 : began == 1), "wheel %d: %d began, %d ended", notches, began, ended);
+        CHECK(std::abs(std::log(scale) - notches * 0.18) < 0.15, "wheel %d scaled by %f", notches, scale);
+        CHECK(widest > 0 && widest < 80, "wheel %d: a step of %d", notches, widest);
+    }
     log.clear();
     finger(SDL_EVENT_FINGER_DOWN, 100, 0.5f, 0.5f);
     finger(SDL_EVENT_FINGER_DOWN, 200, 0.25f, 0.25f);
@@ -287,6 +312,7 @@ void check_window(const char* dir) {
         d->present(f1.data(), 333);
         set_size(*d, 480, 400);   // the turned picture is 480x320: bars above and below
         compare(*d, 320, 480, 5, name, turn);
+        for (const uint64_t until = SDL_GetTicks() + 500; SDL_GetTicks() < until;) host::sdl_pump(*d, 20);   // it turns in 0.3 s
         CHECK(!log.motion.empty() && log.motion.back().ax == -turn && log.motion.back().ay == 0, "%s: gravity", name);
         // A press where the picture's (10, 20) now lies.
         const double u = turn > 0 ? 20.5 : 480 - 20.5, v = turn > 0 ? 320 - 10.5 : 10.5;
@@ -394,6 +420,85 @@ void check_window(const char* dir) {
     d = host::Display::create(320, 480, "sdl_demo", {}, false);
     if (d) d->quit(), d->run();   // quit() before run(): returns at once
     CHECK(d != nullptr, "third window");
+}
+
+// The button bar, and turning by itself for the app in front.
+void check_bar(const char* dir) {
+    setenv("PURPLISH_PANEL", "1", 1);
+    Log log;
+    auto d = host::Display::create(320, 480, "sdl_demo", log.callbacks(), false);
+    unsetenv("PURPLISH_PANEL");
+    CHECK(d != nullptr, "window with a bar: %s", SDL_GetError());
+    if (!d) return;
+    const auto f = picture(320, 480, 320, 5);
+    d->present(f.data(), 320);
+    pump(*d);
+    int w = 0, h = 0;
+    auto press = [&](host::Panel::Item i, int down) {
+        SDL_GetWindowSize(host::sdl_window(*d), &w, &h);
+        host::Panel p;
+        p.layout(w, h, host::Panel::kHeight);
+        const SDL_FRect& r = p.rect(i);
+        mouse(r.x + r.w / 2, r.y + r.h / 2, down);
+        pump(*d);
+    };
+    auto wide = [&] { return SDL_GetWindowSize(host::sdl_window(*d), &w, &h), w == 480 && h == 320 + host::Panel::kHeight; };
+    auto tall = [&] { return SDL_GetWindowSize(host::sdl_window(*d), &w, &h), w == 320 && h == 480 + host::Panel::kHeight; };
+    CHECK(tall(), "%dx%d", w, h);
+    press(host::Panel::Home, 1);
+    CHECK(log.buttons.size() == 1 && log.buttons[0] == std::make_pair(Button::Home, true), "home down");
+    press(host::Panel::Home, 0);
+    CHECK(log.buttons.size() == 2 && !log.buttons[1].second && log.touches.empty(), "home up, no touch");
+    press(host::Panel::Left, 1), press(host::Panel::Left, 0);
+    CHECK(wide(), "turned by its button: %dx%d", w, h);
+    mouse(20.5f, 320 - 10.5f, 1), mouse(20.5f, 320 - 10.5f, 0);
+    pump(*d);
+    CHECK(log.touches.size() == 2 && log.touches[0].at(0).x == 10 && log.touches[0].at(0).y == 20, "touch above the bar");
+    if (dir) {
+        std::vector<uint32_t> px;
+        host::sdl_readback(*d, px, w, h);
+        d->resize(w, h);
+        d->present(px.data(), w);
+        d->savePNG(std::string(dir) + "/sdl_bar.png");
+        d->resize(320, 480);
+    }
+    press(host::Panel::Right, 1), press(host::Panel::Right, 0);
+    press(host::Panel::Right, 1), press(host::Panel::Right, 0);
+    press(host::Panel::Right, 1), press(host::Panel::Right, 0);   // upside down
+    log.clear();
+    mouse(20.5f, 40.5f, 1), mouse(20.5f, 40.5f, 0);
+    pump(*d);
+    CHECK(tall() && log.touches.size() == 2 && log.touches[0].at(0).x == 299 && log.touches[0].at(0).y == 439, "upside down");
+    press(host::Panel::Left, 1), press(host::Panel::Left, 0);
+    press(host::Panel::Left, 1), press(host::Panel::Left, 0);
+
+    const host::AppTurns game{host::AppTurns::TopLeft | host::AppTurns::TopRight, 1};
+    d->appInFront(game);
+    pump(*d);
+    CHECK(wide(), "a landscape app");
+    press(host::Panel::Right, 1), press(host::Panel::Right, 0);
+    d->appInFront(game);
+    pump(*d);
+    CHECK(tall(), "a turn by hand stays");
+    d->appInFront(host::AppTurns{});
+    pump(*d);
+    CHECK(tall(), "an app that does not say");
+    d->appInFront(game);
+    pump(*d);
+    d->appInFront(host::home_screen_turns());
+    pump(*d);
+    CHECK(tall(), "the home screen");
+    press(host::Panel::Auto, 1), press(host::Panel::Auto, 0);
+    d->appInFront(game);
+    pump(*d);
+    CHECK(tall(), "switched off");
+
+    // A guest that follows the sensors gets them at its rate, also from a device at rest.
+    for (const uint64_t until = SDL_GetTicks() + 2400; SDL_GetTicks() < until;) host::sdl_pump(*d, 20);
+    log.motion.clear();
+    d->motionWanted(1, 16667);
+    for (const uint64_t until = SDL_GetTicks() + 1000; SDL_GetTicks() < until;) host::sdl_pump(*d, 200);
+    CHECK(log.motion.size() > 45 && log.motion.size() < 65 && log.motion.back().hasGyro, "%zu readings in 1 s", log.motion.size());
 }
 
 // --- sound -------------------------------------------------------------------------------------------------------
@@ -617,6 +722,7 @@ int selfcheck(const char* dir) {
     SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "441", SDL_HINT_OVERRIDE);
     check_letterbox();
     check_window(dir);
+    check_bar(dir);
     check_clock();
     check_sound(dir);
     check_late_device();

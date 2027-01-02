@@ -2,19 +2,24 @@
 // (tagged page table, inline exclusives), with a small flat guest memory of its own.
 //   jit_test           results against values computed here (arithmetic, loads/stores, faults, SMC): any host
 //   jit_test speed     rough speed of two loops: any host
+//   jit_test threads   one Jit per thread: contended exclusives, and what a Jit costs: any host
 //   jit_test stress [blocks]   threads, pool full, give-back and reuse: the Linux VM only
 //   jit_test governor  the memory governor on a faked budget: the Linux VM only
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#ifndef OAKNUT_DUAL_MAP
+#if !defined(OAKNUT_DUAL_MAP) && !defined(_WIN32)
 int main() { puts("jit_test: skipped (built without IOS_USER_DUAL_MAP)"); return 0; }
 #else
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#elif defined(__APPLE__)
 #include <sys/mman.h>
-#ifdef __APPLE__
 #include <sys/sysctl.h>
 #else
+#include <sys/mman.h>
 #include <sys/auxv.h>
 #endif
 
@@ -32,12 +37,18 @@ int main() { puts("jit_test: skipped (built without IOS_USER_DUAL_MAP)"); return
 #include <dynarmic/interface/A64/config.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 
+#ifdef _WIN32   // x64: no pool, the classic page table (flags in the low bits), exclusives through the callbacks
+#define setenv set_env
+static int setenv(const char* k, const char* v, int) { return _putenv_s(k, v); }
+static const char* purplish_jit_mode() { return "x64"; }
+#else
 extern "C" bool purplish_jit_pool_verify(bool reprepare);
 extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t* size);
 extern "C" bool purplish_jit_pool_mem(size_t* live, size_t* resident, size_t* size);
 extern "C" void purplish_jit_pool_trim(void);
 extern "C" const char* purplish_jit_mode(void);
 extern "C" void purplish_jit_governor_hooks(int (*pressure)(const char*), bool (*kill)(int, uint64_t));
+#endif
 extern "C" size_t dynarmic_jit_reclaim(size_t want);
 // What dual_map.cpp / pcprof.cpp take from the rest of the emulator.
 extern "C" void ios_user_mem_line(char* buf, size_t n) { snprintf(buf, n, "mem: (test)"); }
@@ -67,22 +78,32 @@ constexpr uint32_t kA64Arith[] = {0xaa0003e4, 0xd2800000, 0xd2800001, 0xd28f3725
 constexpr uint32_t kA64Mem[] = {0xd2800003, 0xa8c11404, 0x8b040063, 0x8b050063, 0xa8811424, 0xf1000442, 0x54ffff61, 0xaa0303e0, 0xd4000001};
 constexpr uint32_t kA64Excl[] = {0x885ffc02, 0x11000442, 0x8803fc02, 0x35ffffa3, 0xf1000421, 0x54ffff61, 0xd4000001};
 constexpr uint32_t kA64Poke[] = {0xf9400001, 0xf9000401, 0xd4000001};
+constexpr uint32_t kA64Q[] = {0x3dc00000, 0x3d800020, 0xd4000001};   // ldr q0, [x0]; str q0, [x1]; svc
+constexpr uint32_t kA64ExclP[] = {0xc87f8c02, 0xb1000442, 0x9a1f0063, 0xc8248c02, 0x35ffff84,   // 1: ldaxp, adds, adc, stlxp, cbnz 1b
+    0xf1000421, 0x54ffff41, 0xd4000001};
 constexpr uint32_t kA64Ret[] = {0x52800020, 0xd4000001};   // mov w0, #1; svc
 
 // ---- guest memory: [kBase, kBase + kSize) backed by one host buffer, seen through a tagged offset page table ----
-constexpr uint32_t kBase = 0x10000, kSize = 16u << 20, kCode = kBase, kData = 0x400000, kRo = 0x600000, kNone = 0x40000000;
+constexpr uint32_t kBase = 0x10000, kSize = 16u << 20, kCode = kBase, kData = 0x400000, kRo = 0x600000, kHole = 0x700000, kNone = 0x40000000;
 struct Guest {
     uint8_t* host;
     std::array<uint8_t*, 1u << 20>* pt;
     std::atomic<int> faults_read{0}, faults_write{0};
     std::atomic<uint32_t> last_fault{0};
     Guest() {
+#ifdef _WIN32
+        host = (uint8_t*)VirtualAlloc(nullptr, kSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        pt = (std::array<uint8_t*, 1u << 20>*)VirtualAlloc(nullptr, sizeof *pt, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        for (uint32_t a = kBase; a < kBase + kSize; a += 4096)
+            if (a != kHole) (*pt)[a >> 12] = host + (a - kBase) + (a == kRo ? 1 : 0);   // bit 0: stores take the callback
+#else
         host = (uint8_t*)mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         pt = (std::array<uint8_t*, 1u << 20>*)mmap(nullptr, sizeof *pt, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (host == MAP_FAILED || (void*)pt == MAP_FAILED) { perror("mmap"); exit(2); }
         const uintptr_t off = (uintptr_t)host - kBase;
         for (uint32_t a = kBase; a < kBase + kSize; a += 4096)
-            (*pt)[a >> 12] = (uint8_t*)(off | (a == kRo ? 1ull << 63 : 0));   // bit 63: stores take the callback
+            if (a != kHole) (*pt)[a >> 12] = (uint8_t*)(off | (a == kRo ? 1ull << 63 : 0));   // bit 63: stores take the callback
+#endif
     }
     template<class T> T* at(uint32_t a) { return reinterpret_cast<T*>(host + (a - kBase)); }
     bool mapped(uint64_t a, size_t n) const { return a >= kBase && a + n <= kBase + kSize; }
@@ -149,6 +170,11 @@ struct Cb64 final : Dynarmic::A64::UserCallbacks {
     void MemoryWrite128(uint64_t a, Dynarmic::A64::Vector v) override { m.wr(a, v[0]); m.wr(a + 8, v[1]); }
     bool MemoryWriteExclusive32(uint64_t a, uint32_t v, uint32_t e) override { return m.cas(a, v, e); }
     bool MemoryWriteExclusive64(uint64_t a, uint64_t v, uint64_t e) override { return m.cas(a, v, e); }
+    bool MemoryWriteExclusive128(uint64_t a, Dynarmic::A64::Vector v, Dynarmic::A64::Vector e) override {
+        unsigned __int128 nv, ev;
+        memcpy(&nv, &v, 16); memcpy(&ev, &e, 16);
+        return m.cas(a, nv, ev);
+    }
     void InterpreterFallback(uint64_t pc, size_t) override { printf("interpreter fallback at %#llx\n", (unsigned long long)pc); exit(2); }
     void CallSVC(uint32_t) override { t_jit64->HaltExecution(HaltReason::UserDefined1); }
     void ExceptionRaised(uint64_t pc, Dynarmic::A64::Exception e) override { printf("exception %d at %#llx\n", (int)e, (unsigned long long)pc); exit(2); }
@@ -159,7 +185,9 @@ struct Cb64 final : Dynarmic::A64::UserCallbacks {
 
 // As the core: CASAL for the inline exclusives where the CPU has FEAT_LSE, else LDAXR/STLXR.
 bool host_lse() {
-#ifdef __APPLE__
+#ifdef _WIN32
+    return false;
+#elif defined(__APPLE__)
     int v = 0;
     size_t n = sizeof v;
     return sysctlbyname("hw.optional.arm.FEAT_LSE", &v, &n, nullptr, 0) == 0 && v;
@@ -173,15 +201,24 @@ Dynarmic::A32::UserConfig config32(Guest& g, Cb32& cb) {
     cfg.arch_version = Dynarmic::A32::ArchVersion::v7;
     cfg.code_cache_size = 64u << 10;
     cfg.page_table = g.pt;
+#ifdef _WIN32
+    cfg.page_table_pointer_mask_bits = 12;
+    cfg.code_cache_size = 64u << 20;
+#else
     cfg.tagged_offset_page_table = true;
     cfg.mem_group_reuse = true;
+#endif
     cfg.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
     cfg.only_detect_misalignment_via_page_table_on_page_boundary = true;
     cfg.callbacks = &cb;
     cfg.global_monitor = &g_mon32;
     cfg.processor_id_fn = &cur_slot;
+#ifdef _WIN32
+    cfg.processor_id = t_slot;
+#else
     cfg.inline_exclusive_access = true;
     cfg.inline_exclusive_lse = host_lse();
+#endif
     cfg.enable_cycle_counting = false;
     cfg.define_unpredictable_behaviour = true;
     return cfg;
@@ -191,6 +228,7 @@ Dynarmic::A64::UserConfig config64(Guest& g, Cb64& cb, uint64_t* tpidr) {
     Dynarmic::A64::UserConfig cfg;
     cfg.callbacks = &cb;
     cfg.global_monitor = &g_mon64;
+    cfg.processor_id = t_slot;
     cfg.tpidrro_el0 = tpidr;
     cfg.tpidr_el0 = tpidr;
     cfg.define_unpredictable_behaviour = true;
@@ -202,11 +240,22 @@ Dynarmic::A64::UserConfig config64(Guest& g, Cb64& cb, uint64_t* tpidr) {
     cfg.page_table_address_space_bits = 32;
     cfg.silently_mirror_page_table = true;
     cfg.absolute_offset_page_table = false;
+#ifdef _WIN32
+    cfg.page_table_pointer_mask_bits = 12;
+    cfg.code_cache_size = 64u << 20;
+#else
     cfg.tagged_offset_page_table = true;
     cfg.mem_group_reuse = true;
+#endif
     cfg.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
     cfg.only_detect_misalignment_via_page_table_on_page_boundary = true;
     return cfg;
+}
+
+void set_table(Dynarmic::A32::Jit& j, Guest& g) {
+#ifndef _WIN32   // x64 code has the table's address in it: the config's
+    j.SetPageTable(g.pt);
+#endif
 }
 
 // Runs from `pc` to the svc. CodeMemoryLow (pool full): drop this Jit's code, reclaim, go on. Returns how often.
@@ -254,7 +303,7 @@ Ref32 ref_arith32(uint32_t n) {
 enum : uint32_t { kAtArith = kCode, kAtMem = kCode + 0x1000, kAtExcl = kCode + 0x2000, kAtPoke = kCode + 0x3000,
                   kAtNeon = kCode + 0x4000, kAtThumb = kCode + 0x5000, kAt64Arith = kCode + 0x6000,
                   kAt64Mem = kCode + 0x7000, kAt64Excl = kCode + 0x8000, kAt64Poke = kCode + 0x9000,
-                  kAtSmc = kCode + 0xa000, kAt64Smc = kCode + 0xb000, kAtChain = 0x800000 };
+                  kAtSmc = kCode + 0xa000, kAt64Smc = kCode + 0xb000, kAt64Q = kCode + 0xc000, kAt64ExclP = kCode + 0xd000, kAtChain = 0x800000 };
 
 void load_code(Guest& g) {
     g.load(kAtArith, kA32Arith, sizeof kA32Arith);
@@ -268,12 +317,14 @@ void load_code(Guest& g) {
     g.load(kAt64Excl, kA64Excl, sizeof kA64Excl);
     g.load(kAt64Poke, kA64Poke, sizeof kA64Poke);
     g.load(kAt64Smc, kA64Ret, sizeof kA64Ret);
+    g.load(kAt64Q, kA64Q, sizeof kA64Q);
+    g.load(kAt64ExclP, kA64ExclP, sizeof kA64ExclP);
 }
 
 void basic(Guest& g) {
     Cb32 cb(g);
     Dynarmic::A32::Jit j(config32(g, cb));
-    j.SetPageTable(g.pt);
+    set_table(j, g);
     auto& r = j.Regs();
 
     for (uint32_t n : {1u, 7u, 1000u, 100000u}) {
@@ -391,6 +442,23 @@ void basic(Guest& g) {
         run64(q, kAt64Excl);
         CHECK(*g.at<uint32_t>(kData) == 1000, "a64 ldaxr/stlxr: %u", *g.at<uint32_t>(kData));
     }
+    {   // 128-bit loads and stores: inline, through the callbacks (kHole: mapped, not in the table), and across the two
+        for (auto [src, dst] : {std::pair<uint32_t, uint32_t>{kData, kData + 64}, {kHole, kData + 128}, {kData, kHole + 32},
+                                {kHole - 8, kHole + 64}, {kData + 0xff8, kHole + 4096 - 8}}) {
+            for (int i = 0; i < 16; i++) *g.at<uint8_t>(src + i) = (uint8_t)(src + 17 * i + 3);
+            q.SetRegister(0, src); q.SetRegister(1, dst);
+            run64(q, kAt64Q);
+            CHECK(!memcmp(g.at<uint8_t>(src), g.at<uint8_t>(dst), 16), "a64 q copy %#x -> %#x", src, dst);
+        }
+    }
+    {
+        const uint64_t start[2] = {~0ull - 500, 7};
+        memcpy(g.at<uint8_t>(kData), start, 16);
+        q.SetRegister(0, kData); q.SetRegister(1, 1000);
+        run64(q, kAt64ExclP);
+        CHECK(*g.at<uint64_t>(kData) == 499 && *g.at<uint64_t>(kData + 8) == 8, "a64 ldaxp/stlxp: %llx %llx",
+              (unsigned long long)*g.at<uint64_t>(kData), (unsigned long long)*g.at<uint64_t>(kData + 8));
+    }
     run64(q, kAt64Smc);
     CHECK(q.GetRegister(0) == 1, "a64 smc before: %llu", (unsigned long long)q.GetRegister(0));
     *g.at<uint32_t>(kAt64Smc) = 0x52800040u;   // mov w0, #2
@@ -404,7 +472,7 @@ double seconds_since(std::chrono::steady_clock::time_point t) { return std::chro
 void speed(Guest& g) {
     Cb32 cb(g);
     Dynarmic::A32::Jit j(config32(g, cb));
-    j.SetPageTable(g.pt);
+    set_table(j, g);
     auto& r = j.Regs();
     double best_a = 1e9, best_m = 1e9, best_q = 1e9;
     constexpr uint32_t n = 200000000, words = 1000000;
@@ -430,6 +498,51 @@ void speed(Guest& g) {
            5.0 * n / best_a / 1e6, 5.0 * words * 100 / best_m / 1e6, 5.0 * n / best_q / 1e6);
 }
 
+// One Jit per thread, as the core runs without the dual map: every thread adds to the same counters with exclusives.
+void threads(Guest& g) {
+    constexpr int kThreads = 8;
+    constexpr uint64_t kIncs = 200000;
+    for (const uint32_t at : {(uint32_t)kAt64Excl, (uint32_t)kAt64ExclP, (uint32_t)kAtExcl}) {
+        memset(g.at<uint8_t>(kData), 0, 16);
+        std::vector<std::thread> ts;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int t = 0; t < kThreads; t++) ts.emplace_back([&, t] {
+            t_slot = (size_t)t + 1;
+            if (at == kAtExcl) {
+                Cb32 cb(g);
+                Dynarmic::A32::Jit j(config32(g, cb));
+                set_table(j, g);
+                j.Regs()[0] = kData; j.Regs()[1] = (uint32_t)kIncs;
+                run32(j, at);
+            } else {
+                Cb64 cb(g);
+                uint64_t tp = 0;
+                Dynarmic::A64::Jit j(config64(g, cb, &tp));
+                j.SetRegister(0, kData); j.SetRegister(1, kIncs);
+                run64(j, at);
+            }
+        });
+        for (auto& t : ts) t.join();
+        CHECK(*g.at<uint32_t>(kData) == kThreads * kIncs, "contended exclusives at %#x: %u", at, *g.at<uint32_t>(kData));
+        printf("exclusives at %#x: %.0f ns each, %d threads\n", at, seconds_since(t0) * 1e9 / (double)(kThreads * kIncs), kThreads);
+    }
+#ifdef _WIN32
+    auto commit = [] { PROCESS_MEMORY_COUNTERS_EX c{}; GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&c, sizeof c); return c; };
+    Cb64 cb(g);
+    uint64_t tp = 0;
+    t_slot = 0;
+    const auto m0 = commit();
+    std::vector<std::unique_ptr<Dynarmic::A64::Jit>> js;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 100; i++) { js.push_back(std::make_unique<Dynarmic::A64::Jit>(config64(g, cb, &tp))); run64(*js.back(), kAt64Smc); }
+    const double dt = seconds_since(t0);
+    const auto m1 = commit();
+    printf("an A64 Jit: %.2f ms to make, %zu KB committed, %zu KB resident\n", dt * 10, (m1.PrivateUsage - m0.PrivateUsage) / 100 >> 10,
+           (m1.WorkingSetSize - m0.WorkingSetSize) / 100 >> 10);
+#endif
+}
+
+#ifndef _WIN32
 // A chain of `n` distinct two-instruction blocks: add r0, r0, #1; b next. Ends in svc.
 void build_chain(Guest& g, uint32_t n) {
     uint32_t* p = g.at<uint32_t>(kAtChain);
@@ -457,7 +570,7 @@ void stress(Guest& g, uint32_t chain) {
             auto own = cfg;
             own.processor_id = t_slot;   // the inline exclusives use this id's reservation; cur_slot() must agree
             Dynarmic::A32::Jit j(own, space);
-            j.SetPageTable(g.pt);
+            set_table(j, g);
             auto& r = j.Regs();
             // Own self-modified stub per thread, in the shared space.
             const uint32_t smc = kAtSmc + 0x100 * (uint32_t)(t + 1);
@@ -487,7 +600,7 @@ void stress(Guest& g, uint32_t chain) {
         const uint32_t n = chain;
         build_chain(g, n);
         Dynarmic::A32::Jit j(cfg);
-        j.SetPageTable(g.pt);
+        set_table(j, g);
         j.Regs()[0] = 0;
         const unsigned low = run32(j, kAtChain);
         CHECK(j.Regs()[0] == n, "chain: %u want %u", j.Regs()[0], n);
@@ -512,7 +625,7 @@ void stress(Guest& g, uint32_t chain) {
         long rss0 = 0;
         {
             Dynarmic::A32::Jit j(cfg);
-            j.SetPageTable(g.pt);
+            set_table(j, g);
             j.Regs()[0] = 0;
             build_chain(g, 20000);
             run32(j, kAtChain);
@@ -542,7 +655,7 @@ void stress(Guest& g, uint32_t chain) {
             own.processor_id = t_slot;
             for (int k = 0; k < 150; k++) {
                 Dynarmic::A32::Jit j(own);
-                j.SetPageTable(g.pt);
+                set_table(j, g);
                 j.Regs()[0] = 500 + k;
                 run32(j, kAtArith);
                 if (j.Regs()[0] != ref_arith32(500 + k).r0) bad++;
@@ -565,11 +678,15 @@ void governor() {
     printf("governor on a 100 MB budget: pressure calls %d, kill calls mode1 %d mode2 %d\n", g_pressure.load(), g_kill[1].load(), g_kill[2].load());
     CHECK(g_pressure > 0 && g_kill[1] > 0, "governor did not act");
 }
+#endif
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     const char* mode = argc > 1 ? argv[1] : "basic";
+#ifdef _WIN32
+    if (!strcmp(mode, "stress") || !strcmp(mode, "governor")) { puts("jit_test: no code pool on Windows"); return 2; }
+#endif
     const bool gov = !strcmp(mode, "governor"), str = !strcmp(mode, "stress");
 #ifdef __APPLE__
     if (gov || str) { puts("jit_test: stress and governor run in the Linux VM only"); return 2; }
@@ -585,16 +702,21 @@ int main(int argc, char** argv) {
     {
         Cb32 cb(g);
         Dynarmic::A32::Jit j(config32(g, cb));
-        j.SetPageTable(g.pt);
+        set_table(j, g);
         j.Regs()[0] = 3;
         run32(j, kAtArith);
         CHECK(j.Regs()[0] == 14, "first run: %u", j.Regs()[0]);
     }
+#ifndef _WIN32
     CHECK(purplish_jit_pool_verify(false), "pool verify");
+#endif
     printf("jit mode: %s\n", purplish_jit_mode());
 
-    if (gov) governor();
+    if (!strcmp(mode, "threads")) threads(g);
+#ifndef _WIN32
+    else if (gov) governor();
     else if (str) stress(g, argc > 2 ? (uint32_t)atol(argv[2]) : 400000);
+#endif
     else if (!strcmp(mode, "speed")) speed(g);
     else basic(g);
 

@@ -164,6 +164,9 @@ apprt/ios/build.sh install
 
 To build the Android app, see [BUILDING-ANDROID.md](BUILDING-ANDROID.md).
 
+There is an unfinished, experimental build of the core for Windows, for developers: see
+[BUILDING-WINDOWS.md](BUILDING-WINDOWS.md).
+
 ## App not working?
 
 [Open an issue](https://github.com/olliemunday/Purplish/issues) and tell us

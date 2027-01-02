@@ -64,6 +64,27 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out) {
     return ok;
 }
 
+// The Mach-O at `off` still has its FairPlay protection (LC_ENCRYPTION_INFO(_64) with a cryptid).
+bool encrypted(const std::string& path, uint64_t off) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    uint8_t h[32] = {};
+    std::vector<uint8_t> lc;
+    bool ok = pread(fd, h, sizeof h, (off_t)off) == (ssize_t)sizeof h && (le32(h) == MH_MAGIC || le32(h) == MH_MAGIC_64);
+    if (ok) {
+        lc.resize(std::min<uint32_t>(le32(h + 20), 1u << 20));
+        ok = pread(fd, lc.data(), lc.size(), (off_t)off + (le32(h) == MH_MAGIC_64 ? 32 : 28)) == (ssize_t)lc.size();
+    }
+    close(fd);
+    for (size_t p = 0; ok && p + 8 <= lc.size();) {
+        const uint32_t cmd = le32(&lc[p]), len = le32(&lc[p + 4]);
+        if (len < 8 || len > lc.size() - p) break;
+        if ((cmd == 0x21 || cmd == 0x2c) && len >= 20) return le32(&lc[p + 16]) != 0;
+        p += len;
+    }
+    return false;
+}
+
 uint8_t vmprot(uint32_t p) { return (uint8_t)(p & 7); }
 
 }  // namespace
@@ -79,14 +100,17 @@ bool has_arm64_slice(const std::string& path, bool* has_arm32) {
     close(fd);
     if (n < 8) return false;
     if (be32(hdr) == FAT_MAGIC_BE) {
-        bool a64 = false;
+        bool a64 = false, a32 = false, a64_locked = false;
         uint32_t cnt = std::min<uint32_t>(be32(hdr + 4), 16);
         for (uint32_t i = 0; i < cnt && 8 + (i + 1) * 20 <= (uint32_t)n; i++) {
             uint32_t ct = be32(hdr + 8 + i * 20);
-            if (ct == CPU_TYPE_ARM64) a64 = true;
+            const bool locked = encrypted(path, be32(hdr + 8 + i * 20 + 8));
+            if (ct == CPU_TYPE_ARM64) a64 = true, a64_locked = locked;
             if (ct == CPU_TYPE_ARM && has_arm32) *has_arm32 = true;
+            if (ct == CPU_TYPE_ARM && !locked) a32 = true;
         }
-        return a64;
+        // Some decrypted IPAs were decrypted on a 32-bit device, which leaves the arm64 slice as it was.
+        return a64 && !(a64_locked && a32);
     }
     if (le32(hdr) == MH_MAGIC && le32(hdr + 4) == CPU_TYPE_ARM && has_arm32) *has_arm32 = true;
     return le32(hdr) == MH_MAGIC_64 && le32(hdr + 4) == CPU_TYPE_ARM64;

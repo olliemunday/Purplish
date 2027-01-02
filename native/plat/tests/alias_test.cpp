@@ -29,6 +29,12 @@ static size_t PS;
 static int g_zerofd = -1;
 
 // The kernel can store 4 bytes at p (mapped and writable). Destroys them.
+#ifdef _WIN32   // the calls are made in this process there, and would fault
+extern "C" __declspec(dllimport) int IsBadReadPtr(const void*, size_t);
+extern "C" __declspec(dllimport) int IsBadWritePtr(void*, size_t);
+static bool writable(void* p) { return !IsBadWritePtr(p, 4); }
+static bool readable(const void* p) { return !IsBadReadPtr(p, 4); }
+#else
 static bool writable(void* p) { ssize_t r = read(g_zerofd, p, 4); return r == 4; }
 // The kernel can load 4 bytes from p.
 static bool readable(const void* p) {
@@ -38,6 +44,7 @@ static bool readable(const void* p) {
     close(fd[0]); close(fd[1]);
     return ok;
 }
+#endif
 static size_t mappings() {
     FILE* f = fopen("/proc/self/maps", "r");
     size_t n = 0;
@@ -258,6 +265,38 @@ static void count() {
     printf("count: after unmap: mappings %zu\n", mappings());
 }
 
+#ifdef _WIN32
+// Addresses given back are the system's at once: blocks the heap puts there must survive.
+static void heap_race() {
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> t;
+    for (int i = 0; i < 6; i++)
+        t.emplace_back([&, i] {
+            while (!stop) {
+                const size_t n = (size_t)(16 + i * 8) << 16;
+                char* p = (char*)mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) continue;
+                munmap(p + (n >> 1), PS);   // and some in several parts
+                munmap(p, n);
+            }
+        });
+    for (int i = 0; i < 6; i++)
+        t.emplace_back([&, i] {
+            while (!stop) {
+                const size_t n = ((size_t)(16 + i * 8) << 16) - 4096;
+                char* p = (char*)malloc(n);
+                if (!p) continue;
+                memset(p, i + 1, n);
+                CHECK(p[0] == i + 1 && p[n - 1] == i + 1);
+                free(p);
+            }
+        });
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    stop = true;
+    for (auto& x : t) x.join();
+}
+#endif
+
 int main(int argc, char** argv) {
     PS = plat::page_size();
     g_zerofd = open("/dev/zero", O_RDONLY);
@@ -268,6 +307,9 @@ int main(int argc, char** argv) {
     discard();
     files(argc > 1 ? argv[1] : "/tmp");
     threads();
+#ifdef _WIN32
+    heap_race();
+#endif
     count();
     printf("alias_test: %d checks, %d failures\n", g_checks.load(), g_fail.load());
     return g_fail ? 1 : 0;

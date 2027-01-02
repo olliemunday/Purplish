@@ -12,6 +12,7 @@ int main() {
     std::atomic<uint64_t> own_ns{0};
     std::atomic<bool> stop{false}, idle{false};
     std::thread worker([&] {
+        usleep(0);   // makes it known to the Windows layer
         while (plat::thread_cpu_ns() < 300000000) {}
         for (int i = 0; i < 2000; i++) (void)getppid();   // some system time
         own_ns = plat::thread_cpu_ns();

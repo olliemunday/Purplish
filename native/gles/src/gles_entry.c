@@ -20,7 +20,7 @@ int gles_compat_trace;
 /* ---- serialisation: gles-host.c is one global renderer (gh, context tables) ---- */
 #ifdef __EMSCRIPTEN__   /* ios-web: one cooperative thread, the lock is never contended (pthread stubs) */
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
-#elif !defined(__APPLE__)   /* glibc's and bionic's name for it */
+#elif !defined(__APPLE__) && !defined(_WIN32)   /* glibc's and bionic's name for it */
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
 #endif
 static pthread_mutex_t gles_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
@@ -35,6 +35,8 @@ static __thread int gles_mu_depth;
 
 #ifdef GLES_HOST_EGL
 void gles_host_thread_release(void);   /* vendor/gles-host-eagl2.c.inc */
+void gles_egl_device_lock(void);       /* egl_ctx.h */
+void gles_egl_device_unlock(void);
 #endif
 
 extern void (*gles_wait_hook)(int begin);   /* src/host.cpp */
@@ -75,6 +77,9 @@ static void gles_mu_lock(void)
 {
     gles_mu_take();
     gles_mu_depth++;
+#ifdef GLES_HOST_EGL
+    gles_egl_device_lock();
+#endif
 }
 
 #ifdef GLES_HOST_EGL
@@ -86,6 +91,7 @@ static void gles_mu_unlock(void)
     gles_mu_depth--;
 #ifdef GLES_HOST_EGL
     if (!gles_mu_depth) gles_host_thread_leave();   /* an EGL context is current on one thread at a time */
+    gles_egl_device_unlock();
 #endif
     pthread_mutex_unlock(&gles_mu);
 }

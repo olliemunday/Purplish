@@ -489,6 +489,19 @@ struct AccelClient : UserClient {
             static uint32_t lastFlags;
             if (b[8] != lastFlags) { lastFlags = b[8]; fprintf(stderr, "[accel] blit9 %u -> %u flags %x: %s\n", b[0], b[1], b[8], ok ? "ok" : "failed"); }
         }
+        // The same request with a 32-bit pair: a full-screen landscape app's frame, turned into the portrait buffer
+        // the display scans out. Left undone that buffer stayed black (Smash Hit). w8 holds the IOSurface transform
+        // unshifted (1 flip H, 2 flip V, 4 turn 90 clockwise; 0x3004 seen), where transfer() wants the flips one bit
+        // up and turns clockwise by itself.
+        if (sel == 1 && sin && sinSize == 200 && !biplanar(((const uint32_t*)sin)[0])) {
+            const uint32_t* b = (const uint32_t*)sin;
+            bool ok = transfer(b[0], b[1], (b[8] & 3u) << 1);
+            static uint32_t lastFlags = ~0u;
+            if (b[8] != lastFlags) {
+                lastFlags = b[8];
+                fprintf(stderr, "[accel] turn9 %u -> %u flags %x: %s\n", b[0], b[1], b[8], ok ? "ok" : "failed");
+            }
+        }
         if (sel == 4 && sin && sinSize >= 80 && profile::camera_plugin() && biplanar(((const uint32_t*)sin)[6])) {
             const uint32_t* w = (const uint32_t*)sin;
             bool ok = blit(w);

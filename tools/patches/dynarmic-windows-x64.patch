@@ -1,0 +1,362 @@
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64.cpp b/src/dynarmic/backend/x64/a32_emit_x64.cpp
+index fc8e8bae..26097262 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a32_emit_x64.cpp
+@@ -880,6 +880,18 @@ void A32EmitX64::EmitA32CoprocInternalOperation(A32EmitContext& ctx, IR::Inst* i
+     CallCoprocCallback(code, ctx.reg_alloc, *action);
+ }
+ 
++/// Pointer actions 1 and 2 name the TLS registers held in the jit state.
++static std::optional<size_t> JitStateCoprocOffset(const u32* ptr) {
++    switch (reinterpret_cast<uintptr_t>(ptr)) {
++    case 1:
++        return offsetof(A32JitState, tpidrro);
++    case 2:
++        return offsetof(A32JitState, tpidrrw);
++    default:
++        return std::nullopt;
++    }
++}
++
+ void A32EmitX64::EmitA32CoprocSendOneWord(A32EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     const auto coproc_info = inst->GetArg(0).GetCoprocInfo();
+@@ -910,6 +922,10 @@ void A32EmitX64::EmitA32CoprocSendOneWord(A32EmitContext& ctx, IR::Inst* inst) {
+ 
+     if (const auto destination_ptr = std::get_if<u32*>(&action)) {
+         const Xbyak::Reg32 reg_word = ctx.reg_alloc.UseGpr(args[1]).cvt32();
++        if (const auto offset = JitStateCoprocOffset(*destination_ptr)) {
++            code.mov(dword[r15 + *offset], reg_word);
++            return;
++        }
+         const Xbyak::Reg64 reg_destination_addr = ctx.reg_alloc.ScratchGpr();
+ 
+         code.mov(reg_destination_addr, reinterpret_cast<u64>(*destination_ptr));
+@@ -994,6 +1010,11 @@ void A32EmitX64::EmitA32CoprocGetOneWord(A32EmitContext& ctx, IR::Inst* inst) {
+ 
+     if (const auto source_ptr = std::get_if<u32*>(&action)) {
+         const Xbyak::Reg32 reg_word = ctx.reg_alloc.ScratchGpr().cvt32();
++        if (const auto offset = JitStateCoprocOffset(*source_ptr)) {
++            code.mov(reg_word, dword[r15 + *offset]);
++            ctx.reg_alloc.DefineValue(inst, reg_word);
++            return;
++        }
+         const Xbyak::Reg64 reg_source_addr = ctx.reg_alloc.ScratchGpr();
+ 
+         code.mov(reg_source_addr, reinterpret_cast<u64>(*source_ptr));
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64.h b/src/dynarmic/backend/x64/a32_emit_x64.h
+index 3706b30a..147b138a 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64.h
++++ b/src/dynarmic/backend/x64/a32_emit_x64.h
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include <map>
+ #include <array>
+ #include <optional>
+ #include <set>
+@@ -66,8 +67,8 @@ protected:
+         const void* code_ptr = nullptr;
+     };
+     static_assert(sizeof(FastDispatchEntry) == 0x10);
+-    static constexpr u64 fast_dispatch_table_mask = 0xFFFF0;
+-    static constexpr size_t fast_dispatch_table_size = 0x10000;
++    static constexpr u64 fast_dispatch_table_mask = 0x3FFF0;
++    static constexpr size_t fast_dispatch_table_size = 0x4000;
+     std::array<FastDispatchEntry, fast_dispatch_table_size> fast_dispatch_table;
+     void ClearFastDispatchTable();
+ 
+diff --git a/src/dynarmic/backend/x64/a32_interface.cpp b/src/dynarmic/backend/x64/a32_interface.cpp
+index d690aada..be3a041a 100644
+--- a/src/dynarmic/backend/x64/a32_interface.cpp
++++ b/src/dynarmic/backend/x64/a32_interface.cpp
+@@ -173,6 +173,18 @@ struct Jit::Impl {
+         return jit_state.SetFpscr(value);
+     }
+ 
++    u32& Tpidrro() {
++        return jit_state.tpidrro;
++    }
++
++    u32& Tpidrrw() {
++        return jit_state.tpidrrw;
++    }
++
++    std::pair<size_t, size_t> CodeStats() const {
++        return {static_cast<size_t>(reinterpret_cast<const char*>(block_of_code.getCurr()) - reinterpret_cast<const char*>(block_of_code.GetCodeBegin())), emitter.BlockCount()};
++    }
++
+     void DumpDisassembly() const {
+         const size_t size = reinterpret_cast<const char*>(block_of_code.getCurr()) - reinterpret_cast<const char*>(block_of_code.GetCodeBegin());
+         Common::DumpDisassembledX64(block_of_code.GetCodeBegin(), size);
+@@ -340,4 +352,49 @@ void Jit::DumpDisassembly() const {
+     impl->DumpDisassembly();
+ }
+ 
++std::vector<std::string> Jit::Disassemble() const {
++    return impl->Disassemble();
++}
++
++std::uint32_t& Jit::Tpidrro() {
++    return impl->Tpidrro();
++}
++
++std::uint32_t& Jit::Tpidrrw() {
++    return impl->Tpidrrw();
++}
++
++std::pair<size_t, size_t> Jit::CodeStats() {
++    return impl->CodeStats();
++}
++
++void Jit::ReserveBlockTables(size_t) {}
++
++// Shared code spaces exist only in the arm64 backend. Here every Jit owns its code, so the host must not
++// ask for sharing: the constructor and range setters fail loudly and the notifications have nothing to do.
++struct Jit::SharedSpace {};
++
++Jit::Jit(UserConfig conf, std::shared_ptr<SharedSpace> shared)
++        : Jit(std::move(conf)) {
++    ASSERT_MSG(!shared, "shared code spaces are not supported by the x64 backend");
++}
++
++std::shared_ptr<Jit::SharedSpace> Jit::GetSharedSpace() {
++    return nullptr;
++}
++
++void Jit::SetPageTable(void*) {
++    ASSERT_FALSE("per-Jit page tables are not supported by the x64 backend");
++}
++
++void Jit::SetSharedCodeRange(std::shared_ptr<SharedSpace>, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
++    ASSERT_FALSE("shared code ranges are not supported by the x64 backend");
++}
++
++void Jit::SetPrivateSharedPages(const std::atomic<std::atomic<std::uint64_t>*>*, std::uint32_t, std::uint32_t) {}
++void Jit::MarkSharedPageHooked(std::uint32_t) {}
++void Jit::FlushSharedLookups() {}
++void Jit::ParkInSharedCode() {}
++void Jit::UnparkFromSharedCode() {}
++
+ }  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/backend/x64/a32_jitstate.h b/src/dynarmic/backend/x64/a32_jitstate.h
+index cc13abf8..bf1d2070 100644
+--- a/src/dynarmic/backend/x64/a32_jitstate.h
++++ b/src/dynarmic/backend/x64/a32_jitstate.h
+@@ -45,6 +45,10 @@ struct A32JitState {
+     // Exclusive state
+     u32 exclusive_state = 0;
+ 
++    // cp15 TPIDRURO / TPIDRURW (coprocessor pointer actions 1 and 2)
++    u32 tpidrro = 0;
++    u32 tpidrrw = 0;
++
+     static constexpr size_t RSBSize = 8;  // MUST be a power of 2.
+     static constexpr size_t RSBPtrMask = RSBSize - 1;
+     u32 rsb_ptr = 0;
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
+index ed493155..3ebfc3b9 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.h
++++ b/src/dynarmic/backend/x64/a64_emit_x64.h
+@@ -61,8 +61,8 @@ protected:
+         const void* code_ptr = nullptr;
+     };
+     static_assert(sizeof(FastDispatchEntry) == 0x10);
+-    static constexpr u64 fast_dispatch_table_mask = 0xFFFFF0;
+-    static constexpr size_t fast_dispatch_table_size = 0x100000;
++    static constexpr u64 fast_dispatch_table_mask = 0x3FFF0;
++    static constexpr size_t fast_dispatch_table_size = 0x4000;
+     std::array<FastDispatchEntry, fast_dispatch_table_size> fast_dispatch_table;
+     void ClearFastDispatchTable();
+ 
+diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
+index b9373f79..1b3319ff 100644
+--- a/src/dynarmic/backend/x64/a64_interface.cpp
++++ b/src/dynarmic/backend/x64/a64_interface.cpp
+@@ -447,4 +447,13 @@ std::vector<std::string> Jit::Disassemble() const {
+     return impl->Disassemble();
+ }
+ 
++// Shared code spaces exist only in the arm64 backend.
++void Jit::SetSharedCodeRange(Jit&, u64, u64, u64, u64) {
++    ASSERT_FALSE("shared code ranges are not supported by the x64 backend");
++}
++
++void Jit::SetTaskSpace(Jit* owner) {
++    ASSERT_MSG(!owner, "task code spaces are not supported by the x64 backend");
++}
++
+ }  // namespace Dynarmic::A64
+diff --git a/src/dynarmic/backend/x64/block_of_code.cpp b/src/dynarmic/backend/x64/block_of_code.cpp
+index 22d9868f..864b1d2d 100644
+--- a/src/dynarmic/backend/x64/block_of_code.cpp
++++ b/src/dynarmic/backend/x64/block_of_code.cpp
+@@ -55,7 +55,7 @@ const std::array<Xbyak::Reg64, ABI_PARAM_COUNT> BlockOfCode::ABI_PARAMS = {Block
+ namespace {
+ 
+ constexpr size_t CONSTANT_POOL_SIZE = 2 * 1024 * 1024;
+-constexpr size_t PRELUDE_COMMIT_SIZE = 16 * 1024 * 1024;
++constexpr size_t PRELUDE_COMMIT_SIZE = 4 * 1024 * 1024;
+ 
+ class CustomXbyakAllocator : public Xbyak::Allocator {
+ public:
+diff --git a/src/dynarmic/backend/x64/emit_x64.h b/src/dynarmic/backend/x64/emit_x64.h
+index 5a46f04e..43677be6 100644
+--- a/src/dynarmic/backend/x64/emit_x64.h
++++ b/src/dynarmic/backend/x64/emit_x64.h
+@@ -84,6 +84,9 @@ public:
+     /// Looks up an emitted host block in the cache.
+     std::optional<BlockDescriptor> GetBasicBlock(IR::LocationDescriptor descriptor) const;
+ 
++    /// Number of blocks compiled and not invalidated.
++    size_t BlockCount() const { return block_descriptors.size(); }
++
+     /// Empties the entire cache.
+     virtual void ClearCache();
+ 
+diff --git a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+index 272b896a..6a6dc23c 100644
+--- a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -206,7 +206,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
+     } else {
+         // Use page table
+         ASSERT(conf.page_table);
+-        const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
++        const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr, true);
+         EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+ 
+         ctx.deferred_emits.emplace_back([=, this, &ctx] {
+diff --git a/src/dynarmic/backend/x64/emit_x64_memory.h b/src/dynarmic/backend/x64/emit_x64_memory.h
+index c99980d6..b840ef90 100644
+--- a/src/dynarmic/backend/x64/emit_x64_memory.h
++++ b/src/dynarmic/backend/x64/emit_x64_memory.h
+@@ -69,10 +69,10 @@ void EmitDetectMisalignedVAddr(BlockOfCode& code, EmitContext& ctx, size_t bitsi
+ }
+ 
+ template<typename EmitContext>
+-Xbyak::RegExp EmitVAddrLookup(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr);
++Xbyak::RegExp EmitVAddrLookup(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool is_write = false);
+ 
+ template<>
+-[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr) {
++[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool is_write) {
+     const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr();
+     const Xbyak::Reg32 tmp = ctx.conf.absolute_offset_page_table ? page.cvt32() : ctx.reg_alloc.ScratchGpr().cvt32();
+ 
+@@ -84,6 +84,11 @@ template<>
+     code.shr(tmp, static_cast<int>(page_bits));
+ 
+     code.mov(page, qword[r14 + tmp.cvt64() * sizeof(void*)]);
++    // Purplish: bit 0 of an entry marks a page whose stores take the callback (COW, read-only, watched).
++    if (is_write && ctx.conf.page_table_pointer_mask_bits > 0) {
++        code.test(page.cvt32(), 1);
++        code.jnz(abort, code.T_NEAR);
++    }
+     if (ctx.conf.page_table_pointer_mask_bits == 0) {
+         code.test(page, page);
+     } else {
+@@ -99,7 +104,7 @@ template<>
+ }
+ 
+ template<>
+-[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr) {
++[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool is_write) {
+     const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
+     const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
+ 
+@@ -137,6 +142,11 @@ template<>
+         code.jnz(abort, code.T_NEAR);
+     }
+     code.mov(page, qword[r14 + tmp * sizeof(void*)]);
++    // Purplish: bit 0 of an entry marks a page whose stores take the callback (COW, read-only, watched).
++    if (is_write && ctx.conf.page_table_pointer_mask_bits > 0) {
++        code.test(page.cvt32(), 1);
++        code.jnz(abort, code.T_NEAR);
++    }
+     if (ctx.conf.page_table_pointer_mask_bits == 0) {
+         code.test(page, page);
+     } else {
+@@ -201,6 +211,9 @@ template<>
+ 
+ template<std::size_t bitsize>
+ const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr, bool ordered) {
++    // Purplish: a plain load is already an acquire load here, and sequentially consistent with the xchg of ordered
++    // stores. The locked instructions below write, which faults on a page mapped read-only (LDAR in a mapped file).
++    ordered = false;
+     if (ordered) {
+         if constexpr (bitsize != 128) {
+             code.xor_(Xbyak::Reg32{value_idx}, Xbyak::Reg32{value_idx});
+diff --git a/src/dynarmic/backend/x64/exclusive_monitor.cpp b/src/dynarmic/backend/x64/exclusive_monitor.cpp
+index 984b67bb..441b3119 100644
+--- a/src/dynarmic/backend/x64/exclusive_monitor.cpp
++++ b/src/dynarmic/backend/x64/exclusive_monitor.cpp
+@@ -6,13 +6,28 @@
+ #include "dynarmic/interface/exclusive_monitor.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ 
+ #include <mcl/assert.hpp>
+ 
+ namespace Dynarmic {
+ 
++static bool FastMonitorEnabled() {
++    static const bool on = [] {
++        const char* e = std::getenv("PURPLISH_EXCL_FAST");
++        if (!e) e = std::getenv("IOSUSER_EXCL_FAST");
++        return !e || std::atoi(e) != 0;
++    }();
++    return on;
++}
++
+ ExclusiveMonitor::ExclusiveMonitor(size_t processor_count)
+-        : exclusive_addresses(processor_count, INVALID_EXCLUSIVE_ADDRESS), exclusive_values(processor_count) {}
++        : exclusive_addresses(processor_count, INVALID_EXCLUSIVE_ADDRESS), exclusive_values(processor_count), fast(FastMonitorEnabled()) {
++    if (fast) {
++        reservations.resize(processor_count);
++        buckets = std::make_unique<Bucket[]>(size_t(1) << BUCKET_BITS);
++    }
++}
+ 
+ size_t ExclusiveMonitor::GetProcessorCount() const {
+     return exclusive_addresses.size();
+@@ -44,12 +59,25 @@ bool ExclusiveMonitor::CheckAndClear(size_t processor_id, VAddr address) {
+ }
+ 
+ void ExclusiveMonitor::Clear() {
++    if (fast) {
++        // Rare: invalidate every reservation by moving every free bucket on (held ones move on release).
++        for (size_t i = 0; i < (size_t(1) << BUCKET_BITS); i++) {
++            std::uint64_t v = buckets[i].version.load(std::memory_order_relaxed);
++            while (!(v & 1) && !buckets[i].version.compare_exchange_weak(v, v + 2, std::memory_order_acq_rel, std::memory_order_relaxed)) {
++            }
++        }
++        return;
++    }
+     Lock();
+     std::fill(exclusive_addresses.begin(), exclusive_addresses.end(), INVALID_EXCLUSIVE_ADDRESS);
+     Unlock();
+ }
+ 
+ void ExclusiveMonitor::ClearProcessor(size_t processor_id) {
++    if (fast) {
++        reservations[processor_id].address = INVALID_EXCLUSIVE_ADDRESS;
++        return;
++    }
+     Lock();
+     exclusive_addresses[processor_id] = INVALID_EXCLUSIVE_ADDRESS;
+     Unlock();
+diff --git a/src/dynarmic/ir/ir_emitter.h b/src/dynarmic/ir/ir_emitter.h
+index d37df245..9b028540 100644
+--- a/src/dynarmic/ir/ir_emitter.h
++++ b/src/dynarmic/ir/ir_emitter.h
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include <vector>
+ #include <mcl/stdint.hpp>
+ 
+ #include "dynarmic/ir/acc_type.h"

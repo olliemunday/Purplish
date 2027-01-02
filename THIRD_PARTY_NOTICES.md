@@ -171,7 +171,8 @@ under the MIT licence:
 
 ### LLVM libc++
 
-- Where: linked into the Android app's native libraries, from the Android NDK
+- Where: linked into the Android app's native libraries, from the Android NDK. The experimental Windows build also
+  compiles libc++'s `std::filesystem` sources, kept in `native/plat/win/libcxx_fs`
 - Source: https://github.com/llvm/llvm-project
 - Licence: Apache-2.0 with LLVM Exceptions (`legal/Apache-2.0.txt`; the exceptions lift its conditions for code that a
   compiler embeds in a program)
@@ -270,13 +271,14 @@ under the MIT licence:
 > NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 > SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-### Linux build: distribution libraries
+### Linux and Windows builds: distribution libraries
 
 - Where: not redistributed here
 
 Linux builds link the system's libcurl (curl licence),
 FFmpeg libavcodec / libavutil (LGPL-2.1-or-later, or GPL as the distribution builds it),
-SQLite (public domain), bzip2 (bzip2 licence) and nlohmann/json (MIT). A binary release
+SQLite (public domain), bzip2 (bzip2 licence) and nlohmann/json (MIT). The Windows build
+links MSYS2's packages of the same, and its SDL3 (Zlib) and ANGLE (BSD-3-Clause). A binary release
 must carry their notices and meet their terms; revisit this list before shipping one.
 
 ## JIT helper (iPhone and iPad)

@@ -97,6 +97,8 @@ void host_uuid() {
         lc = reinterpret_cast<const load_command*>(reinterpret_cast<const char*>(lc) + lc->cmdsize);
     }
 }
+#elif defined(_WIN32)
+void host_uuid() {}   // the cache holds arm64 code: off
 #else
 // The ELF build-id of the module holding this code (--build-id). None: g_uuid_ok stays false and the cache stays off.
 void host_uuid() {

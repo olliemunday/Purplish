@@ -63,7 +63,11 @@ constexpr uintptr_t F_NOWRITE = 1, F_POOL = 2, F_MASK = 0xfff;
 constexpr uint32_t kPages = 1u << 20;
 constexpr size_t kChunk = 1u << 20;   // 256 frames; frame 0 holds the header
 
+#ifdef _WIN32
+alignas(4096) uint8_t g_zero[16384];   // 4K host pages; PE sections stop at 8192
+#else
 alignas(16384) uint8_t g_zero[16384];
+#endif
 
 struct ChunkHdr {
     std::atomic<uint32_t> ref[256];
@@ -194,6 +198,9 @@ inline uint8_t* hp_of(uintptr_t e) { return (uint8_t*)(e & ~F_MASK); }
 
 }  // namespace
 
+#ifdef __x86_64__
+static bool host_tbi_ok() { return false; }   // no top-byte ignore on x86
+#else
 namespace {
 sigjmp_buf g_tbi_jb;
 void tbi_fault(int) { siglongjmp(g_tbi_jb, 1); }
@@ -226,6 +233,7 @@ bool host_tbi_ok() {
     return ok;
 }
 }  // namespace
+#endif
 
 bool GuestMem::mem_group_on() {
     static const bool on = [] {

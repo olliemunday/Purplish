@@ -489,11 +489,14 @@ typedef struct {
     GLenum client_state;
 } GLESArray;
 
+#define GLES_FIXED_ARRAYS  (6 + GLES_MAX_TEXUNITS)
+
 /* OES vertex arrays are context-local containers. Buffer storage remains in
  * the share group; these references keep captured storage alive after delete. */
 typedef struct {
     GLESArray attr[GLES_MAX_ATTRIBS];
     bool normalized[GLES_MAX_ATTRIBS];
+    GLESArray fixed[GLES_FIXED_ARRAYS];     /* ES 1.1's arrays, in gles_fixed_array's order */
     GLESBuffer *element;
     bool realized;
 } GLESVertexArray;
@@ -5281,9 +5284,26 @@ static void gles_vao_array_copy(GLESArray *dst, const GLESArray *src)
     /* Marshal scratch belongs to the live context, not the captured state. */
 }
 
+static GLESArray *gles_fixed_array(unsigned i)
+{
+    GLESArray *arrays[] = { &gh.vertex, &gh.color, &gh.normal, &gh.pointsize, &gh.weight, &gh.matrix_index };
+    return i < ARRAY_SIZE(arrays) ? arrays[i] : &gh.texcoord[i - ARRAY_SIZE(arrays)];
+}
+
+static GLESVertexArray *gles_vao_new(void)
+{
+    GLESVertexArray *vao = g_new0(GLESVertexArray, 1);
+    vao->fixed[2].size = 3;     /* the normal and point size arrays have no size of their own to set */
+    vao->fixed[3].size = 1;
+    return vao;
+}
+
 static void gles_vao_free(gpointer ptr)
 {
     GLESVertexArray *vao = ptr;
+    for (unsigned i = 0; i < GLES_FIXED_ARRAYS; i++) {
+        gles_buffer_destroy(vao->fixed[i].vbo);
+    }
     for (unsigned i = 0; i < GLES_MAX_ATTRIBS; i++) {
         gles_buffer_destroy(vao->attr[i].vbo);
     }
@@ -5295,7 +5315,7 @@ static GHashTable *gles_vao_table(void)
 {
     if (!gh.vaos) {
         gh.vaos = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, gles_vao_free);
-        GLESVertexArray *zero = g_new0(GLESVertexArray, 1);
+        GLESVertexArray *zero = gles_vao_new();
         zero->realized = true;
         g_hash_table_insert(gh.vaos, NULL, zero);
     }
@@ -5319,6 +5339,10 @@ static int gles_vao_bind(uint32_t name)
         old->normalized[i] = gh.attr_normalized[i];
         gles_vao_array_copy(&gh.attr[i], &next->attr[i]);
         gh.attr_normalized[i] = next->normalized[i];
+    }
+    for (unsigned i = 0; i < GLES_FIXED_ARRAYS; i++) {
+        gles_vao_array_copy(&old->fixed[i], gles_fixed_array(i));
+        gles_vao_array_copy(gles_fixed_array(i), &next->fixed[i]);
     }
     gles_buffer_bind(&old->element, gh.element_buffer);
     gles_buffer_bind(&gh.element_buffer, next->element);
@@ -5351,7 +5375,7 @@ static int64_t gles_vao_call(CPUState *cpu, uint32_t slot, const uint32_t *a)
         for (unsigned i = 0; i < n; i++) {
             do { names[i] = ++gh.next_vao_name; }
             while (!names[i] || g_hash_table_contains(table, GUINT_TO_POINTER(names[i])));
-            g_hash_table_insert(table, GUINT_TO_POINTER(names[i]), g_new0(GLESVertexArray, 1));
+            g_hash_table_insert(table, GUINT_TO_POINTER(names[i]), gles_vao_new());
         }
         if (gles_guest_rw(cpu, a[1], names, n * sizeof(*names), true)) {
             for (unsigned i = 0; i < n; i++) {

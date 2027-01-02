@@ -162,7 +162,11 @@ int main(int argc, char** argv) {
     JobRequest job;
     job.wifi_only = false;
     bool hold_lock = false;
+#ifdef _WIN32
+    bool cancel = false, headless = false;
+#else
     bool cancel = false, headless = !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY");
+#endif
 
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -219,7 +223,11 @@ int main(int argc, char** argv) {
         else return die("no state folder: give --state");
     }
     if (const char* r = getenv("PURPLISH_RESOURCES")) h.resource_dirs.push_back(absolute(r));
+#ifdef _WIN32
+    if (ios_user.empty()) ios_user = own_dir() + "/ios-user.exe";
+#else
     if (ios_user.empty()) ios_user = own_dir() + "/ios-user";
+#endif
     std::vector<std::string> said;   // what `plan` puts into its "log"
     h.log = [&said](const std::string& line) {
         fprintf(stderr, "purplish: %s\n", line.c_str());

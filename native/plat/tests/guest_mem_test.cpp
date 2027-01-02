@@ -7,7 +7,9 @@ int main() { puts("guest_mem_test: Apple uses vm_remap; nothing to test"); retur
 #else
 #include "kern/host_vm.h"
 #include "mem/guest_mem.h"
+#include "plat/meminfo.h"
 #include "plat/alias.h"
+#include "plat/meminfo.h"
 #include "plat/platform.h"
 
 #include <fcntl.h>
@@ -36,6 +38,10 @@ static size_t mappings() {
     return n;
 }
 static size_t rss_kb() {
+#ifdef _WIN32
+    plat::MemInfo mi;
+    return plat::mem_info(&mi) ? mi.footprint / 1024 : 0;   // the commit charge: does not grow on touching
+#endif
     FILE* f = fopen("/proc/self/statm", "r");
     unsigned long size = 0, res = 0;
     if (f) { if (fscanf(f, "%lu %lu", &size, &res) != 2) res = 0; fclose(f); }

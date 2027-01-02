@@ -116,7 +116,11 @@ static void seed_timezone(const std::string& root, const std::string& overlay) {
         time_t now = time(nullptr);
         struct tm lt;
         localtime_r(&now, &lt);
+#ifdef _WIN32
+        long h = (long)((timegm(&lt) - now) / 3600);
+#else
         long h = lt.tm_gmtoff / 3600;
+#endif
         name = h == 0 ? "Etc/GMT" : std::string("Etc/GMT") + (h > 0 ? "-" : "+") + std::to_string(h > 0 ? h : -h);
         if (stat((root + "/usr/share/zoneinfo/" + name).c_str(), &st) != 0) return;
     }
