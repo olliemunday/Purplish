@@ -122,14 +122,20 @@ static const struct { const char *name; unsigned char real, impl, need; } fe_ext
     { "GL_OES_vertex_array_object",         FE_C_SGX,             FE_C_ES2, 0 },
 };
 
-/* Where the `n` bytes at `tag` first appear in [base, base + size), or 0. */
+/* Where the `n` bytes at `tag` (one at least) first appear in [base, base + size), or 0. The first glGetString looks for
+ * some sixty names in a whole engine, so it skips: where the byte at a place's end is none of the tag's (by its low
+ * five bits), the tag starts neither there nor at any place up to that byte. */
 static const char *fe_find(const char *base, unsigned long size, const char *tag, unsigned long n)
 {
-    unsigned long off;
-    for (off = 0; base && off + n <= size; off++) {
-        unsigned long t = 0;
-        while (t < n && base[off + t] == tag[t]) t++;
-        if (t == n) return base + off;
+    unsigned long off = 0, t;
+    unsigned has = 0;
+    if (!base || n > size) return 0;
+    for (t = 0; t < n; t++) has |= 1u << (tag[t] & 31);
+    while (off + n <= size) {
+        if (!(has >> (base[off + n - 1] & 31) & 1)) { off += n; continue; }
+        for (t = n; t && base[off + t - 1] == tag[t - 1]; t--) ;
+        if (!t) return base + off;
+        off++;
     }
     return 0;
 }
