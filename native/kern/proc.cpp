@@ -263,20 +263,25 @@ static std::string env_home(const std::vector<std::string>& env) {
     return "";
 }
 
-// iOS 9+ GL: which programs get DYLD_VERSIONED_FRAMEWORK_PATH, dyld's way to our OpenGLES (main.cpp). An overridden
+}  // namespace
+
+// iOS 6 and 9+ GL: which programs get our OpenGLES (kernel.h: the switch file, DYLD_VERSIONED_FRAMEWORK_PATH). An overridden
 // cache dylib costs every process that links it its prebinding: dyld binds each image above it again (trie walks,
-// dirty pages) at every start; about 8% of the processor time of a 9.3.5 boot. Background daemons draw nothing, so
-// they keep the cached OpenGLES; anything with a user interface, and the daemons that render, gets ours.
-static bool wants_gl_override(const std::string& path) {
+// dirty pages) at every start; about 8% of the processor time of a 9.3.5 boot, 12% of 6.1.4's instructions. Background
+// daemons draw nothing, so they keep the cached OpenGLES; anything with a user interface, and the daemons that render,
+// gets ours.
+bool wants_gl_override(const std::string& path) {
     for (const char* b : {".app/", ".appex/", ".xpc/"})
         if (path.find(b) != std::string::npos) return true;
     const std::string name = path.substr(path.rfind('/') + 1);
-    for (const char* d : {"backboardd", "mediaserverd", "splashboardd"})
+    for (const char* d : {"backboardd", "mediaserverd", "splashboardd", "aitd"})   // aitd: links UIKit and QuartzCore, never seen drawing
         if (name == d) return true;
     for (const char* d : {"/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/bin/", "/sbin/", "/System/Library/"})
         if (path.rfind(d, 0) == 0) return false;
     return true;
 }
+
+namespace {
 
 static void substrate_insert(Kernel& k, const std::string& parent_exe, std::vector<std::string>& env2) {
     // Jailbroken iOS 7-9: Cydia Substrate's untether hook (cynject SubstrateLauncher into launchd at boot, /usr/libexec/substrate)

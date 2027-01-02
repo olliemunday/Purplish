@@ -24,6 +24,12 @@ namespace kern {
 // for every program that may draw (proc.cpp wants_gl_override).
 inline const char* g_dyld_versioned_framework_path = nullptr;
 
+// Before iOS 9 dyld takes a file over a cached dylib only while this file exists, and asks at each start. main.cpp sets
+// the flag on iOS 6 with GL on: programs that draw nothing are then told there is none (proc.cpp wants_gl_override).
+inline constexpr char kDyldOverrideSwitch[] = "/System/Library/Caches/com.apple.dyld/enable-dylibs-to-override-cache";
+inline bool g_dyld_override_filter = false;
+bool wants_gl_override(const std::string& path);
+
 struct Ret {
     int64_t val = 0;
     int err = 0;          // BSD errno (carry set) when non-zero

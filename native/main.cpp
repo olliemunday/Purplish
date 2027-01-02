@@ -717,6 +717,7 @@ int main(int argc, char** argv) {
             }
         }
         else unlink(sw.c_str());
+        kern::g_dyld_override_filter = gl && profile::os().version[0] == '6' && profile::os().version[1] == '.';
     }
     // Thermal policy. libSystem's OSThermalNotification levels are notifyd states: the current level
     // (com.apple.system.thermalstatus) and one threshold per mitigation. No userland binary in 8C148

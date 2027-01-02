@@ -526,6 +526,7 @@ Ret do_stat(Kernel& k, const uint32_t* a, bool is64, bool l) {
     if (struct stat ps; pty::stat_hook(k, k.str(a[0]), ps)) return put_stat(k, a[1], fa::from_stat(ps), is64);
     std::string g;
     std::string h = k.vfs.resolve(k.str(a[0]), k.cwd(), !l, &g);
+    if (g_dyld_override_filter && g == kDyldOverrideSwitch && !wants_gl_override(k.task().exe)) return Ret::fail(ENOENT);
     fa::HStat s;
     if ((l ? fa::xlstat(h.c_str(), &s) : fa::xstat(h.c_str(), &s)) < 0) {
         if (k.trace) fprintf(stderr, "[vfs] %d %sstat %s -> %s\n", k.task().pid, l ? "l" : "", g.c_str(), strerror(errno));
